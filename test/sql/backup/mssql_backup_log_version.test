@@ -161,8 +161,9 @@ statement ok
 DETACH h
 
 # The chain fixture (089's, test/data/backup/chain, SQL Server 2025): a full, log backups at every point, differentials
-# at some, REBUILDs, a shrink, transactions open across points. Every version's user tables are recovered -- none
-# refused; their rows against RESTORE at every point are the oracle lane's (spec 090 C4).
+# at some, REBUILDs, a shrink, transactions open across points; from c11 the columnstore cases of chain mode (097). Every
+# version's user tables are recovered -- none refused; their rows against RESTORE at every point are the oracle lane's
+# (spec 090 C4).
 statement ok
 SET logging_storage = 'memory';
 
@@ -175,9 +176,9 @@ ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS ch (TYPE mssql_backup, 
 query II
 SELECT count(*), count(*) FILTER (WHERE backup_type = 'log') FROM ch.snapshots();
 ----
-16	11
+21	15
 
-loop v 1 17
+loop v 1 22
 
 query I
 SELECT count(*) FROM ch.tables(version := {v}) WHERE NOT is_ms_shipped AND fuzzy_status IS DISTINCT FROM 'recovered';
@@ -187,25 +188,27 @@ SELECT count(*) FROM ch.tables(version := {v}) WHERE NOT is_ms_shipped AND fuzzy
 endloop
 
 # Spec 090 C2b: a log version's pass 1 goes on from the redo stage of the version before it on its path (kept in
-# DuckDB's buffer-managed blocks), reading only its own log backup. The ATTACH recovered the latest (16) from its base;
-# the versions read in path order then resume -- 3 over 2, 4 over 3, 8 over 7, 12 over 11, each path's second log
-# backup on -- and 2, 6, 7, 10, 11 and 14 (a path's first log backup) read from their base. Their rows: below.
+# DuckDB's buffer-managed blocks), reading only its own log backup. The ATTACH recovered the latest (21) from its base;
+# the versions read in path order then resume -- 3 over 2, 4 over 3, 8 over 7, 12 over 11, 19 over 18, each path's
+# second log backup on -- and 2, 6, 7, 10, 11, 14, 16 and 17 (a path's first log backup) read from their base, and so
+# does 18: c12's log backup (the BULK_LOGGED window) carries its interval's PFS and GAM pages, which 17's stage read
+# (RecoveryRun::Load). Their rows: below.
 query II
 SELECT count(*), count(*) FILTER (WHERE message LIKE '%chain_c08_log.trn" recovered over the redo stage of "%chain_c07_log.trn" (1 of its path''s 3 backups read)')
 FROM duckdb_logs
 WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%chain_c%recovered over the redo stage of%';
 ----
-4	1
+5	1
 
 # Spec 090 C2b (review of #820): the rows of every version read in the session whose versions were just built over
-# their stages (4 of them), each from the entry built then -- no version's pass 1 runs again (no new build logged, over
+# their stages (5 of them), each from the entry built then -- no version's pass 1 runs again (no new build logged, over
 # a stage or from its base) --, compared below with each version built from its base alone.
 query II
 SELECT count(*) FILTER (WHERE message LIKE '%chain_c%recovered over the redo stage of%'),
        count(*) FILTER (WHERE message LIKE '%chain_c%recovered from its base%')
 FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog';
 ----
-4	7
+5	10
 
 statement ok
 CREATE TABLE builds_before AS SELECT count(*) AS n FROM duckdb_logs
@@ -217,12 +220,31 @@ CREATE TABLE warm_rows (v INTEGER, t VARCHAR, n BIGINT, x UBIGINT);
 
 foreach t cci control h h_load h_rebuild h_shrink h_slots k lob_t quiet t0_upd
 
-loop v 1 17
+loop v 1 22
 
 statement ok
 INSERT INTO warm_rows SELECT {v}, '{t}', count(*), bit_xor(hash(x, x._mssql_rid)) FROM ch.dbo.{t} AS x AT (VERSION => {v});
 
 endloop
+
+endloop
+
+# The columnstore cases' tables are made at c11 (version 17), cci_bulk at c12 (version 18).
+foreach t cci_bm cci_control cci_ds
+
+loop v 17 22
+
+statement ok
+INSERT INTO warm_rows SELECT {v}, '{t}', count(*), bit_xor(hash(x, x._mssql_rid)) FROM ch.dbo.{t} AS x AT (VERSION => {v});
+
+endloop
+
+endloop
+
+loop v 18 22
+
+statement ok
+INSERT INTO warm_rows SELECT {v}, 'cci_bulk', count(*), bit_xor(hash(x, x._mssql_rid)) FROM ch.dbo.cci_bulk AS x AT (VERSION => {v});
 
 endloop
 
@@ -236,11 +258,12 @@ WHERE type IS DISTINCT FROM 'QueryLog' AND (message LIKE '%chain_c%recovered ove
 # Spec 090 (row counts): each version's listed row_count under recovery is its rows -- the count the log last set
 # (a checkpoint's COUNT_DELTA, redone) and the rows inserted and deleted after it, undone ones taken back (T0's TABLOCK
 # load undone at version 1, T1 at 4 and 6, T2 at 14) --, as RESTORE counts them (sys.partitions; the oracle lane
-# compares it), the versions read over their stages included. A clustered columnstore's is its rowgroups'.
+# compares it), the versions read over their stages included. A clustered columnstore's is its rowgroups'. T3
+# (open at version 19, undone) changes only the columnstore cases' tables; cci_control, a heap, counts from 17.
 statement ok
 CREATE TABLE listed_rows (v INTEGER, t VARCHAR, row_count BIGINT);
 
-loop v 1 17
+loop v 1 22
 
 statement ok
 INSERT INTO listed_rows SELECT {v}, table_name, row_count FROM ch.tables(version := {v})
@@ -251,7 +274,7 @@ endloop
 query II
 SELECT count(*), count(*) FILTER (WHERE l.row_count IS DISTINCT FROM w.n) FROM listed_rows l JOIN warm_rows w USING (v, t);
 ----
-160	0
+215	0
 
 # T1 (chain_t1.sql) changes k (clustered) and h (a heap) -- ten rows updated, three deleted, two inserted -- after c01,
 # stays open across c02's log backup and c03's differential, and commits in c04's log backup. Version 4 (c00's full,
@@ -287,11 +310,77 @@ ORDER BY 1;
 4	0	3	0
 7	2	0	10
 
+# The columnstore cases of chain mode (097: c11-c14, chain_c11.sql ... chain_c14.sql). Version 17 (c11's log backup):
+# cci_bm made and loaded straight into one compressed rowgroup, then its first deletes through its delete bitmap
+# (id % 100 = 1) and an update -- a delete there, an insert into a delta store made inside the log backup (s 'u...');
+# cci_ds made, its delta store open from here to the end. Version 18 (c12's, a BULK_LOGGED window): a second compressed
+# rowgroup bulk loaded into cci_bm (ids past 200000) and cci_bulk made and loaded the same way, their pages the log
+# backup's extents, and a ROOT_CHANGE of sysallocunits' fields 3-5 (the index made). Version 19 (c13's): T3's deletes
+# from both of cci_bm's compressed rowgroups (id % 100 = 3) and its changes of cci_ds's delta store, open at its end,
+# undone. Versions 20 and 21 (c14's differential, then its log backup): T3 committed. cci_ds's delta store is one OPEN
+# rowgroup throughout. Each equal to RESTORE along its path (measured 2026-12-20 on 2025: compare_rows.sh's
+# RECOVERY_CHAIN as spec 090 C4a, #830, widens it to this history, every version).
+query IIIIII
+SELECT 17, count(*), sum(v), count(*) FILTER (WHERE id % 100 = 3), count(*) FILTER (WHERE s LIKE 'u%'),
+       count(*) FILTER (WHERE id > 200000) FROM ch.dbo.cci_bm AT (VERSION => 17)
+UNION ALL
+SELECT 18, count(*), sum(v), count(*) FILTER (WHERE id % 100 = 3), count(*) FILTER (WHERE s LIKE 'u%'),
+       count(*) FILTER (WHERE id > 200000) FROM ch.dbo.cci_bm AT (VERSION => 18)
+UNION ALL
+SELECT 19, count(*), sum(v), count(*) FILTER (WHERE id % 100 = 3), count(*) FILTER (WHERE s LIKE 'u%'),
+       count(*) FILTER (WHERE id > 200000) FROM ch.dbo.cci_bm AT (VERSION => 19)
+UNION ALL
+SELECT 20, count(*), sum(v), count(*) FILTER (WHERE id % 100 = 3), count(*) FILTER (WHERE s LIKE 'u%'),
+       count(*) FILTER (WHERE id > 200000) FROM ch.dbo.cci_bm AT (VERSION => 20)
+UNION ALL
+SELECT 21, count(*), sum(v), count(*) FILTER (WHERE id % 100 = 3), count(*) FILTER (WHERE s LIKE 'u%'),
+       count(*) FILTER (WHERE id > 200000) FROM ch.dbo.cci_bm AT (VERSION => 21)
+ORDER BY 1;
+----
+17	101376	51592576	1024	1024	0
+18	203776	102485759	2048	1024	102400
+19	203776	102485759	2048	1024	102400
+20	201728	101515328	0	1024	101376
+21	201728	101515328	0	1024	101376
+
+query IIIII
+SELECT 17, count(*), sum(v), count(*) FILTER (WHERE id > 7000), sum(v) FILTER (WHERE id <= 20) FROM ch.dbo.cci_ds AT (VERSION => 17)
+UNION ALL
+SELECT 18, count(*), sum(v), count(*) FILTER (WHERE id > 7000), sum(v) FILTER (WHERE id <= 20) FROM ch.dbo.cci_ds AT (VERSION => 18)
+UNION ALL
+SELECT 19, count(*), sum(v), count(*) FILTER (WHERE id > 7000), sum(v) FILTER (WHERE id <= 20) FROM ch.dbo.cci_ds AT (VERSION => 19)
+UNION ALL
+SELECT 20, count(*), sum(v), count(*) FILTER (WHERE id > 7000), sum(v) FILTER (WHERE id <= 20) FROM ch.dbo.cci_ds AT (VERSION => 20)
+UNION ALL
+SELECT 21, count(*), sum(v), count(*) FILTER (WHERE id > 7000), sum(v) FILTER (WHERE id <= 20) FROM ch.dbo.cci_ds AT (VERSION => 21)
+ORDER BY 1;
+----
+17	800	11866	0	210
+18	1000	14653	0	210
+19	1000	14653	0	210
+20	1102	25704	2	10210
+21	1102	25704	2	10210
+
+query III
+SELECT 18, count(*), sum(v) FROM ch.dbo.cci_bulk AT (VERSION => 18)
+UNION ALL
+SELECT 19, count(*), sum(v) FROM ch.dbo.cci_bulk AT (VERSION => 19)
+UNION ALL
+SELECT 20, count(*), sum(v) FROM ch.dbo.cci_bulk AT (VERSION => 20)
+UNION ALL
+SELECT 21, count(*), sum(v) FROM ch.dbo.cci_bulk AT (VERSION => 21)
+ORDER BY 1;
+----
+18	102400	25671845
+19	102400	25671845
+20	102400	25671845
+21	102400	25671845
+
 # The change listing with no end bound over a history read under recovery: to the latest full or differential version
-# (15, c10's differential: its latest version, 16, is a log version's), as a time past every version gives.
+# (20, c14's differential: its latest version, 21, is a log version's), as a time past every version gives.
 query TT
 SELECT (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 1)) =
-       (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 1, end_version := 15)),
+       (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 1, end_version := 20)),
        (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 1)) > 0;
 ----
 true	true
@@ -299,7 +388,7 @@ true	true
 query T
 SELECT (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 1,
                                                         end_version := 'infinity'::TIMESTAMP)) =
-       (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 1, end_version := 15));
+       (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 1, end_version := 20));
 ----
 true
 
@@ -341,7 +430,7 @@ CREATE TABLE cold_rows (v INTEGER, t VARCHAR, n BIGINT, x UBIGINT);
 
 foreach t cci control h h_load h_rebuild h_shrink h_slots k lob_t quiet t0_upd
 
-loop v 1 17
+loop v 1 22
 
 statement ok
 INSERT INTO cold_rows SELECT {v}, '{t}', count(*), bit_xor(hash(x, x._mssql_rid)) FROM cold.dbo.{t} AS x AT (VERSION => {v});
@@ -350,17 +439,35 @@ endloop
 
 endloop
 
+foreach t cci_bm cci_control cci_ds
+
+loop v 17 22
+
+statement ok
+INSERT INTO cold_rows SELECT {v}, '{t}', count(*), bit_xor(hash(x, x._mssql_rid)) FROM cold.dbo.{t} AS x AT (VERSION => {v});
+
+endloop
+
+endloop
+
+loop v 18 22
+
+statement ok
+INSERT INTO cold_rows SELECT {v}, 'cci_bulk', count(*), bit_xor(hash(x, x._mssql_rid)) FROM cold.dbo.cci_bulk AS x AT (VERSION => {v});
+
+endloop
+
 query III
 SELECT count(*), count(*) FILTER (WHERE w.n IS DISTINCT FROM c.n OR w.x IS DISTINCT FROM c.x), sum(w.n)
 FROM warm_rows w FULL JOIN cold_rows c USING (v, t);
 ----
-176	0	180126
+250	0	1570389
 
 query I
 SELECT count(*) FROM duckdb_logs
 WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%chain_c%recovered over the redo stage of%';
 ----
-4
+5
 
 statement ok
 RESET mssql_backup_cache

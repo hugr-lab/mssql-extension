@@ -1,6 +1,7 @@
 -- Spec 089 PR 1a: the chain fixture's point c05 (L): h_rebuild REBUILT twice more (two in one step), a row of it
--- changed between them; filler dropped and the data file shrunk, which moves the pages allocated after filler (h_shrink's
--- among them) into the space it left; its log backup.
+-- changed between them; filler dropped and the data file shrunk, which moves pages allocated after filler into the
+-- space it left -- those in the file's tail, which the server's background work shapes as well as the scripts
+-- (h_shrink's in one generation, h's in another); its log backup.
 SET NOCOUNT ON;
 GO
 USE bak_chain;

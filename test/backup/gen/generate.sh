@@ -122,11 +122,13 @@
 # grown on pages with a CI and with none --; page_window_full compared in restore mode, page_window_after the RESTORE's
 # rows; every version; committed under test/data/backup/page_window;
 # chain.sql, spec 089 PR 1a's chain fixture: one database under FULL recovery changed point by point (chain_c00 ...
-# chain_c10), a BACKUP LOG at every point and a differential over c00's full at c03, c06, c09 and c10 -- transactions
-# open across points (T0's TABLOCK load at the full, T1 committed after c03, T2 rolled back after c09), a heap rebuilt
-# three times, a shrink, a heap's freed slots filled, a clustered columnstore's tuple mover -- so the change feed's
-# check compares every pair of its data versions and spec 090's chain mode reads its log backups; every version;
-# committed under test/data/backup/chain;
+# chain_c14), a BACKUP LOG at every point and a differential over c00's full at c03, c06, c09, c10 and c14 --
+# transactions open across points (T0's TABLOCK load at the full, T1 committed after c03, T2 rolled back after c09, T3
+# a bitmap delete committed after c13), a heap rebuilt three times, a shrink, a heap's freed slots filled, a clustered
+# columnstore's tuple mover; from c11 spec 090 chain mode's columnstore cases (097): a delete bitmap's first rows and a
+# delta store made inside a log backup, a BULK_LOGGED window loading compressed rowgroups, a delta store open across
+# four log backups -- so the change feed's check compares every pair of its data versions and spec 090's chain mode
+# reads its log backups; every version; committed under test/data/backup/chain;
 # chain_open_ddl.sql, a chain variant for spec 090's row counts (roborev job 3045 on #827): a transaction that
 # REBUILDs a clustered table and a heap and TRUNCATEs a third open across a log backup and committed in the next, no
 # automatic checkpoint between (trace flag 3505, this container's), so a version read over the redo stage of the one
@@ -522,16 +524,18 @@ for fixture in ${FIXTURES}; do
 	chain)
 		# Spec 089 PR 1a (task 1): one database under FULL recovery changed point by point, a BACKUP LOG at every point and
 		# a differential at the points the change feed's check compares (chain.sql; committed under test/data/backup/chain
-		# by its generate.sh; run by default). T0, T1 and T2 run in the background, each holding a transaction open
+		# by its generate.sh; run by default). T0, T1, T2 and T3 run in the background, each holding a transaction open
 		# across points; the point scripts wait for them and signal them (THROW past 60 s). Their programs' output goes
-		# to logs in /tmp, shown when a point failed. Spec 090's chain mode appends its points after c10.
+		# to logs in /tmp, shown when a point failed. c11-c14 are spec 090 chain mode's columnstore part (097: a delete
+		# bitmap made in a log backup, a BULK_LOGGED window loading compressed rowgroups, T3's bitmap delete open across a
+		# log backup, a delta store open across all four); spec 090's C4b appends its points after c14.
 		chain_failed() {	# $1 = the point
 			echo "ERROR: the chain fixture failed at $1; the background transactions' logs:" >&2
-			docker exec "${CONTAINER}" sh -c 'cat /tmp/chain_t0.log /tmp/chain_t1.log /tmp/chain_t2.log 2>/dev/null' >&2 ||
+			docker exec "${CONTAINER}" sh -c 'cat /tmp/chain_t0.log /tmp/chain_t1.log /tmp/chain_t2.log /tmp/chain_t3.log 2>/dev/null' >&2 ||
 				true
 			exit 1
 		}
-		chain_background() {	# $1 = t0, t1 or t2
+		chain_background() {	# $1 = t0, t1, t2 or t3
 			docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/chain_'"$1"'.log 2>&1' sh \
 				"${SQLCMD[@]}" -S localhost -U sa -b -i "/tmp/gen/chain_$1.sql"
 		}
@@ -545,14 +549,18 @@ for fixture in ${FIXTURES}; do
 			run_sql "chain_${point}.sql" || chain_failed "${point}"
 		done
 		chain_background t2
-		for point in c08 c09 c10; do
+		for point in c08 c09 c10 c11 c12; do
+			run_sql "chain_${point}.sql" || chain_failed "${point}"
+		done
+		chain_background t3
+		for point in c13 c14; do
 			run_sql "chain_${point}.sql" || chain_failed "${point}"
 		done
 		sets+=("chain_c00_full|chain_c00_full.bak")
 		members="chain_c00_full"	# spec 090 C4: every set one history, its versions compared with RESTORE
-		for point in c00 c01 c02 c03 c04 c05 c06 c07 c08 c09 c10; do
+		for point in c00 c01 c02 c03 c04 c05 c06 c07 c08 c09 c10 c11 c12 c13 c14; do
 			case "${point}" in
-			c03 | c06 | c09 | c10)
+			c03 | c06 | c09 | c10 | c14)
 				sets+=("chain_${point}_diff|chain_${point}_diff.bak")
 				overlays+=("chain_${point}_over|chain_c00_full|chain_${point}_diff")
 				members="${members},chain_${point}_diff"

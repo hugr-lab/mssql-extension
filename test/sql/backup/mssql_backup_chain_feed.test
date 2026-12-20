@@ -10,9 +10,11 @@
 #   2  c03's differential: T0 committed, k / h / lob_t changed, T1 open on k and h (its changes made before the
 #      differential's checkpoint, undone in this state; its deletes on another page of k than its updates)
 #   3  c06's differential: T1 committed, h_rebuild rebuilt three times, filler dropped and the file shrunk (heap rows
-#      moved: h, h_shrink, h_slots, h_load, control)
+#      moved: what lies in the file's tail, which the server's background work shapes as well as the scripts -- in the
+#      committed generation h's, h_slots', h_load's and control's, none of h_shrink's)
 #   4  c09's differential: h_slots' freed slots filled, cci compressed by a REORGANIZE, T2 open on k and h_slots
 #   5  c10's differential: T2 rolled back, so equal to version 4 recovered
+#   6  c14's differential: the columnstore cases of spec 090's chain mode (097, c11-c14), on tables of their own
 # Each differential lies over c00's full. The check (spec 089 § Testing): version a recovered, its rows less those
 # table_deletions(a, b) names (by _mssql_rid) and with those table_insertions(a, b) gives, equals version b recovered,
 # row for row with _mssql_rid; and every row table_deletions names is one of version a's. The oracle lane compares each
@@ -35,6 +37,7 @@ SELECT snapshot_id, backup_type FROM ch.snapshots() ORDER BY 1
 3	differential
 4	differential
 5	differential
+6	differential
 
 # Each version's LSNs (spec 089 PR 1a): FirstLSN is the oldest open transaction's BEGIN where one was open (T0 at 1, T1
 # at 2, T2 at 4), else the checkpoint; every differential's base is version 1's checkpoint; one database family.
@@ -49,6 +52,7 @@ FROM ch.snapshots() ORDER BY 1
 3	false	true	v1	v1
 4	true	true	v1	v1
 5	false	true	v1	v1
+6	false	true	v1	v1
 
 query I
 SELECT count(DISTINCT family_guid) FROM ch.snapshots()
@@ -81,14 +85,18 @@ SELECT (SELECT count(*) FROM del) AS deleted, (SELECT count(*) FROM ins) AS inse
 	(SELECT count(*) FROM (FROM del EXCEPT ALL FROM p)) AS stray,
 	(SELECT count(*) FROM (FROM applied EXCEPT ALL FROM q)) + (SELECT count(*) FROM (FROM q EXCEPT ALL FROM applied)) AS differ
 
-# Every pair of the five versions, consecutive or not.
+# Every pair of the six versions, consecutive or not (6, c14's differential: the columnstore cases of chain mode, 097;
+# none of the tables below changed after c10, so each pair with 6 lists what the pair with 5 does, and 5-6 nothing).
 statement ok
 CREATE MACRO feed_pairs(t) AS TABLE
 SELECT 1 AS a, 2 AS b, * FROM feed_check(t, 1, 2) UNION ALL SELECT 1, 3, * FROM feed_check(t, 1, 3)
 UNION ALL SELECT 1, 4, * FROM feed_check(t, 1, 4) UNION ALL SELECT 1, 5, * FROM feed_check(t, 1, 5)
-UNION ALL SELECT 2, 3, * FROM feed_check(t, 2, 3) UNION ALL SELECT 2, 4, * FROM feed_check(t, 2, 4)
-UNION ALL SELECT 2, 5, * FROM feed_check(t, 2, 5) UNION ALL SELECT 3, 4, * FROM feed_check(t, 3, 4)
-UNION ALL SELECT 3, 5, * FROM feed_check(t, 3, 5) UNION ALL SELECT 4, 5, * FROM feed_check(t, 4, 5)
+UNION ALL SELECT 1, 6, * FROM feed_check(t, 1, 6) UNION ALL SELECT 2, 3, * FROM feed_check(t, 2, 3)
+UNION ALL SELECT 2, 4, * FROM feed_check(t, 2, 4) UNION ALL SELECT 2, 5, * FROM feed_check(t, 2, 5)
+UNION ALL SELECT 2, 6, * FROM feed_check(t, 2, 6) UNION ALL SELECT 3, 4, * FROM feed_check(t, 3, 4)
+UNION ALL SELECT 3, 5, * FROM feed_check(t, 3, 5) UNION ALL SELECT 3, 6, * FROM feed_check(t, 3, 6)
+UNION ALL SELECT 4, 5, * FROM feed_check(t, 4, 5) UNION ALL SELECT 4, 6, * FROM feed_check(t, 4, 6)
+UNION ALL SELECT 5, 6, * FROM feed_check(t, 5, 6)
 
 # Per table (one query each: a statement's change functions each hold their chunks' reservations, D17): no row deleted
 # that the older state does not hold, no difference after the changes are applied, and the
@@ -96,61 +104,66 @@ UNION ALL SELECT 3, 5, * FROM feed_check(t, 3, 5) UNION ALL SELECT 4, 5, * FROM 
 # its pages written below c03's checkpoint (the older state's watermark lists them); k 3-4 and 4-5: none (T2 undone at
 # 4, rolled back by 5). h_load 1-2: T0's load, undone at 1, its pages the full's copies. A heap's rows moved by a
 # rebuild or a shrink are deleted and inserted (spec 089 PR 1c pairs them as moves); h_slots 3-4: a hundred deleted and
-# a hundred inserted into their slots, paired by place as updates.
+# a hundred inserted into their slots, paired by place as updates. c05's shrink moves what lies in the file's tail,
+# which the server's background work shapes as well as the scripts: in the committed generation it moved 10 of h's rows
+# (h 2-3: T1's 13/12 and those 10) and none of h_shrink's, so a regeneration re-pins these counts once its stray,
+# differ and missed (mssql_backup_changed_tables.test) are 0.
 query IIT
 SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('control')
 ----
-0	0	1-2:1/1 1-3:1/1 1-4:1/1 1-5:1/1 2-3:1/1 2-4:1/1 2-5:1/1 3-4:0/0 3-5:1/1 4-5:1/1
+0	0	1-2:1/1 1-3:1/1 1-4:1/1 1-5:1/1 1-6:1/1 2-3:1/1 2-4:1/1 2-5:1/1 2-6:1/1 3-4:0/0 3-5:1/1 3-6:1/1 4-5:1/1 4-6:1/1 5-6:0/0
 
 query IIT
 SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('h')
 ----
-0	0	1-2:39/49 1-3:51/60 1-4:51/60 1-5:51/60 2-3:13/12 2-4:13/12 2-5:13/12 3-4:0/0 3-5:0/0 4-5:0/0
+0	0	1-2:39/49 1-3:51/60 1-4:51/60 1-5:51/60 1-6:51/60 2-3:23/22 2-4:23/22 2-5:23/22 2-6:23/22 3-4:0/0 3-5:0/0 3-6:0/0 4-5:0/0 4-6:0/0 5-6:0/0
 
 query IIT
 SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('h_load')
 ----
-0	0	1-2:0/1200 1-3:0/1200 1-4:0/1200 1-5:0/1200 2-3:1200/1200 2-4:1200/1200 2-5:1200/1200 3-4:0/0 3-5:0/0 4-5:0/0
+0	0	1-2:0/1200 1-3:0/1200 1-4:0/1200 1-5:0/1200 1-6:0/1200 2-3:1200/1200 2-4:1200/1200 2-5:1200/1200 2-6:1200/1200 3-4:0/0 3-5:0/0 3-6:0/0 4-5:0/0 4-6:0/0 5-6:0/0
 
 query IIT
 SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('h_rebuild')
 ----
-0	0	1-2:0/0 1-3:1000/1000 1-4:1000/1000 1-5:1000/1000 2-3:1000/1000 2-4:1000/1000 2-5:1000/1000 3-4:0/0 3-5:0/0 4-5:0/0
+0	0	1-2:0/0 1-3:1000/1000 1-4:1000/1000 1-5:1000/1000 1-6:1000/1000 2-3:1000/1000 2-4:1000/1000 2-5:1000/1000 2-6:1000/1000 3-4:0/0 3-5:0/0 3-6:0/0 4-5:0/0 4-6:0/0 5-6:0/0
 
 query IIT
 SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('h_shrink')
 ----
-0	0	1-2:0/0 1-3:448/448 1-4:448/448 1-5:448/448 2-3:448/448 2-4:448/448 2-5:448/448 3-4:0/0 3-5:0/0 4-5:0/0
+0	0	1-2:0/0 1-3:0/0 1-4:0/0 1-5:0/0 1-6:0/0 2-3:0/0 2-4:0/0 2-5:0/0 2-6:0/0 3-4:0/0 3-5:0/0 3-6:0/0 4-5:0/0 4-6:0/0 5-6:0/0
 
 query IIT
 SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('h_slots')
 ----
-0	0	1-2:0/0 1-3:1000/1000 1-4:1000/1000 1-5:1000/1000 2-3:1000/1000 2-4:1000/1000 2-5:1000/1000 3-4:100/100 3-5:100/100 4-5:0/0
+0	0	1-2:0/0 1-3:1000/1000 1-4:1000/1000 1-5:1000/1000 1-6:1000/1000 2-3:1000/1000 2-4:1000/1000 2-5:1000/1000 2-6:1000/1000 3-4:100/100 3-5:100/100 3-6:100/100 4-5:0/0 4-6:0/0 5-6:0/0
 
 query IIT
 SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('k')
 ----
-0	0	1-2:39/54 1-3:51/65 1-4:51/65 1-5:51/65 2-3:13/12 2-4:13/12 2-5:13/12 3-4:0/0 3-5:0/0 4-5:0/0
+0	0	1-2:39/54 1-3:51/65 1-4:51/65 1-5:51/65 1-6:51/65 2-3:13/12 2-4:13/12 2-5:13/12 2-6:13/12 3-4:0/0 3-5:0/0 3-6:0/0 4-5:0/0 4-6:0/0 5-6:0/0
 
 query IIT
 SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('lob_t')
 ----
-0	0	1-2:15/15 1-3:15/15 1-4:15/15 1-5:15/15 2-3:0/0 2-4:0/0 2-5:0/0 3-4:0/0 3-5:0/0 4-5:0/0
+0	0	1-2:15/15 1-3:15/15 1-4:15/15 1-5:15/15 1-6:15/15 2-3:0/0 2-4:0/0 2-5:0/0 2-6:0/0 3-4:0/0 3-5:0/0 3-6:0/0 4-5:0/0 4-6:0/0 5-6:0/0
 
 query IIT
 SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('quiet')
 ----
-0	0	1-2:0/0 1-3:0/0 1-4:0/0 1-5:0/0 2-3:0/0 2-4:0/0 2-5:0/0 3-4:0/0 3-5:0/0 4-5:0/0
+0	0	1-2:0/0 1-3:0/0 1-4:0/0 1-5:0/0 1-6:0/0 2-3:0/0 2-4:0/0 2-5:0/0 2-6:0/0 3-4:0/0 3-5:0/0 3-6:0/0 4-5:0/0 4-6:0/0 5-6:0/0
 
 query IIT
 SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('t0_upd')
 ----
-0	0	1-2:20/20 1-3:20/20 1-4:20/20 1-5:20/20 2-3:0/0 2-4:0/0 2-5:0/0 3-4:0/0 3-5:0/0 4-5:0/0
+0	0	1-2:20/20 1-3:20/20 1-4:20/20 1-5:20/20 1-6:20/20 2-3:0/0 2-4:0/0 2-5:0/0 2-6:0/0 3-4:0/0 3-5:0/0 3-6:0/0 4-5:0/0 4-6:0/0 5-6:0/0
 
 # Spec 089 PR 1c: the same check under rid_moves := true, the changed rows paired by their values first -- the heaps a
 # rebuild, a shrink or T0's load (undone at 1, committed by 2) moved: each a move, its postimage naming a preimage of
 # the same values at its older rid, one of the older state's rows. h_rebuild's ten rows changed with the rebuild and
-# h_slots' hundred refilled slots (3-4) are no move; nor is anything of h and k.
+# h_slots' hundred refilled slots (3-4) are no move; nor is anything of k. c05's shrink moved, in the committed
+# generation, 10 of h's rows (moves in the pairs from version 2) and none of h_shrink's, as above: a regeneration
+# re-pins them. Every pair of the six versions, as feed_pairs'.
 statement ok
 CREATE MACRO move_check(t, a, b) AS TABLE
 WITH p AS (SELECT *, _mssql_rid FROM mssql_backup_scan('ch', 'dbo', t, version := a)),
@@ -172,32 +185,40 @@ statement ok
 CREATE MACRO move_pairs(t) AS TABLE
 SELECT 1 AS a, 2 AS b, * FROM move_check(t, 1, 2) UNION ALL SELECT 1, 3, * FROM move_check(t, 1, 3)
 UNION ALL SELECT 1, 4, * FROM move_check(t, 1, 4) UNION ALL SELECT 1, 5, * FROM move_check(t, 1, 5)
-UNION ALL SELECT 2, 3, * FROM move_check(t, 2, 3) UNION ALL SELECT 2, 4, * FROM move_check(t, 2, 4)
-UNION ALL SELECT 2, 5, * FROM move_check(t, 2, 5) UNION ALL SELECT 3, 4, * FROM move_check(t, 3, 4)
-UNION ALL SELECT 3, 5, * FROM move_check(t, 3, 5) UNION ALL SELECT 4, 5, * FROM move_check(t, 4, 5)
+UNION ALL SELECT 1, 6, * FROM move_check(t, 1, 6) UNION ALL SELECT 2, 3, * FROM move_check(t, 2, 3)
+UNION ALL SELECT 2, 4, * FROM move_check(t, 2, 4) UNION ALL SELECT 2, 5, * FROM move_check(t, 2, 5)
+UNION ALL SELECT 2, 6, * FROM move_check(t, 2, 6) UNION ALL SELECT 3, 4, * FROM move_check(t, 3, 4)
+UNION ALL SELECT 3, 5, * FROM move_check(t, 3, 5) UNION ALL SELECT 3, 6, * FROM move_check(t, 3, 6)
+UNION ALL SELECT 4, 5, * FROM move_check(t, 4, 5) UNION ALL SELECT 4, 6, * FROM move_check(t, 4, 6)
+UNION ALL SELECT 5, 6, * FROM move_check(t, 5, 6)
 
 query IT
 SELECT sum(bad), string_agg(a || '-' || b || ':' || moves, ' ' ORDER BY a, b) FROM move_pairs('h_load')
 ----
-0	1-2:0 1-3:0 1-4:0 1-5:0 2-3:1200 2-4:1200 2-5:1200 3-4:0 3-5:0 4-5:0
+0	1-2:0 1-3:0 1-4:0 1-5:0 1-6:0 2-3:1200 2-4:1200 2-5:1200 2-6:1200 3-4:0 3-5:0 3-6:0 4-5:0 4-6:0 5-6:0
 
 query IT
 SELECT sum(bad), string_agg(a || '-' || b || ':' || moves, ' ' ORDER BY a, b) FROM move_pairs('h_rebuild')
 ----
-0	1-2:0 1-3:990 1-4:990 1-5:990 2-3:990 2-4:990 2-5:990 3-4:0 3-5:0 4-5:0
+0	1-2:0 1-3:990 1-4:990 1-5:990 1-6:990 2-3:990 2-4:990 2-5:990 2-6:990 3-4:0 3-5:0 3-6:0 4-5:0 4-6:0 5-6:0
 
 query IT
 SELECT sum(bad), string_agg(a || '-' || b || ':' || moves, ' ' ORDER BY a, b) FROM move_pairs('h_shrink')
 ----
-0	1-2:0 1-3:448 1-4:448 1-5:448 2-3:448 2-4:448 2-5:448 3-4:0 3-5:0 4-5:0
+0	1-2:0 1-3:0 1-4:0 1-5:0 1-6:0 2-3:0 2-4:0 2-5:0 2-6:0 3-4:0 3-5:0 3-6:0 4-5:0 4-6:0 5-6:0
 
 query IT
 SELECT sum(bad), string_agg(a || '-' || b || ':' || moves, ' ' ORDER BY a, b) FROM move_pairs('h_slots')
 ----
-0	1-2:0 1-3:1000 1-4:900 1-5:900 2-3:1000 2-4:900 2-5:900 3-4:0 3-5:0 4-5:0
+0	1-2:0 1-3:1000 1-4:900 1-5:900 1-6:900 2-3:1000 2-4:900 2-5:900 2-6:900 3-4:0 3-5:0 3-6:0 4-5:0 4-6:0 5-6:0
+
+query IT
+SELECT sum(bad), string_agg(a || '-' || b || ':' || moves, ' ' ORDER BY a, b) FROM move_pairs('h')
+----
+0	1-2:0 1-3:0 1-4:0 1-5:0 1-6:0 2-3:10 2-4:10 2-5:10 2-6:10 3-4:0 3-5:0 3-6:0 4-5:0 4-6:0 5-6:0
 
 query II
-SELECT sum(bad), sum(moves) FROM (FROM move_pairs('h') UNION ALL FROM move_pairs('k'))
+SELECT sum(bad), sum(moves) FROM move_pairs('k')
 ----
 0	0
 
