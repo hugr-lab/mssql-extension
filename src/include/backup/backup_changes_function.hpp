@@ -13,10 +13,12 @@
 #include "backup/backup_log_truncates.hpp"
 #include "backup/backup_opened.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "mssql_reserved_bytes.hpp"
 
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace duckdb {
@@ -28,13 +30,20 @@ void RegisterBackupChangesFunctions(ExtensionLoader &loader);
 void RegisterBackupChangedTablesFunction(ExtensionLoader &loader);
 
 //! Spec 089 D2: the pages a step from the older state to the newer one wrote past the older state's W, by allocation
-//! unit (SysAllocUnit::auid), when the pair knows them -- spec 090 chain mode's copy-on-write set of the newer state's
-//! redo over the older one (C3). Between states that share no such set (two data versions, a step across a base) the
-//! change functions read the newer state's page LSNs instead. The set holds every page whose content differs between
-//! the two recovered states: a page a transaction open at the older state wrote (undone there) and the newer state
-//! keeps committed is in it, even when the newer state's redo writes it no more (review of #811).
+//! unit (SysAllocUnit::auid), when the pair knows them -- spec 090 C3: read from the history's log backups between the
+//! two (FindStepWritten), for a step to or from a log version or across fulls. Between two data versions of one full
+//! the change functions read the differential's own pages and the newer state's page LSNs instead. The set holds every
+//! page whose content differs between the two recovered states: a page a transaction open at the older state wrote
+//! (undone there) and the newer state keeps committed is in it -- its records lie at or past W -- even when the newer
+//! state's redo writes it no more (review of #811). Not made when a log backup there holds a minimally logged
+//! operation, whose pages no record writes (FindStepWritten).
 struct WrittenPages {
 	std::unordered_map<uint64_t, std::vector<PagePointer>> by_unit;
+	//! Spec 090 C3: the same pages by key ((file << 32) | page), whatever their unit -- a page a REBUILD freed and
+	//! another unit took is the table's either way.
+	std::unordered_set<uint64_t> pages;
+	//! Held for the call: the lists' bytes, from DuckDB's pool.
+	std::unique_ptr<ReservedBytes> memory;
 };
 
 //! Spec 089 PR 1b: a state's indexes (ReadIndexCatalog) through its catalog's files, a failure naming the state
@@ -60,14 +69,16 @@ struct TwoStates {
 	//! attached backup's own): what a rowset's owner is found in, so a switch in from a table the filters
 	//! leave out is still a reload. None without filters.
 	std::shared_ptr<const CatalogModel> old_whole, new_whole;
-	//! The pages the step wrote, when the pair knows them (WrittenPages); none between data versions.
+	//! The pages the step wrote, when the pair knows them (WrittenPages, FindStepWritten); none between two data
+	//! versions of one full.
 	std::shared_ptr<const WrittenPages> written;
 	//! Spec 089 PR 1c (review of #823): the backups whose logs the TRUNCATEs between the states are read from
 	//! (ReadLoggedTruncates) -- a history's of the newer state's database and recovery fork whose LSNs reach the older
 	//! state's LastLSN and begin before the newer state's (the older state's own backup, whose tail holds the BEGIN of
-	//! a transaction open at its end; the log backups between them and the one holding the newer state's end; the later
-	//! data backups' tails), or diff :='s --, in the order their LastLSNs come; and the strict_layout they are opened
-	//! under, the one the states' backups were (an attached backup's, else the call's).
+	//! a transaction open at its end -- an older log version's path, logged_to_watermark --; the log backups between
+	//! them and the one holding the newer state's end; the later data backups' tails), or diff :='s --, in the order
+	//! their LastLSNs come; and the strict_layout they are opened under, the one the states' backups were (an attached
+	//! backup's, else the call's).
 	struct LoggedSet {
 		std::vector<std::string> paths;
 		uint32_t position = 1;
@@ -75,11 +86,38 @@ struct TwoStates {
 	};
 	std::vector<LoggedSet> logged_sets;
 	int8_t logged_layout = -1;
+	//! Spec 090 C3 (review): the older state is a log version, whose transactions open at its end may have begun in
+	//! an earlier backup of its path: logged_sets hold its path's backups too (its base and log backups), and
+	//! ReadLoggedTruncates reads those reaching its W (old_watermark, which the caller sets to the recovered state's
+	//! before it).
+	bool logged_to_watermark = false;
+
+	//! Spec 090 C3: the step reads them from the history's log backups (FindStepWritten) -- a log version at either
+	//! bound, or two states over different fulls (owner, 2026-12-20: a folder of several fulls), on one recovery
+	//! fork, under recovery. The log backups of the newer state's fork in log order, and the newer state's LastLSN;
+	//! opened under logged_layout, as the TRUNCATEs' logs are.
+	bool by_logs = false;
+	struct StepLog {
+		std::vector<std::string> paths;
+		uint32_t position = 1;
+		Lsn first, last;
+		Guid set_guid;		// checked when it is opened: the backup the history read
+		bool bulk = false;	// HasBulkLoggedData: its data section holds pages no record of its log writes
+	};
+	std::vector<StepLog> step_logs;
+	Lsn new_last;
 };
+
+//! Spec 090 C3: `states.written` -- the pages the records of the log backups covering [watermark, the newer state's
+//! LastLSN) write, by unit -- when `states.by_logs` and the history's log backups cover that range with no hole; left
+//! unset otherwise (every page of the newer state then compared past the watermark, as between two fulls before).
+//! `watermark`: the older state's W (RecoveredBackup::watermark).
+void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &watermark);
+
 //! `open_same`: when the bounds are one state, open it (table_changes names its columns by it);
 //! schema_changes, which returns no rows then, opens nothing.
 //! `recovery`: the call's (its recovery :=, else an attached backup's ATTACH option): a log version named by its number
-//! is read under it only (spec 090 C2a), and refused as a bound either way until C3.
+//! is read under it only (spec 090 C2a), a bound as any other there (C3).
 //! `strict_layout`: the call's strict_layout := (spec 097 D2; -1 not given). `position` / `diff_position`: the call's
 //! (spec 101 D1 / D3), the backup sets of `paths` and `diff_paths`; a history's versions carry their own.
 TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &paths,

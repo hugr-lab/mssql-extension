@@ -1,0 +1,7 @@
+cf_full1|cf_full1.bak
+cf_log1|cf_log1.trn
+cf_log2|cf_log2.trn
+cf_full2|cf_full2.bak
+cf_log3|cf_log3.trn
+cf_diff2|cf_diff2.bak
+cf_log4|cf_log4.trn

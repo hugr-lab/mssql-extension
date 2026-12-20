@@ -3322,7 +3322,8 @@ std::shared_ptr<const CatalogModel> WholeModel(const OpenedCatalog &catalog, con
 
 std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const std::vector<std::string> &paths_p,
 												 bool with_model, const CatalogScope &scope,
-												 const std::vector<std::string> &diff_p, const BackupAt &at) {
+												 const std::vector<std::string> &diff_p, const BackupAt &at,
+												 const LogSteps &logs_p) {
 	std::vector<std::string> paths = paths_p;
 	std::vector<std::string> diff = diff_p;
 	RequireSetPositions(diff, at, nullptr);
@@ -3347,7 +3348,7 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 		CheckVersionFiles(*catalog->opened.backup, chosen.history, chosen.version, chosen.name, false);
 	} else {
 		catalog->opened =
-			OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at), at.position, at.diff_position);
+			OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at), at.position, at.diff_position, logs_p);
 		WarnUnnamedSets(context, catalog->opened, at, paths);
 	}
 	TakeStages(context, *catalog);

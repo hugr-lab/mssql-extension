@@ -410,9 +410,10 @@ done
 # boot page redone and checked against its own trailer; chain: 089's points c00 - c10, logs, differentials and
 # transactions open across them; bulk_logged: a BULK_LOGGED window's log backups, a copy-only one beside the path;
 # chain_open_ddl: a transaction that REBUILDs and TRUNCATEs open across a log backup and committed in the next (spec 090
-# row counts).
+# row counts); chain_fulls: a log chain across two fulls, a transaction open across the second (spec 090 C3), its
+# versions after cf_full2 restored from cf_full2.
 # RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
-RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl}"
+RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl chain_fulls}"
 for want in ${RECOVERY_CHAIN}; do
 	chain="$(awk -F'|' -v n="${want}" '$1 == n { print $2 }' "${DIR}/chains.txt" 2>/dev/null || true)"
 	if [ -z "${chain}" ]; then

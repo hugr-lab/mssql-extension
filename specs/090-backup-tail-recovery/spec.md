@@ -1145,6 +1145,50 @@ log backups (R§8 phase 4 stays out).
     pages redo wrote past W(P) are Q's side, with P's version of each kept (copy-on-write, within the listing's
     statement), so no LSN scan is needed; with them, as files-as-base says, the pages P's table listed and Q's no
     longer does.
+    *As built (owner, 2026-12-20; ≈ 4.5-5 d with the folder of several fulls):*
+    - A log version is a bound of the change listing under recovery, by its number or as the default (an unset end:
+      the history's latest or the pinned version, whatever its kind); a time still resolves among the full and
+      differential versions until C5. `OpenTwoStates` opens a log version along its path (`OpenBackupCatalog`'s
+      `logs`), and `same_full` is two data versions' alone (a log version's base is the version below it).
+    - Both states are recovered on their own, each along its path (a table's rows read the whole path at each
+      statement since C2b), not P's pages kept copy-on-write while Q is redone: the copy-on-write set needs the two
+      runs to be one, and the two recoveries already exist. The candidates come from the log instead: a step to or
+      from a log version, or across fulls on one recovery fork (owner: a folder of several fulls, a full every week and
+      a log backup every 15 minutes -- a full does not break the log chain), takes the pages the records of the
+      history's log backups covering [W(P), LastLSN(Q)) write -- a row's, an index's, a bulk operation's page, by
+      unit; not an allocation map's that names the unit, nor a system transaction's marker -- into
+      `TwoStates::written` (`FindStepWritten`), log backups on neither version's path included (`cf_log2` below), each
+      checked to be the set the history read. With a log backup missing there, one that does not read (gone, out of
+      reach, encrypted with no key -- before P's LastLSN: one past it refuses the call, 089 PR 1c reading its
+      TRUNCATEs) or past what memory_limit leaves for the pages, or one holding a minimally logged
+      operation (HEADERONLY's HasBulkLoggedData -- the SCIN record's flag 0x01, set whatever the recovery model at the
+      backup's end --, or a SET_BITS in LCX_ML_MAP: under BULK_LOGGED no record writes the loaded pages, the log
+      backup carries their images, E25), the step's pages are not known: every page of Q past W(P) is compared, as
+      between two fulls before, and a DEBUG message says why. Files under the call's recovery end at their latest version too, as an attached
+      history with recovery does. A one-state `schema_changes` of a log version lists the DDL along its path since its
+      base (its copy is its base's catalog), as a data version's lists its tail's. The log backups are read again at
+      every call (no cache yet), `table_changes`' at bind (a DESCRIBE reads them too): a cost proportional to the
+      step, measured if it matters. With 089 PR 1c, which reads the TRUNCATEs between the states from the backups
+      holding the BEGIN of every transaction open at P (its own tail, for a data version), an older log version's
+      reach back along its path -- its base and log backups, not a copy-only log beside it -- to W(P)
+      (`logged_to_watermark`, review of C3): its transactions may have begun in an earlier log backup of its path. No
+      fixture holds that case yet (a TRUNCATE in a transaction open across two log backups, the older bound the
+      second): `chain`'s T1, open at c03's log version, began in c02's log backup, but c03's differential, the
+      version's base, holds its BEGIN in its tail. A follow-up. A history break compares everything, as before. Copy-on-write stays an optimisation for later,
+      if the two recoveries measure slow.
+    - The `chain_fulls` fixture (2025, committed): `cf_full1`, `cf_log1`, `cf_log2` (a clustered table REBUILT),
+      `cf_full2` taken while a transaction is open (undone there, committed by `cf_log3`), `cf_log3`, `cf_diff2` over
+      `cf_full2`, `cf_log4` (a TRUNCATE). It also covers C4b's mid-chain full. compare_rows.sh's RECOVERY_CHAIN
+      takes it too (each of its 7 versions against RESTORE along its path, the warm read, D12's census).
+    - Checked: every pair of `chain`'s 21 versions (210, 097's c11-c14 among them), of `chain_fulls`' 7 (21) and of
+      `moves`' 3 (089 PR 1c's fixture, its log backup now a version too), each listing taken with `rid_moves` and
+      without, the older state with the changes applied equal to the newer and every changed table listed by
+      `changed_tables` (compare_feed.py in the oracle lane, with `bulk_logged`'s 6; `mssql_backup_log_changes.test` the
+      steps to the next version, across bases, across the fulls, with `cf_log2` left out, and over `bulk_logged`'s
+      minimally logged load). `cf_log4`'s TRUNCATE is told from the log between the states (089 PR 1c's
+      `ReadLoggedTruncates`) from a log version across the full and from `cf_diff2` alike; the step's log backups are
+      opened under the strict_layout its TRUNCATEs' logs are (`TwoStates::logged_layout`). Each state against RESTORE is
+      C4a's lane.
   - **C5, a point in time** (2-3 d): D12's item. Its PR records the change of `AT (TIMESTAMP)`'s meaning in
     CLAUDE_FUNCTIONS.md and the CHANGELOG.
   - **C6, a backup folder as a catalog** (3-4 d), after C2b: D12's last item. The TTL setting and ATTACH option,

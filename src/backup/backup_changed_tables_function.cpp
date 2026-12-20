@@ -718,6 +718,9 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 			states.old_whole = state->old_stage->model;
 			states.new_whole = state->new_stage->model;
 			state->watermark = state->old_stage->watermark;
+			states.old_watermark = state->watermark;  // ReadLoggedTruncates' bound for a log version (spec 090 C3)
+			FindStepWritten(context, states,
+							state->watermark);	// spec 090 C3: a step with a log version, or across fulls
 			const Lsn &old_last = states.old_catalog->opened.backup->Headers().Set().last_lsn;
 			state->old_tail_counts = states.same_full || !(old_last <= state->watermark);
 			state->old_store = state->old_stage->store.get();
