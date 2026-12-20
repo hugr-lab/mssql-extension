@@ -11,6 +11,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -1992,6 +1993,105 @@ static void BootPageChecks() {
 		  "a record on 1:9 with no slot gives the boot page up, by name");
 }
 
+// Spec 090 (row counts, review of #827): a rowset's count set by a transaction open at a version's LastLSN does not
+// stand there (undone), and stands at a later one where the transaction committed -- the same whether that version
+// reads the whole path or resumes over the earlier one's redo stage, which reads none of these records again.
+static void RowCountBaseStageChecks() {
+	std::cout << "Redo stages: a row count set by a transaction open at the stage's LastLSN" << std::endl;
+	static constexpr uint64_t ROWSET = 0x0102030405060708ull;
+	static constexpr uint64_t T = 31;
+	RecoveryPlan plan;
+	plan.allocation = true;	 // pass 1's
+	plan.units[UNIT].table = "sys.sysrowsets";
+	plan.row_counts_unit = UNIT;
+	plan.rowset_id_at = 4;	// a row of the rowset id (8 bytes at 4) and its count (8 bytes at 12)
+	plan.row_count_at = 12;
+	std::string row("\x10\x00\x14\x00", 4);
+	row.append(reinterpret_cast<const char *>(&ROWSET), 8);
+	row.append(8, '\0');
+	row.append("\x02\x00\x00", 3);
+	RecoveredPage page = RecoveredPage::Formatted(PagePointer{100, 1}, UNIT, 1, Lsn());
+	page.slots = {row};
+	const std::map<uint64_t, Page> copies = {{RecoveredState::PageKey(1, 100), CopyOf(page, 1)}};
+	const PageFetch fetch = [&copies](uint16_t file, uint32_t p, Page &out, bool) {
+		auto it = copies.find(RecoveredState::PageKey(file, p));
+		if (it == copies.end()) {
+			return PageState::NotLive;
+		}
+		out = it->second;
+		return PageState::Present;
+	};
+	// T sets the count (a TRUNCATE's rcrows) at block 20; the first version ends at 50, T commits at 60, the second
+	// version ends at 100.
+	Bytes count(8, 0);
+	count[0] = 7;
+	Bytes key(9, 0);
+	key[0] = 0x16;
+	std::memcpy(&key[1], &ROWSET, 8);
+	BuiltTail tail;
+	tail.Mark(10, log_op::BEGIN_XACT, T);
+	tail.Add(20, Row(log_op::MODIFY_ROW, 0x01, 0, {Bytes(8, 0), count, key}, 12, 8), T);
+	tail.Mark(60, log_op::COMMIT_XACT, T);
+	auto from = [&tail](size_t first) {
+		auto i = std::make_shared<size_t>(first);
+		return LogRecordSource([&tail, i](LogRecord &r) {
+			if (*i == tail.records.size()) {
+				return false;
+			}
+			BuiltRecord &b = tail.records[(*i)++];
+			r = b.record;
+			r.bytes = b.bytes.data();
+			r.length = static_cast<uint16_t>(b.bytes.size());
+			return true;
+		});
+	};
+	TailBounds first, second;
+	first.first = second.first = At(1);
+	first.last = At(50);
+	second.last = At(100);
+	LogMap open_map, committed_map;
+	open_map.transactions[T].begin = committed_map.transactions[T].begin = At(10);
+	open_map.transactions[T].last = At(20);
+	committed_map.transactions[T].last = committed_map.transactions[T].end = At(60);
+	committed_map.transactions[T].committed = true;
+	auto base_of = [](const RecoveredState &s) {
+		auto b = s.row_count_base.find(ROWSET);
+		return b == s.row_count_base.end() ? std::string("none") : b->second.ToDecimal();
+	};
+
+	RecoveryRun early(fetch, plan, nullptr, open_map);
+	early.Redo(from(0), first);
+	std::vector<uint8_t> stage;
+	early.Save([&stage](const uint8_t *b, size_t n) { stage.insert(stage.end(), b, b + n); });
+	const std::string alone = base_of(early.Finish(first));
+	Check(alone == "none", "a count set by a transaction open at LastLSN is not a base there: " + alone);
+	auto source = [&stage](size_t &at) {
+		return StageSource([&stage, &at](uint8_t *out, size_t n) {
+			if (at + n > stage.size()) {
+				throw FormatError("the stage read past its end");
+			}
+			std::memcpy(out, stage.data() + at, n);
+			at += n;
+		});
+	};
+	RecoveryRun whole(fetch, plan, nullptr, committed_map);
+	whole.Redo(from(0), second);
+	const std::string fresh = base_of(whole.Finish(second));
+	Check(fresh == At(20).ToDecimal(), "read whole, the count T set is the base once T committed: " + fresh);
+	size_t at = 0;
+	RecoveryRun resumed(fetch, plan, nullptr, committed_map);
+	const bool loaded = resumed.Load(source(at), [](uint64_t) { return false; });
+	resumed.Redo(from(2), second);	// the records after the stage's: T's COMMIT
+	const std::string over = base_of(resumed.Finish(second));
+	Check(loaded && at == stage.size() && over == fresh,
+		  "resumed over the stage, the same base as read whole: " + over + ", " + fresh);
+	at = 0;
+	RecoveryRun still_open(fetch, plan, nullptr, open_map);
+	const bool reloaded = still_open.Load(source(at), [](uint64_t) { return false; });
+	Check(reloaded && base_of(still_open.Finish(second)) == "none",
+		  "resumed over the stage with T still open at the later LastLSN: no base");
+}
+
 // Spec 090 (row counts): the rows' pass counts the rows a unit's records insert and delete -- a primary record a row,
 // a forwarded record not --, a compensation's imageless delete a row unless it undoes an insert of no row (its
 // undo-next LSN is the record before that insert's), the records undone taken back.
@@ -3360,6 +3460,7 @@ int main() {
 	StageFailedCopyChecks();
 	BootPageChecks();
 	RowCountChecks();
+	RowCountBaseStageChecks();
 	MapBoundChecks();
 	KeyChecks();
 	RowCompressionChecks();

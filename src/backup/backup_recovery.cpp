@@ -795,7 +795,8 @@ public:
 		SaveSet(w, copies_read_);
 		SaveSet(w, pfs_read_);
 		SaveSet(w, gam_read_);
-		// Spec 090 (row counts): pass 1's bases and the HOBT_DELTA rows read so far (FinishLoggedRows sums them).
+		// Spec 090 (row counts): pass 1's bases, the HOBT_DELTA rows read so far and the bases of transactions open
+		// where read (FinishLoggedRows decides them at its LastLSN).
 		w.Put<uint64_t>(state_.row_count_base.size());
 		for (const auto &e : state_.row_count_base) {
 			w.Put(e.first);
@@ -807,6 +808,12 @@ public:
 			w.PutLsn(l.lsn);
 			w.Put(l.transaction);
 			w.Put(static_cast<uint64_t>(l.rows));
+		}
+		w.Put<uint64_t>(pending_bases_.size());	 // the bases of transactions open where read (FinishLoggedRows)
+		for (const auto &p : pending_bases_) {
+			w.Put(p.rowset);
+			w.PutLsn(p.lsn);
+			w.Put(p.transaction);
 		}
 		w.Put<uint64_t>(failed_from_.size());
 		for (const auto &e : failed_from_) {
@@ -965,6 +972,13 @@ public:
 			l.transaction = in.Get<uint64_t>();
 			l.rows = static_cast<int64_t>(in.Get<uint64_t>());
 			logged_rows_.push_back(l);
+		}
+		for (uint64_t n = in.Count(); n; n--) {
+			PendingBase p;
+			p.rowset = in.Get<uint64_t>();
+			p.lsn = in.GetLsn();
+			p.transaction = in.Get<uint64_t>();
+			pending_bases_.push_back(p);
 		}
 		for (uint64_t n = in.Count(); n; n--) {
 			const uint64_t unit = in.Get<uint64_t>();
@@ -1265,7 +1279,7 @@ private:
 				(unbegun_.size() + unundoable_.size() + split_moves_.size()) * 96 +	 // split moves' bytes: held_bytes_
 				// Spec 090 (row counts): the bases, the HOBT_DELTA rows read, the units' counts, the inserts of no row.
 				(state_.row_count_base.size() + state_.row_delta.size() + no_row_inserts_.size()) * 48 +
-				logged_rows_.size() * sizeof(LoggedRows);
+				logged_rows_.size() * sizeof(LoggedRows) + pending_bases_.size() * sizeof(PendingBase);
 			// Step 1.5b's bookkeeping: the pages handed (by unit and as a set), the bucket's pages under redo.
 			const uint64_t spilling = handled_keys_.size() * 112 + bucket_bytes_ + (spill_ ? spill_->HeapBytes() : 0);
 			grow_(pages_bytes_ + held_bytes_ + moved_bytes_ + maps + spilling);
@@ -1985,7 +1999,7 @@ private:
 	// @56, the count at @80, written at the row's offset @88: measured on 2019 - 2025), rewritten into the MODIFY_ROW
 	// of eight bytes it is, so redo writes the count into the row; a new rowset's row inserted (its count with it); a
 	// row changed where its count is. Its LSN noted as the rowset's base (RecoveredState::row_count_base), whether redo
-	// applies it or the copy holds it already.
+	// applies it or the copy holds it already; one of a transaction open at LastLSN kept pending (FinishLoggedRows).
 	void NoteRowCountSet(LogRecord &r) {
 		uint64_t rowset = 0;
 		if (r.op == COUNT_DELTA) {
@@ -2034,7 +2048,11 @@ private:
 			}
 		}
 		if (rowset && r.transaction && map_ && BegunOpen(r.transaction)) {
-			rowset = 0;	 // a change undone at LastLSN (a TRUNCATE left open): the count it set does not stand
+			// A change undone at this LastLSN (a TRUNCATE left open): the count it set does not stand here. Kept for a
+			// later version built over this one's stage, which reads the transaction's end and none of these records
+			// again: FinishLoggedRows decides it at each LastLSN (review of #827).
+			pending_bases_.push_back(PendingBase{rowset, r.lsn, r.transaction});
+			return;
 		}
 		if (rowset) {
 			auto &base = state_.row_count_base[rowset];
@@ -2099,6 +2117,18 @@ private:
 	// count but the one a checkpoint set while it ran (a TABLOCK load's, measured on the chain fixture's T0), taken
 	// back from it.
 	void FinishLoggedRows() {
+		// The bases of transactions open where they were read: theirs once the transaction ended by this LastLSN (a
+		// version over an earlier one's stage), by the same rule as NoteRowCountSet's.
+		for (const auto &p : pending_bases_) {
+			if (BegunOpen(p.transaction)) {
+				continue;  // still open here: undone
+			}
+			auto &base = state_.row_count_base[p.rowset];
+			if (base.IsZero() || Less(base, p.lsn)) {
+				base = p.lsn;
+			}
+		}
+		pending_bases_.clear();
 		for (const auto &l : logged_rows_) {
 			if (BegunOpen(l.transaction)) {
 				auto set = state_.row_count_base.find(l.rowset);
@@ -3086,6 +3116,14 @@ private:
 		int64_t rows;
 	};
 	std::vector<LoggedRows> logged_rows_;
+	//! Spec 090 (row counts, review of #827): a rowset's base set by a transaction open at LastLSN where it was read,
+	//! decided at each LastLSN (FinishLoggedRows) and kept in a redo stage for the versions built over it.
+	struct PendingBase {
+		uint64_t rowset;
+		Lsn lsn;
+		uint64_t transaction;
+	};
+	std::vector<PendingBase> pending_bases_;
 	//! The rows' pass: the inserts of no row (a forwarded record), by (transaction, LSN), for the compensations that
 	//! undo them (which log no image: CountRows).
 	std::set<std::tuple<uint64_t, uint64_t, uint32_t>> no_row_inserts_;
