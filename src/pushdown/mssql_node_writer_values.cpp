@@ -10,6 +10,7 @@
 #include "query/mssql_identifier.hpp"
 #include "query/mssql_sql_params.hpp"
 
+#include <cmath>
 #include <deque>
 
 #include "duckdb/common/string_util.hpp"
@@ -215,6 +216,9 @@ bool NodeWriter::BindConstant(const Operand &peer, Operand &constant, bool arith
 	constant.type = value.type();
 	constant.kind = peer.kind;
 	constant.constant = nullptr;
+	if (value.type().id() == LogicalTypeId::DOUBLE) {
+		constant.max_abs = std::fabs(DoubleValue::Get(value));
+	}
 	return true;
 }
 
@@ -403,7 +407,76 @@ bool NodeWriter::WriteFunctionValue(const FunctionExpression &fn, Operand &out) 
 	if (StringUtil::CIEquals(name, "nullif") && fn.GetArguments().size() == 2) {
 		return WriteNullIfFunction(fn, out);
 	}
+	if ((StringUtil::CIEquals(name, "substring") || StringUtil::CIEquals(name, "substr")) && IsBuiltinCall(fn)) {
+		return WriteSubstring(fn, out);
+	}
 	return WriteArithmetic(fn, out);
+}
+
+//! A collation under which the server's string functions count code points, as DuckDB's do: a supplementary-character
+//! one (an `SC` token: `_SC`, `_SC_UTF8`) or one of version 140, which are -- a whole token, not a prefix
+//! (SQL_Scandinavian_CP850_CI_AS counts UTF-16 code units; review).
+static bool CountsCodePoints(const std::string &collation) {
+	for (auto &token : StringUtil::Split(StringUtil::Lower(collation), '_')) {
+		if (token == "sc" || token == "140") {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool NodeWriter::WriteSubstring(const FunctionExpression &fn, Operand &out) {
+	const auto &args = fn.GetArguments();
+	if (args.size() != 2 && args.size() != 3) {
+		return Veto("function " + fn.ToString());
+	}
+	for (auto &arg : args) {
+		if (arg.HasName()) {
+			return Veto("function " + fn.ToString());
+		}
+	}
+	int64_t start;
+	int64_t length = NumericLimits<int32_t>::Maximum();
+	if (!IntegerLiteralOf(args[1].GetExpression(), start) ||
+		(args.size() == 3 && !IntegerLiteralOf(args[2].GetExpression(), length))) {
+		return Veto("substring with a start or a length that is not an integer constant " + fn.ToString());
+	}
+	if (start < 1 || start > NumericLimits<int32_t>::Maximum() || length < 0 ||
+		length > NumericLimits<int32_t>::Maximum()) {
+		// A negative start counts from the end in DuckDB; T-SQL's takes none of it.
+		return Veto("substring from " + std::to_string(start) + " for " + std::to_string(length));
+	}
+	Operand source;
+	if (!WriteValue(args[0].GetExpression(), source)) {
+		return false;
+	}
+	if (!source.column || source.kind != ComparableKind::String) {
+		return Veto("substring of a value that is not a string column " + fn.ToString());
+	}
+	const auto &column = *source.column;
+	if (column.is_unicode
+			? !CountsCodePoints(column.collation_name)
+			: !column.is_utf8 && !MSSQLColumnInfo::ClientTranscodedPage(column.sql_type_name, column.collation_name,
+																		options_.client_transcode)) {
+		return Veto("substring of " + column.sql_type_name + " column " + column.name + " under " +
+					column.collation_name + ", whose characters the server counts otherwise");
+	}
+	const auto value_sql = column.IsBlankPadded() ? "RTRIM(" + source.sql + ")" : source.sql;
+	out = Operand();
+	out.sql = "SUBSTRING(" + value_sql + ", " + std::to_string(start) + ", " + std::to_string(length) + ")";
+	out.type = LogicalType::VARCHAR;
+	out.kind = ComparableKind::String;
+	// The server's value: a varchar / nvarchar of the column's collation and length (a char(n)'s SUBSTRING is a
+	// varchar, measured), owned here as a subquery's result column is.
+	MSSQLColumnInfo part(column.name, column.column_id, column.is_unicode ? "nvarchar" : "varchar", column.max_length,
+						 0, 0, true, column.collation_name, "", MSSQLDatetime2Read::Nanoseconds,
+						 tds::GeometryAs::Geometry);
+	part.code_page = column.code_page;
+	part.database_code_page = column.database_code_page;
+	subquery_columns_.push_back(std::move(part));
+	out.column = &subquery_columns_.back();
+	out.string_part = true;
+	return true;
 }
 
 bool NodeWriter::WriteValue(const ParsedExpression &expr, Operand &out) {
@@ -990,6 +1063,11 @@ bool NodeWriter::BindArithmeticConstant(const FunctionExpression &fn, Operand &l
 	const auto &name = fn.FunctionName().GetIdentifierName();
 	const bool modulo = name == "%";
 	const auto bind = [&](const Operand &peer, Operand &constant, bool constant_left) {
+		if (peer.kind == ComparableKind::Float && IsStringLiteral(*constant.constant)) {
+			// `avg(x) * '2'`: DuckDB matches `*(DOUBLE, INTERVAL)` as well as `*(DOUBLE, DOUBLE)`, a binder error
+			// (review).
+			return Veto("string constant " + constant.constant->ToString() + " in " + name + " beside a DOUBLE");
+		}
 		if (peer.kind == ComparableKind::ExactNumeric && IsStringLiteral(*constant.constant) &&
 			!StringLiteralTakesPeerType(name, peer.type, constant_left)) {
 			return Veto("string constant " + constant.constant->ToString() + " in " + name + " beside " +
@@ -1014,6 +1092,22 @@ bool NodeWriter::WriteBinaryArithmetic(const FunctionExpression &fn, Operand &le
 	const bool with_constant = left.constant || right.constant;
 	if (!BindArithmeticConstant(fn, left, right)) {
 		return false;
+	}
+	if (name != "%" && left.kind == ComparableKind::Float && right.kind == ComparableKind::Float &&
+		left.type.id() == LogicalTypeId::DOUBLE && right.type.id() == LogicalTypeId::DOUBLE) {
+		// `+ - *` over DOUBLEs is IEEE on both sides; only an overflow differs (inf in DuckDB, 8115 on the server).
+		// Where the operands' bounds rule it out -- TPC-H q17's `0.2 * avg(l_quantity)` --, it is sent.
+		const double bound = name == "*" ? left.max_abs * right.max_abs : left.max_abs + right.max_abs;
+		if (!(bound <= 1e300)) {
+			return Veto("arithmetic over DOUBLE and DOUBLE with no bound on its magnitude");
+		}
+		out.sql = "(" + left.sql + " " + name + " " + right.sql + ")";
+		out.type = LogicalType::DOUBLE;
+		out.kind = ComparableKind::Float;
+		out.max_abs = bound;
+		out.approximate = left.approximate || right.approximate;
+		out.division = left.division || right.division;
+		return true;
 	}
 	// No arithmetic over doubles: an overflow is inf in DuckDB and error 8115
 	// on the server, raised for every row WHERE passes (TOP's discards
@@ -1140,6 +1234,54 @@ void NodeWriter::CastToComparisonType(const std::vector<Operand *> &operands) {
 	}
 }
 
+//! A DOUBLE value: a float column, an average, arithmetic over them.
+static bool IsDouble(const Operand &operand) {
+	return operand.kind == ComparableKind::Float && operand.type.id() == LogicalTypeId::DOUBLE;
+}
+
+bool NodeWriter::CheckStringConstantsBesideDouble(const std::vector<const Operand *> &operands,
+												  const std::string &what) {
+	bool any_double = false;
+	bool any_string = false;
+	for (auto *operand : operands) {
+		any_double = any_double || IsDouble(*operand);
+		any_string = any_string || (operand->constant && IsStringLiteral(*operand->constant));
+	}
+	if (any_double && any_string) {
+		// The pairs bind a string constant against the exact operand, rounding it to its scale (`'2.554'` to 2.55 for a
+		// DECIMAL(10,2)) where DuckDB casts it to the common DOUBLE (review).
+		return Veto("a string constant beside a DOUBLE " + what);
+	}
+	return true;
+}
+
+bool NodeWriter::CastExactToDouble(const std::vector<Operand *> &operands, const std::string &what) {
+	bool any_double = false;
+	for (auto *operand : operands) {
+		any_double = any_double || IsDouble(*operand);
+	}
+	if (!any_double) {
+		return true;
+	}
+	for (auto *operand : operands) {
+		if (operand->kind != ComparableKind::ExactNumeric) {
+			continue;
+		}
+		const bool exact_in_double =
+			!operand->cast_result &&
+			((operand->type.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(operand->type) <= 15) ||
+			 (IntegerRank(operand->type.id()) > 0 && IntegerRank(operand->type.id()) <= 3));
+		if (!exact_in_double) {
+			return Veto("a comparison of " + operand->type.ToString() + " and DOUBLE " + what);
+		}
+		operand->sql = ExpressionVocabulary::Cast(operand->sql, "float");
+		operand->type = LogicalType::DOUBLE;
+		operand->kind = ComparableKind::Float;
+		operand->column = nullptr;
+	}
+	return true;
+}
+
 bool NodeWriter::BindPair(Operand &left, Operand &right, const std::string &what, bool casts_by_caller) {
 	if (left.constant && right.constant) {
 		return Veto("a comparison of two constants " + what);
@@ -1161,6 +1303,12 @@ bool NodeWriter::BindPair(Operand &left, Operand &right, const std::string &what
 						" past 38 digits " + what);
 		}
 		return true;
+	}
+	// An exact numeric against a DOUBLE (TPC-H q17 / q22: a decimal column against an average): in DOUBLE, as DuckDB
+	// compares (CastExactToDouble).
+	if ((left.kind == ComparableKind::ExactNumeric && IsDouble(right)) ||
+		(right.kind == ComparableKind::ExactNumeric && IsDouble(left))) {
+		return CastExactToDouble({&left, &right}, what);
 	}
 	// Value against value: one type, or DuckDB and the server promote
 	// differently; two strings only as columns of one collation -- two
@@ -1279,10 +1427,19 @@ bool NodeWriter::WriteIn(const OperatorExpression &op, std::string &sql) {
 	std::vector<Operand> bound(children.size() - 1);
 	std::vector<bool> is_null(children.size() - 1, false);
 	for (idx_t i = 1; i < children.size(); i++) {
-		auto &item = bound[i - 1];
-		if (!WriteValue(*children[i], item)) {
+		if (!WriteValue(*children[i], bound[i - 1])) {
 			return false;
 		}
+	}
+	std::vector<const Operand *> written{&operand};
+	for (auto &item : bound) {
+		written.push_back(&item);
+	}
+	if (!CheckStringConstantsBesideDouble(written, op.ToString())) {
+		return false;
+	}
+	for (idx_t i = 1; i < children.size(); i++) {
+		auto &item = bound[i - 1];
 		// A NULL in the list is three-valued on both sides alike.
 		if (item.constant && item.constant->GetExpressionClass() == ExpressionClass::CONSTANT &&
 			item.constant->Cast<ConstantExpression>().GetLiteral().IsNull()) {
@@ -1301,6 +1458,11 @@ bool NodeWriter::WriteIn(const OperatorExpression &op, std::string &sql) {
 		if (!is_null[i]) {
 			compared.push_back(&bound[i]);
 		}
+	}
+	// A DOUBLE among them makes DuckDB's common type DOUBLE: every exact one cast to it (the pairs above met the
+	// operand one at a time).
+	if (!CastExactToDouble(compared, op.ToString())) {
+		return false;
 	}
 	CastToComparisonType(compared);
 	std::vector<std::string> items;
@@ -1343,12 +1505,18 @@ bool NodeWriter::WriteBetween(const BetweenExpression &between, std::string &sql
 		// BETWEEN is two comparisons to DuckDB, each moved as above.
 		return Veto("arithmetic with a constant in BETWEEN " + between.ToString());
 	}
+	if (!CheckStringConstantsBesideDouble({&input, &lower, &upper}, between.ToString())) {
+		return false;
+	}
 	Operand peer = input;
 	if (!BindPair(peer, lower, between.ToString(), true) || !BindPair(peer, upper, between.ToString(), true)) {
 		return false;
 	}
 	// DuckDB casts the three to one common type, not pairwise (review of #515); past 38 digits the server is given
 	// those casts.
+	if (!CastExactToDouble({&input, &lower, &upper}, between.ToString())) {
+		return false;
+	}
 	CastToComparisonType({&input, &lower, &upper});
 	sql = ExpressionVocabulary::Between(input.sql, lower.sql, upper.sql, true, true);
 	return true;

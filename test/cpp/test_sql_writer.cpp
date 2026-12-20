@@ -771,6 +771,26 @@ int main() {
 		false);
 	// Not an exact numeric of DuckDB's: a literal with an exponent (DOUBLE), one past BIGINT (HUGEINT).
 	ExpectVeto("SELECT coalesce(id, 1e3) AS c FROM t LIMIT 1");
+	// substring (TPC-H q22): SUBSTRING where the server counts characters as DuckDB does -- a UTF-8 varchar, a
+	// single-byte page the client transcodes, an nvarchar under an _SC / 140 collation --, a constant start >= 1 and
+	// length >= 0; two arguments take the rest of the string.
+	ExpectSql("SELECT substring(code, 2, 3) AS s FROM t LIMIT 1",
+			  "SELECT TOP (1) SUBSTRING([code], 2, 3) AS [s] FROM [dbo].[t]");
+	ExpectSql("SELECT substr(code, 2) AS s FROM t LIMIT 1",
+			  "SELECT TOP (1) SUBSTRING([code], 2, 2147483647) AS [s] FROM [dbo].[t]");
+	ExpectSql("SELECT id FROM t WHERE substring(legacy, 1, 2) IN ('ab', 'cd') LIMIT 1",
+			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE (SUBSTRING([legacy], 1, 2) IN (@p0, @p1))");
+	// Out of a derived table as a column of its collation: grouped as one.
+	ExpectSql(
+		"SELECT d.s, count(*) AS n FROM (SELECT substring(legacy, 1, 2) AS s FROM t) d GROUP BY d.s",
+		"SELECT [r1].[s] AS [s], COUNT_BIG(*) AS [n] FROM (SELECT SUBSTRING([legacy], 1, 2) AS [s] FROM [dbo].[t]) "
+		"AS [r1] GROUP BY [r1].[s]");
+	ExpectVeto("SELECT substring(name, 1, 2) FROM t LIMIT 1");	 // an nvarchar counted in UTF-16 code units
+	ExpectVeto("SELECT substring(code, 0, 2) FROM t LIMIT 1");	 // a start below 1
+	ExpectVeto("SELECT substring(code, -2, 2) FROM t LIMIT 1");	 // from the end in DuckDB
+	ExpectVeto("SELECT substring(code, 1, -1) FROM t LIMIT 1");	 // a negative length
+	ExpectVeto("SELECT substring(code, id, 2) FROM t LIMIT 1");	 // not a constant
+	ExpectVeto("SELECT substring(id, 1, 2) FROM t LIMIT 1");	 // not a string
 	// A COALESCE of one operand is that operand: T-SQL's takes two at least.
 	ExpectSql("SELECT coalesce(id) AS c FROM t LIMIT 1", "SELECT TOP (1) [id] AS [c] FROM [dbo].[t]");
 	ExpectVeto("SELECT coalesce(id, 9223372036854775808) AS c FROM t LIMIT 1");
@@ -871,7 +891,27 @@ int main() {
 	// Two exact numeric types: compared exactly on both sides (#515).
 	ExpectSql("SELECT id FROM t WHERE id = amount LIMIT 1",
 			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE ([id] = [amount])");
-	ExpectVeto("SELECT id FROM t WHERE ratio = amount LIMIT 1");  // a double and a decimal
+	// A double and a decimal of up to 15 digits: in DOUBLE, the decimal cast as DuckDB casts it (correctly rounded
+	// on both sides, measured).
+	ExpectSql("SELECT id FROM t WHERE ratio = amount LIMIT 1",
+			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE ([ratio] = CAST([amount] AS float))");
+	ExpectVeto("SELECT id FROM t WHERE ratio = wide LIMIT 1");	// a decimal past 15 digits
+	// IN / BETWEEN with a DOUBLE among them: DuckDB compares all in DOUBLE, so every exact one is cast, not only the
+	// one beside the DOUBLE (review: `i BETWEEN d AND r` compared i and d exactly on the server).
+	ExpectSql("SELECT id FROM t WHERE amount BETWEEN id AND ratio LIMIT 1",
+			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE (CAST([amount] AS float) BETWEEN CAST([id] AS float) AND "
+			  "[ratio])");
+	ExpectSql("SELECT id FROM t WHERE id IN (amount, ratio) LIMIT 1",
+			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE (CAST([id] AS float) IN (CAST([amount] AS float), [ratio]))");
+	ExpectVeto("SELECT id FROM t WHERE id BETWEEN mid AND ratio LIMIT 1");	// a decimal(19,4): past 53 bits
+	ExpectVeto("SELECT id FROM t WHERE id IN (wide, ratio) LIMIT 1");
+	// A string constant there would be bound against the exact operand, rounded to its scale, where DuckDB casts it to
+	// DOUBLE (review): not sent.
+	ExpectVeto("SELECT id FROM t WHERE amount IN (ratio, '2.554') LIMIT 1");
+	ExpectVeto("SELECT id FROM t WHERE amount BETWEEN '2.554' AND ratio LIMIT 1");
+	// A numeric one is bound only where exact: sent, cast with the rest.
+	ExpectSql("SELECT id FROM t WHERE amount IN (ratio, 2.5) LIMIT 1",
+			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE (CAST([amount] AS float) IN ([ratio], CAST(@p0 AS float)))");
 	ExpectVeto("SELECT id FROM t WHERE name ILIKE 'x%' LIMIT 1");
 	ExpectVeto("SELECT id FROM t WHERE name GLOB 'x*' LIMIT 1");
 	ExpectVeto("SELECT id FROM t WHERE name LIKE 'x!%' ESCAPE '!' LIMIT 1");
@@ -896,8 +936,42 @@ int main() {
 	ExpectSql("SELECT count(DISTINCT name) AS n FROM t", "SELECT COUNT_BIG(DISTINCT [name]) AS [n] FROM [dbo].[t]");
 	ExpectSql("SELECT sum(id) AS s, sum(amount) AS a FROM t",
 			  "SELECT SUM(CAST([id] AS decimal(38,0))) AS [s], SUM([amount]) AS [a] FROM [dbo].[t]");
+	// An average by DuckDB's formula: the exact sum as a double over the count (times 10^scale) as a double.
 	ExpectSql("SELECT avg(id) AS a FROM t",
-			  "SELECT CAST(SUM(CAST([id] AS decimal(38,0))) AS float) / COUNT_BIG([id]) AS [a] FROM [dbo].[t]");
+			  "SELECT (CAST(SUM(CAST([id] AS decimal(38,0))) AS float) / CAST(COUNT_BIG([id]) AS float)) AS [a] FROM "
+			  "[dbo].[t]");
+	ExpectSql("SELECT avg(amount) AS a FROM t",
+			  "SELECT (CAST(SUM([amount]) * 100 AS float) / (CAST(COUNT_BIG([amount]) AS float) * 1E2)) AS [a] FROM "
+			  "[dbo].[t]");
+	// Past 18 digits DuckDB sums in HUGEINT: the old form, approximate.
+	ExpectSql("SELECT avg(wide) AS a FROM t",
+			  "SELECT CAST(SUM([wide]) AS float) / COUNT_BIG([wide]) AS [a] FROM [dbo].[t]");
+	ExpectVeto("SELECT id FROM t GROUP BY id HAVING avg(wide) > 1");
+	// Exact, so a condition takes it, and a product with a constant, whose bounds rule an overflow out.
+	ExpectSql("SELECT id FROM t GROUP BY id HAVING avg(amount) > 1",
+			  "SELECT [id] FROM [dbo].[t] GROUP BY [id] HAVING ((CAST(SUM([amount]) * 100 AS float) / "
+			  "(CAST(COUNT_BIG([amount]) AS float) * 1E2)) > @p0)");
+	ExpectSql("SELECT id, 0.2 * avg(amount) AS a FROM t GROUP BY id",
+			  "SELECT [id], (@p0 * (CAST(SUM([amount]) * 100 AS float) / (CAST(COUNT_BIG([amount]) AS float) * 1E2))) "
+			  "AS [a] FROM [dbo].[t] GROUP BY [id]");
+	ExpectParams("SELECT id, 0.2 * avg(amount) AS a FROM t GROUP BY id", "@p0 float");
+	// A string beside a DOUBLE: DuckDB matches `*(DOUBLE, INTERVAL)` as well, a binder error (review).
+	ExpectVeto("SELECT id, avg(amount) * '2' AS a FROM t GROUP BY id");
+	ExpectVeto("SELECT id, '2' * avg(amount) AS a FROM t GROUP BY id");
+	// A correlated subquery's average in a condition stays with DuckDB, EXISTS included (SQL Server does not
+	// decorrelate its SUM and COUNT_BIG).
+	ExpectVeto("SELECT id FROM t WHERE amount < (SELECT 0.5 * avg(big) FROM u WHERE u.t_id = t.id)");
+	ExpectVeto(
+		"SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id GROUP BY u.t_id HAVING avg(u.big) > 1)");
+	// Uncorrelated, it goes.
+	ExpectSql(
+		"SELECT id FROM t WHERE amount < (SELECT 0.5 * avg(big) FROM u)",
+		"SELECT [r1].[id] AS [id] FROM [dbo].[t] AS [r1] WHERE (CAST([r1].[amount] AS float) < (SELECT (@p0 * "
+		"(CAST(SUM(CAST([r2].[big] AS decimal(38,0))) AS float) / CAST(COUNT_BIG([r2].[big]) AS float))) AS [(0.5 * "
+		"avg(big))] FROM [dbo].[u] AS [r2]))");
+	// A float column has no bound: its arithmetic overflows to inf in DuckDB, 8115 on the server.
+	ExpectVeto("SELECT ratio * 2.0 AS r FROM t");
+	ExpectVeto("SELECT id, avg(ratio) * 2.0 AS a FROM t GROUP BY id");
 	ExpectSql("SELECT avg(ratio) AS a, stddev(ratio) AS s, var_pop(id) AS v FROM t",
 			  "SELECT AVG([ratio]) AS [a], STDEV([ratio]) AS [s], VARP([id]) AS [v] FROM [dbo].[t]");
 	ExpectSql("SELECT min(flag) AS f, max(day) AS d FROM t",
@@ -947,9 +1021,9 @@ int main() {
 		"SELECT avg(id) FILTER (WHERE flag) AS a, max(flag) FILTER (WHERE id > 1) AS m, count(1) FILTER (WHERE id > 2) "
 		"AS c FROM t",
 
-		"SELECT CAST(SUM(CAST(CASE WHEN ([flag] = 1) THEN [id] END AS decimal(38,0))) AS float) / COUNT_BIG(CASE WHEN "
-		"([flag] = 1) THEN [id] END) AS [a], CAST(MAX(CAST(CASE WHEN ([id] > 1) THEN [flag] END AS tinyint)) AS bit) "
-		"AS [m], COUNT_BIG(CASE WHEN ([id] > 2) THEN 1 END) AS [c] FROM [dbo].[t]",
+		"SELECT (CAST(SUM(CAST(CASE WHEN ([flag] = 1) THEN [id] END AS decimal(38,0))) AS float) / "
+		"CAST(COUNT_BIG(CASE WHEN ([flag] = 1) THEN [id] END) AS float)) AS [a], CAST(MAX(CAST(CASE WHEN ([id] > 1) "
+		"THEN [flag] END AS tinyint)) AS bit) AS [m], COUNT_BIG(CASE WHEN ([id] > 2) THEN 1 END) AS [c] FROM [dbo].[t]",
 		false);
 	ExpectVeto("SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM u)) FROM t");					   // 130 there
 	ExpectVeto("SELECT count(*) FILTER (WHERE id IN (SELECT t_id FROM u)) FROM t");					   // 130 there
@@ -1117,7 +1191,14 @@ int main() {
 	ExpectSql("SELECT id, sum(amount) AS s FROM t GROUP BY id ORDER BY s LIMIT 3",
 			  "SELECT TOP (3) [id], SUM([amount]) AS [s] FROM [dbo].[t] GROUP BY [id] ORDER BY CASE WHEN "
 			  "SUM([amount]) IS NULL THEN 1 ELSE 0 END, SUM([amount]) ASC");
-	ExpectVeto("SELECT id, avg(amount) AS a FROM t GROUP BY id ORDER BY a LIMIT 3");  // approximate
+	// An average by DuckDB's formula orders as DuckDB's (the NULL of an empty group placed); a float column's not.
+	ExpectSql(
+		"SELECT id, avg(amount) AS a FROM t GROUP BY id ORDER BY a LIMIT 3",
+		"SELECT TOP (3) [id], (CAST(SUM([amount]) * 100 AS float) / (CAST(COUNT_BIG([amount]) AS float) * 1E2)) AS "
+		"[a] FROM [dbo].[t] GROUP BY [id] ORDER BY CASE WHEN (CAST(SUM([amount]) * 100 AS float) / "
+		"(CAST(COUNT_BIG([amount]) AS float) * 1E2)) IS NULL THEN 1 ELSE 0 END, (CAST(SUM([amount]) * 100 AS float) / "
+		"(CAST(COUNT_BIG([amount]) AS float) * 1E2)) ASC");
+	ExpectVeto("SELECT id, avg(ratio) AS a FROM t GROUP BY id ORDER BY a LIMIT 3");	 // approximate
 	// The placement with no LIMIT too (the ORDER BY rule).
 	ExpectSql("SELECT id, sum(amount) AS s FROM t GROUP BY id ORDER BY s",
 			  "SELECT [id], SUM([amount]) AS [s] FROM [dbo].[t] GROUP BY [id] ORDER BY CASE WHEN SUM([amount]) IS NULL "
@@ -1403,7 +1484,8 @@ int main() {
 	// ORDER BY without TOP in a derived table: `… OFFSET 0 ROWS` (1033 without it; the ORDER BY rule).
 	ExpectSql("SELECT s.id FROM (SELECT id FROM t ORDER BY id) s",
 			  "SELECT [r1].[id] AS [id] FROM (SELECT [id] FROM [dbo].[t] ORDER BY [t].[id] ASC OFFSET 0 ROWS) AS [r1]");
-	ExpectVeto("SELECT s.a FROM (SELECT id FROM t) s(a)");	// column aliases: not yet
+	ExpectSql("SELECT s.a FROM (SELECT id FROM t) s(a)",
+			  "SELECT [r1].[a] AS [a] FROM (SELECT [id] FROM [dbo].[t]) AS [r1] ([a])");  // column aliases
 	// A column read through a CAST cannot be keyed from outside; read bare it can.
 	ExpectSql(
 		"SELECT s.legacy FROM (SELECT legacy FROM t) s WHERE s.legacy = 'x'",
@@ -1470,6 +1552,17 @@ int main() {
 		// A comma join is bounded by WHERE's equalities as by an ON.
 		uncertain("SELECT t.name FROM t, u WHERE u.t_id = t.id ORDER BY t.id", false);
 		uncertain("SELECT t.name FROM t, u WHERE u.t_id > t.id ORDER BY t.id", true);
+		// In any FROM order (TPC-H q08 / q09's `part, supplier, lineitem`): t and b are linked by no equality, but from
+		// a each is reached by its key, so the joins return no more rows than a has (JoinTreeBounded).
+		uncertain("SELECT t.name FROM t, u b, u a WHERE a.t_id = t.id AND b.id = a.id ORDER BY t.id", false);
+		uncertain("SELECT t.name FROM u b, t, u a WHERE b.id = a.id AND t.id = a.t_id ORDER BY t.id", false);
+		// A many-to-many link stays uncertain whatever the order: no table reaches b by its key.
+		uncertain("SELECT t.name FROM u a, u b, t WHERE a.t_id = b.t_id AND t.id = a.t_id ORDER BY t.id", true);
+		// Beside an outer join (whose unmatched rows are no table's) only the links one by one judge.
+		uncertain(
+			"SELECT t.name FROM u b LEFT JOIN u c ON c.id = b.id, t, u a WHERE a.t_id = t.id AND b.id = a.id "
+			"ORDER BY t.id",
+			true);
 		// An OR equality bounds nothing.
 		uncertain("SELECT t.name FROM t JOIN u ON u.t_id = t.id OR u.big = 1 ORDER BY t.id", true);
 		// Wrapped in a derived table or a CTE, the join's gain is still
@@ -1484,7 +1577,23 @@ int main() {
 		// A derived table's GROUP BY columns are its key.
 		uncertain("SELECT t.name, s.c FROM t JOIN (SELECT id, count(*) AS c FROM t GROUP BY id) s ON s.id = t.id",
 				  false);
+		// ... named by its column aliases too.
+		uncertain("SELECT t.name, s.c FROM t JOIN (SELECT id, count(*) FROM t GROUP BY id) s(k, c) ON s.k = t.id",
+				  false);
 	}
+	// A subquery's column aliases (TPC-H q13): DuckDB renames its first columns, keeps the others' names; T-SQL's
+	// derived column list names them all.
+	ExpectSql("SELECT s.c, count(*) AS n FROM (SELECT id, count(*) FROM t GROUP BY id) AS s(k, c) GROUP BY s.c",
+			  "SELECT [r1].[c] AS [c], COUNT_BIG(*) AS [n] FROM (SELECT [id], COUNT_BIG(*) AS [count_star()] FROM "
+			  "[dbo].[t] GROUP BY [id]) AS [r1] ([k], [c]) GROUP BY [r1].[c]");
+	ExpectSql("SELECT s.k, s.name FROM (SELECT id, name FROM t) AS s(k) LIMIT 1",
+			  "SELECT TOP (1) [r1].[k] AS [k], [r1].[name] AS [name] FROM (SELECT [id], [name] FROM [dbo].[t]) AS [r1] "
+			  "([k], [name])");
+	ExpectVeto("SELECT * FROM (SELECT id, name FROM t) AS s(a, b, c)");	   // more aliases than columns
+	ExpectVeto("SELECT * FROM (SELECT id, name FROM t) AS s(name)");	   // two columns named name
+	ExpectVeto("SELECT * FROM (SELECT id, name FROM t) AS s(a, \"A \")");  // one name to the server (8156)
+	ExpectVeto("SELECT * FROM (SELECT id FROM t) AS s(" + std::string(129, 'a') + ")");	 // past 128 characters
+	ExpectVeto("SELECT * FROM (SELECT id, name FROM t) AS s(ss, \"\xC3\x9F\")");		 // ss and ß: one name there
 
 	// Subqueries in expressions (PR E1): IN / EXISTS / a scalar subquery,
 	// correlated through the outer node's aliases, the inner's aliased past them.

@@ -91,7 +91,7 @@ SELECT (SELECT count(*) FROM ((SELECT * FROM w_on EXCEPT ALL SELECT * FROM w_off
 query II
 EXPLAIN SELECT id, avg(x) OVER (PARTITION BY g) AS a, avg(d) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS b FROM rw_on.dbo.rw_t ORDER BY id LIMIT 100;
 ----
-physical_plan	<REGEX>:.*CAST\(SUM\(CAST\(\[x\] AS decimal\(38,0\)\)\) OVER \(PARTITION BY \[g\]\) AS float\) / COUNT_BIG\(\[x\]\) OVER \(PARTITION BY \[g\]\).*
+physical_plan	<REGEX>:.*\(CAST\(SUM\(CAST\(\[x\] AS decimal\(38,0\)\)\) OVER \(PARTITION BY \[g\]\) AS float\) / CAST\(COUNT_BIG\(\[x\]\) OVER \(PARTITION BY \[g\]\) AS float\)\).*
 
 statement ok
 CREATE OR REPLACE TEMP TABLE w_on AS SELECT id, avg(x) OVER (PARTITION BY g) AS a, avg(d) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS b FROM rw_on.dbo.rw_t ORDER BY id LIMIT 100;

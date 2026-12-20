@@ -1,5 +1,7 @@
 #include "pushdown/mssql_node_writer.hpp"
 
+#include <cmath>
+
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
@@ -293,13 +295,36 @@ bool NodeWriter::WriteNumericAggregate(const AggregateCall &call, AggregateKind 
 		}
 		break;
 	case AggregateKind::Avg:
-		// An exact sum divided as float -- bit-exact against DuckDB's average of
-		// a decimal where AVG(CAST(… AS float)) is not (measured). Still a double
-		// division: recorded, like a float SUM, as approximate.
-		out.sql = floating ? "AVG(" + distinct + arg.sql + ")" + call.over
-						   : ExpressionVocabulary::Cast(exact_sum, "float") + " / " + "COUNT_BIG(" + distinct +
-								 arg.sql + ")" + call.over;
-		out.approximate = true;
+		if (floating || (decimal && DecimalType::GetWidth(arg.type) > 18)) {
+			// A float's sum depends on the order it adds in; a decimal past 18 digits sums in HUGEINT in DuckDB and
+			// in decimal(38, s) on the server, which overflow at different bounds. Recorded as approximate.
+			out.sql = floating ? "AVG(" + distinct + arg.sql + ")" + call.over
+							   : ExpressionVocabulary::Cast(exact_sum, "float") + " / " + "COUNT_BIG(" + distinct +
+									 arg.sql + ")" + call.over;
+			out.approximate = true;
+			break;
+		}
+		// DuckDB's own formula (avg.cpp, GetAverageDivident): the exact sum of the unscaled values, as a double,
+		// divided by the count times 10^scale, as a double -- each step one IEEE rounding, which the server's
+		// conversions and float division reproduce (measured: CAST(decimal AS float) equal to DuckDB's cast over
+		// integers past 2^53, and this average equal bit for bit over TPC-H's 410000 groups, where `CAST(SUM(x) AS
+		// float) / COUNT_BIG(x)`, rounding twice, was not). So the value is DuckDB's, no longer approximate: a
+		// condition, an ORDER BY, a product may take it. (DuckDB divides in `long double`, a double on macOS ARM and
+		// MSVC; on Linux its double rounding can put it 1 ulp apart -- from its own other platforms too.)
+		{
+			const auto scale = decimal ? DecimalType::GetScale(arg.type) : 0;
+			const std::string unscaled_sum = scale ? exact_sum + " * 1" + std::string(scale, '0') : exact_sum;
+			const std::string count =
+				ExpressionVocabulary::Cast("COUNT_BIG(" + distinct + arg.sql + ")" + call.over, "float");
+			// Parenthesized: an operand of `*` (`0.2 * avg(x)`) multiplies the quotient, as DuckDB does, not the sum.
+			out.sql = "(" + ExpressionVocabulary::Cast(unscaled_sum, "float") + " / " +
+					  (scale ? "(" + count + " * 1E" + std::to_string(scale) + ")" : count) + ")";
+			out.orderable = true;
+			exact_average_ = true;
+			// |avg| <= the largest value its type holds: what float arithmetic over it may assume.
+			out.max_abs = decimal ? std::pow(10.0, DecimalType::GetWidth(arg.type) - scale)
+								  : std::ldexp(1.0, IntegerRank(arg.type.id()) >= 4 ? 63 : 31);
+		}
 		break;
 	default:
 		out.sql = std::string(DispersionName(kind)) + "(" + distinct + arg.sql + ")" + call.over;
@@ -309,6 +334,10 @@ bool NodeWriter::WriteNumericAggregate(const AggregateCall &call, AggregateKind 
 	if (out.approximate && predicate_depth_ > 0) {
 		// Last bits apart: which rows pass `avg(x) > 2.5` could differ.
 		return Veto("a floating-point aggregate in a condition");
+	}
+	if (out.type.id() == LogicalTypeId::DOUBLE) {
+		// A DOUBLE, as a float column is: compared and combined as one (an average against a decimal, TPC-H q17).
+		out.kind = ComparableKind::Float;
 	}
 	return true;
 }
