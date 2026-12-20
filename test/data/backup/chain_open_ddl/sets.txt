@@ -1,0 +1,3 @@
+cod_full|cod_full.bak
+cod_log1|cod_log1.trn
+cod_log2|cod_log2.trn
