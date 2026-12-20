@@ -1,0 +1,3 @@
+stripe_trunc_full|stripe_trunc_full.bak
+stripe_trunc_log|stripe_trunc_log_1.trn,stripe_trunc_log_2.trn
+stripe_trunc_diff|stripe_trunc_diff.bak

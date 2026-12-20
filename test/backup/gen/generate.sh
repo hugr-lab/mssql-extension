@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change undo_keys row_window page_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_log_short moves"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change undo_keys row_window page_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -165,7 +165,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change undo_keys row_window page_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_log_short moves}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change undo_keys row_window page_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -1360,6 +1360,13 @@ for fixture in ${FIXTURES}; do
 		sets+=("stripe_tail_base|stripe_tail_base.bak" "stripe_tail|stripe_tail_1.bak,stripe_tail_2.bak"
 			"stripe_tail_x|stripe_tail_x_1.bak,stripe_tail_x_2.bak,stripe_tail_x_3.bak"
 			"stripe_tail_log|stripe_tail_log_1.trn,stripe_tail_log_2.trn")
+		;;
+	stripe_trunc)
+		# Review of #823 (roborev job 3047): a TRUNCATE whose reload took back its page, read from a log backup striped
+		# over two files (stripe_trunc.sql; committed under test/data/backup/stripe_trunc; run by default).
+		run_sql stripe_trunc.sql
+		sets+=("stripe_trunc_full|stripe_trunc_full.bak" "stripe_trunc_log|stripe_trunc_log_1.trn,stripe_trunc_log_2.trn"
+			"stripe_trunc_diff|stripe_trunc_diff.bak")
 		;;
 	stripe_log_short)
 		# Spec 101 part 4 (oluies's review of #821): a striped log backup whose second file holds no unit of the log --

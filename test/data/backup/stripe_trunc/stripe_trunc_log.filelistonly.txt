@@ -1,0 +1,4 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+bak_stripe_trunc|/var/opt/mssql/data/bak_stripe_trunc.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|B0B172E9-5D28-41A5-8618-FC762BC41116|0|0|0|4096|1|NULL|44000000044000008|BD00CE63-ECEC-4EA0-941F-94A1C54BE677|0|1|NULL|NULL
+bak_stripe_trunc_log|/var/opt/mssql/data/bak_stripe_trunc_log.ldf|L|NULL|8388608|2199023255552|2|0|0|D6EBDDA6-C15D-4476-AA06-8CDE53780EE7|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

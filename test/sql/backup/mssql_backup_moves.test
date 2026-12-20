@@ -439,3 +439,45 @@ query I
 SELECT count(*) FROM mv.table_deletions('dbo', 't_nu', start_version := 1, end_version := 2) WHERE _mssql_cause = 'truncate'
 ----
 40
+
+# stripe_trunc (review of #823, roborev 3047): t_trunc's case with its log backup striped over two files, its log past
+# 64 KB dealt over both (spec 101 part 4). The TRUNCATE is read from the set's log as the other readers take it, not
+# from its first file's stream (where it failed at the second 64 KB unit, logged as a WARNING, and the TRUNCATE was
+# not found): without the log the reload, which took back the freed page, is updates by place.
+statement ok
+SET logging_storage = 'memory';
+
+statement ok
+CALL enable_logging(level := 'warning');
+
+statement ok
+SET VARIABLE st = ['test/data/backup/stripe_trunc/stripe_trunc_full.bak', 'test/data/backup/stripe_trunc/stripe_trunc_log_1.trn',
+                   'test/data/backup/stripe_trunc/stripe_trunc_log_2.trn', 'test/data/backup/stripe_trunc/stripe_trunc_diff.bak']
+
+query TTT
+SELECT change_type, name, partitions FROM mssql_backup_schema_changes(getvariable('st'), start_version := 1, end_version := 3)
+ORDER BY ALL
+----
+table_truncated	t_trunc	[1]
+
+query TTI
+SELECT change_type, _mssql_cause, count(*)
+FROM mssql_backup_table_changes(getvariable('st'), 'dbo', 't_trunc', start_version := 1, end_version := 3)
+GROUP BY ALL ORDER BY ALL
+----
+delete	truncate	10
+insert	NULL	10
+
+query TTI
+SELECT change_type, _mssql_cause, count(*)
+FROM mssql_backup_table_changes(['test/data/backup/stripe_trunc/stripe_trunc_full.bak', 'test/data/backup/stripe_trunc/stripe_trunc_diff.bak'],
+                                'dbo', 't_trunc', start_version := 1, end_version := 2)
+GROUP BY ALL ORDER BY ALL
+----
+update_postimage	NULL	10
+update_preimage	NULL	10
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%is not read for the TRUNCATEs between the states%';
+----
+0

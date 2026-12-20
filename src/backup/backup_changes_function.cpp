@@ -410,11 +410,12 @@ shared_ptr<CachedTruncates> TruncatesOf(ClientContext &context, const std::vecto
 	}
 	try {
 		BindFiles bound(opened.binding);
-		const auto &family = *headers.families.front();
 		ReservedBytes memory(BufferManager::GetBufferManager(context),
 							 std::string(function) + ": the TRUNCATEs of a log between the states");
 		memory.Hold(LOG_CURSOR_BYTES);
-		LogTailReader reader(family.Stream(), family.layout, LogBlockHeaderBytes(headers.Set().software_major));
+		// The set's log as the other readers take it: a striped set's dealt over its files (spec 101 part 4), not its
+		// first file's stream (review of #823, roborev 3047).
+		LogTailReader reader = headers.LogTail();
 		LogTailCursor cursor(reader);
 		TruncateScanner scanner(headers.Set().first_lsn, headers.Set().last_lsn);
 		LogRecord r;
