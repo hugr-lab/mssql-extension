@@ -59,6 +59,13 @@ public:
 		(void)readers;
 		return ReadInOrder(from, to);
 	}
+	//! Spec 101 part 5: what a log block of `size` bytes read from this stream needs once its sector parity is put
+	//! back, before its records are read -- a TDE database's encrypted block decrypted (TdeLog). Nothing by default.
+	virtual void UnsealLogBlock(uint8_t *block, size_t size, size_t header_bytes) const {
+		(void)block;
+		(void)size;
+		(void)header_bytes;
+	}
 };
 
 //! RandomAccess over bytes in memory (tests, fuzz harnesses, a decompressed header region).
@@ -91,9 +98,11 @@ struct MtfStream {
 	uint64_t length = 0;
 };
 
-//! Spec 101 part 4 (E2): an MSTL block's bytes the walk keeps -- its common header and the log range it names (the
-//! VLF's at @92 .. @111). Its block-specific part is longer (596 bytes measured); the rest is not read.
+//! Spec 101 part 4 (E2): an MSTL block's bytes the log range it names lies in (the VLF's at @92 .. @111). The walk
+//! keeps its block-specific part whole, to its first stream (596 bytes measured), where a TDE database's VLF names its
+//! DEK too (part 5, E3: from @132); one longer than MSTL_KEPT_BYTES keeps this much only.
 constexpr size_t MSTL_HEADER_BYTES = 112;
+constexpr size_t MSTL_KEPT_BYTES = 4096;
 
 struct MtfBlock {
 	std::string type;
@@ -103,8 +112,8 @@ struct MtfBlock {
 	uint8_t string_type = 0;
 	//! For TAPE, SSET and VOLB the block's bytes [offset, offset + first_event): the common header
 	//! and the block-specific part, where their strings live (tape addresses are block-relative).
-	//! An MSTL keeps its first MSTL_HEADER_BYTES (spec 101 part 4: the log range it describes, ReadLogRange), read
-	//! with its common header. Every other block keeps its 52-byte common header only.
+	//! An MSTL keeps them too, up to MSTL_KEPT_BYTES (spec 101 parts 4-5: the log range it describes, ReadLogRange, and
+	//! its VLF's DEK, ReadLogDek), read with its common header. Every other block keeps its 52-byte common header only.
 	std::vector<uint8_t> header;
 	std::vector<MtfStream> streams;
 	//! Where the next block starts.

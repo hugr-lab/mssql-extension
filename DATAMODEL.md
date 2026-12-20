@@ -1881,8 +1881,15 @@ flowchart BT
   `PageVerifyError`, which `PageStore` makes an `UnreadablePageError`. The scan passes over such a page as it
   does a Pending one (its rows not read, one WARNING, refused under `fuzzy := 'error'`). Without a key,
   `mssql_backup_info` opens the backup and falls back to `ReadClearHeaders` on `MissingBackupKey` (D10), and a
-  keyed row is bound again on every EXECUTE. A TDE backup's log is never parsed (`OpenedHeaders::TdeLogRefusal`,
-  D9).
+  keyed row is bound again on every EXECUTE. A TDE database's log is decrypted block by block (spec 101 part 5, E3): `TdeLog` over
+  `OpenedHeaders::LogStream()`, a block whose flags carry 0x4 decrypted after its sector parity is put back
+  (`RandomAccess::UnsealLogBlock`) under its VLF's DEK -- each encrypted VLF's MSTL block names it, the database's
+  (SFIN, container header) for one naming none -- and one still marked refused by name. `OpenedBackup::RequireLogKey`
+  gives the keys once a statement: one a wrapped key, reused (from a previous statement, the container's open or the
+  pages' build) with its secret asked again, or selected by 087 D3 through `SelectContentKey` -- unwrapped locally or by
+  the secret's storage (`mint+unwrap://`), as the pages' DEK is. Every reader of the log asks it, and so does what
+  serves a kept summary or recovered state, before its lock. Without the secret the tail's status is unknown with a
+  WARNING (`TailOrWarn` takes `MissingBackupKey`), as 087 D9 had it for every TDE backup.
 
 - **A differential over its full** (spec 085 PR 4c, `diff :=`): its own `OpenedBackup`, whose base is
   the full's (`OpenedBackup::Base`; a cache entry of its own, keyed by both backups' files). Its

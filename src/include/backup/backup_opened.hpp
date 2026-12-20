@@ -128,20 +128,50 @@ struct OpenedHeaders {
 	//! Spec 087: a TDE database's backup -- its container header names the DEK (a compressed one, E4c) or an
 	//! SFIN of its data files does (D10) -- and, when it is, the certificate's thumbprint that wraps the DEK.
 	bool Tde(Thumbprint *thumbprint = nullptr) const;
-	//! Spec 087 D9: why the log of a TDE database's backup is not read (encrypted, E10), naming the DEK's
-	//! certificate; empty for any other backup. Every reader of the log (the summary, the record listing)
-	//! refuses with it instead of parsing ciphertext.
-	std::string TdeLogRefusal() const;
+	//! Spec 101 part 5: a TDE database's DEK as the backup carries it -- the certificate's thumbprint and the wrapped
+	//! key, from a compressed one's container header (E4c) or an SFIN of its files (087 D10; a log backup has no boot
+	//! page). False for a backup of no TDE database; true with `wrapped` empty when it is one and names no DEK.
+	bool TdeDek(Thumbprint &thumbprint, std::vector<uint8_t> &wrapped) const;
+	//! Spec 101 part 5 (E3): the DEKs its VLFs' MSTL blocks name, one a VLF (the first family's: every family lists
+	//! the same); none for a backup whose log is all in clear.
+	std::vector<LogDek> LogDeks() const;
 	//! Spec 101 part 4: the stream its log is read through, in log order -- the first family's for a set of one
 	//! family, the families' units dealt back (StripedLog, from their MSTL blocks, made at the first call) for a
-	//! striped one. What every reader of the log reads, and its log map's positions are offsets in.
+	//! striped one -- and, for a TDE database's or one whose VLFs name a DEK (part 5), a TdeLog over it decrypting each
+	//! encrypted block under its VLF's DEK, as HoldLogKeys gave them. What every reader of the log reads, and its log
+	//! map's positions are offsets in.
 	const RandomAccess &LogStream() const;
 	//! The log tail over LogStream(): the first family's MQTL streams, or the striped log's ranges.
 	LogTailReader LogTail() const;
+	//! Spec 101 part 5: the DEKs LogStream()'s TdeLog decrypts with -- by VLF, the database's for a VLF naming none,
+	//! and by wrapped key -- as OpenedBackup::RequireLogKey selected them for the latest statement.
+	struct HeldKey {
+		std::vector<uint8_t> wrapped;
+		Thumbprint thumbprint;	// the certificate wrapping it: its secret asked again (OpenedBackup::RequireKeysHeld)
+		std::shared_ptr<const ContentKey> key;
+	};
+	struct LogKeys {
+		std::map<uint32_t, std::shared_ptr<const ContentKey>> by_vlf;
+		std::shared_ptr<const ContentKey> database;
+		std::vector<HeldKey> by_wrapped;
+	};
+	void HoldLogKeys(std::shared_ptr<const LogKeys> keys) const;
+	//! The keys the latest statement selected (HoldLogKeys), null when none did.
+	std::shared_ptr<const LogKeys> HeldLogKeys() const;
+	//! The key a previous statement selected for `wrapped`, null when none did.
+	std::shared_ptr<const ContentKey> HeldLogKey(const std::vector<uint8_t> &wrapped) const;
+	//! Whether its log may hold encrypted blocks: a TDE database's backup, or one whose VLFs name a DEK. Asked once.
+	bool EncryptedLog() const;
 
 private:
+	//! The stream of LogStream() before a TDE database's decryption: the first family's, or the StripedLog.
+	const RandomAccess &PlainLogStream() const;
+
 	mutable std::mutex striped_lock_;
 	mutable std::unique_ptr<StripedLog> striped_;
+	mutable std::unique_ptr<TdeLog> tde_log_;
+	mutable std::shared_ptr<const LogKeys> log_keys_;  // std::atomic_load / _store
+	mutable std::atomic<int> encrypted_log_{-1};	   // -1 not asked yet
 };
 
 //! Spec 087 D10: what a file of a backup says in clear, read without a key -- whether it is a container, and
@@ -386,6 +416,17 @@ public:
 	//! D3 selects, else refused by name. Asked by every statement that opens the entry (from the opened-file
 	//! cache, as an attached backup); its base is asked by the base's own open.
 	void RequireKeysHeld(ClientContext &context) const;
+	//! Spec 101 part 5: a TDE database's log made readable for this statement -- each DEK its VLFs (and its files)
+	//! name, one unwrap a wrapped key: one a previous statement, the pages' build or the container's open selected,
+	//! its secret asked again (087 D4 / D13, RequireBackupKeySecret), else selected now (087 D3, `mssql_backup_key`,
+	//! locally or by the secret's storage: MissingBackupKey when no secret holds it) -- given to the headers' log
+	//! stream (HoldLogKeys). Nothing for a backup whose log is in clear; a FormatError for a TDE one naming no DEK.
+	//! Every reader of the log asks it first -- before it serves what it keeps of the log, the summary or a recovered
+	//! state, as much as before it reads -- and it answers once a statement (DuckDB's query number).
+	void RequireLogKey(ClientContext &context) const;
+	//! RequireLogKey of this backup and of each one before it on its log version's path (spec 090 D12): what a
+	//! recovered state of the path was made from (a stage reaches only a caller holding every key of its path).
+	void RequirePathLogKeys(ClientContext &context) const;
 	//! Stage 5 (D11, task 27): what the backup's log tail says, read now when it is not -- through
 	//! OpenedHeaders::LogTail(), a set of one family's MQTL streams or a striped set's families dealt back into log
 	//! order (spec 101 part 4, E2), through the statement's files bound to the thread -- and kept. Read outside the
@@ -549,7 +590,13 @@ private:
 	//! tde_dek_held_, released; read after it, acquired).
 	Thumbprint tde_dek_thumbprint_{};
 	std::shared_ptr<const ContentKey> tde_dek_key_;	 // and the key, whose origin D13 checks
+	//! Spec 101 part 5: the wrapped key it was unwrapped from, so the log reuses it (RequireLogKey).
+	std::vector<uint8_t> tde_dek_wrapped_;
 	std::atomic<bool> tde_dek_held_{false};
+	//! Spec 101 part 5: the statements (query numbers, unique within the database) RequireLogKey answered, the
+	//! latest few.
+	mutable std::mutex log_checked_lock_;
+	mutable std::vector<idx_t> log_checked_;
 };
 
 //! `backup` put in the instance's ObjectCache under `key`, its estimate measured first when it still holds

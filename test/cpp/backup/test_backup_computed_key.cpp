@@ -785,6 +785,100 @@ int main() {
 		other->throws.clear();
 	}
 
+	std::cout << "[11] spec 101 part 5: a TDE database's log through the service's unwrap" << std::endl;
+	{
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		Connection conn(*instance);
+		const auto der = File(DIR + "sample_tde_cert.cer");
+		const std::string b64 =
+			Blob::ToBase64(string_t(reinterpret_cast<const char *>(der.data()), static_cast<uint32_t>(der.size())));
+		Check(Ok(conn, "CREATE PERSISTENT SECRET ck_tde_tail IN testsvc (TYPE mssql_backup_key, CERTIFICATES ['" + b64 +
+						   "'], PRIVATE_KEY 'mint+unwrap://key/tde', SCOPE 'test/data/backup/tde_tail/')"),
+			  "the TDE certificate's secret IN the service, scoped to tde_tail");
+		const std::string records =
+			"SELECT count(*) FROM mssql_backup_transaction_records('test/data/backup/tde_tail/tde_tail_log.trn')";
+		const int start = provider->calls;
+		const std::string log = Count(conn, records);
+		Check(log == "3879" && provider->calls == start + 1,
+			  "a log backup's log read (3879 records, fn_dump_dblog's): its DEK -- its VLFs' MSTL blocks and its SFIN "
+			  "name one wrapped key -- unwrapped by the service once: " +
+				  log);
+		{
+			std::lock_guard<std::mutex> guard(provider->lock);
+			const auto &last = provider->seen.back();
+			auto it = last.context.find("thumbprint");
+			Check(last.secret == "ck_tde_tail" && it != last.context.end() && it->second == tde_tp,
+				  "the request: ck_tde_tail, with the DEK's certificate");
+		}
+		const int once = provider->calls;
+		Check(Count(conn, records) == "3879" && provider->calls == once,
+			  "a second statement: the key kept with the opened backup (D13), nothing asked");
+		const std::string recovered =
+			Count(conn,
+				  "SELECT count(*) FROM mssql_backup_scan('test/data/backup/tde_tail/tde_tail_full.bak', 'dbo', "
+				  "'wide', recovery := true)");
+		Check(recovered == "210" && provider->calls == once + 1,
+			  "a full under recovery (210 rows): one request, its pages and its log under the one DEK (" +
+				  std::to_string(provider->calls - once) + " requests): " + recovered);
+		Check(Ok(conn, "DROP PERSISTENT SECRET ck_tde_tail FROM testsvc"), "the secret dropped");
+		Check(ErrorOf(conn, records).find("is a backup of a TDE database") != std::string::npos,
+			  "D4: the log refused by name, the kept key not reused");
+	}
+
+	std::cout << "[11b] spec 101 part 5 (the final review of #829): a log's key moved is the open's miss, as a page's"
+			  << std::endl;
+	{
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		Connection conn(*instance);
+		const auto der = File(DIR + "sample_tde_cert.cer");
+		const std::string b64 =
+			Blob::ToBase64(string_t(reinterpret_cast<const char *>(der.data()), static_cast<uint32_t>(der.size())));
+		Check(Ok(conn, "CREATE PERSISTENT SECRET ck_tde_moved IN testsvc (TYPE mssql_backup_key, CERTIFICATES ['" +
+						   b64 + "'], PRIVATE_KEY 'mint+unwrap://key/tde', SCOPE 'test/data/backup/tde_tail/')"),
+			  "the TDE certificate's secret IN the service, scoped to tde_tail");
+		const std::string records =
+			"SELECT count(*) FROM mssql_backup_transaction_records('test/data/backup/tde_tail/tde_tail_log.trn')";
+		const std::string info =
+			"SELECT count(*) FROM mssql_backup_info('test/data/backup/tde_tail/tde_tail_full.bak')";
+		const std::string scan =
+			"SELECT count(*) FROM mssql_backup_scan('test/data/backup/tde_tail/tde_tail_full.bak', "
+			"'dbo', 'wide', fuzzy := 'ignore')";
+		Check(Count(conn, records) == "3879", "a log backup's log read: its key held by the opened backup");
+		Check(Count(conn, info) == "1",
+			  "a full's header and tail read (its D11 status), its pages not: its log's key held");
+		// A secret of another storage listing the same certificate, at a longer scope: D3 selects it now, and it holds
+		// no key of its own (othersvc computes nothing).
+		for (const std::string &file : {std::string("tde_tail_log.trn"), std::string("tde_tail_full.bak")}) {
+			Check(Ok(conn, "CREATE PERSISTENT SECRET lookalike_" + file.substr(9, 3) +
+							   " IN othersvc (TYPE mssql_backup_key, CERTIFICATES ['" + b64 +
+							   "'], PRIVATE_KEY 'mint+unwrap://key/tde', SCOPE 'test/data/backup/tde_tail/" + file +
+							   "')"),
+				  "a lookalike secret scoped to " + file);
+		}
+		// Files opened by path: the entry dropped at the open (KeysStillHeld), the files opened again through the
+		// secret D3 selects now, which fails by name -- not "which the path no longer selects" at every later statement
+		// (the log's key was not among the open's: nothing dropped the entry).
+		const std::string moved_log = ErrorOf(conn, records);
+		Check(moved_log.find("which the path no longer selects") == std::string::npos &&
+				  moved_log.find("secret lookalike_log of storage othersvc") != std::string::npos,
+			  "a log backup's log after its key moved: opened again, refused through the lookalike: " +
+				  moved_log.substr(0, 200));
+		const std::string moved_pages = ErrorOf(conn, scan);
+		Check(moved_pages.find("which the path no longer selects") == std::string::npos &&
+				  moved_pages.find("secret lookalike_ful of storage othersvc") != std::string::npos,
+			  "a full's pages after its log's key moved: opened again, refused through the lookalike: " +
+				  moved_pages.substr(0, 200));
+		Check(Ok(conn, "DROP PERSISTENT SECRET lookalike_log FROM othersvc") &&
+				  Ok(conn, "DROP PERSISTENT SECRET lookalike_ful FROM othersvc"),
+			  "the lookalikes dropped");
+		Check(Count(conn, records) == "3879", "the log read again under ck_tde_moved");
+		const std::string rows = Count(conn, scan);
+		Check(rows != "0" && rows.rfind("error", 0) != 0, "the full's pages read under ck_tde_moved: " + rows);
+		Check(Ok(conn, "DROP PERSISTENT SECRET ck_tde_moved FROM testsvc"), "the secret dropped");
+	}
+
 	std::cout << (failures ? "FAILED (" + std::to_string(failures) + " failure(s))" : "PASSED") << std::endl;
 	return failures ? 1 : 0;
 }

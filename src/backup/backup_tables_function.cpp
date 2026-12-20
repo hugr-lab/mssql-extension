@@ -422,8 +422,8 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 	row.push_back(Value::BOOLEAN(t.decodable));
 	row.push_back(OptionalText(t.reason));
 	// D11 (task 27): the table's status from the tail over the copies, kept per unit. The tail not read: TailOrWarn
-	// said why. A TDE database's is never read (spec 087 D9: its log is encrypted, E10): every table's status is
-	// 'unknown', which fuzzy := 'error' refuses.
+	// said why. A TDE database's not read -- no secret holding its DEK (spec 101 part 5: its log is read under it) --:
+	// every table's status is 'unknown', which fuzzy := 'error' refuses.
 	Value raw = tde ? Value("unknown") : Value(LogicalType::VARCHAR);
 	Value open(LogicalType::INTEGER), stale(LogicalType::INTEGER);
 	if (tail) {

@@ -143,7 +143,8 @@ static MtfBlock ReadBlockHeader(const RandomAccess &file, uint64_t offset, bool 
 	}
 	size_t header_size = (block.first_event == 0 || !KeepsHeader(block.type)) ? DBLK_HEADER : block.first_event;
 	if (block.type == "MSTL" && block.first_event >= MSTL_HEADER_BYTES) {
-		header_size = MSTL_HEADER_BYTES;  // its log range, read with the header (spec 101 part 4)
+		// Its log range and its VLF's DEK, read with the header (spec 101 parts 4-5).
+		header_size = std::min<size_t>(block.first_event, MSTL_KEPT_BYTES);
 	}
 	block.header =
 		header_size == DBLK_HEADER ? std::move(common) : ReadExact(file, offset, header_size, "a descriptor block");

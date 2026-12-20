@@ -485,9 +485,6 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 						  "say it is a log backup: not a data or log backup the reader knows");
 	}
 	set.streamless = !streams_tell;
-	if (layout.has_tape) {
-		RequireStripedIfStreamless(file.Name(), set);
-	}
 	// The files as the backup began: what FILELISTONLY lists. Their sizes are the start's; the
 	// trailer's are the end's, larger once a file grew while the backup ran (load fixture: 46080 pages
 	// at the start, 47104 at the end, FILELISTONLY 46080).

@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include "backup/backup_crypto.hpp"
 #include "backup/backup_lsn.hpp"
 #include "backup/backup_mtf.hpp"
 
@@ -232,7 +233,9 @@ bool ReadLogRange(const uint8_t *bytes, const std::string &where, LogRange &out)
 
 //! Spec 101 part 4 (E2): a striped set's log in log order. Its families split each VLF's range into units (LogRange::
 //! unit, 64 KB) dealt in turn from the first family -- unit j to family j mod N, the (j div N)-th unit of that family's
-//! MQTL stream for the range, the range's last unit padded with zeros --, so the log is put back by arithmetic. Its
+//! MQTL stream for the range, the range's last unit padded with zeros --, so the log is put back by arithmetic. A range
+//! whose streams do not hold that (a TDE database's compressed backup, part 5 E3: its log dealt by whole blocks) is put
+//! back from its blocks' headers instead, when they cover it exactly (Range::blocks). Its
 //! address space is the ranges one after another, each a span of LogTailReader; a read is served by the families'
 //! streams, a family's units of it in one read. Every family must list the same ranges, and each range's stream must
 //! hold exactly its share of units (none of an empty range, which is passed over); anything else is a FormatError
@@ -253,12 +256,23 @@ public:
 	//! bound (RandomAccess::ReadInOrderAmong).
 	std::unique_ptr<InOrderReads> ReadInOrder(uint64_t from, uint64_t to) const override;
 
+	//! Spec 101 part 5 (E3): a whole log block one family's stream holds, where a range is dealt by blocks.
+	struct DealtBlock {
+		uint64_t at = 0;  // within its range
+		uint64_t length = 0;
+		size_t family = 0;
+		uint64_t source = 0;  // where it lies in its family's stream
+	};
 	struct Range {
 		LogRange log;
 		uint64_t at = 0;  // where it starts in this stream
 		uint64_t length = 0;
 		//! Per family, where its MQTL stream's units start (past the 2-byte lead-in); unused for a family with none.
 		std::vector<uint64_t> units_at;
+		//! E3: a TDE database's compressed striped backup deals its log by whole blocks, not by units -- each family's
+		//! stream its blocks in log order, the families' together the range, none twice. An entry is a run of a
+		//! family's blocks that follow one another in its stream as in the log. Empty for a range dealt by units (E2).
+		std::vector<DealtBlock> blocks;
 	};
 	const std::vector<Range> &Ranges() const {
 		return ranges_;
@@ -282,6 +296,65 @@ private:
 	std::string name_;
 };
 
+//! Spec 101 part 5 (E3): the bit of a log block's u16 flags (@8) that marks it encrypted -- every block of a VLF a
+//! TDE database's DEK encrypted (sys.dm_db_log_info's vlf_encryptor_thumbprint); 0x3 a plain block's flags, 0x7 an
+//! encrypted one's.
+constexpr uint16_t LOG_BLOCK_ENCRYPTED = 0x4;
+
+//! Spec 101 part 5 (E3): the DEK a VLF's log was encrypted under, as its MSTL block names it -- @132 u32 20, the
+//! certificate's thumbprint, u32 the wrapped key's length (the modulus', 256 .. 512), the wrapped key: the boot page's
+//! FCBFileDEK form, the same bytes as the backup's SFIN in every backup measured. A VLF in clear has zeros there.
+struct LogDek {
+	uint32_t vlf = 0;
+	Thumbprint thumbprint{};
+	std::vector<uint8_t> wrapped;
+};
+//! `block`'s DEK into `out` when it is an MSTL of a VLF naming one (its header kept by the walk, MSTL_KEPT_BYTES);
+//! false otherwise.
+bool ReadLogDek(const MtfBlock &block, LogDek &out);
+
+//! Spec 101 part 5 (E3): a TDE database's log read through `inner` (a family's stream, or a striped set's StripedLog):
+//! the same bytes at the same offsets, and each encrypted block (LOG_BLOCK_ENCRYPTED) decrypted once its sector parity
+//! is put back (UnsealLogBlock) -- its header in clear, its bytes from the header's end to the last whole cipher block
+//! under its VLF's DEK, CBC, the IV the header's bytes 12-23 (its VLF, its block id, the u32 after them, 1 in every
+//! block measured) then zeros -- and its flag cleared, so a block still marked is one no key was given for (the cursor
+//! refuses it). A block not marked (a VLF written in clear) is left as it is. `key` gives the DEK of a VLF; null there
+//! is a FormatError naming the block. `inner` is kept by reference.
+class TdeLog : public RandomAccess {
+public:
+	TdeLog(const RandomAccess &inner, std::function<std::shared_ptr<const ContentKey>(uint32_t vlf)> key);
+
+	uint64_t Size() const override {
+		return inner_.Size();
+	}
+	void ReadAt(uint64_t offset, uint8_t *dest, size_t count) const override {
+		inner_.ReadAt(offset, dest, count);
+	}
+	const std::string &Name() const override {
+		return inner_.Name();
+	}
+	std::unique_ptr<InOrderReads> ReadInOrder(uint64_t from, uint64_t to) const override {
+		return inner_.ReadInOrder(from, to);
+	}
+	std::unique_ptr<InOrderReads> ReadInOrderAmong(uint64_t from, uint64_t to, uint32_t readers) const override {
+		return inner_.ReadInOrderAmong(from, to, readers);
+	}
+	void UnsealLogBlock(uint8_t *block, size_t size, size_t header_bytes) const override;
+
+private:
+	const RandomAccess &inner_;
+	std::function<std::shared_ptr<const ContentKey>(uint32_t vlf)> key_;
+};
+
+//! `block` (`size` bytes, sector parity put back) decrypted in place under `key` when its flags mark it encrypted
+//! (TdeLog's rule, E3), the mark cleared; false when they do not. What TdeLog does per block: the fuzz harness's entry
+//! point.
+bool DecryptLogBlock(const ContentKey &key, uint8_t *block, size_t size, size_t header_bytes);
+//! Spec 101 part 5: a block (sector parity put back, unsealed by its stream) that is still marked encrypted -- a TDE
+//! database's, read with no DEK for its VLF (a backup naming none, a database whose TDE is off now): a FormatError
+//! naming it at `where`, never its ciphertext parsed. Blocks of 72-byte headers (2019 on) only: 2017's is unmeasured.
+void RequireLogBlockInClear(const uint8_t *block, size_t size, size_t header_bytes, const std::string &where);
+
 //! The log tail of a backup: its MQTL streams' data (each less its 2-byte lead-in), in file order, as one sequence of
 //! log blocks -- a set of one family's, or a striped set's StripedLog ranges (spec 101 part 4). `stream` and `layout`
 //! are kept by reference.
@@ -291,6 +364,8 @@ public:
 	LogTailReader(const RandomAccess &stream, const MtfLayout &layout, size_t block_header);
 	//! Spec 101 part 4: a striped set's tail, `log`'s ranges in order (kept by reference).
 	LogTailReader(const StripedLog &log, size_t block_header);
+	//! Spec 101 part 5: the same ranges read through `stream` -- a TdeLog over `log` (both kept by reference).
+	LogTailReader(const RandomAccess &stream, const StripedLog &log, size_t block_header);
 
 	//! The tail's bytes.
 	uint64_t Bytes() const {

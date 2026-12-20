@@ -286,9 +286,13 @@ backup is, and named in a WARNING in `duckdb_logs` once per query; the versions 
 remain, so their numbers depend on which secrets exist. When no full backup is left because the fulls need a
 key, the error names the first one and its certificate. A refresh after `CREATE SECRET` takes them in.
 
-**A TDE database's log** is encrypted in its backup, and not decrypted yet: such a backup's tables report
-`fuzzy_status = 'unknown'` (read with a WARNING; `fuzzy := 'error'` refuses them), `mssql_backup_info`'s
-`consistent` is NULL, and `mssql_backup_transactions` / `mssql_backup_transaction_records` refuse it by name.
+**A TDE database's log** is read under its DEK, with the same secret its pages need: its tail's fuzzy status, restore
+mode (`recovery := true`), a log version of a history whose log backups belong to a TDE database, and
+`mssql_backup_transactions` / `mssql_backup_transaction_records`. A log backup carries the DEK in its file list as a
+full does, and a log turning TDE on midway (the encryption scan's records among its own) is read across the change.
+Without a secret holding the DEK, `mssql_backup_info`'s `consistent` and the other tail columns are NULL with a
+WARNING, and the log functions refuse it by name. Checked record for record against `fn_dump_dblog` on SQL Server
+2019, 2022 and 2025 (AES_128, AES_192, AES_256).
 
 A PFX protected by RC2 / RC4 (an old Windows export) is refused at `CREATE SECRET`: export it again with AES
 (`openssl pkcs12 -export -keypbe AES-256-CBC -certpbe AES-256-CBC`). A backup encrypted by an asymmetric key
@@ -890,7 +894,7 @@ gives: the log of the path redone over the base's pages, one log across the file
 open at its end undone (see [Reading a table as RESTORE gives it](#reading-a-table-as-restore-gives-it)).
 So it is read under recovery only -- an attached history's `recovery true`, or over files a scan's or a
 listing's `recovery := true` --, and then the default version and `AT (TIMESTAMP => t)` reach it too (when
-the latest cannot be recovered, a TDE database's log, the default is the latest full or differential, with a
+the latest cannot be recovered -- a log not read whole --, the default is the latest full or differential, with a
 WARNING); without recovery it is listed and refused by name, and they keep to the full and differential
 versions. A table recovery cannot make exact in it is refused by name, never read as its base's copy. A log backup taken under `BULK_LOGGED` carries
 the pages its minimally logged operations wrote (`SELECT … INTO`, `INSERT … WITH (TABLOCK)`), which its log

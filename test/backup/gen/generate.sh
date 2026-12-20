@@ -38,7 +38,10 @@
 # (spec 101 part 4, oluies's review of #821; run by default); stripe_log_enc.sql, log backups over two files WITH
 # ENCRYPTION under the committed sample certificate sample_enc_cert, one as short, one with units in both files (not
 # run by default: the lane holds no key; both committed under test/data/backup/stripe_log, made together by its
-# generate.sh);
+# generate.sh); tde_tail.sql, a TDE database's log (spec 101 part 5): the same transaction held open, under
+# the committed sample certificate sample_tde_cert, across a full, a compressed full and a log backup whose log runs
+# from before TDE across its encryption scan (not run by default: the lane holds no key; committed under
+# test/data/backup/tde_tail, made by its generate.sh on 2025);
 # open_tail.sql, one transaction held open across a full and a differential (PR 5: open_tail_base, _full,
 # _diff; not run by default; committed under test/data/backup/open_tail, made by its generate.sh); undo_keys.sql, tables
 # of every key form, then one transaction on each held open across a full (spec 090 PR 4a: undo_keys_base, _full; run by
@@ -303,6 +306,34 @@ extras=()
 overlays=()	# name|full set|differential set: what compare_rows restores as a pair
 positions=()	# name|n: a set other than its files' first (spec 101: RESTORE's FILE = n), positions.txt
 chains=()	# name|set,set,...: a full and its log backups in order, chains.txt (spec 090 C4)
+# Spec 101 parts 4 and 5: $2's transaction held open in the background ($1_open.sql: 400 rows inserted into dbo.wide and
+# 40 updated, then waiting), $1_backup.sql run while it waits, then the transaction let roll back; its program's output
+# to a log in /tmp, shown when it did not run.
+hold_open() {	# $1 = fixture, $2 = database
+	docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/'"$1"'.log 2>&1' sh \
+		"${SQLCMD[@]}" -S localhost -U sa -b -i "/tmp/gen/$1_open.sql"
+	held_failed() {	# $1 = fixture, $2 = what went wrong
+		echo "ERROR: the $1 fixture $2; its log:" >&2
+		docker exec "${CONTAINER}" cat "/tmp/$1.log" >&2 || true
+		exit 1
+	}
+	# Its 40 updates come after its 400 inserts: both made, the backups may start.
+	local opened=""
+	for _ in $(seq 1 60); do
+		opened="$(scalar "SELECT COUNT(*) FROM $2.dbo.wide WITH (READUNCOMMITTED) WHERE id > 1000 OR pad = 'open update'" || true)"
+		[ "${opened}" = 440 ] && break
+		sleep 1
+	done
+	[ "${opened}" = 440 ] || held_failed "$1" "transaction did not make its changes in 60 s"
+	run_sql "$1_backup.sql"
+	local left=""
+	for _ in $(seq 1 60); do
+		left="$(scalar "SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE database_id = DB_ID('$2') AND session_id <> @@SPID" || true)"
+		[ "${left}" = 0 ] && break
+		sleep 1
+	done
+	[ "${left}" = 0 ] || held_failed "$1" "transaction did not end 60 s after it was asked to"
+}
 for fixture in ${FIXTURES}; do
 	if [ "${fixture}" = large ]; then
 		# Its 4.4 GB data file beside the others' databases and backups is close to a runner's disk:
@@ -329,7 +360,7 @@ for fixture in ${FIXTURES}; do
 		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no ${fixture} type (2025 on)"
 		continue
 	fi
-	if [ "${fixture}" = encrypted_blocksize ] || [ "${fixture}" = stripe_log_enc ]; then
+	if [ "${fixture}" = encrypted_blocksize ] || [ "${fixture}" = stripe_log_enc ] || [ "${fixture}" = tde_tail ]; then
 		for k in sample_enc_cert.cer sample_enc_cert.pvk sample_tde_cert.cer sample_tde_cert.pvk; do
 			docker cp "${HERE}/../../data/backup/encryption/${k}" "${CONTAINER}:/tmp/gen/${k}"
 		done
@@ -1285,31 +1316,8 @@ for fixture in ${FIXTURES}; do
 		done
 		;;
 	stripe_tail)
-		# Spec 101 part 4: a striped set's tail (stripe_tail.sql). The transaction held open in the background, as
-		# open_tail's, its program's output to a log in /tmp, shown when it did not run.
-		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/stripe_tail.log 2>&1' sh \
-			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/stripe_tail_open.sql
-		stripe_tail_failed() {	# $1 = what went wrong
-			echo "ERROR: the stripe_tail fixture $1; its log:" >&2
-			docker exec "${CONTAINER}" cat /tmp/stripe_tail.log >&2 || true
-			exit 1
-		}
-		# Its 40 updates come after its 400 inserts: both made, the backups may start.
-		opened=""
-		for _ in $(seq 1 60); do
-			opened="$(scalar "SELECT COUNT(*) FROM bak_stripe_tail.dbo.wide WITH (READUNCOMMITTED) WHERE id > 1000 OR pad = 'open update'" || true)"
-			[ "${opened}" = 440 ] && break
-			sleep 1
-		done
-		[ "${opened}" = 440 ] || stripe_tail_failed "transaction did not make its changes in 60 s"
-		run_sql stripe_tail_backup.sql
-		left=""
-		for _ in $(seq 1 60); do
-			left="$(scalar "SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE database_id = DB_ID('bak_stripe_tail') AND session_id <> @@SPID" || true)"
-			[ "${left}" = 0 ] && break
-			sleep 1
-		done
-		[ "${left}" = 0 ] || stripe_tail_failed "transaction did not end 60 s after it was asked to"
+		# Spec 101 part 4: a striped set's tail (stripe_tail.sql), its transaction held open in the background.
+		hold_open stripe_tail bak_stripe_tail
 		sets+=("stripe_tail_base|stripe_tail_base.bak" "stripe_tail|stripe_tail_1.bak,stripe_tail_2.bak"
 			"stripe_tail_x|stripe_tail_x_1.bak,stripe_tail_x_2.bak,stripe_tail_x_3.bak"
 			"stripe_tail_log|stripe_tail_log_1.trn,stripe_tail_log_2.trn")
@@ -1329,6 +1337,17 @@ for fixture in ${FIXTURES}; do
 		sets+=("stripe_log_enc_short|stripe_log_enc_short_1.trn,stripe_log_enc_short_2.trn"
 			"stripe_log_enc|stripe_log_enc_1.trn,stripe_log_enc_2.trn")
 		cp "${HERE}/../../data/backup/encryption/sample_enc_cert.cer" "${HERE}/../../data/backup/encryption/sample_enc_cert.pvk" \
+			"${OUT}/"
+		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"
+		;;
+	tde_tail)
+		# Spec 101 part 5: a TDE database's log (tde_tail.sql), its transaction held open in the background.
+		hold_open tde_tail bak_tde_tail
+		sets+=("tde_tail_base|tde_tail_base.bak" "tde_tail_full|tde_tail_full.bak" "tde_tail_x|tde_tail_x.bak"
+			"tde_tail_log|tde_tail_log.trn")
+		# The test-only certificate, its key and its password (public by design, tde_tail.sql) beside the backups, for
+		# compare_info.py --keys.
+		cp "${HERE}/../../data/backup/encryption/sample_tde_cert.cer" "${HERE}/../../data/backup/encryption/sample_tde_cert.pvk" \
 			"${OUT}/"
 		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"
 		;;

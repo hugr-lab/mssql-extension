@@ -27,6 +27,8 @@ constexpr size_t RECORD_WITH_SLOT = 32;
 constexpr size_t RECORD_WITH_UNIT = 48;
 //! The tail is read in chunks of this many bytes, a block never cut across two.
 constexpr size_t CHUNK = 4u << 20;
+//! Spec 101 parts 4-5 (E2, E3): the unit SQL Server reads its log in for a backup, 64 KB in every backup measured.
+constexpr uint64_t LOG_READ_UNIT = 64u << 10;
 static_assert(CHUNK + (1u << 16) <= LOG_CURSOR_BYTES, "a cursor's chunk and one block (a u16 size) within it");
 
 uint16_t U16(const uint8_t *p) {
@@ -191,18 +193,107 @@ LogTailReader::LogTailReader(const RandomAccess &stream, const MtfLayout &layout
 				throw FormatError("backup file \"" + stream.Name() + "\": a log stream at " +
 								  std::to_string(s.data_offset) + " runs past the file's end");
 			}
-			// A stream's 2-byte lead-in is not log (§ Rules, MTF).
-			spans_.push_back(Span{s.data_offset + 2, s.length - 2});
-			bytes_ += s.length - 2;
+			// A stream's 2-byte lead-in is not log (§ Rules, MTF). Spec 101 part 5 (E3): the log it holds is its MSTL's
+			// range, its last unit padded -- with zeros in a plain backup; a TDE database's compressed one holds a unit
+			// more, its bytes what the buffer held before ("SPAD" and more, measured on 2025) -- so the range, not a
+			// zero header, ends it. Taken where it lies within the stream (a range ReadLogRange takes; a log cut short
+			// of LastLSN is caught at the tail's end); else, or with no MSTL, the stream is read to a zero header.
+			uint64_t length = s.length - 2;
+			LogRange range;
+			bool ranged = false;
+			if (block.type == "MSTL" && block.header.size() >= MSTL_HEADER_BYTES) {
+				try {
+					ranged = ReadLogRange(block.header.data(), stream.Name(), range);
+				} catch (FormatError &) {
+					ranged = false;	 // not E2's form: read as before
+				}
+			}
+			if (ranged) {
+				const uint64_t log = range.end - range.start;
+				// Only what pads its last 64 KB unit is cut (E2; a TDE database's compressed backup holds a unit more,
+				// its MSTL's unit field 4096 there: E3), never whole blocks of log.
+				if (log <= length && length - log < 2 * LOG_READ_UNIT) {
+					length = log;
+				}
+			}
+			if (length) {
+				spans_.push_back(Span{s.data_offset + 2, length});
+				bytes_ += length;
+			}
 		}
 	}
 }
 
-LogTailReader::LogTailReader(const StripedLog &log, size_t block_header) : stream_(log), block_header_(block_header) {
+LogTailReader::LogTailReader(const StripedLog &log, size_t block_header) : LogTailReader(log, log, block_header) {}
+
+LogTailReader::LogTailReader(const RandomAccess &stream, const StripedLog &log, size_t block_header)
+	: stream_(stream), block_header_(block_header) {
 	for (const auto &r : log.Ranges()) {
 		spans_.push_back(Span{r.at, r.length});
 		bytes_ += r.length;
 	}
+}
+
+bool DecryptLogBlock(const ContentKey &key, uint8_t *block, size_t size, size_t header_bytes) {
+	if (size < header_bytes || header_bytes < 24 || !(U16(block + 8) & LOG_BLOCK_ENCRYPTED)) {
+		return false;
+	}
+	// E3: the IV is the header's bytes 12-23 -- the VLF, the block id and the u32 after them -- then zeros (3DES takes
+	// its first 8); the bytes from the header's end to the last whole cipher block are encrypted, the rest (the sector
+	// parity's saved bytes, past the block's records) are not.
+	uint8_t iv[16] = {0};
+	std::memcpy(iv, block + 12, 12);
+	const size_t cipher = key.BlockSize();
+	DecryptCbc(key, iv, block + header_bytes, (size - header_bytes) / cipher * cipher);
+	block[8] = static_cast<uint8_t>(block[8] & ~LOG_BLOCK_ENCRYPTED);  // in clear now
+	return true;
+}
+
+void RequireLogBlockInClear(const uint8_t *block, size_t size, size_t header_bytes, const std::string &where) {
+	if (header_bytes >= LONGEST_BLOCK_HEADER && size >= header_bytes && (U16(block + 8) & LOG_BLOCK_ENCRYPTED)) {
+		throw FormatError(
+			where + ": an encrypted log block (TDE, VLF " + std::to_string(U32(block + 12)) +
+			") with no DEK for it: its database's DEK not named by the backup, or its TDE turned off since");
+	}
+}
+
+bool ReadLogDek(const MtfBlock &block, LogDek &out) {
+	constexpr size_t AT = 132;
+	const auto &h = block.header;
+	if (block.type != "MSTL" || h.size() < AT + 28) {
+		return false;
+	}
+	ByteReader r(h.data(), h.size(), "an MSTL block's DEK");
+	const uint32_t vlf = r.U32(92);
+	const uint32_t wrapped = r.U32(AT + 24);
+	if (vlf == 0 || r.U32(AT) != 20 || wrapped < 256 || wrapped > 512 || AT + 28 + wrapped > h.size()) {
+		return false;
+	}
+	LogDek dek;
+	dek.vlf = vlf;
+	std::memcpy(dek.thumbprint.data(), h.data() + AT + 4, 20);
+	if (std::all_of(dek.thumbprint.begin(), dek.thumbprint.end(), [](uint8_t b) { return b == 0; })) {
+		return false;
+	}
+	dek.wrapped.assign(h.begin() + AT + 28, h.begin() + AT + 28 + wrapped);
+	out = std::move(dek);
+	return true;
+}
+
+TdeLog::TdeLog(const RandomAccess &inner, std::function<std::shared_ptr<const ContentKey>(uint32_t vlf)> key)
+	: inner_(inner), key_(std::move(key)) {}
+
+void TdeLog::UnsealLogBlock(uint8_t *block, size_t size, size_t header_bytes) const {
+	if (size < header_bytes || header_bytes < 24 || !(U16(block + 8) & LOG_BLOCK_ENCRYPTED)) {
+		return;
+	}
+	const uint32_t vlf = U32(block + 12);
+	const auto key = key_ ? key_(vlf) : nullptr;
+	if (!key) {
+		throw FormatError("backup file \"" + Name() + "\": the log block of VLF " + std::to_string(vlf) + " block " +
+						  std::to_string(U32(block + 16)) + " is encrypted (TDE) and its DEK was not selected");
+	}
+	DecryptLogBlock(*key, block, size, header_bytes);
 }
 
 bool ReadLogRange(const uint8_t *bytes, const std::string &where, LogRange &out) {
@@ -302,6 +393,10 @@ StripedLog::StripedLog(std::vector<const RandomAccess *> streams, std::vector<co
 		range.at = size_;
 		range.length = log.end - log.start;
 		range.units_at.assign(n, 0);
+		std::vector<uint64_t> stream_bytes(n, 0);
+		// E2: a range in 64 KB units is dealt by them; E3: a TDE database's compressed backup names 4096 there and
+		// deals its log by whole blocks. Measured both ways, no other.
+		const bool by_units = log.unit == LOG_READ_UNIT;
 		// Not (length + unit - 1) / unit: with a u64 VLF size a range can be near 2^64 long, and that wraps to no unit.
 		const uint64_t count = range.length / log.unit + (range.length % log.unit != 0);
 		for (size_t f = 0; f < n; f++) {
@@ -314,7 +409,7 @@ StripedLog::StripedLog(std::vector<const RandomAccess *> streams, std::vector<co
 			const uint64_t share = count > f ? (count - f - 1) / n + 1 : 0;
 			const MtfStream *units = listed[f][i].second;
 			const uint64_t held = units ? units->length - 2 : 0;
-			if (held % log.unit != 0 || held / log.unit != share) {
+			if (by_units && (held % log.unit != 0 || held / log.unit != share)) {
 				throw FormatError(where + ": VLF " + std::to_string(log.vlf) + "'s log stream holds " +
 								  std::to_string(held) + " bytes, not its " + std::to_string(share) + " units of " +
 								  std::to_string(log.unit) + " (a range of " + std::to_string(count) +
@@ -322,6 +417,73 @@ StripedLog::StripedLog(std::vector<const RandomAccess *> streams, std::vector<co
 			}
 			if (units) {
 				range.units_at[f] = units->data_offset + 2;	 // past the 2-byte lead-in (§ Rules, MTF)
+				stream_bytes[f] = held;
+			}
+		}
+		if (!by_units && range.length) {
+			// E3: dealt by whole blocks -- each family's stream its blocks of this VLF in log order (then its padding),
+			// put back from their headers when together they cover the range once, block after block.
+			const uint32_t first_id = static_cast<uint32_t>((log.start - log.vlf_begin) / SECTOR);
+			const uint32_t last_id = static_cast<uint32_t>((log.end - log.vlf_begin) / SECTOR);
+			// A family's blocks that follow one another in the log as in its stream are one run, joined as they are
+			// read: an entry a run, not one a block, while the range is put together too (a VLF of GBs is millions of
+			// blocks; E3's families hold runs of tens) -- the final review of #829.
+			std::vector<std::pair<uint32_t, DealtBlock>> found;
+			for (size_t f = 0; f < n; f++) {
+				uint32_t next_id = first_id;  // in log order: each block past the one before it
+				for (uint64_t at = 0; at + 20 <= stream_bytes[f];) {
+					uint8_t head[20];
+					streams_[f]->ReadAt(range.units_at[f] + at, head, sizeof(head));
+					const uint16_t size = U16(head + 6);
+					const uint32_t id = U32(head + 16);
+					if (size == 0 || size % SECTOR != 0 || U32(head + 12) != log.vlf || id < next_id || id >= last_id ||
+						at + size > stream_bytes[f]) {
+						// The family's blocks of this VLF end; what follows pads its stream -- leftover buffer bytes,
+						// which may begin with an earlier block's header of this VLF: not past the one before it.
+						break;
+					}
+					auto *last = found.empty() || found.back().second.family != f ? nullptr : &found.back();
+					if (last && last->first + last->second.length / SECTOR == id) {
+						last->second.length += size;
+					} else {
+						DealtBlock block;
+						block.length = size;
+						block.family = f;
+						block.source = range.units_at[f] + at;
+						found.emplace_back(id, block);
+					}
+					next_id = id + size / SECTOR;
+					at += size;
+				}
+			}
+			std::sort(found.begin(), found.end(),
+					  [](const std::pair<uint32_t, DealtBlock> &a, const std::pair<uint32_t, DealtBlock> &b) {
+						  return a.first < b.first;
+					  });
+			uint64_t covered = 0;
+			bool whole = true;
+			for (const auto &b : found) {
+				whole = whole && b.first == first_id + covered / SECTOR;
+				if (!whole) {
+					break;
+				}
+				DealtBlock block = b.second;
+				block.at = covered;
+				covered += block.length;
+				// Runs of one family adjacent in the log and in its stream (as read, joined above): one entry, read at
+				// once.
+				DealtBlock *last = range.blocks.empty() ? nullptr : &range.blocks.back();
+				if (last && last->family == block.family && last->source + last->length == block.source) {
+					last->length += block.length;
+				} else {
+					range.blocks.push_back(block);
+				}
+			}
+			if (!whole || covered != range.length) {
+				throw FormatError(first + ": VLF " + std::to_string(log.vlf) +
+								  "'s log range, dealt by blocks (a unit of " + std::to_string(log.unit) +
+								  "), is not its families' blocks once, block after block (" + std::to_string(covered) +
+								  " of its " + std::to_string(range.length) + " bytes in order)");
 			}
 		}
 		if (range.length) {	 // an empty range holds nothing to read
@@ -344,6 +506,16 @@ const StripedLog::Range &StripedLog::RangeAt(uint64_t offset) const {
 StripedLog::Piece StripedLog::Locate(uint64_t offset, uint64_t count) const {
 	const Range &r = RangeAt(offset);
 	const uint64_t pos = offset - r.at;
+	if (!r.blocks.empty()) {
+		auto next = std::upper_bound(r.blocks.begin(), r.blocks.end(), pos,
+									 [](uint64_t at, const DealtBlock &b) { return at < b.at; });
+		const DealtBlock &b = *(next - 1);
+		Piece piece;
+		piece.family = b.family;
+		piece.at = b.source + (pos - b.at);
+		piece.length = std::min(count, b.at + b.length - pos);
+		return piece;
+	}
 	const uint64_t unit = r.log.unit;
 	const uint64_t j = pos / unit;
 	const uint64_t within = pos % unit;
@@ -368,34 +540,43 @@ void StripedLog::ReadAt(uint64_t offset, uint8_t *dest, size_t count) const {
 		const uint64_t pos = offset - r.at;
 		const uint64_t take = std::min<uint64_t>(count, r.length - pos);
 		const uint64_t first = pos / unit, last = (pos + take - 1) / unit;
-		// A family's units of it lie one after another in its stream: read a slab of them at a time (a remote family
-		// not read ahead pays a request a slab, not one a unit), dealt out unit by unit. A slab is STRIPED_READ_SCRATCH
-		// at most, held within the cursor's reservation (LOG_CURSOR_BYTES); a unit longer than that is read alone,
-		// straight into place.
-		const uint64_t slab = std::max<uint64_t>(1, STRIPED_READ_SCRATCH / unit);
-		for (uint64_t f = 0; f < n; f++) {
-			const uint64_t j0 = first + (f + n - first % n) % n;  // its first unit at or after `first`
-			if (j0 > last) {
-				continue;
+		if (!r.blocks.empty()) {
+			// Dealt by blocks (spec 101 part 5, E3): each block's piece read where it lies, straight into place.
+			for (uint64_t at = offset; at < offset + take;) {
+				const Piece piece = Locate(at, offset + take - at);
+				streams_[piece.family]->ReadAt(piece.at, dest + (at - offset), piece.length);
+				at += piece.length;
 			}
-			const uint64_t j1 = last - (last % n + n - f) % n;	// its last at or before `last`
-			for (uint64_t s0 = j0; s0 <= j1; s0 += slab * n) {
-				const uint64_t s1 = std::min(j1, s0 + (slab - 1) * n);	// the slab's last unit
-				const uint64_t from = s0 == first ? pos % unit : 0;
-				const uint64_t until = s1 == last ? (pos + take - 1) % unit + 1 : unit;
-				const uint64_t at = r.units_at[f] + (s0 / n) * unit + from;
-				if (s0 == s1) {
-					streams_[f]->ReadAt(at, dest + (s0 * unit + from - pos), static_cast<size_t>(until - from));
+		} else {
+			// A family's units of it lie one after another in its stream: read a slab of them at a time (a remote
+			// family not read ahead pays a request a slab, not one a unit), dealt out unit by unit. A slab is
+			// STRIPED_READ_SCRATCH at most, held within the cursor's reservation (LOG_CURSOR_BYTES); a unit longer than
+			// that is read alone, straight into place.
+			const uint64_t slab = std::max<uint64_t>(1, STRIPED_READ_SCRATCH / unit);
+			for (uint64_t f = 0; f < n; f++) {
+				const uint64_t j0 = first + (f + n - first % n) % n;  // its first unit at or after `first`
+				if (j0 > last) {
 					continue;
 				}
-				const uint64_t length = (s1 / n - s0 / n) * unit + until - from;
-				held.resize(static_cast<size_t>(length));
-				streams_[f]->ReadAt(at, held.data(), static_cast<size_t>(length));
-				for (uint64_t j = s0; j <= s1; j += n) {
-					const uint64_t lo = j == first ? pos % unit : 0;
-					const uint64_t hi = j == last ? (pos + take - 1) % unit + 1 : unit;
-					std::memcpy(dest + (j * unit + lo - pos), held.data() + ((j / n - s0 / n) * unit + lo - from),
-								static_cast<size_t>(hi - lo));
+				const uint64_t j1 = last - (last % n + n - f) % n;	// its last at or before `last`
+				for (uint64_t s0 = j0; s0 <= j1; s0 += slab * n) {
+					const uint64_t s1 = std::min(j1, s0 + (slab - 1) * n);	// the slab's last unit
+					const uint64_t from = s0 == first ? pos % unit : 0;
+					const uint64_t until = s1 == last ? (pos + take - 1) % unit + 1 : unit;
+					const uint64_t at = r.units_at[f] + (s0 / n) * unit + from;
+					if (s0 == s1) {
+						streams_[f]->ReadAt(at, dest + (s0 * unit + from - pos), static_cast<size_t>(until - from));
+						continue;
+					}
+					const uint64_t length = (s1 / n - s0 / n) * unit + until - from;
+					held.resize(static_cast<size_t>(length));
+					streams_[f]->ReadAt(at, held.data(), static_cast<size_t>(length));
+					for (uint64_t j = s0; j <= s1; j += n) {
+						const uint64_t lo = j == first ? pos % unit : 0;
+						const uint64_t hi = j == last ? (pos + take - 1) % unit + 1 : unit;
+						std::memcpy(dest + (j * unit + lo - pos), held.data() + ((j / n - s0 / n) * unit + lo - from),
+									static_cast<size_t>(hi - lo));
+					}
 				}
 			}
 		}
@@ -420,8 +601,40 @@ public:
 		for (size_t i = static_cast<size_t>(&log.RangeAt(from) - log.ranges_.data());
 			 i < log.ranges_.size() && log.ranges_[i].at < to; i++) {
 			const auto &r = log.ranges_[i];
-			const uint64_t unit = r.log.unit;
 			const uint64_t a = std::max(from, r.at) - r.at, b = std::min(to, r.at + r.length) - r.at;
+			if (!r.blocks.empty()) {
+				// Dealt by blocks (spec 101 part 5): a family's blocks lie in its stream in log order, so its bounds
+				// are its first block's in the window and its last's -- looked for from the window's two ends, stopping
+				// once every family is seen (all the window's blocks only where a family has none of it).
+				auto at_or_before = [&](uint64_t pos) {
+					return static_cast<size_t>(
+						std::upper_bound(r.blocks.begin(), r.blocks.end(), pos,
+										 [](uint64_t x, const StripedLog::DealtBlock &d) { return x < d.at; }) -
+						r.blocks.begin() - 1);
+				};
+				const size_t i0 = at_or_before(a), i1 = at_or_before(b - 1);
+				std::vector<bool> seen_low(n, false), seen_high(n, false);
+				size_t found = 0;
+				for (size_t k = i0; k <= i1 && found < n; k++) {
+					const auto &d = r.blocks[k];
+					if (!seen_low[d.family]) {
+						seen_low[d.family] = true;
+						found++;
+						low[d.family] = std::min(low[d.family], d.source + (a > d.at ? a - d.at : 0));
+					}
+				}
+				found = 0;
+				for (size_t k = i1 + 1; k-- > i0 && found < n;) {
+					const auto &d = r.blocks[k];
+					if (!seen_high[d.family]) {
+						seen_high[d.family] = true;
+						found++;
+						high[d.family] = std::max(high[d.family], d.source + std::min(b, d.at + d.length) - d.at);
+					}
+				}
+				continue;
+			}
+			const uint64_t unit = r.log.unit;
 			const uint64_t first = a / unit, last = (b - 1) / unit;
 			for (size_t f = 0; f < n; f++) {
 				const uint64_t j0 = first + (f + n - first % n) % n;
@@ -549,6 +762,8 @@ bool ReadLogBlockAt(const RandomAccess &stream, const LogRuns &runs, size_t head
 	stream.ReadAt(at, out.data(), size);
 	if (size % SECTOR == 0) {
 		RestoreSectorParity(out.data(), size);
+		stream.UnsealLogBlock(out.data(), size, header_bytes);	// a TDE database's block decrypted (spec 101 part 5)
+		RequireLogBlockInClear(out.data(), size, header_bytes, where);
 	}
 	return true;
 }
@@ -656,6 +871,8 @@ bool LogTailCursor::NextBlock() {
 		in_ += size;
 		if (size % SECTOR == 0) {
 			RestoreSectorParity(block_.data(), size);
+			stream.UnsealLogBlock(block_.data(), size, tail_.block_header_);  // TDE (spec 101 part 5)
+			RequireLogBlockInClear(block_.data(), size, tail_.block_header_, where);
 		}
 		records_.clear();
 		next_ = 0;

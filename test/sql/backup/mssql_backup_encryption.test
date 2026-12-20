@@ -3,7 +3,8 @@
 #              test-only certificates): D10 -- info without a key shows what is in clear, reading needs the key,
 #              named --; the mssql_backup_key secret (D1 / D2: checked at CREATE SECRET), D3's selection; an
 #              encrypted backup, a TDE database's backups uncompressed / compressed (E4c) / encrypted too, read;
-#              D9 -- a TDE backup's fuzzy status is unknown, fuzzy := 'error' refuses it. No SQL Server.
+#              spec 101 part 5 -- a TDE database's log read under its DEK (its fuzzy status, its records, restore
+#              mode), unknown with a WARNING when no secret holds the DEK. No SQL Server.
 # group: [sql]
 
 require mssql
@@ -40,6 +41,13 @@ SELECT tde_thumbprint = (list_filter(files, lambda f: f.type = 'data'))[1].tde_t
 FROM mssql_backup_info('test/data/backup/encryption/tde_sample.bak');
 ----
 true
+
+# Spec 101 part 5: its log is read under the DEK too, so with no secret holding it D11's columns are NULL (a WARNING
+# names the certificate), as its pages need the key.
+query II
+SELECT consistent IS NULL, open_transactions IS NULL FROM mssql_backup_info('test/data/backup/encryption/tde_sample.bak');
+----
+true	true
 
 # Reading needs the key: named before any row -- the thumbprint, the secrets that match, CREATE SECRET's form.
 statement error
@@ -147,16 +155,15 @@ CREATE SECRET tde_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encr
 
 # --- with the keys --------------------------------------------------------------------------------------------
 
-# Spec 090 (review of #738): an ATTACH with recovery of a TDE database's backup, whose log is not decrypted yet (087
-# E10): attached with the copy's catalog -- the ATTACH used to fail --, a scan under recovery refused by name, one with
-# recovery := false read.
+# Spec 090 (review of #738): an ATTACH with recovery of a TDE database's backup. Since spec 101 part 5 its log is
+# decrypted (E3): a scan under recovery reads its rows (a quiet tail: as copied), as one with recovery := false does.
 statement ok
 ATTACH 'test/data/backup/encryption/tde_sample.bak' AS tde_rec (TYPE mssql_backup, recovery true)
 
-statement error
+query I
 SELECT count(*) FROM tde_rec.dbo.t
 ----
-its tail cannot be recovered
+3
 
 query I
 SELECT count(*) FROM mssql_backup_scan('tde_rec', 'dbo', 't', recovery := false, fuzzy := 'ignore')
@@ -313,27 +320,36 @@ one,two,three
 statement ok
 DETACH tde_x;
 
-# --- D9: a TDE database's log tail is encrypted (E10): its fuzzy status unknown ----------------------------
+# --- Spec 101 part 5 (E3): a TDE database's log tail decrypted under its DEK: its fuzzy status known --------------
+# (087 D9 had it unknown until E10.) The samples' tails are a checkpoint's three records, fn_dump_dblog's, in every
+# form: the uncompressed one's blocks encrypted, the compressed one's stored decrypted inside its encrypted container.
 
 query I
 SELECT DISTINCT fuzzy_status FROM mssql_backup_tables('test/data/backup/encryption/tde_sample.bak') WHERE table_name IN ('t', 'big');
 ----
-unknown
-
-statement error
-SELECT * FROM mssql_backup_scan('test/data/backup/encryption/tde_sample_xpress.bak', 'dbo', 't', fuzzy := 'error');
-----
-not decrypted yet (spec 087 E10)
-
-statement error
-SELECT * FROM mssql_backup_transactions('test/data/backup/encryption/tde_sample.bak');
-----
-not decrypted yet (spec 087 E10)
+consistent
 
 query I
-SELECT consistent IS NULL FROM mssql_backup_info('test/data/backup/encryption/tde_sample.bak');
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/encryption/tde_sample_xpress.bak', 'dbo', 't', fuzzy := 'error');
 ----
-true
+3
+
+query I
+SELECT count(*) FROM mssql_backup_transactions('test/data/backup/encryption/tde_sample.bak');
+----
+0
+
+query III
+SELECT (SELECT count(*) FROM mssql_backup_transaction_records('test/data/backup/encryption/tde_sample.bak')),
+	(SELECT count(*) FROM mssql_backup_transaction_records('test/data/backup/encryption/tde_sample_xpress.bak')),
+	(SELECT count(*) FROM mssql_backup_transaction_records('test/data/backup/encryption/tde_sample_enc.bak'));
+----
+3	3	3
+
+query II
+SELECT consistent, open_transactions FROM mssql_backup_info('test/data/backup/encryption/tde_sample.bak');
+----
+true	0
 
 # An encrypted backup of a database without TDE has a tail like any other.
 query I
@@ -375,6 +391,13 @@ is a backup of a TDE database, its DEK encrypted by the certificate (or EKM asym
 
 statement ok
 DETACH tde_d4;
+
+# Spec 101 part 5: without the DEK's secret its log is not read either -- its records refused by name, the cached
+# entry's DEK not reused (D4).
+statement error
+SELECT count(*) FROM mssql_backup_transaction_records('test/data/backup/encryption/tde_sample.bak');
+----
+is a backup of a TDE database, its DEK encrypted by the certificate (or EKM asymmetric key) with thumbprint
 
 # D4: the secret dropped, the cached backup is refused at once.
 statement ok

@@ -72,14 +72,18 @@ bool IsUndone(uint8_t op) {
 }
 
 // The operations met on a data or LOB context that change no row (D2's ignored list, measured on 2019 - 2025 over
-// every fixture: MODIFY_HEADER, SET_BITS, SET_FREE_SPACE, COUNT_DELTA, ROOT_CHANGE, INSYSXACT, HOBT_DELTA). Any other
-// beside the seven is an operation of unknown effect: its unit is unrecoverable (the guard of spec 090 § Guards).
-// sysallocunits' ROOT_CHANGE is the exception, applied once pass 1 plans that table (RootChangeAsModify).
+// every fixture: MODIFY_HEADER, SET_BITS, SET_FREE_SPACE, COUNT_DELTA, ROOT_CHANGE, INSYSXACT, HOBT_DELTA; and
+// ENCRYPT_PAGE, below). Any other is an operation of unknown effect: its unit is unrecoverable (the guard of spec 090
+// § Guards).
+// sysallocunits' ROOT_CHANGE is the exception, applied once pass 1 plans that table (RootChangeAsModify). Spec 101
+// part 5 (E3): ENCRYPT_PAGE, TDE's encryption scan writing a page encrypted, its rows as they were (measured: a log
+// that turns TDE on, its log version recovered equal to the database).
 constexpr uint8_t ROOT_CHANGE = 0x13;
+constexpr uint8_t ENCRYPT_PAGE = 0x15;
 
 bool IsIgnoredOnRows(uint8_t op) {
 	return op == 0x05 || op == log_op::SET_BITS || op == 0x0a || op == 0x12 || op == ROOT_CHANGE || op == 0x16 ||
-		   op == 0x8c;
+		   op == 0x8c || op == ENCRYPT_PAGE;
 }
 
 // The contexts a row operation names a recovered unit in besides its rows' (measured as above): its index's interior

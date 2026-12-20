@@ -189,8 +189,11 @@ static std::unique_ptr<OpenedFamily> OpenFamily(const OpenedHeaders &headers, si
 		const auto &tape = f->tape;
 		MemoryAccess label(access.Name() + " (media label)", tape.data(), tape.size());
 		ReadMediaFields(label, WalkMtfTape(label), f->set);
-		RequireStripedIfStreamless(access.Name(), f->set);
 	}
+	// One place for a plain file and a container alike (oluies's re-review of cff64c5f): either kind's family count is
+	// known here -- a container's is its label's, read just above; asked before it, a streamless container family
+	// finds a count of 0 and is refused (stripe_log_enc_short_2.trn).
+	RequireStripedIfStreamless(access.Name(), f->set);
 	for (const auto &block : f->layout.blocks) {
 		for (const auto &s : block.streams) {
 			if ((s.id == "MQDA" || s.id == "MQTL") && (s.media_attributes & MEDIA_ATTRIBUTE_CHECKSUM)) {
@@ -627,25 +630,34 @@ bool OpenedHeaders::Tde(Thumbprint *thumbprint) const {
 	return false;
 }
 
-std::string OpenedHeaders::TdeLogRefusal() const {
-	Thumbprint certificate;
-	if (!Tde(&certificate)) {
-		return std::string();
+bool OpenedHeaders::TdeDek(Thumbprint &thumbprint, std::vector<uint8_t> &wrapped) const {
+	for (const auto &f : families) {
+		if (f->container && f->container_header.tde) {
+			thumbprint = f->container_header.tde_thumbprint;
+			wrapped = f->container_header.wrapped_dek;
+			return true;
+		}
 	}
-	// E4c: the log of every TDE fixture is ciphertext in its backup, the compressed form's too (its stream
-	// decrypted under the DEK, the log blocks still fail their checks); how it is encrypted is E10's.
-	return "backup file \"" + Path(families.front()->file) +
-		   "\": its log is a TDE database's (the DEK wrapped by the certificate " + ThumbprintHex(certificate) +
-		   "), encrypted, and not decrypted yet (spec 087 E10)";
+	bool tde = false;
+	for (const auto &file : Set().files) {
+		if (file.tde) {
+			tde = true;
+			thumbprint = file.tde_thumbprint;
+			if (!file.wrapped_dek.empty()) {
+				wrapped = file.wrapped_dek;
+				return true;
+			}
+		}
+	}
+	wrapped.clear();
+	return tde;
 }
 
-const RandomAccess &OpenedHeaders::LogStream() const {
+const RandomAccess &OpenedHeaders::PlainLogStream() const {
 	if (families.size() == 1) {
 		return families.front()->Stream();
 	}
-	// Spec 101 part 4 (E2): made at the first read of the log, not at the open -- a family's MSTL blocks, one a VLF of
-	// its log, are read only by what reads the log.
-	std::lock_guard<std::mutex> guard(striped_lock_);
+	// Spec 101 part 4 (E2): made at the first read of the log, not at the open (striped_lock_ held by the caller).
 	if (!striped_) {
 		std::vector<const RandomAccess *> streams;
 		std::vector<const MtfLayout *> layouts;
@@ -658,12 +670,76 @@ const RandomAccess &OpenedHeaders::LogStream() const {
 	return *striped_;
 }
 
+std::vector<LogDek> OpenedHeaders::LogDeks() const {
+	std::vector<LogDek> deks;
+	for (const auto &block : families.front()->layout.blocks) {
+		LogDek dek;
+		if (ReadLogDek(block, dek)) {
+			deks.push_back(std::move(dek));
+		}
+	}
+	return deks;
+}
+
+bool OpenedHeaders::EncryptedLog() const {
+	int known = encrypted_log_.load(std::memory_order_acquire);
+	if (known < 0) {
+		known = Tde() || !LogDeks().empty() ? 1 : 0;
+		encrypted_log_.store(known, std::memory_order_release);
+	}
+	return known == 1;
+}
+
+const RandomAccess &OpenedHeaders::LogStream() const {
+	const bool encrypted = EncryptedLog();
+	std::lock_guard<std::mutex> guard(striped_lock_);
+	const RandomAccess &plain = PlainLogStream();
+	if (!tde_log_) {
+		if (!encrypted) {
+			return plain;
+		}
+		// Spec 101 part 5 (E3): a TDE database's log decrypted block by block, each under its VLF's DEK as
+		// RequireLogKey gave them (the database's for a VLF naming none).
+		tde_log_.reset(new TdeLog(plain, [this](uint32_t vlf) -> std::shared_ptr<const ContentKey> {
+			const auto keys = std::atomic_load(&log_keys_);
+			if (!keys) {
+				return nullptr;
+			}
+			auto it = keys->by_vlf.find(vlf);
+			return it != keys->by_vlf.end() ? it->second : keys->database;
+		}));
+	}
+	return *tde_log_;
+}
+
+void OpenedHeaders::HoldLogKeys(std::shared_ptr<const LogKeys> keys) const {
+	std::atomic_store(&log_keys_, std::move(keys));
+}
+
+std::shared_ptr<const OpenedHeaders::LogKeys> OpenedHeaders::HeldLogKeys() const {
+	return std::atomic_load(&log_keys_);
+}
+
+std::shared_ptr<const ContentKey> OpenedHeaders::HeldLogKey(const std::vector<uint8_t> &wrapped) const {
+	const auto keys = HeldLogKeys();
+	if (keys) {
+		for (const auto &k : keys->by_wrapped) {
+			if (k.wrapped == wrapped) {
+				return k.key;
+			}
+		}
+	}
+	return nullptr;
+}
+
 LogTailReader OpenedHeaders::LogTail() const {
 	const size_t header = LogBlockHeaderBytes(Set().software_major);
+	const RandomAccess &stream = LogStream();
 	if (families.size() == 1) {
-		return LogTailReader(families.front()->Stream(), families.front()->layout, header);
+		return LogTailReader(stream, families.front()->layout, header);
 	}
-	return LogTailReader(static_cast<const StripedLog &>(LogStream()), header);
+	std::lock_guard<std::mutex> guard(striped_lock_);
+	return LogTailReader(stream, *striped_, header);  // LogStream made it
 }
 
 std::vector<ClearFileHeader> ReadClearHeaders(ClientContext &context, const std::vector<std::string> &paths) {
@@ -956,6 +1032,7 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 	std::unique_ptr<BootstrapTables> tables(new BootstrapTables());
 	Thumbprint dek_thumbprint{};
 	std::shared_ptr<const ContentKey> dek_key;
+	std::vector<uint8_t> dek_wrapped;
 	try {
 		OpenPagesOptions options;
 		// Spec 097 D1 / D2: a container's passes searched by resync unless the backup was opened strict.
@@ -985,11 +1062,19 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 		const std::string path = headers_->Path(headers_->families.front()->file);
 		// The DEK kept for this build, published with its stages when the build succeeds (review of #692: a build that
 		// failed after the unwrap left its origin behind, and a rebuild freed the key a concurrent check read).
-		options.tde_key = [&context, path, &dek_thumbprint, &dek_key](const Thumbprint &thumbprint,
-																	  const std::vector<uint8_t> &wrapped) {
-			auto key = SelectContentKey(context, path, thumbprint, wrapped, "a backup of a TDE database, its DEK");
+		options.tde_key = [&context, path, &dek_thumbprint, &dek_key, &dek_wrapped, this](
+							  const Thumbprint &thumbprint, const std::vector<uint8_t> &wrapped) {
+			const std::string what = "a backup of a TDE database, its DEK";
+			// Spec 101 part 5: the key its log's reader selected for the same wrapped key, its secret asked again.
+			auto key = headers_->HeldLogKey(wrapped);
+			if (key) {
+				RequireBackupKeySecret(context, path, thumbprint, what, key.get());
+			} else {
+				key = SelectContentKey(context, path, thumbprint, wrapped, what);
+			}
 			dek_thumbprint = thumbprint;
 			dek_key = key;
+			dek_wrapped = wrapped;
 			return key;
 		};
 		options.region_bytes = RegionBytes(context);
@@ -1023,6 +1108,7 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 	if (dek_key && !tde_dek_held_.load(std::memory_order_acquire)) {
 		tde_dek_thumbprint_ = dek_thumbprint;
 		tde_dek_key_ = std::move(dek_key);
+		tde_dek_wrapped_ = std::move(dek_wrapped);
 		tde_dek_held_.store(true, std::memory_order_release);
 	}
 	pages_ = std::move(pages);
@@ -1091,10 +1177,7 @@ RecoveryInput OpenedBackup::RecoveryInputOf(ClientContext &context) const {
 		const OpenedBackup &e = *path[i];
 		const OpenedHeaders &headers = *e.headers_;
 		const auto &set = headers.Set();
-		const std::string tde = headers.TdeLogRefusal();
-		if (!tde.empty()) {
-			throw FormatError(tde + ": its log cannot be recovered");
-		}
+		e.RequireLogKey(context);					   // a TDE database's log decrypted (spec 101 part 5)
 		input.summaries.push_back(&e.Fuzzy(context));  // the log read whole once, its map with it
 		ChainFile f;
 		f.stream = &headers.LogStream();  // a striped set's families dealt back into log order (spec 101 part 4)
@@ -1256,6 +1339,7 @@ std::function<void(uint64_t)> OpenedBackup::ShowingHold(ClientContext &context, 
 }
 
 UnitRecords OpenedBackup::UnitRecordsOf(ClientContext &context) const {
+	RequireLogKey(context);	 // a TDE database's log (spec 101 part 5)
 	const LogMap &map = TailMap(context);
 	return [this, &context, &map](const std::vector<uint64_t> &units,
 								  const std::function<void(const LogRecord &)> &each) {
@@ -1277,6 +1361,7 @@ UnitRecords OpenedBackup::UnitRecordsOf(ClientContext &context) const {
 }
 
 RecordStream OpenedBackup::TailRecordsOf(ClientContext &context) const {
+	RequireLogKey(context);	 // a TDE database's log (spec 101 part 5)
 	return [this, &context](const std::function<void(const LogRecord &)> &each) {
 		const auto &family = *headers_->families.front();
 		ReservedBytes memory(BufferManager::GetBufferManager(context),
@@ -1299,25 +1384,27 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 	if (built) {
 		*built = false;
 	}
+	// Spec 101 part 5: a TDE database's log is read under its DEKs, and what is kept of it served only to a statement
+	// whose secrets hold them (087 D4) -- asked before the lock (a secret's storage may compute the key, 087 D11-D14,
+	// and a waiter here cannot be interrupted). A key no secret holds is MissingBackupKey, not kept as the tail's
+	// error.
+	RequireLogKey(context);
 	std::unique_lock<std::mutex> guard(fuzzy_lock_);
-	while (fuzzy_building_) {
-		// Another statement reads it: wait for it in slices, so an interrupt still ends this one.
-		fuzzy_built_.wait_for(guard, std::chrono::milliseconds(100));
-		if (context.IsInterrupted()) {
-			throw InterruptException();
+	// Another statement reads it: wait for it in slices, so an interrupt still ends this one.
+	auto settle = [&]() {
+		while (fuzzy_building_) {
+			fuzzy_built_.wait_for(guard, std::chrono::milliseconds(100));
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
 		}
-	}
+		if (!fuzzy_ && !fuzzy_error_.empty()) {
+			throw FormatError(fuzzy_error_);
+		}
+	};
+	settle();
 	if (fuzzy_) {
 		return *fuzzy_;
-	}
-	if (!fuzzy_error_.empty()) {
-		throw FormatError(fuzzy_error_);
-	}
-	const std::string tde = headers_->TdeLogRefusal();
-	if (!tde.empty()) {
-		// Spec 087 D9: not parsed, so its fuzzy status is unknown -- said by name, kept like any tail's error.
-		fuzzy_error_ = tde + ": its fuzzy status is unknown";
-		throw FormatError(fuzzy_error_);
 	}
 	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
 	const auto &family = *headers_->families.front();
@@ -1840,6 +1927,9 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 	if (built) {
 		*built = false;
 	}
+	// Spec 101 part 5: the DEKs of every log its recovered state is made of, asked before its lock and before a kept
+	// state is served (087 D4; spec 090 C2b: a stage reaches only a caller holding every key of its path).
+	RequirePathLogKeys(context);
 	std::unique_lock<std::mutex> guard(recovery_lock_);
 	while (recovery_building_) {
 		// Another statement recovers it: wait for it in slices, so an interrupt still ends this one.
@@ -1860,11 +1950,6 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 	if (set.kind == BackupKind::Log && !IsLogVersion()) {
 		recovery_error_ = "backup file \"" + path + "\": restore mode recovers a data backup's own tail; a log " +
 						  "backup alone is not a state of the database (a log version's path is: spec 090 D12)";
-		throw FormatError(recovery_error_);
-	}
-	const std::string tde = headers_->TdeLogRefusal();
-	if (!tde.empty()) {
-		recovery_error_ = tde + ": its tail cannot be recovered";
 		throw FormatError(recovery_error_);
 	}
 	if (!pages_ || !tables_) {
@@ -2308,6 +2393,14 @@ const FuzzySummary *TailOrWarn(ClientContext &context, const OpenedForStatement 
 	} catch (FormatError &e) {
 		DUCKDB_LOG_WARNING(context, "%s: the backup's log tail is not read, its fuzzy status unknown: %s", function,
 						   e.what());
+		return nullptr;
+	} catch (HeldKeyMovedError &) {
+		throw;	// D13: the secret to drop or the backup to open again, as for its pages
+	} catch (MissingBackupKey &e) {
+		// Spec 101 part 5: a TDE database's log is read under its DEK; with no secret holding it, the status is unknown
+		// and what the backup says in clear is still given (087 D10), as before E3.
+		DUCKDB_LOG_WARNING(context, "%s: the backup's log tail is not read, its fuzzy status unknown: %s", function,
+						   ErrorData(e).RawMessage());
 		return nullptr;
 	}
 }
@@ -2851,6 +2944,91 @@ OpenedForStatement OpenBackup(ClientContext &context, const std::vector<std::str
 	return opened;
 }
 
+void OpenedBackup::RequirePathLogKeys(ClientContext &context) const {
+	for (const OpenedBackup *e = this;; e = e->base_.get()) {
+		e->RequireLogKey(context);
+		if (!e->IsLogVersion()) {
+			break;
+		}
+	}
+}
+
+void OpenedBackup::RequireLogKey(ClientContext &context) const {
+	const OpenedHeaders &headers = *headers_;
+	if (!headers.EncryptedLog()) {
+		return;	 // its log in clear
+	}
+	// Once a statement (087 D4: every statement asks; asking again within one costs a secret listing a call).
+	idx_t query = DConstants::INVALID_INDEX;
+	if (context.transaction.HasActiveTransaction()) {
+		query = context.transaction.GetActiveQuery();
+		std::lock_guard<std::mutex> guard(log_checked_lock_);
+		if (std::find(log_checked_.begin(), log_checked_.end(), query) != log_checked_.end()) {
+			return;
+		}
+	}
+	const std::vector<LogDek> deks = headers.LogDeks();
+	Thumbprint database_thumbprint{};
+	std::vector<uint8_t> database_wrapped;
+	const bool tde = headers.TdeDek(database_thumbprint, database_wrapped);
+	if (deks.empty() && !tde) {
+		return;	 // its log in clear
+	}
+	const std::string path = headers.Path(headers.families.front()->file);
+	if (deks.empty() && database_wrapped.empty()) {
+		throw FormatError(
+			"backup file \"" + path + "\": its log is a TDE database's (the DEK wrapped by the certificate " +
+			ThumbprintHex(database_thumbprint) + "), encrypted, and the backup names no DEK to decrypt it");
+	}
+	const std::string what = "a backup of a TDE database, its DEK";
+	UnwrapCache cache;	// one unwrap a (secret, certificate, wrapped key) in this call
+	auto keys = std::make_shared<OpenedHeaders::LogKeys>();
+	// One key a wrapped key: a previous statement's, the pages' build's or the container's open's -- its secret asked
+	// again, as RequireKeysHeld asks the pages' (087 D4: no key is used for a statement whose session holds no secret
+	// for it; D13: under the secret that unwrapped it) --, else selected now (087 D3).
+	auto key_of = [&](const Thumbprint &thumbprint, const std::vector<uint8_t> &wrapped) {
+		for (const auto &k : keys->by_wrapped) {
+			if (k.wrapped == wrapped) {
+				return k.key;
+			}
+		}
+		std::shared_ptr<const ContentKey> key = headers.HeldLogKey(wrapped);
+		for (const auto &f : headers.families) {
+			if (!key && f->keys.dek && f->container_header.wrapped_dek == wrapped) {
+				key = f->keys.dek;
+			}
+		}
+		if (!key && tde_dek_held_.load(std::memory_order_acquire) && tde_dek_wrapped_ == wrapped) {
+			key = tde_dek_key_;
+		}
+		if (key) {
+			RequireBackupKeySecret(context, path, thumbprint, what, key.get());
+		} else {
+			key = SelectContentKey(context, path, thumbprint, wrapped, what, &cache);
+		}
+		OpenedHeaders::HeldKey held;
+		held.wrapped = wrapped;
+		held.thumbprint = thumbprint;
+		held.key = key;
+		keys->by_wrapped.push_back(std::move(held));
+		return key;
+	};
+	for (const auto &d : deks) {
+		keys->by_vlf[d.vlf] = key_of(d.thumbprint, d.wrapped);
+	}
+	if (!database_wrapped.empty()) {
+		keys->database = key_of(database_thumbprint, database_wrapped);
+	}
+	headers.HoldLogKeys(std::move(keys));
+	if (query != DConstants::INVALID_INDEX) {
+		std::lock_guard<std::mutex> guard(log_checked_lock_);
+		log_checked_.push_back(query);
+		if (log_checked_.size() > 64) {
+			log_checked_.erase(log_checked_.begin());
+		}
+	}
+}
+
 void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
 	// An overlay reads through its full's keys too: a moved one there is the overlay's miss as well (review of #692).
 	if (base_) {
@@ -2870,6 +3048,23 @@ void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
 	if (tde_dek_held_.load(std::memory_order_acquire)) {
 		RequireBackupKeySecret(context, headers.Path(headers.families.front()->file), tde_dek_thumbprint_,
 							   "a backup of a TDE database, its DEK", tde_dek_key_.get());
+	}
+	// Spec 101 part 5: the log's keys a statement selected (RequireLogKey) are held as the pages' are, so a key moved
+	// (D13: unwrapped under a secret D3 no longer selects) is this check's too -- the entry of files opened by path
+	// dropped (KeysStillHeld), an attached backup refused -- or every later statement would meet it in RequireLogKey,
+	// with nothing to drop the entry (the final review of #829). A secret gone (D4) is not: a statement that reads no
+	// log uses none of these keys, and one that does is refused by name in RequireLogKey.
+	if (const auto log = headers.HeldLogKeys()) {
+		for (const auto &k : log->by_wrapped) {
+			try {
+				RequireBackupKeySecret(context, headers.Path(headers.families.front()->file), k.thumbprint,
+									   "a backup of a TDE database, its DEK", k.key.get());
+			} catch (HeldKeyMovedError &) {
+				throw;
+			} catch (MissingBackupKey &) {
+				// D4's refusal is the statement's that reads the log.
+			}
+		}
 	}
 }
 

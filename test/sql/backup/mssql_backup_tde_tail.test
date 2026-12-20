@@ -1,0 +1,146 @@
+# name: test/sql/backup/mssql_backup_tde_tail.test
+# description: A TDE database's log, read under its DEK (spec 101 part 5)
+# group: [mssql]
+#
+# test/data/backup/tde_tail (test/backup/gen/tde_tail.sql, SQL Server 2025), under the committed TEST-ONLY sample
+# certificate sample_tde_cert (test/data/backup/encryption, its password public by design). The database is backed up
+# in clear (tde_tail_base), then TDE is turned on (AES_256). A transaction inserts 400 rows into dbo.wide and updates
+# 40, and stays open while 120 rows are inserted and 10 deleted by committed transactions; then a full (its log blocks
+# encrypted, E3), a compressed full (E4c's container under the DEK, the log inside it in clear) and a log backup over
+# the base (its log from before TDE -- a VLF in clear -- across the encryption scan's ENCRYPT_PAGE records into
+# encrypted VLFs) are taken; it rolls back afterwards. Recovered, dbo.wide is the database's after the rollback, 210
+# rows. The record counts are fn_dump_dblog's over the same files, record for record (LSN, operation, context,
+# transaction). No SQL Server is needed.
+
+require mssql
+
+# --- without the key: its log is not read ---
+
+query II
+SELECT tde, consistent IS NULL FROM mssql_backup_info('test/data/backup/tde_tail/tde_tail_full.bak');
+----
+true	true
+
+statement error
+SELECT count(*) FROM mssql_backup_transaction_records('test/data/backup/tde_tail/tde_tail_log.trn');
+----
+is a backup of a TDE database, its DEK encrypted by the certificate (or EKM asymmetric key) with thumbprint
+
+statement ok
+CREATE SECRET tde_tail_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/tde_tail/');
+
+# --- the log's records, decrypted ---
+
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records('test/data/backup/tde_tail/tde_tail_full.bak');
+----
+2582	46000000009600001	49000000020800001
+
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records('test/data/backup/tde_tail/tde_tail_x.bak');
+----
+2594	46000000009600001	49000000028000001
+
+# The log backup: its first VLF (45) written before TDE, in clear, the rest encrypted; the encryption scan's records
+# named as fn_dump_dblog names them.
+query IIII
+SELECT count(*), min(lsn), max(lsn), count(*) FILTER (WHERE operation = 'LOP_ENCRYPT_PAGE')
+FROM mssql_backup_transaction_records('test/data/backup/tde_tail/tde_tail_log.trn');
+----
+3879	45000000011200001	49000000030400001	348
+
+query I
+SELECT count(*) FROM (SELECT lsn, lag(lsn) OVER () AS before
+	FROM mssql_backup_transaction_records('test/data/backup/tde_tail/tde_tail_log.trn')) WHERE lsn <= before;
+----
+0
+
+# --- the transactions and D11's status (087 D9's "unknown" is gone) ---
+
+query III
+SELECT count(*), count(*) FILTER (WHERE status = 'open'), count(*) FILTER (WHERE status = 'committed')
+FROM mssql_backup_transactions('test/data/backup/tde_tail/tde_tail_full.bak');
+----
+136	1	135
+
+query TTII
+SELECT backup_type, consistent, open_transactions, committed_after_checkpoint
+FROM mssql_backup_info('test/data/backup/tde_tail/tde_tail_x.bak');
+----
+full	false	1	0
+
+query TTII
+SELECT table_name, fuzzy_status, open_transactions, stale_transactions
+FROM mssql_backup_tables('test/data/backup/tde_tail/tde_tail_full.bak') WHERE schema_name = 'dbo' ORDER BY table_name;
+----
+control	consistent	0	0
+static	consistent	0	0
+wide	dirty	1	0
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/tde_tail/tde_tail_full.bak', 'dbo', 'wide', fuzzy := 'error');
+----
+dbo.wide is dirty in this backup: 1 transaction(s) open at its LastLSN
+
+# --- restore mode: the tail redone, the open transaction undone ---
+
+query II
+SELECT count(*), count(*) FILTER (WHERE id BETWEEN 1001 AND 1400)
+FROM mssql_backup_scan('test/data/backup/tde_tail/tde_tail_full.bak', 'dbo', 'wide', fuzzy := 'ignore');
+----
+610	400
+
+query II
+SELECT count(*), sum(n) FROM mssql_backup_scan('test/data/backup/tde_tail/tde_tail_full.bak', 'dbo', 'wide', recovery := true);
+----
+210	11355
+
+query II
+SELECT count(*), sum(n) FROM mssql_backup_scan('test/data/backup/tde_tail/tde_tail_x.bak', 'dbo', 'wide', recovery := true);
+----
+210	11355
+
+# A log version over its base, which was taken before TDE: the log read from its VLF in clear across the encryption
+# scan (its ENCRYPT_PAGE records change no row) into the encrypted ones -- RESTORE LOG … WITH RECOVERY's state.
+query II
+SELECT count(*), sum(n) FROM mssql_backup_scan(['test/data/backup/tde_tail/tde_tail_base.bak',
+	'test/data/backup/tde_tail/tde_tail_log.trn'], 'dbo', 'wide', version := 2, recovery := true);
+----
+210	11355
+
+query II
+SELECT count(*), sum(n) FROM mssql_backup_scan(['test/data/backup/tde_tail/tde_tail_base.bak',
+	'test/data/backup/tde_tail/tde_tail_log.trn'], 'dbo', 'wide', version := 1);
+----
+100	5050
+
+# --- the key is asked again by every statement (087 D4) ---
+
+statement ok
+DROP SECRET tde_tail_key;
+
+statement error
+SELECT count(*) FROM mssql_backup_transaction_records('test/data/backup/tde_tail/tde_tail_full.bak');
+----
+is a backup of a TDE database, its DEK encrypted by the certificate (or EKM asymmetric key) with thumbprint
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/tde_tail/tde_tail_full.bak', 'dbo', 'wide', recovery := true);
+----
+is a backup of a TDE database, its DEK encrypted by the certificate (or EKM asymmetric key) with thumbprint
+
+# The log backup, whose pages hold nothing and whose log's keys are asked by what reads its log alone: described as
+# before, its tail columns not its (a log backup has none) -- the key the log used does not make its header unreadable.
+query TT
+SELECT backup_type, tde FROM mssql_backup_info('test/data/backup/tde_tail/tde_tail_log.trn');
+----
+log	true
+
+# Recovered once under the key, the state kept is not served without it (087 D4; spec 090 C2b).
+statement error
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/tde_tail/tde_tail_base.bak',
+	'test/data/backup/tde_tail/tde_tail_log.trn'], 'dbo', 'wide', version := 2, recovery := true);
+----
+is a backup of a TDE database, its DEK encrypted by the certificate (or EKM asymmetric key) with thumbprint
