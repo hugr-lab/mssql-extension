@@ -113,3 +113,40 @@ query I
 SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup_changed_tables: the TRUNCATEs between the states read from % (for dbo.h_rebuild)';
 ----
 1
+
+# schema_changes reads no step's records: each page by the newer recovered state's copy. A page laid out after its copy
+# (on a log version, anywhere on its path since the base: cci_bm's, made after the full) is told by the LSN of its last
+# FORMAT_PAGE (review of #853), so over the chain's 20 steps the logs are read only for a load under an open
+# transaction (h_load) and a REBUILD (h_rebuild).
+statement ok
+CREATE TABLE before_schema AS SELECT max(timestamp) AS t FROM duckdb_logs;
+
+query I
+SELECT count(*) >= 0 FROM (SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 1, end_version := 2)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 2, end_version := 3)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 3, end_version := 4)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 4, end_version := 5)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 5, end_version := 6)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 6, end_version := 7)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 7, end_version := 8)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 8, end_version := 9)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 9, end_version := 10)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 10, end_version := 11)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 11, end_version := 12)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 12, end_version := 13)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 13, end_version := 14)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 14, end_version := 15)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 15, end_version := 16)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 16, end_version := 17)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 17, end_version := 18)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 18, end_version := 19)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 19, end_version := 20)
+UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 20, end_version := 21));
+----
+true
+
+query T
+SELECT list_sort(list(DISTINCT regexp_extract(message, '\(for (.*)\)', 1))) FROM duckdb_logs
+WHERE message LIKE 'mssql_backup_schema_changes: the TRUNCATEs between the states read from%' AND timestamp > (SELECT t FROM before_schema);
+----
+[dbo.h_load, dbo.h_rebuild]

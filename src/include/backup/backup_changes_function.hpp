@@ -187,7 +187,8 @@ std::shared_ptr<const LoggedTruncates> ReadLoggedTruncates(ClientContext &contex
 //! compared as they are among them (a TRUNCATE in the newer backup's own tail after its page was copied hides from its
 //! copy). A page (the first, its first IAM page) is taken as laid out in the step when a FORMAT_PAGE of the step's
 //! records did (`written`, FindStepWritten: WrittenPages::formatted), else when the newer recovered state's copy of it
-//! (`new_store`) carries an LSN at or past the older state's W, is Pending or cannot be read -- a read each, within
+//! (`new_store`) carries an LSN at or past the older state's W, is Pending with its last FORMAT_PAGE there
+//! (RecoveredPages::laid_out_at) or none known, or cannot be read -- a read each, within
 //! `page_reads_left` (past it, the logs are read).
 static constexpr int64_t MAX_TRUNCATE_PAGE_READS = 256;
 bool TableNeedsLoggedTruncates(const TwoStates &states, const WrittenPages *written, const RecoveredBackup *old_stage,
@@ -195,7 +196,8 @@ bool TableNeedsLoggedTruncates(const TwoStates &states, const WrittenPages *writ
 							   const CatalogTable &new_t, int64_t &page_reads_left);
 //! None, said in the log (DEBUG): no rowset of the step could hide a TRUNCATE, so its logs are not read.
 std::shared_ptr<const LoggedTruncates> NoLoggedTruncates(ClientContext &context, const char *function);
-//! The same over every table the two models hold (CompareCatalogs' kept tables, indexed views' rows among them);
+//! The same over every table the two models hold (CompareCatalogs' kept tables; an indexed view's rows it asks nothing
+//! of);
 //! `asking` the first table that needs them (`schema.name`), for the log.
 bool StepNeedsLoggedTruncates(const TwoStates &states, const WrittenPages *written, const RecoveredBackup *old_stage,
 							  const RecoveredBackup *new_stage, const PageStore &new_store,

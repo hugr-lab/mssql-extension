@@ -734,6 +734,12 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
     inserted into it) does not ask: on `chain`, `changed_tables` of a step reads the logs only for a REBUILD (`h_rebuild`) or a
     load laid out under an open transaction (`h_load`), and `table_changes` of `k`, `t0_upd` or `h` between versions 2
     and 3 reads none; `moves`' `t_trunc` (its reload took the page back) still reads them, its rows with their cause.
+    Review of #853 (oluies, three Lows): an indexed view's rows, which CompareCatalogs asks nothing of, no longer walked
+    (a rebuilt one read every log and spent the page budget); a Pending page of the newer recovered state -- laid out
+    after its copy, on a log version anywhere on its path since the base -- is told by the LSN of its last FORMAT_PAGE
+    (`RecoveredPages::laid_out_at`) against W, not taken as laid out in the step (on `chain`, schema_changes over its 20
+    steps reads the logs for 4, not 7: no longer for `cci_bm`, made after the full, nor `sys.plan_persist_plan`); and
+    the texts say a TDE log with no key refuses the call only when the logs are read.
     Test `mssql_backup_truncate_candidates.test` (both ways of telling a page laid out again, and without recovery);
     compare_feed.py over the committed chain, chain_fulls, bulk_logged, moves, chain_shapes and chain_damaged: 321 pairs,
     no failure.
