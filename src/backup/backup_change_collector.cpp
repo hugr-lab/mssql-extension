@@ -162,10 +162,11 @@ struct OffRowCheck {
 
 //! How rows are compared by their values rather than their record bytes (spec 086 PR 2): every row of the
 //! table when a rowset of either state is PAGE-compressed (`by_value`: a PAGE record's bytes are its page's,
-//! and a rowset rebuilt between ROW / none and PAGE holds the same rows in other bytes) or has a sparse column
+//! and a rowset rebuilt between ROW / none and PAGE holds the same rows in other bytes), has a sparse column
 //! (spec 086 PR 3, E24: ALTER COLUMN … ADD / DROP SPARSE rewrites every row with its values the same, and a
-//! vector keeps a dropped column's entries), in the newer
-//! state's columns as OffRowCheck's lists say (none: every column of the row's own layout).
+//! vector keeps a dropped column's entries) or a column the engine adds (change tracking's, rewritten by an UPDATE
+//! that sets a value to itself: measured on 2025, the row listed as an update with equal images; #850's review), in
+//! the newer state's columns as OffRowCheck's lists say (none: every column of the row's own layout).
 struct ValueForm {
 	bool by_value = false;
 	const std::vector<int32_t> *newer_columns = nullptr;
@@ -1470,7 +1471,7 @@ public:
 		for (const ChangeSide *side : {&now, before}) {
 			for (const auto &cursor : side->cursors) {
 				const RowsetLayout &layout = *cursor.layout;
-				form_.by_value = form_.by_value || layout.compression == 2 || layout.sparse;
+				form_.by_value = form_.by_value || layout.compression == 2 || layout.sparse || layout.engine_columns;
 				layouts.insert(LayoutForm(layout));
 			}
 		}

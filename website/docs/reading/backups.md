@@ -1167,7 +1167,8 @@ differential) -- each with its older version; and the older state's pages the ta
 same place is the same row, unchanged, and is passed over; the others are paired by `_mssql_rid` and
 compared as stored -- or by their values when the two states lay their records out differently (a `REBUILD`
 that drops a dropped column's bytes, `ROW` or `PAGE` compression, an `ALTER COLUMN`'s rewrite), so a rebuilt
-table's rows are not listed as updates of the same values. A value stored off row changed in place rewrites only its LOB pages, not its row's
+table's rows are not listed as updates of the same values; and always for a change-tracked table, whose
+tracking column an `UPDATE` rewrites even when it sets a value to itself. A value stored off row changed in place rewrites only its LOB pages, not its row's
 page (measured on SQL Server 2022): when a table's LOB pages changed, its rows' value trees are walked
 (their leaves not read) and a row whose tree touches a changed page has its two versions' values
 compared by their digests. A created table, or one to reload (see `schema_changes`), gives all its rows as

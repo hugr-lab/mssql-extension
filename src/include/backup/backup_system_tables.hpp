@@ -159,6 +159,9 @@ struct RowsetLayout {
 	std::vector<uint16_t> var_null_bits;
 	//! The hbcolids of its sparse columns, live or dropped, ascending.
 	std::vector<int32_t> sparse_hbcolids;
+	//! A column the engine adds to the table's rows, which no syscolpars row names (rscolid 0x08000000 and up: change
+	//! tracking's, a bigint it rewrites on every UPDATE, a value's change or none), is among `columns`, unnamed.
+	bool engine_columns = false;
 
 	//! The column named `name`, or null.
 	const PhysicalColumn *Find(const std::string &name) const;
@@ -374,12 +377,14 @@ struct BootstrapTables {
 	//! from sysrscols and syscolpars: rscolid names the column syscolpars lists as colid. A base
 	//! rowset with no in-row unit (a deferred drop, spec 085 § Rules) is not counted. A FormatError
 	//! naming the object when it has no live base rowset, more than one (a partitioned table or a
-	//! columnstore: the model takes each partition's rowset with LayoutOf), a physical column syscolpars does not name,
-	//! or more physical columns than a null bit can number.
+	//! columnstore: the model takes each partition's rowset with LayoutOf), a physical column syscolpars does not name
+	//! but the unnamed ones LayoutOf keeps, or more physical columns than a null bit can number.
 	RowsetLayout BaseLayout(int32_t object_id) const;
-	//! The layout of rowset `rowset` of object `object_id` (BaseLayout's, for any rowset of it). A columnstore's
-	//! delete bitmap's columns (ownertype 2) and a delta store's (ownertype 3) columns syscolpars does not name -- its
-	//! hidden key (rscolid 0), a TOMBSTONE's column dropped since -- are unnamed: no column of the table.
+	//! The layout of rowset `rowset` of object `object_id` (BaseLayout's, for any rowset of it). Columns syscolpars
+	//! does not name are unnamed, no column of the table: a columnstore's delete bitmap's (ownertype 2) and a delta
+	//! store's (ownertype 3) -- its hidden key (rscolid 0), a TOMBSTONE's column dropped since --, and a column the
+	//! engine adds to any rowset's rows (rscolid 0x08000000 and up: change tracking's; `engine_columns`). Any other
+	//! live column syscolpars does not name is a FormatError naming it.
 	RowsetLayout LayoutOf(int32_t object_id, const SysRowset &rowset) const;
 	//! Every sysrowsets row of object `object_id`, in sysrowsets' order.
 	std::vector<const SysRowset *> RowsetsOf(int32_t object_id) const;

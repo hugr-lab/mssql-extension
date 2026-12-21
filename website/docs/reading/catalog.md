@@ -51,15 +51,17 @@ A graph node or edge table (`CREATE TABLE … AS NODE` / `AS EDGE`, SQL Server 2
 has the columns its `SELECT *` returns on the server: `$node_id_…` (a node) or `$edge_id_…`, `$from_id_…` and
 `$to_id_…` (an edge), JSON text such as `{"type":"node","schema":"dbo","table":"person","id":0}`, and its
 own columns. The internal columns behind them (`graph_id_…`, `from_obj_id_…`, `from_id_…`, `to_obj_id_…`,
-`to_id_…`) are not listed: SQL Server lets no query read them. In DuckDB a `$` name is written double-quoted (`SELECT "$node_id_…" FROM …`), or reached by `COLUMNS('\$node_id_.*')`. A node or edge with no unique key of its own
-has no `rowid` — its one unique index is on the internal `graph_id_…` — so an `UPDATE` / `DELETE` of it goes
-whole to the server or through its keyless path.
+`to_id_…`) are not listed: SQL Server lets no query read them. In DuckDB a `$` name is written double-quoted
+(`SELECT "$node_id_…" FROM …`), or reached by `COLUMNS('\$node_id_.*')`. A node or edge with no unique key of
+its own has no `rowid` — its one unique index is on the internal `graph_id_…` — so an `UPDATE` / `DELETE` of
+it goes whole to the server or through its keyless path.
 
 The internal columns are told apart by the server's version, read at `ATTACH`. When that read failed, the
-version is read on the first connection the pool opens after it, or when an `UPDATE` / `DELETE` / `MERGE` is
-planned on the catalog. Until then a graph table's internal columns are listed, and reading it fails with the
-server's error 13908: the pool hands the `ATTACH`'s connection out again while it stays open. Once the version
-is read, `mssql_invalidate_cache(...)` loads the table's columns again.
+version is read on the first connection the pool opens after it, or when the extension plans an `UPDATE` /
+`DELETE` / `MERGE` on the catalog itself (one sent to the server whole reads none). Until then a graph table's
+internal columns are listed, and reading it fails with the server's error 13908: the pool hands the
+`ATTACH`'s connection out again while it stays open. Once the version is read, `mssql_invalidate_cache(...)`
+loads the table's columns again.
 
 ### The default schema is `dbo`
 

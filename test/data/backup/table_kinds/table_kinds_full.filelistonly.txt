@@ -1,4 +1,4 @@
 LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
 -----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
-bak_table_kinds|/var/opt/mssql/data/bak_table_kinds.mdf|D|PRIMARY|75497472|35184372080640|1|0|0|ADE90FC7-7D82-4CD0-B82A-F51573B2086E|0|0|8519680|4096|1|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
-bak_table_kinds_log|/var/opt/mssql/data/bak_table_kinds_log.ldf|L|NULL|8388608|2199023255552|2|0|0|F65BC12B-E680-4878-BFE2-43C8538C7390|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+bak_table_kinds|/var/opt/mssql/data/bak_table_kinds.mdf|D|PRIMARY|75497472|35184372080640|1|0|0|7D54BF50-8DC3-41DE-9957-17F525743E9A|0|0|8519680|4096|1|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+bak_table_kinds_log|/var/opt/mssql/data/bak_table_kinds_log.ldf|L|NULL|8388608|2199023255552|2|0|0|58A359BF-5C31-461B-998F-242A576E3128|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
