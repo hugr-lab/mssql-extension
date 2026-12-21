@@ -50,9 +50,8 @@ struct DmlCapabilities {
 	//! Fabric), so a string converts to its UTF-8 bytes there: a join's range on a string is sent as them.
 	bool utf8_collations = false;
 	//! The server has graph tables (SQL Server 2017+, Azure SQL Database and Managed Instance, a SQL database in
-	//! Fabric) and sys.columns their
-	//! graph_type: a node's / an edge's internal graph columns, which no query may read (13908), are left out of its
-	//! columns (MSSQLMetadataCache::SetGraphColumns).
+	//! Fabric) and sys.columns their graph_type: a node's / an edge's internal graph columns, which no query may read
+	//! (13908), are left out of its columns (MSSQLMetadataCache::SetGraphColumnsSource, asked at each load).
 	bool graph_tables = false;
 
 	//! Synapse keeps today's path: no stage, no pushdown, and (since its keys are

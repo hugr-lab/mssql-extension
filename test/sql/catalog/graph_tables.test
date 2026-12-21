@@ -205,8 +205,68 @@ SELECT count(*) FROM (SELECT * FROM gt_lazy.dbo.gt_friend);
 statement ok
 DETACH gt_lazy;
 
+# An ATTACH that read no server properties (mssql_test_skip_server_properties: as when its query failed) reads them on
+# the first connection the pool opens after it (#818's rule), and the load that follows asks for them then (review of
+# #848): the ATTACH's connection not kept (mssql_connection_cache false), so the read opens one. Kept (gt_kept), it is
+# handed out again and nothing reads them: the internal columns are listed, as documented, and the read fails.
 statement ok
-SELECT mssql_exec('gt', 'DROP TABLE dbo.gt_friend; DROP TABLE dbo.gt_person; DROP TABLE dbo.gt_tag');
+SET mssql_test_skip_server_properties = true;
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS gt_kept (TYPE mssql);
+
+statement ok
+SET mssql_connection_cache = false;
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS gt_skip (TYPE mssql);
+
+statement ok
+RESET mssql_connection_cache;
+
+statement ok
+RESET mssql_test_skip_server_properties;
+
+query I
+SELECT count(*) FROM (SELECT * FROM gt_skip.dbo.gt_friend);
+----
+3
+
+query T
+SELECT list(regexp_replace(column_name, '_[0-9A-F]{32}$', '') ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'gt_skip' AND table_name = 'gt_person';
+----
+[$node_id, id, name]
+
+statement ok
+DETACH gt_skip;
+
+statement error
+SELECT count(*) FROM (SELECT * FROM gt_kept.dbo.gt_friend);
+----
+13908
+
+statement ok
+DETACH gt_kept;
+
+# A node keyed by a time(7) (a key rowid cannot match) beside its graph index (a key column not listed): it has a key,
+# and the refusal says so -- not "add a PRIMARY KEY" (the follow-up's review).
+statement ok
+SELECT mssql_exec('gt', 'CREATE TABLE dbo.gt_t7 (t time(7) NOT NULL PRIMARY KEY, name nvarchar(20) NULL) AS NODE;
+	INSERT INTO dbo.gt_t7 (t, name) VALUES (''10:00:00.1234567'', N''a'')');
+
+statement ok
+SET mssql_dml_pushdown = false;
+
+statement error
+UPDATE gt.dbo.gt_t7 SET name = 'b';
+----
+<REGEX>:.*has a key, but rowid cannot address a row through it.*time\(7\).*graph_id.*
+
+statement ok
+RESET mssql_dml_pushdown;
+
+statement ok
+SELECT mssql_exec('gt', 'DROP TABLE dbo.gt_friend; DROP TABLE dbo.gt_person; DROP TABLE dbo.gt_tag; DROP TABLE dbo.gt_t7');
 
 statement ok
 DETACH gt;

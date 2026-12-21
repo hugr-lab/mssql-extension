@@ -132,6 +132,22 @@ int main() {
 		CHECK(dto7.rejections[0].unmatchable, "…as unmatchable");
 	}
 
+	// --- a key on a column the table's listing leaves out (a graph table's internal one, review of #848): refused,
+	// not as a type the key cannot match (no linked issue lifts it), and another key taken over it
+	{
+		auto graph = Col("graph_id_ABC", "bigint", 8);
+		graph.not_listed = true;
+		auto r = ChooseRowIdKey({Idx(1, "GRAPH_UNIQUE_INDEX_ABC", {graph})});
+		CHECK(!r.Found() && r.rejections.size() == 1 && Contains(r.rejections[0].reason, "graph_id_ABC") &&
+				  Contains(r.rejections[0].reason, "not among the table's columns"),
+			  "a key column not listed is refused by name");
+		CHECK(!r.rejections[0].unmatchable && r.rejections[0].fault == RowIdKeyFault::NotRead,
+			  "…as NotRead, not unmatchable");
+		auto own =
+			ChooseRowIdKey({Idx(1, "GRAPH_UNIQUE_INDEX_ABC", {graph}), Idx(2, "PK_node", {Col("id", "int", 4)}, true)});
+		CHECK(own.Found() && own.index_name == "PK_node", "the table's own key is taken over it");
+	}
+
 	// --- each structural rejection, by text
 	{
 		auto c = Idx(2, "IX_notunique", {Col("a", "int", 4)});

@@ -303,12 +303,18 @@ string RowIdKeyInfo::RowIdRefusal(const string &schema_name, const string &table
 	// Two different mistakes get two different first sentences: a key that
 	// exists but cannot address a row would send the user to add an index they
 	// already have, so it is named as what it is.
-	bool only_unmatchable = !rejections.empty();
+	// A key on a column the table's listing leaves out (a graph table's internal one: NotRead, not unmatchable) is
+	// neither: beside a key whose type rowid cannot match (a node keyed by a time(7)) the table still has a key.
+	bool any_unmatchable = false;
+	bool only_unmatchable = true;
 	for (const auto &r : rejections) {
-		if (!r.unmatchable) {
+		if (r.unmatchable) {
+			any_unmatchable = true;
+		} else if (r.fault != RowIdKeyFault::NotRead) {
 			only_unmatchable = false;
 		}
 	}
+	only_unmatchable = only_unmatchable && any_unmatchable;
 	string msg = "MSSQL: " + verb + " requires a table with a primary key or a usable unique index. ";
 	// The answer is cached until invalidated, and an index added through
 	// mssql_exec() does not invalidate it by default — so a user who follows
