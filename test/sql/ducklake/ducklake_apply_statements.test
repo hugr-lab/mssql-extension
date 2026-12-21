@@ -1,0 +1,116 @@
+# name: test/sql/ducklake/ducklake_apply_statements.test
+# description: Spec 089 task 7, D3: the applier's statements -- DELETE, the archive's UPDATE ... SET _mssql_deleted_at, a MERGE matching live rows only and updating only rows whose values differ -- over rows inlined, in Parquet and both, in one snapshot; an archived row not matched by a later MERGE on its key; a row of equal values not written, and an update DuckLake's own feed reports as one. What the applier rests on at the DuckLake the duckdb submodule pins (08089b16), checked on every bump (specs/089-backup-incremental-api/measured/T7-ducklake.md)
+# group: [ducklake]
+
+require ducklake
+
+require parquet
+
+# {first} rows 1-5 under that inlining limit, rows 6-10 under {second}: Parquet (0 0), inlined (1000 1000), both (0 1000).
+foreach limits parquet inlined mixed
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/stmt_{limits}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/stmt_{limits}/');
+
+statement ok
+CREATE TABLE lake.t (k INTEGER, v VARCHAR, _mssql_deleted_at TIMESTAMP);
+
+statement ok
+CALL lake.set_option('data_inlining_row_limit', CASE '{limits}' WHEN 'inlined' THEN 1000 ELSE 0 END);
+
+statement ok
+INSERT INTO lake.t SELECT i, 'v' || i, NULL FROM range(1, 6) r(i);
+
+statement ok
+CALL lake.set_option('data_inlining_row_limit', CASE '{limits}' WHEN 'parquet' THEN 0 ELSE 1000 END);
+
+statement ok
+INSERT INTO lake.t SELECT i, 'v' || i, NULL FROM range(6, 11) r(i);
+
+# The rows where the mode says: a file an insert in Parquet, none inlined.
+query I
+SELECT count(*) = CASE '{limits}' WHEN 'parquet' THEN 2 WHEN 'inlined' THEN 0 ELSE 1 END
+FROM ducklake_list_files('lake', 't');
+----
+true
+
+query I
+SELECT max(snapshot_id) FROM ducklake_snapshots('lake');
+----
+3
+
+# One step: 2, 7 deleted (mirror), 3, 8 archived (accumulate), 4, 9 updated, 5, 10 updated to equal values, 11, 12
+# inserted.
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM lake.t WHERE k IN (2, 7) AND _mssql_deleted_at IS NULL;
+
+statement ok
+UPDATE lake.t SET _mssql_deleted_at = TIMESTAMP '2026-12-18 10:00:00' WHERE k IN (3, 8) AND _mssql_deleted_at IS NULL;
+
+statement ok
+MERGE INTO lake.t USING (VALUES (4, 'v4*'), (9, 'v9*'), (5, 'v5'), (10, 'v10'), (11, 'v11'), (12, 'v12')) s(k, v)
+ON t.k = s.k AND t._mssql_deleted_at IS NULL
+WHEN MATCHED AND t.v IS DISTINCT FROM s.v THEN UPDATE SET v = s.v
+WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v);
+
+statement ok
+COMMIT;
+
+query IIT
+SELECT k, v, _mssql_deleted_at IS NOT NULL FROM lake.t ORDER BY k;
+----
+1	v1	false
+3	v3	true
+4	v4*	false
+5	v5	false
+6	v6	false
+8	v8	true
+9	v9*	false
+10	v10	false
+11	v11	false
+12	v12	false
+
+# The step is one snapshot.
+query I
+SELECT max(snapshot_id) FROM ducklake_snapshots('lake');
+----
+4
+
+# Neither row of equal values was written: DuckLake's own feed over the step lists the deletes, the archive's updates,
+# the two updates and the two inserts, nothing of 5 or 10.
+query IIT
+SELECT change_type, k, v FROM ducklake_table_changes('lake', 'main', 't', 4, 4) ORDER BY k, change_type;
+----
+delete	2	v2
+update_postimage	3	v3
+update_preimage	3	v3
+update_postimage	4	v4*
+update_preimage	4	v4
+delete	7	v7
+update_postimage	8	v8
+update_preimage	8	v8
+update_postimage	9	v9*
+update_preimage	9	v9
+insert	11	v11
+insert	12	v12
+
+# A key purged earlier and used again: the archived row takes no part in the match (D3).
+statement ok
+MERGE INTO lake.t USING (VALUES (3, 'new3')) s(k, v)
+ON t.k = s.k AND t._mssql_deleted_at IS NULL
+WHEN MATCHED AND t.v IS DISTINCT FROM s.v THEN UPDATE SET v = s.v
+WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v);
+
+query ITT
+SELECT k, v, _mssql_deleted_at IS NOT NULL FROM lake.t WHERE k = 3 ORDER BY v;
+----
+3	new3	false
+3	v3	true
+
+statement ok
+DETACH lake;
+
+endloop

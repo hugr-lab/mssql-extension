@@ -1,0 +1,250 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB MSSQL Extension
+//
+// backup/backup_apply_registry.cpp
+//
+// Spec 089 task 8: the applier's registry in the lake. [DuckDB]
+//===----------------------------------------------------------------------===//
+
+#include "backup/backup_apply_registry.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/common/types/timestamp.hpp"
+
+namespace duckdb {
+namespace mssql {
+namespace backup {
+
+namespace {
+
+std::string Text(const Value &v) {
+	return v.IsNull() ? std::string() : v.ToString();
+}
+
+int64_t BigintOr(const Value &v, int64_t otherwise) {
+	return v.IsNull() ? otherwise : v.GetValue<int64_t>();
+}
+
+}  // namespace
+
+std::string RegistryTable(const std::string &lake, const std::string &table) {
+	return SQLIdentifier::ToString(lake) + "." + SQLIdentifier::ToString(REGISTRY_SCHEMA) + "." +
+		   SQLIdentifier::ToString(table);
+}
+
+const std::vector<std::string> &SnapshotColumns() {
+	static const std::vector<std::string> columns = {"backup_set_guid",
+													 "backup_type",
+													 "is_copy_only",
+													 "database_name",
+													 "family_guid",
+													 "recovery_fork_id",
+													 "differential_base_guid",
+													 "first_lsn",
+													 "last_lsn",
+													 "checkpoint_lsn",
+													 "database_backup_lsn",
+													 "differential_base_lsn",
+													 "backup_start_date",
+													 "snapshot_time",
+													 "full_files",
+													 "diff_files",
+													 "log_files",
+													 "full_position",
+													 "diff_position",
+													 "log_positions"};
+	return columns;
+}
+
+const std::vector<RegistryColumns> &RegistryLayout() {
+	static const std::vector<RegistryColumns> layout = {
+		{"imports",
+		 {{"backup_set_guid", "UUID"},
+		  {"backup_type", "VARCHAR"},
+		  {"is_copy_only", "BOOLEAN"},
+		  {"database_name", "VARCHAR"},
+		  {"family_guid", "UUID"},
+		  {"recovery_fork_id", "UUID"},
+		  {"differential_base_guid", "UUID"},
+		  {"first_lsn", "DECIMAL(25,0)"},
+		  {"last_lsn", "DECIMAL(25,0)"},
+		  {"checkpoint_lsn", "DECIMAL(25,0)"},
+		  {"database_backup_lsn", "DECIMAL(25,0)"},
+		  {"differential_base_lsn", "DECIMAL(25,0)"},
+		  {"backup_start_date", "TIMESTAMP"},
+		  {"backup_finish_date", "TIMESTAMP"},
+		  {"full_files", "VARCHAR[]"},
+		  {"diff_files", "VARCHAR[]"},
+		  {"log_files", "VARCHAR[]"},
+		  {"full_position", "INTEGER"},
+		  {"diff_position", "INTEGER"},
+		  {"log_positions", "INTEGER[]"},
+		  // snapshot (the step applied it) / skipped (a step passed over it)
+		  {"role", "VARCHAR"},
+		  // the step's P: the version the lake held before it
+		  {"applied_from", "UUID"},
+		  // how Q followed P: first / step / lost_base / history_break
+		  {"transition", "VARCHAR"},
+		  // other writers' snapshots the step accepted (foreign_writes := 'ignore', D13)
+		  {"foreign_snapshots", "BIGINT[]"},
+		  // the lake snapshot through which the step checked for foreign writes
+		  {"checked_through", "BIGINT"},
+		  // a snapshot pruning dropped (PR 3)
+		  {"expired", "BOOLEAN"}}},
+		{"config", {{"key", "VARCHAR"}, {"value", "VARCHAR"}, {"commits", "BIGINT"}}}};
+	return layout;
+}
+
+std::vector<std::string> RegistryDdl(const std::string &lake) {
+	std::vector<std::string> ddl;
+	ddl.push_back("CREATE SCHEMA IF NOT EXISTS " + SQLIdentifier::ToString(lake) + "." +
+				  SQLIdentifier::ToString(REGISTRY_SCHEMA));
+	for (const auto &table : RegistryLayout()) {
+		std::string sql = "CREATE TABLE IF NOT EXISTS " + RegistryTable(lake, table.table) + " (";
+		for (size_t i = 0; i < table.columns.size(); i++) {
+			sql += (i ? ", " : "") + SQLIdentifier::ToString(table.columns[i].first) + " " + table.columns[i].second;
+		}
+		ddl.push_back(sql + ")");
+	}
+	return ddl;
+}
+
+RegistryState ReadRegistry(ApplySession &session, const std::string &lake) {
+	RegistryState state;
+	// duckdb_tables() takes these filters into its scan: only the lake's schema is listed.
+	const auto found = session.Query(
+		"SELECT count(*) FILTER (WHERE table_name = 'config'), count(*) FROM duckdb_tables() WHERE database_name = " +
+		SQLString::ToString(lake) + " AND schema_name = " + SQLString::ToString(REGISTRY_SCHEMA) +
+		" AND table_name IN ('imports', 'config')");
+	state.exists = found.size() == 1 && found[0][0].GetValue<int64_t>() > 0;
+	state.complete = found.size() == 1 && found[0][1].GetValue<int64_t>() == int64_t(RegistryLayout().size());
+	if (!state.complete) {
+		return state;
+	}
+	const auto config = session.Query("SELECT key, value FROM " + RegistryTable(lake, "config") +
+									  " WHERE key IN ('head', 'source_family', 'source_database')");
+	for (size_t i = 0; i < config.size(); i++) {
+		const auto key = Text(config[i][0]);
+		if (key == "head") {
+			state.head.applied = !config[i][1].IsNull();
+			state.head.backup_set = Text(config[i][1]);
+		} else if (key == "source_family") {
+			state.source_family = Text(config[i][1]);
+		} else if (key == "source_database") {
+			state.source_database = Text(config[i][1]);
+		}
+	}
+	const auto head = SQLString::ToString(state.head.backup_set);
+	const auto imports = session.Query(
+		"SELECT max(checked_through), max(epoch_us(backup_finish_date)) FILTER (WHERE backup_set_guid::VARCHAR = " +
+		head + "), max(recovery_fork_id::VARCHAR) FILTER (WHERE backup_set_guid::VARCHAR = " + head +
+		"), max(last_lsn::VARCHAR) FILTER (WHERE backup_set_guid::VARCHAR = " + head + ") FROM " +
+		RegistryTable(lake, "imports") + " WHERE role = 'snapshot'");
+	if (imports.size() == 1) {
+		state.checked_through = BigintOr(imports[0][0], -1);
+		if (state.head.applied) {
+			state.head.finish_micros = BigintOr(imports[0][1], 0);
+			state.head.recovery_fork = Text(imports[0][2]);
+			state.head.last_lsn = Text(imports[0][3]);
+		}
+	}
+	return state;
+}
+
+int64_t LatestSnapshot(ApplySession &session, const std::string &lake) {
+	const auto rows =
+		session.Query("SELECT max(snapshot_id) FROM ducklake_snapshots(" + SQLString::ToString(lake) + ")");
+	return BigintOr(rows[0][0], -1);
+}
+
+bool HasApplierSnapshots(ApplySession &session, const std::string &lake) {
+	const auto rows = session.Query("SELECT count(*) FROM ducklake_snapshots(" + SQLString::ToString(lake) +
+									") WHERE author = " + SQLString::ToString(APPLY_AUTHOR));
+	return rows[0][0].GetValue<int64_t>() > 0;
+}
+
+std::vector<SourceVersion> ReadVersions(ApplySession &session, const std::string &source,
+										std::vector<std::vector<Value>> &rows) {
+	std::string columns;
+	for (const auto &column : SnapshotColumns()) {
+		columns += ", " + SQLIdentifier::ToString(column);
+	}
+	const auto read = session.Query("SELECT snapshot_id, history_break" + columns + " FROM mssql_backup_snapshots(" +
+									SQLString::ToString(source) + ") ORDER BY snapshot_id ASC");
+	const auto &names = SnapshotColumns();
+	auto at = [&](const std::vector<Value> &row, const char *name) -> const Value & {
+		for (size_t c = 0; c < names.size(); c++) {
+			if (names[c] == name) {
+				return row[c + 2];
+			}
+		}
+		throw InternalException("mssql_backup_apply: no snapshot column %s", name);
+	};
+	std::vector<SourceVersion> versions;
+	rows.clear();
+	for (size_t i = 0; i < read.size(); i++) {
+		const auto &row = read[i];
+		SourceVersion v;
+		v.number = row[0].GetValue<int64_t>();
+		v.history_break = !row[1].IsNull() && row[1].GetValue<bool>();
+		v.backup_set = Text(at(row, "backup_set_guid"));
+		v.kind = Text(at(row, "backup_type"));
+		const auto &finish = at(row, "snapshot_time");
+		v.finish_micros = finish.IsNull() ? 0 : Timestamp::GetEpochMicroSeconds(finish.GetValue<timestamp_t>());
+		v.recovery_fork = Text(at(row, "recovery_fork_id"));
+		v.last_lsn = Text(at(row, "last_lsn"));
+		v.family = Text(at(row, "family_guid"));
+		v.database_name = Text(at(row, "database_name"));
+		versions.push_back(std::move(v));
+		rows.emplace_back(row.begin() + 2, row.end());
+	}
+	return versions;
+}
+
+std::string InsertImportsSql(const std::string &lake, const std::vector<const std::vector<Value> *> &rows,
+							 const std::string &role, const std::string &applied_from, const std::string &transition,
+							 const std::vector<int64_t> &foreign_snapshots, int64_t checked_through) {
+	std::string sql = "INSERT INTO " + RegistryTable(lake, "imports") + " (";
+	for (const auto &column : SnapshotColumns()) {
+		sql += SQLIdentifier::ToString(column == "snapshot_time" ? std::string("backup_finish_date") : column) + ", ";
+	}
+	sql += "role, applied_from, transition, foreign_snapshots, checked_through, expired) VALUES ";
+	std::string foreign = "[";
+	for (size_t i = 0; i < foreign_snapshots.size(); i++) {
+		foreign += (i ? ", " : "") + std::to_string(foreign_snapshots[i]);
+	}
+	foreign += "]::BIGINT[]";
+	for (size_t r = 0; r < rows.size(); r++) {
+		sql += r ? ", (" : "(";
+		for (const auto &value : *rows[r]) {
+			sql += value.ToSQLString() + ", ";
+		}
+		sql += SQLString::ToString(role) + ", ";
+		sql += applied_from.empty() ? "NULL, " : SQLString::ToString(applied_from) + "::UUID, ";
+		sql += transition.empty() ? "NULL, " : SQLString::ToString(transition) + ", ";
+		sql += foreign + ", ";
+		sql += checked_through < 0 ? "NULL, " : std::to_string(checked_through) + ", ";
+		sql += "false)";
+	}
+	return sql;
+}
+
+std::string HeadSql(const std::string &lake, const std::string &backup_set, bool first) {
+	if (first) {
+		return "INSERT INTO " + RegistryTable(lake, "config") + " (key, value, commits) VALUES ('head', " +
+			   SQLString::ToString(backup_set) + ", 1)";
+	}
+	return "UPDATE " + RegistryTable(lake, "config") + " SET value = " + SQLString::ToString(backup_set) +
+		   ", commits = commits + 1 WHERE key = 'head'";
+}
+
+std::string ConfigStartSql(const std::string &lake, const SourceVersion &first) {
+	return "INSERT INTO " + RegistryTable(lake, "config") + " (key, value, commits) VALUES ('registry_version', '" +
+		   std::to_string(REGISTRY_VERSION) + "', NULL), ('source_family', " + SQLString::ToString(first.family) +
+		   ", NULL), ('source_database', " + SQLString::ToString(first.database_name) + ", NULL)";
+}
+
+}  // namespace backup
+}  // namespace mssql
+}  // namespace duckdb

@@ -54,6 +54,9 @@ src/
                         # streamed once a backup (cached, an unreadable log too), merged over the logs between two states
                         # in LastLSN order, the older state's own among them (ReadLoggedTruncates, at init); what the
                         # change functions read a truncate by when its reload took back the page it freed),
+                        # backup_apply_function / _registry / _session / _steps (spec 089 PR 2: mssql_backup_apply -- a history applied
+                        # to an attached DuckLake, a snapshot a version, each step on a side Connection (CreateInternal) in its own
+                        # transaction; the registry in the lake's schema __mssql_backup; PlanSteps DuckDB-free),
                         # backup_info_function / _tables_function (+ _function_common; mssql_backup_indexes since spec 089 PR 1b, over
                         # backup_indexes: sysidxstats / sysiscols as sys.indexes / sys.index_columns, D4's PickRowKey); mssql_backup_catalog is
                         # the scan's (schema sys).
@@ -127,6 +130,10 @@ test/
     backup/             # mssql_backup_info / _tables / _views / _columns / _catalog / _scan over test/data/backup (no SQL Server required)
     spatial/            # Spec 093 T6: writes against the spatial extension's GEOS (`require spatial`: linked in by
                         # extension_config.cmake under MSSQL_TEST_SPATIAL -- ci.yml's build, `make MSSQL_TEST_SPATIAL=1`)
+    ducklake/           # Spec 089 task 7: what the backup applier assumes of DuckLake -- the promotion rule, its
+                        # statements over inlined data, the conflict rule and the snapshot log's kinds, the types, an
+                        # encrypted lake (`require ducklake`: linked in under MSSQL_TEST_DUCKLAKE -- ci.yml's build,
+                        # `make MSSQL_TEST_DUCKLAKE=1`; no server; `make test-ducklake`)
     types/              # Spec 093 types on any server: hierarchyid (H1 vs ToString()); a user CLR type
                         # (MSSQL_TEST_CLR=1; assembly from test/clr/build.sh, a .NET SDK container)
     catalog/            # Catalog, DDL, filter pushdown, statistics
@@ -197,6 +204,8 @@ make code-pages-check-wire   # Every collation's wire key against a live server 
 make bench-code-page-column  # One 2048-row column, staging to vector: DecodeColumn vs today's
                         # NVARCHAR path (needs a release build; CELL=thai filters cells)
 make test-backup-golden # mssql_backup_info vs the samples' golden RESTORE output, every field (spec 085)
+make test-ducklake      # test/sql/ducklake: what the backup applier assumes of DuckLake (spec 089 task 7; needs a
+                        # build made with MSSQL_TEST_DUCKLAKE=1, which links DuckLake in)
 make backup-oracle-build # Release build with httpfs linked in statically, for the backup oracle lane
                         # (.github/workflows/backup-oracle.yml: backups of 2017-2025 in R2, read via s3://)
 make fuzz-backup-replay # Replay the backup reader's fuzz corpora (mtf, container, xpress, page, catalog, record, lob,

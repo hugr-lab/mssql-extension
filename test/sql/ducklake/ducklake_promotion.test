@@ -1,0 +1,297 @@
+# name: test/sql/ducklake/ducklake_promotion.test
+# description: Spec 089 task 7, D5: the type changes DuckLake promotes in place (ALTER COLUMN SET DATA TYPE, DuckDB's widest type of the two being the new one), with the rows in Parquet and inlined, an older snapshot keeping the old type; the changes it refuses; and a promotion into TIMESTAMPTZ, whose old rows are read in the reader's TimeZone -- why the applier rewrites a change into datetimeoffset. What the applier rests on at the DuckLake the duckdb submodule pins (08089b16), checked on every bump (specs/089-backup-incremental-api/measured/T7-ducklake.md)
+# group: [ducklake]
+
+require ducklake
+
+require parquet
+
+require icu
+
+statement ok
+SET TimeZone = 'UTC';
+
+foreach inline 0 1000
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/promo_{inline}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/promo_{inline}/', DATA_INLINING_ROW_LIMIT {inline});
+
+# One column a change (the SQL Server change the reader maps onto each in its comment), one row before the changes.
+statement ok
+CREATE TABLE lake.p (k INTEGER,
+    c01 UTINYINT,       -- tinyint -> smallint
+    c02 UTINYINT,       -- tinyint -> int
+    c03 SMALLINT,       -- smallint -> int
+    c04 INTEGER,        -- int -> bigint
+    c05 INTEGER,        -- int -> decimal(10,0)
+    c06 INTEGER,        -- int -> decimal(12,2)
+    c07 INTEGER,        -- int -> float
+    c08 INTEGER,        -- int -> real
+    c09 BIGINT,         -- bigint -> decimal(19,0)
+    c10 BIGINT,         -- bigint -> float
+    c11 DECIMAL(10,2),  -- decimal(10,2) -> (12,2)
+    c12 DECIMAL(10,2),  -- decimal(10,2) -> (12,4)
+    c13 DECIMAL(18,2),  -- decimal(18,2) -> (19,2)
+    c14 DECIMAL(18,2),  -- decimal(18,2) -> (38,2)
+    c15 DECIMAL(4,0),   -- decimal(4,0) -> (9,0)
+    c16 DECIMAL(10,4),  -- smallmoney -> money
+    c17 DECIMAL(10,2),  -- decimal -> float
+    c18 FLOAT,          -- real -> float
+    c19 BOOLEAN,        -- bit -> int
+    c20 BOOLEAN,        -- bit -> tinyint
+    c21 DATE,           -- date -> datetime2(0-6)
+    c22 TIMESTAMP,      -- datetime2(0-6) -> datetime2(7)
+    c23 DATE,           -- date -> datetime2(7)
+    c24 TIMESTAMP,      -- datetime2(0-6) -> datetimeoffset
+    c25 DATE,           -- date -> datetimeoffset
+    r01 DECIMAL(10,2),  -- decimal(10,2) -> (10,4): integer digits lost
+    r02 DECIMAL(10,2),  -- decimal(10,2) -> (11,4): integer digits lost
+    r03 TIMESTAMP_NS,   -- datetime2(7) -> datetimeoffset
+    r04 INTEGER,        -- int -> varchar
+    r05 UUID,           -- uniqueidentifier -> varchar
+    r06 VARCHAR,        -- varchar -> int
+    r07 BIGINT,         -- bigint -> int
+    r08 TIMESTAMP_NS,   -- datetime2(7) -> datetime2(6)
+    r09 BLOB);          -- binary -> varchar
+
+statement ok
+INSERT INTO lake.p VALUES (1, 200, 200, -300, -2000000000, -2000000000, -2000000000, -2000000000, 16777217,
+    9000000000000000000, 9007199254740993, 12345678.91, 12345678.91, 1234567890123456.78, 1234567890123456.78, 1234,
+    214748.3647, 12345678.91, 1.5, true, true, DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56.789', DATE '2024-02-29',
+    TIMESTAMP '2024-02-29 12:34:56', DATE '2024-02-29', 123456.91, 1234567.91, TIMESTAMP_NS '2024-02-29 12:34:56.1234567',
+    42, '7d4bd1b2-0c5e-4a3e-9a63-1f0f1d2a5b6c', '42', 42, TIMESTAMP_NS '2024-02-29 12:34:56.1234567', '\x41\x42'::BLOB);
+
+query I
+SELECT max(snapshot_id) FROM ducklake_snapshots('lake');
+----
+2
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c01 SET DATA TYPE SMALLINT;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c02 SET DATA TYPE INTEGER;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c03 SET DATA TYPE INTEGER;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c04 SET DATA TYPE BIGINT;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c05 SET DATA TYPE DECIMAL(10,0);
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c06 SET DATA TYPE DECIMAL(12,2);
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c07 SET DATA TYPE DOUBLE;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c08 SET DATA TYPE FLOAT;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c09 SET DATA TYPE DECIMAL(19,0);
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c10 SET DATA TYPE DOUBLE;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c11 SET DATA TYPE DECIMAL(12,2);
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c12 SET DATA TYPE DECIMAL(12,4);
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c13 SET DATA TYPE DECIMAL(19,2);
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c14 SET DATA TYPE DECIMAL(38,2);
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c15 SET DATA TYPE DECIMAL(9,0);
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c16 SET DATA TYPE DECIMAL(19,4);
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c17 SET DATA TYPE DOUBLE;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c18 SET DATA TYPE DOUBLE;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c19 SET DATA TYPE INTEGER;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c20 SET DATA TYPE UTINYINT;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c21 SET DATA TYPE TIMESTAMP;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c22 SET DATA TYPE TIMESTAMP_NS;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c23 SET DATA TYPE TIMESTAMP_NS;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c24 SET DATA TYPE TIMESTAMPTZ;
+
+statement ok
+ALTER TABLE lake.p ALTER COLUMN c25 SET DATA TYPE TIMESTAMPTZ;
+
+statement error
+ALTER TABLE lake.p ALTER COLUMN r01 SET DATA TYPE DECIMAL(10,4);
+----
+only widening type promotions are allowed
+
+statement error
+ALTER TABLE lake.p ALTER COLUMN r02 SET DATA TYPE DECIMAL(11,4);
+----
+only widening type promotions are allowed
+
+statement error
+ALTER TABLE lake.p ALTER COLUMN r03 SET DATA TYPE TIMESTAMPTZ;
+----
+only widening type promotions are allowed
+
+statement error
+ALTER TABLE lake.p ALTER COLUMN r04 SET DATA TYPE VARCHAR;
+----
+only widening type promotions are allowed
+
+statement error
+ALTER TABLE lake.p ALTER COLUMN r05 SET DATA TYPE VARCHAR;
+----
+only widening type promotions are allowed
+
+statement error
+ALTER TABLE lake.p ALTER COLUMN r06 SET DATA TYPE INTEGER;
+----
+only widening type promotions are allowed
+
+statement error
+ALTER TABLE lake.p ALTER COLUMN r07 SET DATA TYPE INTEGER;
+----
+only widening type promotions are allowed
+
+statement error
+ALTER TABLE lake.p ALTER COLUMN r08 SET DATA TYPE TIMESTAMP;
+----
+only widening type promotions are allowed
+
+statement error
+ALTER TABLE lake.p ALTER COLUMN r09 SET DATA TYPE VARCHAR;
+----
+only widening type promotions are allowed
+
+# A row written after the changes, in the new types.
+statement ok
+INSERT INTO lake.p SELECT 2, * EXCLUDE (k) FROM lake.p WHERE k = 1;
+
+# Both rows read in the new types (the old one cast when read; a FLOAT / DOUBLE rounds as the cast does).
+query IIIIIIIIIIIIIIIIIIIIIIIII
+SELECT DISTINCT c01::VARCHAR, c02::VARCHAR, c03::VARCHAR, c04::VARCHAR, c05::VARCHAR, c06::VARCHAR, c07::VARCHAR,
+    c08::VARCHAR, c09::VARCHAR, c10::VARCHAR, c11::VARCHAR, c12::VARCHAR, c13::VARCHAR, c14::VARCHAR, c15::VARCHAR,
+    c16::VARCHAR, c17::VARCHAR, c18::VARCHAR, c19::VARCHAR, c20::VARCHAR, c21::VARCHAR, c22::VARCHAR, c23::VARCHAR,
+    c24::VARCHAR, c25::VARCHAR
+FROM lake.p;
+----
+200	200	-300	-2000000000	-2000000000	-2000000000.00	-2000000000.0	16777216.0	9000000000000000000	9007199254740992.0	12345678.91	12345678.9100	1234567890123456.78	1234567890123456.78	1234	214748.3647	12345678.91	1.5	1	1	2024-02-29 00:00:00	2024-02-29 12:34:56.789	2024-02-29 00:00:00	2024-02-29 12:34:56+00	2024-02-29 00:00:00+00
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE lake.p) WHERE column_name LIKE 'c%' ORDER BY column_name;
+----
+c01	SMALLINT
+c02	INTEGER
+c03	INTEGER
+c04	BIGINT
+c05	DECIMAL(10,0)
+c06	DECIMAL(12,2)
+c07	DOUBLE
+c08	FLOAT
+c09	DECIMAL(19,0)
+c10	DOUBLE
+c11	DECIMAL(12,2)
+c12	DECIMAL(12,4)
+c13	DECIMAL(19,2)
+c14	DECIMAL(38,2)
+c15	DECIMAL(9,0)
+c16	DECIMAL(19,4)
+c17	DOUBLE
+c18	DOUBLE
+c19	INTEGER
+c20	UTINYINT
+c21	TIMESTAMP
+c22	TIMESTAMP_NS
+c23	TIMESTAMP_NS
+c24	TIMESTAMP WITH TIME ZONE
+c25	TIMESTAMP WITH TIME ZONE
+
+# The snapshot before the changes keeps the old types and values.
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM lake.p AT (VERSION => 2))
+WHERE column_name IN ('c01', 'c08', 'c12', 'c19', 'c24') ORDER BY column_name;
+----
+c01	UTINYINT
+c08	INTEGER
+c12	DECIMAL(10,2)
+c19	BOOLEAN
+c24	TIMESTAMP
+
+query IIIII
+SELECT c01, c08, c12, c19, c24 FROM lake.p AT (VERSION => 2);
+----
+200	16777217	12345678.91	true	2024-02-29 12:34:56
+
+statement ok
+DETACH lake;
+
+endloop
+
+# A promotion into TIMESTAMPTZ casts the old rows when read, in the reader's TimeZone: one stored row is three instants
+# under three readers. SQL Server gives them the offset +00:00, so the applier rewrites a change into datetimeoffset
+# with an UPDATE that casts them as UTC (D5).
+foreach inline 0 1000
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/promo_tz_{inline}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/promo_tz_{inline}/', DATA_INLINING_ROW_LIMIT {inline});
+
+statement ok
+CREATE TABLE lake.t (k INTEGER, c TIMESTAMP);
+
+statement ok
+INSERT INTO lake.t VALUES (1, TIMESTAMP '2024-02-29 12:00:00');
+
+statement ok
+ALTER TABLE lake.t ALTER COLUMN c SET DATA TYPE TIMESTAMPTZ;
+
+query I
+SELECT epoch(c) FROM lake.t;
+----
+1709208000.0
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+query I
+SELECT epoch(c) FROM lake.t;
+----
+1709226000.0
+
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+
+query I
+SELECT epoch(c) FROM lake.t;
+----
+1709175600.0
+
+statement ok
+DETACH lake;
+
+endloop

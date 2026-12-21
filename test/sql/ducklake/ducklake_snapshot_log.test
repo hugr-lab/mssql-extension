@@ -1,0 +1,269 @@
+# name: test/sql/ducklake/ducklake_snapshot_log.test
+# description: Spec 089 task 7, D13: what DuckLake's snapshot log says of each kind of write, which the applier reads foreign writes from -- ducklake_snapshots()' change keys (not the metadata's changes_made names); every ALTER, a partition, sort or comment one included, tables_altered; a rename tables_created; an option change no snapshot; a flush of inlined data tables_deleted_from too, with nothing in ducklake_table_changes over it, as over a merge_adjacent and a rewrite_delete -- so a row write is confirmed by ducklake_table_changes. What the applier rests on at the DuckLake the duckdb submodule pins (08089b16), checked on every bump (specs/089-backup-incremental-api/measured/T7-ducklake.md)
+# group: [ducklake]
+
+require ducklake
+
+require parquet
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/snaplog.ducklake' AS lake (DATA_PATH '{TEST_DIR}/snaplog/', DATA_INLINING_ROW_LIMIT 10);
+
+# Each write, then the change keys of the snapshot it made, the latest.
+statement ok
+CREATE MACRO latest() AS (SELECT max(snapshot_id) FROM ducklake_snapshots('lake'));
+
+statement ok
+CREATE TABLE lake.t (k INTEGER, v VARCHAR);
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_created=[main.t]}
+
+statement ok
+INSERT INTO lake.t VALUES (1, 'a'), (2, 'b');
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{inlined_insert=[1]}
+
+statement ok
+INSERT INTO lake.t SELECT i, 'x' FROM range(100, 200) r(i);
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_inserted_into=[1]}
+
+statement ok
+DELETE FROM lake.t WHERE k = 1;
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{inlined_delete=[1]}
+
+# A delete of a row in a file is inlined too (under the limit).
+statement ok
+DELETE FROM lake.t WHERE k = 150;
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{inlined_delete=[1]}
+
+statement ok
+UPDATE lake.t SET v = 'c' WHERE k = 2;
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{inlined_insert=[1], inlined_delete=[1]}
+
+# Every ALTER is tables_altered: a partition, sort or comment change, a column added, renamed, retyped, made NOT NULL
+# and back, given a default, dropped.
+statement ok
+ALTER TABLE lake.t SET PARTITIONED BY (k);
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_altered=[1]}
+
+statement ok
+ALTER TABLE lake.t SET SORTED BY (k);
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_altered=[1]}
+
+statement ok
+COMMENT ON TABLE lake.t IS 'x';
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_altered=[1]}
+
+statement ok
+COMMENT ON COLUMN lake.t.v IS 'x';
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_altered=[1]}
+
+statement ok
+ALTER TABLE lake.t ADD COLUMN w INTEGER;
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_altered=[1]}
+
+statement ok
+ALTER TABLE lake.t RENAME COLUMN w TO w2;
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_altered=[1]}
+
+statement ok
+ALTER TABLE lake.t ALTER COLUMN w2 SET DATA TYPE BIGINT;
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_altered=[1]}
+
+statement ok
+ALTER TABLE lake.t ALTER COLUMN k SET NOT NULL;
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_altered=[1]}
+
+statement ok
+ALTER TABLE lake.t ALTER COLUMN k DROP NOT NULL;
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_altered=[1]}
+
+statement ok
+ALTER TABLE lake.t ALTER COLUMN v SET DEFAULT 'd';
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_altered=[1]}
+
+statement ok
+ALTER TABLE lake.t DROP COLUMN w2;
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_altered=[1]}
+
+# A rename is tables_created under the new name.
+statement ok
+ALTER TABLE lake.t RENAME TO t2;
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_created=[main.t2]}
+
+# Maintenance, on a table of its own (t2 is partitioned by k: a file a row, nothing adjacent to merge). Its id is 5:
+# DuckLake numbers t's partition and sort specs from the counter it numbers tables from. Rows inlined, three files, a
+# delete of a file's row inlined.
+statement ok
+CREATE TABLE lake.m (k INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO lake.m VALUES (1, 'a'), (2, 'b');
+
+statement ok
+INSERT INTO lake.m SELECT i, 'x' FROM range(100, 200) r(i);
+
+statement ok
+INSERT INTO lake.m SELECT i, 'x' FROM range(200, 300) r(i);
+
+statement ok
+INSERT INTO lake.m SELECT i, 'x' FROM range(300, 400) r(i);
+
+statement ok
+DELETE FROM lake.m WHERE k = 150;
+
+# A flush of inlined data is tables_deleted_from too (it writes the inlined deletions out), but changes no row:
+# ducklake_table_changes over it is empty.
+statement ok
+CALL ducklake_flush_inlined_data('lake', table_name => 'm');
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_deleted_from=[5], flushed_inlined=[5]}
+
+statement ok
+SET VARIABLE s = latest();
+
+query I
+SELECT count(*) FROM ducklake_table_changes('lake', 'main', 'm', getvariable('s'), getvariable('s'));
+----
+0
+
+statement ok
+CALL ducklake_merge_adjacent_files('lake', 'm');
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{merge_adjacent=[5]}
+
+statement ok
+SET VARIABLE s = latest();
+
+query I
+SELECT count(*) FROM ducklake_table_changes('lake', 'main', 'm', getvariable('s'), getvariable('s'));
+----
+0
+
+statement ok
+DELETE FROM lake.m WHERE k BETWEEN 300 AND 395;
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_deleted_from=[5]}
+
+statement ok
+SET VARIABLE s = latest();
+
+query I
+SELECT count(*) FROM ducklake_table_changes('lake', 'main', 'm', getvariable('s'), getvariable('s'));
+----
+96
+
+statement ok
+CALL ducklake_rewrite_data_files('lake', 'm', delete_threshold => 0.1);
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{rewrite_delete=[5]}
+
+statement ok
+SET VARIABLE s = latest();
+
+query I
+SELECT count(*) FROM ducklake_table_changes('lake', 'main', 'm', getvariable('s'), getvariable('s'));
+----
+0
+
+# An option change makes no snapshot.
+statement ok
+SET VARIABLE s = latest();
+
+statement ok
+CALL lake.set_option('parquet_compression', 'zstd', table_name => 'm');
+
+query I
+SELECT latest() = getvariable('s');
+----
+true
+
+statement ok
+DROP TABLE lake.t2;
+
+query T
+SELECT changes FROM ducklake_snapshots('lake') WHERE snapshot_id = latest();
+----
+{tables_dropped=[1]}

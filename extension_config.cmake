@@ -38,3 +38,17 @@ if(MSSQL_TEST_SPATIAL)
         cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL mssql_spatial_cxx20)
     endif()
 endif()
+
+# Spec 089 PR 2: DuckLake, for test/sql/ducklake (the applier's target; what spec 089 assumes of DuckLake, task 7) at the
+# commit and with the patches the duckdb submodule pins for this DuckDB (follow
+# duckdb/.github/config/extensions/ducklake.cmake on a pin bump). Opt-in, -DMSSQL_TEST_DUCKLAKE=ON (`make
+# MSSQL_TEST_DUCKLAKE=1`, ci.yml's build job), as spatial is: the distribution pipeline builds no DuckLake. It needs
+# parquet, which the build carries, and roaring (its deletion vectors) from vcpkg, through the merged manifest.
+if(MSSQL_TEST_DUCKLAKE)
+    duckdb_extension_load(ducklake
+        GIT_URL https://github.com/duckdb/ducklake
+        GIT_TAG 08089b16dc8a18ce04abb6efd87e25cb4d64803a
+        APPLY_PATCHES
+    )
+    duckdb_extension_statically_link(ducklake)
+endif()
