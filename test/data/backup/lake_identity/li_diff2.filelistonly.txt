@@ -1,0 +1,4 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+bak_lake_identity|/var/opt/mssql/data/bak_lake_identity.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|6892FE25-70D9-4B29-805C-BD164C7994AF|0|0|917504|4096|1|NULL|44000000099200001|D41AB381-242F-4871-BB55-4B8263D694DF|0|1|NULL|NULL
+bak_lake_identity_log|/var/opt/mssql/data/bak_lake_identity_log.ldf|L|NULL|8388608|2199023255552|2|0|0|599EFB28-4A4D-42C5-9BB1-84B43888CB86|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

@@ -28,6 +28,8 @@ OUT="${HERE}/undo_keys" VERSION="${VERSION}" FIXTURES=undo_keys "${HERE}/../../b
 OUT="${HERE}/bulk_logged" VERSION="${VERSION}" FIXTURES=bulk_logged "${HERE}/../../backup/gen/generate.sh"
 # A full restored over its database between two fulls: a history break (review of #612).
 OUT="${HERE}/history_break" VERSION="${VERSION}" FIXTURES=history_break "${HERE}/../../backup/gen/generate.sh"
+# A column dropped and added again under its name, a table dropped and back after a RESTORE: the applier's (#851).
+OUT="${HERE}/lake_identity" VERSION="${VERSION}" FIXTURES=lake_identity "${HERE}/../../backup/gen/generate.sh"
 # CLR columns of every storage form: a Format.Native user type stored at a fixed offset as binary (spec 093).
 OUT="${HERE}/clr" VERSION="${VERSION}" FIXTURES=clr "${HERE}/../../backup/gen/generate.sh"
 # The CLR system types in every storage form, read by the TDS path's kernels (spec 093 T8).

@@ -1,0 +1,215 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB MSSQL Extension
+//
+// backup/backup_apply_tables.hpp
+//
+// Spec 089 PR 2b (tasks 9-12, the mirror slice): the source's tables in a lake -- which tables a registry follows
+// (the `tables` / `schemas` patterns), their lake types (D6, the DuckLake profile), a table made and loaded (D11,
+// with D12's sort), its rows moved from P to Q by key or by rid (D3, D4) in `mirror`, and the registry's `tables` and
+// `columns` rows that record them. What a step does to each table is planned here from the source's listings and the
+// registry; the statements are run by the applier (backup_apply_function.cpp). [DuckDB]
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "backup/backup_apply_session.hpp"
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace duckdb {
+namespace mssql {
+namespace backup {
+
+//! A column of a source table at a version (mssql_backup_tables' `columns`).
+struct SourceColumn {
+	int32_t column_id = 0;
+	std::string name;
+	std::string duckdb_name;
+	std::string sql_type;
+	int32_t max_length = 0;
+	int32_t precision = 0;
+	int32_t scale = 0;
+	std::string collation;
+	int32_t code_page = 0;
+	bool is_nullable = true;
+	bool is_identity = false;
+	bool is_computed = false;
+	//! The reader's type (085 D6, 093), and the lake's (D6: through the DuckLake profile).
+	std::string duckdb_type;
+	std::string lake_type;
+	//! A geography's or geometry's CRS, which DuckLake does not keep (D6): recorded in the registry.
+	std::string crs;
+	//! Why the lake type is not the profile's (a json column kept as text), recorded in the registry; empty: it is.
+	std::string note;
+};
+
+//! A column of a table's key (D4), as mssql_backup_indexes' `key_columns` and the registry give it.
+struct KeyColumn {
+	int32_t column_id = 0;
+	std::string name;
+	std::string duckdb_name;
+};
+
+//! A user table of the source at Q, in the registry's scope.
+struct SourceTable {
+	int32_t object_id = 0;
+	std::string schema_name;
+	std::string table_name;
+	std::vector<SourceColumn> columns;
+	//! Columns the scan does not read (a column set): not in the lake, recorded in the registry.
+	std::vector<SourceColumn> omitted;
+	//! D4's pick at Q (is_row_key); empty: keyless, matched by `_mssql_rid` (D4 (c)).
+	std::vector<KeyColumn> key;
+	//! Under recovery the table is unrecoverable at Q (mssql_backup_tables' fuzzy_status), and why.
+	bool unrecoverable = false;
+	std::string reason;
+	//! Why the applier cannot read the table whatever the policy (a column named as the change feed's own), else empty:
+	//! skipped, never refusing the step.
+	std::string unreadable;
+	//! D12's layout at creation: `SET SORTED BY` / `SET PARTITIONED BY` text (empty: none) and why. Proposed sort: the
+	//! clustered rowstore key when every key column orders in DuckDB as on disk (DQ-25 (a)); a call's `sorting` /
+	//! `partitioning` win.
+	std::string sorting;
+	std::string partitioning;
+	std::string layout_reason;
+};
+
+//! A table the registry follows (its `tables` row).
+struct RegisteredTable {
+	int32_t object_id = 0;
+	std::string schema_name;
+	std::string table_name;
+	std::string lake_schema;
+	std::string lake_table;
+	std::string mode = "mirror";
+	std::vector<KeyColumn> key;
+	//! The version the table holds when it is not the head's (D8): a table that lags, one loaded ahead of its step's
+	//! commit (D11's per_table), empty when it moves with every step.
+	std::string applied_backup_set;
+	//! live / dropped
+	std::string status = "live";
+	//! Its lake columns as last made or loaded (`columns` with a lake type), in column order.
+	struct Column {
+		int32_t column_id = 0;
+		std::string duckdb_name;
+		std::string duckdb_type;
+		//! The lake's (D6): a json column's follows the call's json_type, a change of which makes the table again.
+		std::string lake_type;
+		//! Why it is not the profile's (SourceColumn::note): such a json column stays text.
+		std::string note;
+	};
+	std::vector<Column> columns;
+	//! Every column's SQL Server description as the registry keeps it (ColumnDescription), a column the lake leaves out
+	//! among them, in column order: a change of one -- a widened varchar, its nullability, collation -- rewrites
+	//! `columns` (D5).
+	std::vector<std::string> described;
+	//! D12's layout at its creation, and why (a call's `sorting` / `partitioning` kept when the table is made again).
+	std::string sorting;
+	std::string partitioning;
+	std::string layout_reason;
+};
+
+//! The registry's scope: patterns over `schema.table` and over schema names, matched case-insensitively as GLOBs;
+//! none: every user table. Fixed at the first step (`config` keys `tables` / `schemas`).
+struct TableScope {
+	std::vector<std::string> tables;
+	std::vector<std::string> schemas;
+
+	bool operator==(const TableScope &other) const {
+		return tables == other.tables && schemas == other.schemas;
+	}
+	//! A pattern list as `config` keeps it: a VARCHAR[] literal, read back by a cast.
+	static std::string ConfigText(const std::vector<std::string> &patterns);
+	//! The scope as a call's options give it: `tables := [...]`, `schemas := [...]`.
+	std::string Describe() const;
+};
+
+//! D6: the lake's type for a reader's type -- a fixed-size array (a vector column) a LIST, a GEOMETRY with a CRS a
+//! plain GEOMETRY (its CRS returned in `crs`), a JSON a VARCHAR (a json column's is the lake's json_type:
+//! ReadSourceTables); every other type as it is.
+std::string LakeTypeOf(const std::string &duckdb_type, std::string &crs);
+
+//! The expression that puts a source column into its lake form: a cast where the type changes, and a VARIANT's
+//! values retagged where DuckLake refuses their tag (D6). `qualifier`: the relation the column is read from.
+std::string LakeValueExpression(const SourceColumn &column, const std::string &qualifier);
+
+//! The scalar function a json column's VARIANT is written through (backup_apply_variant.cpp).
+extern const char *const LAKE_VARIANT;
+
+//! The source's tables at version `version` in `scope`, each with its columns and D4's key; read under recovery. A
+//! json column (SQL Server 2025's type) is a VARIANT in the lake under `json_variant`, else a VARCHAR.
+std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::string &source, int64_t version,
+										  const TableScope &scope, bool json_variant);
+
+//! The registry's `tables` rows (live and dropped), with their `columns`.
+std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const std::string &lake);
+
+//! What changed_tables says of a table between two versions.
+struct ChangedTable {
+	int32_t object_id = 0;
+	bool row_changes = false;
+	std::vector<std::string> events;
+	bool unrecoverable = false;
+	std::string reason;
+};
+
+//! mssql_backup_changed_tables(source, from, to) under recovery, with the registry's keys (D4's kept key), by object
+//! id.
+std::map<int32_t, ChangedTable> ReadChangedTables(ApplySession &session, const std::string &source, int64_t from,
+												  int64_t to, const std::vector<RegisteredTable> &registered);
+
+//! `lake`.`schema`.`table`, quoted.
+std::string LakeTableName(const std::string &lake, const std::string &schema, const std::string &table);
+
+//! A table made in the lake and loaded from the source at `version` (D11): its schema, the table with the profile's
+//! types (and `_mssql_rid` when keyless), D12's sort, the rows.
+std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::string &source, int64_t version,
+										  const SourceTable &table);
+
+//! The lake table's rows replaced by the source's at `version`: a reload or a break, compared by key in 2c (D7).
+std::vector<std::string> ReloadSql(const std::string &lake, const std::string &source, int64_t version,
+								   const SourceTable &table, const RegisteredTable &registered);
+
+//! D3 in `mirror`: the step's change set of the table read once into a temporary table, the rows a TRUNCATE or a
+//! SWITCH OUT removed deleted first, then the deletes, then one MERGE of the updates and inserts -- by D4's key, or by
+//! `_mssql_rid` / `_mssql_old_rid` for a keyless table. `from` / `to`: the versions.
+std::vector<std::string> RowChangesSql(const std::string &lake, const std::string &source, int64_t from, int64_t to,
+									   const SourceTable &table, const RegisteredTable &registered);
+
+//! The temporary table RowChangesSql fills; the applier counts its rows before the statements that use it run.
+extern const char *const CHANGES_TABLE;
+
+//! The counts of a table's change set as D3 classifies it: inserted, updated (values differ), deleted.
+std::string RowCountsSql(const SourceTable &table, const RegisteredTable &registered);
+
+//! D12's proposed sort, as a table's layout reason names it.
+constexpr const char *PROPOSED_SORT = "sorted by the clustered key (spec 089 D12)";
+
+//! A json column's documents hold more than this many distinct keys at its table's creation: the column is a VARCHAR in
+//! the lake, not a VARIANT (DuckDB 2.0.1's Parquet writer shreds every distinct key of a VARIANT into a column of its
+//! own, some 0.3 MB each).
+constexpr int64_t MAX_VARIANT_KEYS = 1000;
+
+//! The query that counts, up to MAX_VARIANT_KEYS + 1, the distinct keys of a json column's documents at `version`.
+std::string DistinctJsonKeysSql(const std::string &source, int64_t version, const SourceTable &table,
+								const SourceColumn &column);
+
+//! A column's SQL Server description, as `columns` records it: what a change of it at the source tells.
+std::string ColumnDescription(const SourceColumn &column);
+
+//! The registry rows of a table made or made again at `backup_set` (empty: it moves with the head): its `tables` row
+//! and its `columns`, replacing any of its object id.
+std::vector<std::string> RegisterTableSql(const std::string &lake, const SourceTable &table,
+										  const std::string &backup_set, const std::string &lake_schema,
+										  const std::string &lake_table);
+
+//! A table's `tables` row: the version it holds (empty: the head's), its status.
+std::string SetTableStateSql(const std::string &lake, int32_t object_id, const std::string &backup_set,
+							 const std::string &status);
+
+}  // namespace backup
+}  // namespace mssql
+}  // namespace duckdb

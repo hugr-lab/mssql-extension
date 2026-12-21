@@ -1,0 +1,43 @@
+# name: test/sql/backup/mssql_backup_lake_variant.test
+# description: Spec 089 D6, review of #851: mssql_backup_lake_variant tags a VARIANT's unsigned integers of 2^63 or more DECIMAL(20,0), at any depth, exact, and leaves the rest as it is
+# group: [mssql]
+
+require mssql
+
+require json
+
+# At the top level: 2^63 - 1 stays, 2^63 and 2^64 - 1 are decimals
+query TTT
+SELECT variant_typeof(v), v::VARCHAR, (v = d)::VARCHAR FROM (SELECT mssql_backup_lake_variant(d::JSON::VARIANT) AS v, d::JSON::VARIANT AS d FROM (VALUES ('9223372036854775807'), ('9223372036854775808'), ('18446744073709551615')) t(d));
+----
+UINT64	9223372036854775807	true
+DECIMAL(20, 0)	9223372036854775808	true
+DECIMAL(20, 0)	18446744073709551615	true
+
+# Every document reads as it did, whatever holds the integer; one with none and a NULL among them (a bare JSON null
+# is a NULL VARIANT by DuckDB's own cast)
+query TT
+SELECT d, mssql_backup_lake_variant(d::JSON::VARIANT)::JSON FROM (VALUES
+ (1, '{"a":[1,18446744073709551615,{"b":9223372036854775808,"c":"18446744073709551615"}],"z":-1}'), (2, '{"a":1.5,"b":null,"c":[],"d":{}}'),
+ (3, NULL), (4, 'null'), (5, '[[[[9223372036854775808]]]]'), (6, '1e30'), (7, '{"k":true,"é":"ü"}')) t(i, d) ORDER BY i;
+----
+{"a":[1,18446744073709551615,{"b":9223372036854775808,"c":"18446744073709551615"}],"z":-1}	{"a":[1,18446744073709551615,{"b":9223372036854775808,"c":"18446744073709551615"}],"z":-1}
+{"a":1.5,"b":null,"c":[],"d":{}}	{"a":1.5,"b":null,"c":[],"d":{}}
+NULL	NULL
+null	NULL
+[[[[9223372036854775808]]]]	[[[[9223372036854775808]]]]
+1e30	1e30
+{"k":true,"é":"ü"}	{"k":true,"é":"ü"}
+
+# The nested ones are decimals, their neighbours not
+query TTT
+SELECT variant_typeof(v.a[2]), variant_typeof(v.a[3].b), variant_typeof(v.a[1]) FROM (SELECT mssql_backup_lake_variant('{"a":[1,18446744073709551615,{"b":9223372036854775808}]}'::JSON::VARIANT) AS v);
+----
+DECIMAL(20, 0)	DECIMAL(20, 0)	UINT64
+
+# Over more rows than a vector, a few of them holding one
+query II
+SELECT count(*), sum((v::JSON::VARCHAR = j)::INT) FROM (SELECT j, mssql_backup_lake_variant(j::JSON::VARIANT) AS v
+FROM (SELECT '{"b":' || CASE WHEN i % 1000 = 7 THEN '18446744073709551615' ELSE '1' END || ',"i":' || i || '}' AS j FROM range(10000) r(i)));
+----
+10000	10000

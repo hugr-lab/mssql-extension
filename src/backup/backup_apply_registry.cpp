@@ -80,7 +80,8 @@ const std::vector<RegistryColumns> &RegistryLayout() {
 		  {"full_position", "INTEGER"},
 		  {"diff_position", "INTEGER"},
 		  {"log_positions", "INTEGER[]"},
-		  // snapshot (the step applied it) / skipped (a step passed over it)
+		  // snapshot (the step applied it) / skipped (a step passed over it) / loading (D11: its tables loaded a commit
+		  // each, its step not committed yet)
 		  {"role", "VARCHAR"},
 		  // the step's P: the version the lake held before it
 		  {"applied_from", "UUID"},
@@ -92,7 +93,50 @@ const std::vector<RegistryColumns> &RegistryLayout() {
 		  {"checked_through", "BIGINT"},
 		  // a snapshot pruning dropped (PR 3)
 		  {"expired", "BOOLEAN"}}},
-		{"config", {{"key", "VARCHAR"}, {"value", "VARCHAR"}, {"commits", "BIGINT"}}}};
+		{"config", {{"key", "VARCHAR"}, {"value", "VARCHAR"}, {"commits", "BIGINT"}}},
+		{"tables",
+		 {{"object_id", "INTEGER"},
+		  {"schema_name", "VARCHAR"},
+		  {"table_name", "VARCHAR"},
+		  // the lake table, made under the source's names
+		  {"lake_schema", "VARCHAR"},
+		  {"lake_table", "VARCHAR"},
+		  // mirror (PR 2b); accumulate / retain come with PR 2d
+		  {"mode", "VARCHAR"},
+		  {"keep_history", "BOOLEAN"},
+		  // D4's key the rows are matched by; empty: keyless, by _mssql_rid
+		  {"key_columns", "STRUCT(column_id INTEGER, \"name\" VARCHAR, duckdb_name VARCHAR)[]"},
+		  // the version the table holds when it is not the head's (D8; D11's per_table load); NULL: the head's
+		  {"applied_backup_set", "UUID"},
+		  // live / dropped
+		  {"status", "VARCHAR"},
+		  {"as_read", "BOOLEAN"},
+		  // D12's layout at creation, and why
+		  {"sorting", "VARCHAR"},
+		  {"partitioning", "VARCHAR"},
+		  {"layout_reason", "VARCHAR"},
+		  // why the table lags: unrecoverable at the step it skipped (D2)
+		  {"reason", "VARCHAR"}}},
+		{"columns",
+		 {{"object_id", "INTEGER"},
+		  {"column_id", "INTEGER"},
+		  {"name", "VARCHAR"},
+		  {"duckdb_name", "VARCHAR"},
+		  {"sql_type", "VARCHAR"},
+		  {"max_length", "INTEGER"},
+		  {"precision", "INTEGER"},
+		  {"scale", "INTEGER"},
+		  {"collation", "VARCHAR"},
+		  {"code_page", "INTEGER"},
+		  {"is_nullable", "BOOLEAN"},
+		  {"is_identity", "BOOLEAN"},
+		  {"is_computed", "BOOLEAN"},
+		  {"duckdb_type", "VARCHAR"},
+		  {"lake_type", "VARCHAR"},
+		  // a geography's or geometry's CRS, which the lake's GEOMETRY does not keep (D6)
+		  {"crs", "VARCHAR"},
+		  // why the lake type is not the profile's: a json column kept as text (D6)
+		  {"note", "VARCHAR"}}}};
 	return layout;
 }
 
@@ -116,19 +160,32 @@ RegistryState ReadRegistry(ApplySession &session, const std::string &lake) {
 	const auto found = session.Query(
 		"SELECT count(*) FILTER (WHERE table_name = 'config'), count(*) FROM duckdb_tables() WHERE database_name = " +
 		SQLString::ToString(lake) + " AND schema_name = " + SQLString::ToString(REGISTRY_SCHEMA) +
-		" AND table_name IN ('imports', 'config')");
+		" AND table_name IN ('imports', 'config', 'tables', 'columns')");
 	state.exists = found.size() == 1 && found[0][0].GetValue<int64_t>() > 0;
 	state.complete = found.size() == 1 && found[0][1].GetValue<int64_t>() == int64_t(RegistryLayout().size());
 	if (!state.complete) {
 		return state;
 	}
-	const auto config = session.Query("SELECT key, value FROM " + RegistryTable(lake, "config") +
-									  " WHERE key IN ('head', 'source_family', 'source_database')");
+	const auto config =
+		session.Query("SELECT key, value, commits, TRY_CAST(value AS VARCHAR[]) FROM " + RegistryTable(lake, "config") +
+					  " WHERE key IN ('head', 'source_family', 'source_database', 'tables', 'schemas', 'json_type')");
 	for (size_t i = 0; i < config.size(); i++) {
 		const auto key = Text(config[i][0]);
-		if (key == "head") {
+		if (key == "tables" || key == "schemas") {
+			auto &patterns = key == "tables" ? state.scope.tables : state.scope.schemas;
+			if (!config[i][3].IsNull()) {
+				for (const auto &p : ListValue::GetChildren(config[i][3])) {
+					patterns.push_back(Text(p));
+				}
+			}
+			state.scope_set = true;
+		} else if (key == "head") {
 			state.head.applied = !config[i][1].IsNull();
 			state.head.backup_set = Text(config[i][1]);
+			state.commits = BigintOr(config[i][2], 0);
+			state.head_row = true;
+		} else if (key == "json_type") {
+			state.json_type = Text(config[i][1]);
 		} else if (key == "source_family") {
 			state.source_family = Text(config[i][1]);
 		} else if (key == "source_database") {
@@ -231,18 +288,29 @@ std::string InsertImportsSql(const std::string &lake, const std::vector<const st
 }
 
 std::string HeadSql(const std::string &lake, const std::string &backup_set, bool first) {
+	const auto value = backup_set.empty() ? std::string("NULL") : SQLString::ToString(backup_set);
 	if (first) {
-		return "INSERT INTO " + RegistryTable(lake, "config") + " (key, value, commits) VALUES ('head', " +
-			   SQLString::ToString(backup_set) + ", 1)";
+		return "INSERT INTO " + RegistryTable(lake, "config") + " (key, value, commits) VALUES ('head', " + value +
+			   ", 1)";
 	}
-	return "UPDATE " + RegistryTable(lake, "config") + " SET value = " + SQLString::ToString(backup_set) +
-		   ", commits = commits + 1 WHERE key = 'head'";
+	return "UPDATE " + RegistryTable(lake, "config") + " SET " +
+		   (backup_set.empty() ? std::string() : "value = " + value + ", ") +
+		   "commits = commits + 1 WHERE key = 'head'";
 }
 
-std::string ConfigStartSql(const std::string &lake, const SourceVersion &first) {
+std::string ConfigStartSql(const std::string &lake, const SourceVersion &first, const TableScope &scope,
+						   const std::string &json_type) {
 	return "INSERT INTO " + RegistryTable(lake, "config") + " (key, value, commits) VALUES ('registry_version', '" +
 		   std::to_string(REGISTRY_VERSION) + "', NULL), ('source_family', " + SQLString::ToString(first.family) +
-		   ", NULL), ('source_database', " + SQLString::ToString(first.database_name) + ", NULL)";
+		   ", NULL), ('source_database', " + SQLString::ToString(first.database_name) + ", NULL), ('tables', " +
+		   SQLString::ToString(TableScope::ConfigText(scope.tables)) + ", NULL), ('schemas', " +
+		   SQLString::ToString(TableScope::ConfigText(scope.schemas)) + ", NULL), ('json_type', " +
+		   SQLString::ToString(json_type) + ", NULL)";
+}
+
+std::string DropLoadingSql(const std::string &lake, const std::string &backup_set) {
+	return "DELETE FROM " + RegistryTable(lake, "imports") +
+		   " WHERE role = 'loading' AND backup_set_guid = " + SQLString::ToString(backup_set) + "::UUID";
 }
 
 }  // namespace backup

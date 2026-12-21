@@ -17,6 +17,8 @@ namespace mssql {
 namespace backup {
 
 void RegisterBackupApplyFunctions(ExtensionLoader &loader);
+//! mssql_backup_lake_variant (backup_apply_variant.cpp), which the applier's statements call.
+void RegisterBackupLakeVariantFunction(ExtensionLoader &loader);
 
 }  // namespace backup
 }  // namespace mssql

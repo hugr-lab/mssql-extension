@@ -1,0 +1,688 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB MSSQL Extension
+//
+// backup/backup_apply_tables.cpp
+//
+// Spec 089 PR 2b: the source's tables in a lake, the mirror slice. [DuckDB]
+//===----------------------------------------------------------------------===//
+
+#include "backup/backup_apply_tables.hpp"
+
+#include "backup/backup_apply_registry.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/common/string_util.hpp"
+
+#include <set>
+
+namespace duckdb {
+namespace mssql {
+namespace backup {
+
+const char *const CHANGES_TABLE = "__mssql_apply_changes";
+
+namespace {
+
+std::string Text(const Value &v) {
+	return v.IsNull() ? std::string() : v.ToString();
+}
+
+int32_t Int(const Value &v) {
+	return v.IsNull() ? 0 : v.GetValue<int32_t>();
+}
+
+bool Bool(const Value &v) {
+	return !v.IsNull() && v.GetValue<bool>();
+}
+
+std::string Id(const std::string &name) {
+	return SQLIdentifier::ToString(name);
+}
+
+std::string Str(const std::string &text) {
+	return SQLString::ToString(text);
+}
+
+//! `q`.`column`, or the bare column with no qualifier.
+std::string Column(const std::string &qualifier, const std::string &name) {
+	return qualifier.empty() ? Id(name) : qualifier + "." + Id(name);
+}
+
+//! The scope's filter over mssql_backup_tables' schema_name / table_name: GLOBs, case-insensitive.
+std::string ScopeFilter(const TableScope &scope) {
+	if (scope.tables.empty() && scope.schemas.empty()) {
+		return "true";
+	}
+	std::string filter;
+	for (const auto &p : scope.tables) {
+		filter += (filter.empty() ? "" : " OR ") + std::string("lower(schema_name || '.' || table_name) GLOB lower(") +
+				  Str(p) + ")";
+	}
+	for (const auto &p : scope.schemas) {
+		filter += (filter.empty() ? "" : " OR ") + std::string("lower(schema_name) GLOB lower(") + Str(p) + ")";
+	}
+	return "(" + filter + ")";
+}
+
+//! A key column list from mssql_backup_indexes' or the registry's `key_columns` (column_id, name, duckdb_name, ...).
+std::vector<KeyColumn> KeyColumns(const Value &list) {
+	std::vector<KeyColumn> key;
+	if (list.IsNull()) {
+		return key;
+	}
+	for (const auto &child : ListValue::GetChildren(list)) {
+		const auto &fields = StructValue::GetChildren(child);
+		KeyColumn k;
+		k.column_id = Int(fields[0]);
+		k.name = Text(fields[1]);
+		k.duckdb_name = Text(fields[2]);
+		key.push_back(std::move(k));
+	}
+	return key;
+}
+
+//! DQ-25 (a): a sql_type whose values DuckDB orders as SQL Server orders them on disk (no string, binary or
+//! uniqueidentifier: collations and byte groups order otherwise).
+bool OrdersLikeDuckDB(const std::string &sql_type) {
+	auto base = StringUtil::Lower(sql_type);
+	const auto paren = base.find('(');
+	if (paren != std::string::npos) {
+		base = base.substr(0, paren);
+	}
+	static const std::set<std::string> ordered = {
+		"tinyint",	  "smallint", "int",   "bigint", "bit",		 "decimal",		  "numeric",   "money",
+		"smallmoney", "real",	  "float", "date",	 "datetime", "smalldatetime", "datetime2", "time"};
+	return ordered.count(base) > 0;
+}
+
+//! The columns a table's lake form has: its own, in the lake's types, and `_mssql_rid` when it is keyless (D4 (c)).
+std::vector<std::string> LakeColumnNames(const SourceTable &table) {
+	std::vector<std::string> names;
+	for (const auto &c : table.columns) {
+		names.push_back(c.duckdb_name);
+	}
+	if (table.key.empty()) {
+		names.push_back("_mssql_rid");
+	}
+	return names;
+}
+
+std::string JoinIds(const std::vector<std::string> &names, const std::string &qualifier = std::string()) {
+	std::string out;
+	for (size_t i = 0; i < names.size(); i++) {
+		out += (i ? ", " : "") + Column(qualifier, names[i]);
+	}
+	return out;
+}
+
+//! The source's columns in their lake form, read from `qualifier`, each named as its column.
+std::string LakeSelectList(const SourceTable &table, const std::string &qualifier) {
+	std::string out;
+	for (size_t i = 0; i < table.columns.size(); i++) {
+		out += (i ? ", " : "") + LakeValueExpression(table.columns[i], qualifier) + " AS " +
+			   Id(table.columns[i].duckdb_name);
+	}
+	return out;
+}
+
+std::string SourceTableName(const std::string &source, const SourceTable &table) {
+	return Id(source) + "." + Id(table.schema_name) + "." + Id(table.table_name);
+}
+
+std::string KeyMatch(const std::vector<KeyColumn> &key, const std::string &a, const std::string &b) {
+	std::string out;
+	for (size_t i = 0; i < key.size(); i++) {
+		out += (i ? " AND " : "") + Column(a, key[i].duckdb_name) + " = " + Column(b, key[i].duckdb_name);
+	}
+	return out;
+}
+
+std::string ValuesDiffer(const SourceTable &table, const std::string &a, const std::string &b) {
+	std::string out;
+	for (const auto &c : table.columns) {
+		out += (out.empty() ? "" : " OR ") + Column(a, c.duckdb_name) + " IS DISTINCT FROM " + Column(b, c.duckdb_name);
+	}
+	return out.empty() ? "false" : "(" + out + ")";
+}
+
+std::string ChangesCall(const std::string &source, int64_t from, int64_t to, const SourceTable &table, bool rid_moves) {
+	return "mssql_backup_table_changes(" + Str(source) + ", " + Str(table.schema_name) + ", " + Str(table.table_name) +
+		   ", start_version := " + std::to_string(from) + ", end_version := " + std::to_string(to) +
+		   ", recovery := true" + (rid_moves ? ", rid_moves := true" : "") + ")";
+}
+
+constexpr const char *REMOVED = "change_type IN ('delete', 'update_preimage')";
+constexpr const char *ADDED = "change_type IN ('insert', 'update_postimage')";
+
+}  // namespace
+
+std::string TableScope::ConfigText(const std::vector<std::string> &patterns) {
+	vector<Value> values;
+	for (const auto &p : patterns) {
+		values.emplace_back(p);
+	}
+	return Value::LIST(LogicalType::VARCHAR, std::move(values)).ToString();
+}
+
+std::string TableScope::Describe() const {
+	auto list = [](const std::vector<std::string> &patterns) {
+		std::string out = "[";
+		for (size_t i = 0; i < patterns.size(); i++) {
+			out += (i ? ", " : "") + SQLString::ToString(patterns[i]);
+		}
+		return out + "]";
+	};
+	if (tables.empty() && schemas.empty()) {
+		return "every user table";
+	}
+	return "tables := " + list(tables) + ", schemas := " + list(schemas);
+}
+
+std::string LakeTypeOf(const std::string &duckdb_type, std::string &crs) {
+	crs.clear();
+	if (duckdb_type == "JSON") {
+		// Never JSON (DuckDB's JSON is a type over VARCHAR): a value DuckDB's parser refuses (a lone surrogate's
+		// escape, which SQL Server keeps) is written into Parquet as JSON and makes the whole table unreadable there. A
+		// json column's lake type is the lake's json_type (ReadSourceTables).
+		return "VARCHAR";
+	}
+	if (StringUtil::StartsWith(duckdb_type, "GEOMETRY(")) {
+		// GEOMETRY('OGC:CRS84'): DuckLake stores the type as `geometry`, with no CRS.
+		auto inner = duckdb_type.substr(9, duckdb_type.size() - 10);
+		if (inner.size() >= 2 && inner.front() == '\'' && inner.back() == '\'') {
+			inner = inner.substr(1, inner.size() - 2);
+		}
+		crs = inner;
+		return "GEOMETRY";
+	}
+	// A fixed-size array (`FLOAT[16]`, a vector column): DuckLake has no ARRAY, a LIST holds it.
+	std::string out;
+	for (size_t i = 0; i < duckdb_type.size(); i++) {
+		if (duckdb_type[i] == '[') {
+			size_t j = i + 1;
+			while (j < duckdb_type.size() && isdigit(static_cast<unsigned char>(duckdb_type[j]))) {
+				j++;
+			}
+			if (j > i + 1 && j < duckdb_type.size() && duckdb_type[j] == ']') {
+				out += "[]";
+				i = j;
+				continue;
+			}
+		}
+		out += duckdb_type[i];
+	}
+	return out;
+}
+
+namespace {
+
+//! A json column's document text: as read, or a VARIANT's (the source attached with json_as 'variant') as JSON.
+std::string JsonText(const SourceColumn &column, const std::string &value) {
+	return column.duckdb_type == "VARIANT" ? "CAST(CAST(" + value + " AS JSON) AS VARCHAR)"
+										   : "CAST(" + value + " AS VARCHAR)";
+}
+
+//! The keys of a JSON text's objects, wherever nested: each `"key"` followed by a colon (an escaped quote or backslash
+//! inside one kept in it).
+std::string JsonKeys(const std::string &text) {
+	return "regexp_extract_all(" + text + ", '\"((?:[^\"\\\\]|\\\\.)*)\"\\s*:', 1)";
+}
+
+//! A pattern of the integers above `max`, written as JSON writes them (no leading zero): more digits, or as many and
+//! one above max's where the digits before it are max's.
+std::string DigitsAbove(const std::string &max) {
+	std::string out = "[1-9][0-9]{" + std::to_string(max.size()) + ",}";
+	for (size_t i = 0; i < max.size(); i++) {
+		if (max[i] == '9') {
+			continue;
+		}
+		const size_t rest = max.size() - i - 1;
+		out += "|" + max.substr(0, i) + "[" + std::string(1, static_cast<char>(max[i] + 1)) + "-9]" +
+			   (rest ? "[0-9]{" + std::to_string(rest) + "}" : std::string());
+	}
+	return out;
+}
+
+//! Whether a JSON text holds an integer no 64 bits do (past 2^64 - 1, or below -2^63), which DuckDB's JSON -> VARIANT
+//! cast reads as a DOUBLE, rounded. Told by the text: a match inside a string only keeps a document as text needlessly.
+std::string HoldsIntegerPast64Bits(const std::string &text) {
+	return "regexp_matches(" + text + ", '(^|[\\[:,\\s])(" + DigitsAbove("18446744073709551615") + "|-(" +
+		   DigitsAbove("9223372036854775808") + "))([\\],}\\s]|$)')";
+}
+
+}  // namespace
+
+std::string DistinctJsonKeysSql(const std::string &source, int64_t version, const SourceTable &table,
+								const SourceColumn &column) {
+	const auto text = JsonText(column, Column("s", column.duckdb_name));
+	return "SELECT count(*) FROM (SELECT DISTINCT k FROM (SELECT unnest(" + JsonKeys(text) + ") AS k FROM " +
+		   SourceTableName(source, table) + " AS s AT (VERSION => " + std::to_string(version) + ")) LIMIT " +
+		   std::to_string(MAX_VARIANT_KEYS + 1) + ")";
+}
+
+std::string LakeValueExpression(const SourceColumn &column, const std::string &qualifier) {
+	const auto value = Column(qualifier, column.duckdb_name);
+	if (column.sql_type == "json" && column.lake_type == "VARCHAR") {
+		return JsonText(column, value);	 // the document's text
+	}
+	if (column.sql_type == "json" && column.lake_type == "VARIANT") {
+		// The text as DuckDB's JSON -> VARIANT cast reads it, as the reader's json_as 'variant' does: a document DuckDB
+		// cannot read (a lone surrogate's escape) is NULL. Its integers of 2^63 or more, at any depth, are
+		// DECIMAL(20,0): DuckLake refuses the write of a UINT64 there (review of #851). A document of more than
+		// MAX_VARIANT_KEYS distinct keys, wherever nested, is kept as its text, a VARCHAR in the VARIANT (a column of
+		// many such is a VARCHAR, decided at its table's creation: DistinctJsonKeysSql); a shorter text cannot hold
+		// that many. So is one holding an integer past 64 bits, exact as text and a rounded DOUBLE by the cast (a
+		// source attached with json_as 'variant' has rounded it already: the reader's VARIANT is that cast's).
+		const auto text = JsonText(column, value);
+		const auto parsed =
+			std::string(LAKE_VARIANT) + "(" +
+			(column.duckdb_type == "VARIANT" ? value : "TRY_CAST(TRY_CAST(" + text + " AS JSON) AS VARIANT)") + ")";
+		return "CASE WHEN length(" + text + ") > " + std::to_string(4 * MAX_VARIANT_KEYS) + " AND len(list_distinct(" +
+			   JsonKeys(text) + ")) > " + std::to_string(MAX_VARIANT_KEYS) + " OR " + HoldsIntegerPast64Bits(text) +
+			   " THEN CAST(" + text + " AS VARIANT) ELSE " + parsed + " END";
+	}
+	if (column.duckdb_type == "VARIANT") {
+		// D6: DuckLake refuses a write holding one of these tags. A sql_variant's datetime2(0-3) is a TIMESTAMP,
+		// exactly; its time(7) and datetimeoffset(7) lose the 100 ns digit, truncated as the columns of those types
+		// are read (a cast would round it: through the value's text).
+		auto truncated = [&](const char *ns_type, const char *type) {
+			return std::string("CAST(CAST(regexp_replace(CAST(CAST(") + value + " AS " + ns_type +
+				   ") AS VARCHAR), '(\\.[0-9]{6})[0-9]+', '\\1') AS " + type + ") AS VARIANT)";
+		};
+		return "CASE variant_typeof(" + value + ") WHEN 'TIMESTAMP_SEC' THEN CAST(CAST(" + value +
+			   " AS TIMESTAMP) AS VARIANT) WHEN 'TIMESTAMP_MILIS' THEN CAST(CAST(" + value +
+			   " AS TIMESTAMP) AS VARIANT) WHEN 'TIME_NANOS' THEN " + truncated("TIME_NS", "TIME") +
+			   " WHEN 'TIMESTAMP_NANOS_TZ' THEN " + truncated("TIMESTAMPTZ_NS", "TIMESTAMPTZ") + " ELSE " + value +
+			   " END";
+	}
+	if (column.lake_type != column.duckdb_type) {
+		return "CAST(" + value + " AS " + column.lake_type + ")";
+	}
+	return value;
+}
+
+std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::string &source, int64_t version,
+										  const TableScope &scope, bool json_variant) {
+	const auto at = ", version := " + std::to_string(version) + ", recovery := true)";
+	const auto rows = session.Query(
+		"SELECT object_id, schema_name, table_name, fuzzy_status, decodable, reason, list_transform(columns, lambda c: "
+		"{'column_id': c.column_id, 'name': c.name, 'duckdb_name': c.duckdb_name, 'sql_type': c.sql_type, "
+		"'max_length': c.max_length, 'precision': c.precision, 'scale': c.scale, 'collation': c.collation, "
+		"'code_page': c.code_page, 'is_nullable': c.is_nullable, 'is_identity': c.is_identity, 'is_computed': "
+		"c.is_computed, 'duckdb_type': c.duckdb_type, 'decodable': c.decodable}) FROM mssql_backup_tables(" +
+		Str(source) + at + " WHERE type = 'U' AND NOT is_ms_shipped AND " + ScopeFilter(scope) + " ORDER BY object_id");
+	std::vector<SourceTable> tables;
+	std::map<int32_t, size_t> by_id;
+	for (const auto &row : rows) {
+		SourceTable t;
+		t.object_id = Int(row[0]);
+		t.schema_name = Text(row[1]);
+		t.table_name = Text(row[2]);
+		if (Text(row[3]) == "unrecoverable") {
+			t.unrecoverable = true;
+			t.reason = row[5].IsNull() ? Text(row[3]) : Text(row[5]);
+		} else if (!Bool(row[4])) {
+			// A table the scan does not read at all (a memory-optimized one, spec 101 part 2): skipped, named, whatever
+			// the unrecoverable policy -- no later version recovers it.
+			t.unreadable = row[5].IsNull() ? std::string("the scan does not read it") : Text(row[5]);
+		}
+		for (const auto &child : ListValue::GetChildren(row[6])) {
+			const auto &f = StructValue::GetChildren(child);
+			SourceColumn c;
+			c.column_id = Int(f[0]);
+			c.name = Text(f[1]);
+			c.duckdb_name = Text(f[2]);
+			c.sql_type = Text(f[3]);
+			c.max_length = Int(f[4]);
+			c.precision = Int(f[5]);
+			c.scale = Int(f[6]);
+			c.collation = Text(f[7]);
+			c.code_page = Int(f[8]);
+			c.is_nullable = Bool(f[9]);
+			c.is_identity = Bool(f[10]);
+			c.is_computed = Bool(f[11]);
+			c.duckdb_type = Text(f[12]);
+			if (!Bool(f[13])) {
+				// A column the scan does not read (a column set, computed from the sparse columns): not in the
+				// table's catalog entry, nor in the lake; the registry records it with no lake type.
+				t.omitted.push_back(std::move(c));
+				continue;
+			}
+			c.lake_type = LakeTypeOf(c.duckdb_type, c.crs);
+			if (c.sql_type == "json") {
+				c.lake_type = json_variant ? "VARIANT" : "VARCHAR";	 // the lake's json_type, whatever json_as read
+			}
+			t.columns.push_back(std::move(c));
+		}
+		// mssql_backup_table_changes adds these to a table's own columns, and a keyless table's lake form adds
+		// _mssql_rid: a column of the source so named would be listed twice.
+		for (const auto &c : t.columns) {
+			const auto lower = StringUtil::Lower(c.duckdb_name);
+			if (lower == "change_type" || lower == "_mssql_rid" || lower == "_mssql_old_rid" ||
+				lower == "_mssql_cause") {
+				t.unreadable = "its column " + c.duckdb_name +
+							   " is named as a column the change feed adds (change_type, _mssql_rid, _mssql_old_rid, "
+							   "_mssql_cause): not applied";
+			}
+		}
+		by_id[t.object_id] = tables.size();
+		tables.push_back(std::move(t));
+	}
+	if (tables.empty()) {
+		return tables;
+	}
+	// D4's key (is_row_key) and the clustered rowstore index, for D12's sort.
+	const auto indexes = session.Query(
+		"SELECT object_id, is_row_key, type = 'clustered', list_transform(key_columns, lambda k: {'column_id': "
+		"k.column_id, 'name': k.name, 'duckdb_name': k.duckdb_name, 'is_descending': k.is_descending}) FROM "
+		"mssql_backup_indexes(" +
+		Str(source) + at + " WHERE is_row_key OR type = 'clustered'");
+	for (const auto &row : indexes) {
+		auto found = by_id.find(Int(row[0]));
+		if (found == by_id.end()) {
+			continue;
+		}
+		auto &t = tables[found->second];
+		if (Bool(row[1])) {
+			t.key = KeyColumns(row[3]);
+		}
+		if (Bool(row[2]) && t.sorting.empty()) {
+			std::string sort;
+			bool orders = true;
+			for (const auto &k : ListValue::GetChildren(row[3])) {
+				const auto &f = StructValue::GetChildren(k);
+				const auto id = Int(f[0]);
+				const SourceColumn *column = nullptr;
+				for (const auto &c : t.columns) {
+					if (c.column_id == id) {
+						column = &c;
+					}
+				}
+				if (!column || !OrdersLikeDuckDB(column->sql_type)) {
+					orders = false;
+					break;
+				}
+				sort += (sort.empty() ? "" : ", ") + Id(column->duckdb_name) + (Bool(f[3]) ? " DESC" : " ASC");
+			}
+			if (orders && !sort.empty()) {
+				t.sorting = sort;
+				t.layout_reason = PROPOSED_SORT;
+			}
+		}
+	}
+	return tables;
+}
+
+std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const std::string &lake) {
+	std::vector<RegisteredTable> tables;
+	const auto rows = session.Query(
+		"SELECT object_id, schema_name, table_name, lake_schema, lake_table, mode, key_columns, "
+		"applied_backup_set::VARCHAR, status, sorting, partitioning, layout_reason FROM " +
+		RegistryTable(lake, "tables") + " ORDER BY object_id");
+	std::map<int32_t, size_t> by_id;
+	for (const auto &row : rows) {
+		RegisteredTable t;
+		t.object_id = Int(row[0]);
+		t.schema_name = Text(row[1]);
+		t.table_name = Text(row[2]);
+		t.lake_schema = Text(row[3]);
+		t.lake_table = Text(row[4]);
+		t.mode = Text(row[5]);
+		t.key = KeyColumns(row[6]);
+		t.applied_backup_set = Text(row[7]);
+		t.status = Text(row[8]);
+		t.sorting = Text(row[9]);
+		t.partitioning = Text(row[10]);
+		t.layout_reason = Text(row[11]);
+		by_id[t.object_id] = tables.size();
+		tables.push_back(std::move(t));
+	}
+	const auto columns = session.Query(
+		"SELECT object_id, column_id, duckdb_name, duckdb_type, lake_type, sql_type, max_length, "
+		"\"precision\", scale, \"collation\", code_page, is_nullable, is_identity, is_computed, crs, note FROM " +
+		RegistryTable(lake, "columns") + " ORDER BY object_id, column_id");
+	for (const auto &row : columns) {
+		auto found = by_id.find(Int(row[0]));
+		if (found == by_id.end()) {
+			continue;
+		}
+		auto &t = tables[found->second];
+		SourceColumn c;
+		c.column_id = Int(row[1]);
+		c.duckdb_name = Text(row[2]);
+		c.duckdb_type = Text(row[3]);
+		c.sql_type = Text(row[5]);
+		c.max_length = Int(row[6]);
+		c.precision = Int(row[7]);
+		c.scale = Int(row[8]);
+		c.collation = Text(row[9]);
+		c.code_page = Int(row[10]);
+		c.is_nullable = Bool(row[11]);
+		c.is_identity = Bool(row[12]);
+		c.is_computed = Bool(row[13]);
+		c.crs = Text(row[14]);
+		if (!row[4].IsNull()) {
+			t.columns.push_back({c.column_id, c.duckdb_name, c.duckdb_type, Text(row[4]), Text(row[15])});
+		}
+		t.described.push_back(ColumnDescription(c));
+	}
+	return tables;
+}
+
+std::map<int32_t, ChangedTable> ReadChangedTables(ApplySession &session, const std::string &source, int64_t from,
+												  int64_t to, const std::vector<RegisteredTable> &registered) {
+	// D4's kept key: the registry's, given to the feed, which names a key change against it.
+	std::string keys;
+	for (const auto &t : registered) {
+		if (t.status != "live" || t.key.empty()) {
+			continue;
+		}
+		std::string ids;
+		for (const auto &k : t.key) {
+			ids += (ids.empty() ? "" : ", ") + std::to_string(k.column_id);
+		}
+		keys += (keys.empty() ? "" : ", ") + std::to_string(t.object_id) + ": [" + ids + "]";
+	}
+	const auto rows = session.Query(
+		"SELECT object_id, row_changes, schema_events, status, reason FROM mssql_backup_changed_tables(" + Str(source) +
+		", start_version := " + std::to_string(from) + ", end_version := " + std::to_string(to) + ", recovery := true" +
+		(keys.empty() ? std::string() : ", keys := MAP {" + keys + "}::MAP(INTEGER, INTEGER[])") +
+		") WHERE NOT is_ms_shipped");
+	std::map<int32_t, ChangedTable> changed;
+	for (const auto &row : rows) {
+		ChangedTable c;
+		c.object_id = Int(row[0]);
+		c.row_changes = Bool(row[1]);
+		if (!row[2].IsNull()) {
+			for (const auto &e : ListValue::GetChildren(row[2])) {
+				c.events.push_back(Text(e));
+			}
+		}
+		c.unrecoverable = Text(row[3]) == "unrecoverable";
+		c.reason = Text(row[4]);
+		changed[c.object_id] = std::move(c);
+	}
+	return changed;
+}
+
+std::string LakeTableName(const std::string &lake, const std::string &schema, const std::string &table) {
+	return Id(lake) + "." + Id(schema) + "." + Id(table);
+}
+
+std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::string &source, int64_t version,
+										  const SourceTable &table) {
+	std::vector<std::string> sql;
+	const auto name = LakeTableName(lake, table.schema_name, table.table_name);
+	sql.push_back("CREATE SCHEMA IF NOT EXISTS " + Id(lake) + "." + Id(table.schema_name));
+	std::string create = "CREATE TABLE " + name + " (";
+	for (size_t i = 0; i < table.columns.size(); i++) {
+		create += (i ? ", " : "") + Id(table.columns[i].duckdb_name) + " " + table.columns[i].lake_type;
+	}
+	if (table.key.empty()) {
+		create += std::string(table.columns.empty() ? "" : ", ") + "_mssql_rid BLOB";
+	}
+	sql.push_back(create + ")");
+	if (!table.sorting.empty()) {
+		sql.push_back("ALTER TABLE " + name + " SET SORTED BY (" + table.sorting + ")");
+	}
+	if (!table.partitioning.empty()) {
+		sql.push_back("ALTER TABLE " + name + " SET PARTITIONED BY (" + table.partitioning + ")");
+	}
+	std::string select = LakeSelectList(table, "s");
+	if (table.key.empty()) {
+		select += std::string(table.columns.empty() ? "" : ", ") + "s._mssql_rid";
+	}
+	sql.push_back("INSERT INTO " + name + " (" + JoinIds(LakeColumnNames(table)) + ") SELECT " + select + " FROM " +
+				  SourceTableName(source, table) + " AS s AT (VERSION => " + std::to_string(version) + ")");
+	return sql;
+}
+
+std::vector<std::string> ReloadSql(const std::string &lake, const std::string &source, int64_t version,
+								   const SourceTable &table, const RegisteredTable &registered) {
+	const auto name = LakeTableName(lake, registered.lake_schema, registered.lake_table);
+	std::string select = LakeSelectList(table, "s");
+	if (table.key.empty()) {
+		select += std::string(table.columns.empty() ? "" : ", ") + "s._mssql_rid";
+	}
+	return {"DELETE FROM " + name, "INSERT INTO " + name + " (" + JoinIds(LakeColumnNames(table)) + ") SELECT " +
+									   select + " FROM " + SourceTableName(source, table) + " AS s AT (VERSION => " +
+									   std::to_string(version) + ")"};
+}
+
+std::vector<std::string> RowChangesSql(const std::string &lake, const std::string &source, int64_t from, int64_t to,
+									   const SourceTable &table, const RegisteredTable &registered) {
+	std::vector<std::string> sql;
+	const auto name = LakeTableName(lake, registered.lake_schema, registered.lake_table);
+	const auto changes = Id(CHANGES_TABLE);
+	const bool keyless = table.key.empty();
+	sql.push_back("CREATE OR REPLACE TEMP TABLE " + changes + " AS SELECT * FROM " +
+				  ChangesCall(source, from, to, table, keyless));
+	std::string set;
+	std::string insert_values;
+	for (const auto &c : table.columns) {
+		set += (set.empty() ? "" : ", ") + Id(c.duckdb_name) + " = " + Column("s", c.duckdb_name);
+		insert_values += (insert_values.empty() ? "" : ", ") + Column("s", c.duckdb_name);
+	}
+	if (keyless) {
+		// D4 (c): by rid. The deletes (a TRUNCATE's or a SWITCH OUT's rows among them), then the updates at their rid
+		// and the moves at their old rid (rid_moves), which take the new rid, and the inserts.
+		sql.push_back("DELETE FROM " + name + " WHERE _mssql_rid IN (SELECT _mssql_rid FROM " + changes +
+					  " WHERE change_type = 'delete')");
+		set += std::string(set.empty() ? "" : ", ") + "_mssql_rid = s._mssql_rid";
+		insert_values += std::string(insert_values.empty() ? "" : ", ") + "s._mssql_rid";
+		const auto select = LakeSelectList(table, "c");
+		const auto sep = std::string(select.empty() ? "" : ", ");
+		sql.push_back(
+			"MERGE INTO " + name + " AS l USING (SELECT " + select + sep +
+			"c._mssql_rid, coalesce(c._mssql_old_rid, c._mssql_rid) AS __mssql_match FROM " + changes +
+			" AS c WHERE c.change_type = 'update_postimage' UNION ALL SELECT " + select + sep +
+			"c._mssql_rid, NULL::BLOB FROM " + changes +
+			" AS c WHERE c.change_type = 'insert') AS s ON l._mssql_rid = s.__mssql_match WHEN MATCHED AND (" +
+			ValuesDiffer(table, "l", "s") + " OR l._mssql_rid IS DISTINCT FROM s._mssql_rid) THEN UPDATE SET " + set +
+			" WHEN NOT MATCHED THEN INSERT (" + JoinIds(LakeColumnNames(table)) + ") VALUES (" + insert_values + ")");
+	} else {
+		// D3 by D4's key: the rows a TRUNCATE or a SWITCH OUT removed deleted first (a key of Q's there is then an
+		// insert); the keys removed and not added again; one MERGE of the added rows, an update only where values
+		// differ (a REBUILD's rows touch nothing).
+		sql.push_back("DELETE FROM " + name + " AS l WHERE EXISTS (SELECT 1 FROM " + changes + " AS c WHERE c." +
+					  REMOVED + " AND c._mssql_cause IS NOT NULL AND " + KeyMatch(table.key, "l", "c") + ")");
+		sql.push_back("DELETE FROM " + name + " AS l WHERE EXISTS (SELECT 1 FROM " + changes + " AS c WHERE c." +
+					  REMOVED + " AND c._mssql_cause IS NULL AND " + KeyMatch(table.key, "l", "c") +
+					  ") AND NOT EXISTS (SELECT 1 FROM " + changes + " AS a WHERE a." + ADDED + " AND " +
+					  KeyMatch(table.key, "l", "a") + ")");
+		sql.push_back("MERGE INTO " + name + " AS l USING (SELECT " + LakeSelectList(table, "c") + " FROM " + changes +
+					  " AS c WHERE c." + ADDED + ") AS s ON " + KeyMatch(table.key, "l", "s") + " WHEN MATCHED AND " +
+					  ValuesDiffer(table, "l", "s") + " THEN UPDATE SET " + set + " WHEN NOT MATCHED THEN INSERT (" +
+					  JoinIds(LakeColumnNames(table)) + ") VALUES (" + insert_values + ")");
+	}
+	sql.push_back("DROP TABLE " + changes);
+	return sql;
+}
+
+std::string RowCountsSql(const SourceTable &table, const RegisteredTable &) {
+	const auto changes = Id(CHANGES_TABLE);
+	if (table.key.empty()) {
+		return "SELECT count(*) FILTER (WHERE a.change_type = 'insert'), count(*) FILTER (WHERE a.change_type = "
+			   "'update_postimage' AND " +
+			   ValuesDiffer(table, "a", "r") + "), (SELECT count(*) FROM " + changes +
+			   " WHERE change_type = 'delete') FROM " + changes + " AS a LEFT JOIN " + changes +
+			   " AS r ON r.change_type = 'update_preimage' AND a.change_type = 'update_postimage' AND r._mssql_rid = "
+			   "coalesce(a._mssql_old_rid, a._mssql_rid) WHERE a.change_type IN ('insert', 'update_postimage')";
+	}
+	const auto removed = "(SELECT * FROM " + changes + " WHERE " + REMOVED + " AND _mssql_cause IS NULL)";
+	const auto added = "(SELECT * FROM " + changes + " WHERE " + ADDED + ")";
+	return "SELECT (SELECT count(*) FROM " + added + " AS a WHERE NOT EXISTS (SELECT 1 FROM " + removed +
+		   " AS r WHERE " + KeyMatch(table.key, "a", "r") + ")), (SELECT count(*) FROM " + added + " AS a JOIN " +
+		   removed + " AS r ON " + KeyMatch(table.key, "a", "r") + " WHERE " + ValuesDiffer(table, "a", "r") +
+		   "), (SELECT count(*) FROM " + removed + " AS r WHERE NOT EXISTS (SELECT 1 FROM " + added + " AS a WHERE " +
+		   KeyMatch(table.key, "a", "r") + ")) + (SELECT count(*) FROM " + changes + " WHERE " + REMOVED +
+		   " AND _mssql_cause IS NOT NULL)";
+}
+
+std::string ColumnDescription(const SourceColumn &c) {
+	return std::to_string(c.column_id) + "|" + c.duckdb_name + "|" + c.duckdb_type + "|" + c.sql_type + "|" +
+		   std::to_string(c.max_length) + "|" + std::to_string(c.precision) + "|" + std::to_string(c.scale) + "|" +
+		   c.collation + "|" + std::to_string(c.code_page) + "|" + (c.is_nullable ? "1" : "0") +
+		   (c.is_identity ? "1" : "0") + (c.is_computed ? "1" : "0") + "|" + c.crs;
+}
+
+std::vector<std::string> RegisterTableSql(const std::string &lake, const SourceTable &table,
+										  const std::string &backup_set, const std::string &lake_schema,
+										  const std::string &lake_table) {
+	std::vector<std::string> sql;
+	const auto id = std::to_string(table.object_id);
+	sql.push_back("DELETE FROM " + RegistryTable(lake, "tables") + " WHERE object_id = " + id);
+	sql.push_back("DELETE FROM " + RegistryTable(lake, "columns") + " WHERE object_id = " + id);
+	std::string key = "[";
+	for (size_t i = 0; i < table.key.size(); i++) {
+		key += std::string(i ? ", " : "") + "{'column_id': " + std::to_string(table.key[i].column_id) +
+			   ", 'name': " + Str(table.key[i].name) + ", 'duckdb_name': " + Str(table.key[i].duckdb_name) + "}";
+	}
+	key += "]::STRUCT(column_id INTEGER, \"name\" VARCHAR, duckdb_name VARCHAR)[]";
+	auto nullable = [](const std::string &text) { return text.empty() ? std::string("NULL") : Str(text); };
+	sql.push_back("INSERT INTO " + RegistryTable(lake, "tables") +
+				  " (object_id, schema_name, table_name, lake_schema, lake_table, mode, keep_history, key_columns, "
+				  "applied_backup_set, status, as_read, sorting, partitioning, layout_reason, reason) VALUES (" +
+				  id + ", " + Str(table.schema_name) + ", " + Str(table.table_name) + ", " + Str(lake_schema) + ", " +
+				  Str(lake_table) + ", 'mirror', false, " + key + ", " +
+				  (backup_set.empty() ? std::string("NULL") : Str(backup_set) + "::UUID") + ", 'live', false, " +
+				  nullable(table.sorting) + ", " + nullable(table.partitioning) + ", " + nullable(table.layout_reason) +
+				  ", NULL)");
+	std::vector<const SourceColumn *> all;
+	for (const auto &c : table.columns) {
+		all.push_back(&c);
+	}
+	for (const auto &c : table.omitted) {
+		all.push_back(&c);
+	}
+	if (!all.empty()) {
+		std::string insert = "INSERT INTO " + RegistryTable(lake, "columns") +
+							 " (object_id, column_id, name, duckdb_name, sql_type, max_length, \"precision\", scale, "
+							 "\"collation\", code_page, is_nullable, is_identity, is_computed, duckdb_type, lake_type, "
+							 "crs, note) VALUES ";
+		for (size_t i = 0; i < all.size(); i++) {
+			const auto &c = *all[i];
+			insert += std::string(i ? ", " : "") + "(" + id + ", " + std::to_string(c.column_id) + ", " + Str(c.name) +
+					  ", " + Str(c.duckdb_name) + ", " + Str(c.sql_type) + ", " + std::to_string(c.max_length) + ", " +
+					  std::to_string(c.precision) + ", " + std::to_string(c.scale) + ", " + nullable(c.collation) +
+					  ", " + (c.code_page ? std::to_string(c.code_page) : std::string("NULL")) + ", " +
+					  (c.is_nullable ? "true" : "false") + ", " + (c.is_identity ? "true" : "false") + ", " +
+					  (c.is_computed ? "true" : "false") + ", " + Str(c.duckdb_type) + ", " + nullable(c.lake_type) +
+					  ", " + nullable(c.crs) + ", " + nullable(c.note) + ")";
+		}
+		sql.push_back(insert);
+	}
+	return sql;
+}
+
+std::string SetTableStateSql(const std::string &lake, int32_t object_id, const std::string &backup_set,
+							 const std::string &status) {
+	return "UPDATE " + RegistryTable(lake, "tables") +
+		   " SET applied_backup_set = " + (backup_set.empty() ? std::string("NULL") : Str(backup_set) + "::UUID") +
+		   ", status = " + Str(status) + " WHERE object_id = " + std::to_string(object_id);
+}
+
+}  // namespace backup
+}  // namespace mssql
+}  // namespace duckdb

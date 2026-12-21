@@ -1,0 +1,781 @@
+# name: test/sql/ducklake/ducklake_apply_tables.test
+# description: Spec 089 PR 2b: mssql_backup_apply's tables in mirror -- a table the lake lacks made and loaded (a commit each, or in its step), its rows then moved by key or by rid, a table dropped at the source dropped; every snapshot of the lake equals the source's version under recovery, row for row (a keyless table's rids too); the scope, the layout, the other writers, appliers at once, the DuckLake profile's types
+# group: [ducklake]
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+SET TimeZone = 'UTC';
+
+# The source is read under recovery (no dirt in the lake).
+statement ok
+ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS raw (TYPE mssql_backup, history true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables.ducklake' AS lake (DATA_PATH '{TEST_DIR}/tables/');
+
+statement error
+SELECT * FROM mssql_backup_apply('raw', 'lake');
+----
+is attached without recovery
+
+statement ok
+DETACH raw;
+
+statement ok
+ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', unrecoverable := 'as_read');
+----
+is not built yet
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', unrecoverable := 'never');
+----
+unrecoverable is 'skip' or 'strict'
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', initial_load := 'later');
+----
+initial_load is 'per_table' or 'atomic'
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', tables := ['dbo.*', NULL]);
+----
+a pattern of tables is NULL
+
+# The plan of the first version: each of its twelve tables loaded in a commit of its own (D11's per_table), then the
+# version's own commit.
+query III
+SELECT count(DISTINCT commit_index), count(*) FILTER (WHERE starts_with(statement, 'CREATE TABLE lake.dbo.')),
+       max(commit_index) FILTER (WHERE starts_with(statement, 'UPDATE lake.__mssql_backup.config SET value'))
+FROM mssql_backup_apply_plan('src', 'lake') WHERE step = 1;
+----
+13	12	13
+
+# Every version applied: a snapshot each, after the twelve loads.
+query IIII
+SELECT count(*), sum(tables_changed), bool_and(len(tables_skipped) = 0), max(retries) FROM mssql_backup_apply('src', 'lake');
+----
+21	74	true	0
+
+query II
+SELECT count(*) FILTER (WHERE starts_with(commit_extra_info, '{"loading"')), count(*) FILTER (WHERE starts_with(commit_extra_info, '{"backup_set_guid"'))
+FROM ducklake_snapshots('lake') WHERE author = 'mssql_backup_apply';
+----
+12	21
+
+query I
+SELECT count(*) FROM lake.__mssql_backup.imports WHERE role = 'loading';
+----
+0
+
+# The registry's tables: the key each is matched by (D4; a heap and a clustered columnstore keyless, by _mssql_rid),
+# the sort D12 proposed (the clustered key), the table dropped at the source (filler, c03).
+query IIIT
+SELECT table_name, status, len(key_columns), sorting FROM lake.__mssql_backup.tables ORDER BY table_name;
+----
+cci	live	0	NULL
+cci_bm	live	0	NULL
+cci_bulk	live	0	NULL
+cci_control	live	0	NULL
+cci_ds	live	0	NULL
+control	live	0	NULL
+filler	dropped	1	id ASC
+h	live	0	NULL
+h_load	live	0	NULL
+h_rebuild	live	0	NULL
+h_shrink	live	0	NULL
+h_slots	live	0	NULL
+k	live	1	id ASC
+lob_t	live	1	id ASC
+quiet	live	1	id ASC
+t0_upd	live	1	id ASC
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' AND table_name = 'filler';
+----
+0
+
+query TTT
+SELECT name, sql_type, lake_type FROM lake.__mssql_backup.columns c JOIN lake.__mssql_backup.tables t USING (object_id)
+WHERE t.table_name = 'k' ORDER BY column_id;
+----
+id	int	INTEGER
+v	int	INTEGER
+note	varchar(40)	VARCHAR
+pad	char(100)	VARCHAR
+
+query IIII
+SELECT count(*), count(*) FILTER (WHERE status = 'live'), bool_and(NOT lagging),
+       bool_and(applied_backup_set = (SELECT value FROM lake.__mssql_backup.config WHERE key = 'head')::UUID)
+FROM mssql_backup_import_status('lake');
+----
+16	15	true	true
+
+# Each version's snapshot equals the source at that version, table by table, row for row (EXCEPT ALL both ways), a
+# keyless table's _mssql_rid among its columns: the moves of a heap REBUILD and a shrink, refilled slots, a CCI's tuple
+# mover, the tables made and dropped.
+statement ok
+CREATE TABLE applied AS SELECT v.snapshot_id AS version, s.snapshot_id AS sid FROM lake.__mssql_backup.imports i
+JOIN mssql_backup_snapshots('src') v USING (backup_set_guid)
+JOIN ducklake_snapshots('lake') s ON s.author = 'mssql_backup_apply'
+ AND starts_with(s.commit_extra_info, '{"backup_set_guid":"' || i.backup_set_guid::VARCHAR || '"')
+WHERE i.role = 'snapshot';
+
+query I
+SELECT count(*) FROM applied;
+----
+21
+
+loop n 1 22
+
+statement ok
+SET VARIABLE cmp = (SELECT string_agg(format('SELECT {} AS t, (SELECT count(*) FROM (SELECT {} FROM lake.{}.{} AT (VERSION => {}) EXCEPT ALL SELECT {} FROM src.{}.{} AT (VERSION => {}))) AS lake_only, (SELECT count(*) FROM (SELECT {} FROM src.{}.{} AT (VERSION => {}) EXCEPT ALL SELECT {} FROM lake.{}.{} AT (VERSION => {}))) AS src_only, (SELECT count(*) FROM src.{}.{} AT (VERSION => {})) AS src_rows',
+    '''' || t.table_name || '''', c, s, n, a.sid, c, s, n, {n}, c, s, n, {n}, c, s, n, a.sid, s, n, {n}), ' UNION ALL ')
+  FROM (SELECT t.table_name, '"' || t.schema_name || '"' AS s, '"' || t.table_name || '"' AS n,
+          array_to_string(list_transform(t.columns, lambda c: '"' || c.duckdb_name || '"') || CASE WHEN r.key_columns = [] THEN ['_mssql_rid'] ELSE [] END, ', ') AS c
+        FROM mssql_backup_tables('src', version := {n}, recovery := true) t JOIN lake.__mssql_backup.tables r USING (object_id)
+        WHERE t.type = 'U' AND NOT t.is_ms_shipped) t, applied a WHERE a.version = {n});
+
+query I
+SELECT count(*) FROM query(getvariable('cmp')) WHERE lake_only <> 0 OR src_only <> 0;
+----
+0
+
+endloop
+
+query II
+SELECT count(*), sum(src_rows) FROM query(getvariable('cmp'));
+----
+15	317885
+
+# 'latest' into another lake: one step, the same tables and rows as every version applied (the route does not matter).
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_latest.ducklake' AS latest (DATA_PATH '{TEST_DIR}/tables_latest/');
+
+query II
+SELECT version, transition FROM mssql_backup_apply('src', 'latest', step := 'latest');
+----
+21	first
+
+statement ok
+SET VARIABLE same = (SELECT string_agg(format('SELECT (SELECT count(*) FROM (SELECT * FROM lake.{}.{} EXCEPT ALL SELECT * FROM latest.{}.{})) + (SELECT count(*) FROM (SELECT * FROM latest.{}.{} EXCEPT ALL SELECT * FROM lake.{}.{})) AS d',
+    s, n, s, n, s, n, s, n), ' UNION ALL ')
+  FROM (SELECT '"' || lake_schema || '"' AS s, '"' || lake_table || '"' AS n FROM lake.__mssql_backup.tables WHERE status = 'live'));
+
+query II
+SELECT count(*), sum(d) FROM query(getvariable('same'));
+----
+15	0
+
+statement ok
+DETACH latest;
+
+# initial_load := 'atomic': a version's loads in its own commit, one snapshot each.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_atomic.ducklake' AS atomic (DATA_PATH '{TEST_DIR}/tables_atomic/');
+
+statement ok
+SET VARIABLE v3 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 3);
+
+query II
+SELECT version, tables_changed FROM mssql_backup_apply('src', 'atomic', initial_load := 'atomic', until := getvariable('v3')) ORDER BY version;
+----
+1	12
+2	3
+3	6
+
+query I
+SELECT count(*) FROM ducklake_snapshots('atomic') WHERE author = 'mssql_backup_apply';
+----
+3
+
+statement ok
+DETACH atomic;
+
+# The scope (tables := / schemas := GLOBs, case-insensitive), fixed at the first step; the layout's overrides.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_scope.ducklake' AS scoped (DATA_PATH '{TEST_DIR}/tables_scope/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'scoped', tables := ['DBO.K', 'dbo.h_*'], until := getvariable('v3'),
+       sorting := MAP {'dbo.k': 'v DESC'}, partitioning := MAP {'dbo.h_load': 'bucket(4, id)'});
+----
+3
+
+query TTTT
+SELECT table_name, sorting, partitioning, layout_reason FROM scoped.__mssql_backup.tables ORDER BY table_name;
+----
+h_load	NULL	bucket(4, id)	partitioning given
+h_rebuild	NULL	NULL	NULL
+h_shrink	NULL	NULL	NULL
+h_slots	NULL	NULL	NULL
+k	v DESC	NULL	sorting given
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'scoped', tables := ['dbo.*']);
+----
+fixed at its first step
+
+query I
+SELECT count(*) FROM mssql_backup_apply_plan('src', 'scoped', tables := ['DBO.K', 'dbo.h_*'], until := getvariable('v3'));
+----
+0
+
+# Another writer's change to an imported table (D13): rows written refused, then accepted and recorded; its columns
+# changed refused; the table gone refused whatever the policy.
+statement ok
+SET VARIABLE v5 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 5);
+
+statement ok
+INSERT INTO scoped.dbo.k (id, v, note, pad) VALUES (-1, 0, 'mine', 'x');
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'scoped', until := getvariable('v5'));
+----
+wrote rows of the lake table dbo.k: a foreign write
+
+query II
+SELECT version, len(foreign_snapshots) FROM mssql_backup_apply('src', 'scoped', foreign_writes := 'ignore', until := getvariable('v5')) ORDER BY version;
+----
+4	1
+5	0
+
+statement ok
+ALTER TABLE scoped.dbo.h_slots ADD COLUMN extra INTEGER;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'scoped');
+----
+the columns of the lake table dbo.h_slots are not those the applier made
+
+statement ok
+ALTER TABLE scoped.dbo.h_slots DROP COLUMN extra;
+
+statement ok
+DROP TABLE scoped.dbo.h_shrink;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'scoped', foreign_writes := 'ignore');
+----
+is gone: dropped or renamed by another writer
+
+statement ok
+DETACH scoped;
+
+# Review of #851, the registry's states made by hand (another writer's rows, accepted): a column dropped and added
+# again under its name -- its column id another -- makes the table again from Q, keeping the sort the first call gave;
+# a column's description changed (a widened varchar) rewrites the registry's rows; a table the registry has as
+# dropped that the source has again is loaded again.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_review.ducklake' AS rv (DATA_PATH '{TEST_DIR}/tables_review/');
+
+statement ok
+SET VARIABLE v7 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 7);
+
+statement ok
+SET VARIABLE v9 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 9);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'rv', tables := ['dbo.k'], sorting := MAP {'dbo.k': 'v DESC'}, partitioning := MAP {'dbo.k': 'bucket(2, id)'}, until := getvariable('v3'));
+----
+3
+
+statement ok
+SET VARIABLE k_id = (SELECT table_id FROM ducklake_table_info('rv') WHERE table_name = 'k');
+
+statement ok
+UPDATE rv.__mssql_backup.columns SET column_id = column_id + 100 WHERE name = 'v';
+
+query II
+SELECT version, tables_changed FROM mssql_backup_apply('src', 'rv', foreign_writes := 'ignore', until := getvariable('v5')) ORDER BY version;
+----
+4	1
+5	1
+
+query TTT
+SELECT sorting, partitioning, layout_reason FROM rv.__mssql_backup.tables WHERE table_name = 'k';
+----
+v DESC	bucket(2, id)	sorting given; partitioning given
+
+# Made again: another lake table (its DuckLake id), not the registry's rows rewritten alone.
+query IIII
+SELECT (SELECT table_id FROM ducklake_table_info('rv') WHERE table_name = 'k') <> getvariable('k_id'),
+       (SELECT count(*) FROM rv.__mssql_backup.columns WHERE column_id > 100),
+       (SELECT count(*) FROM (SELECT * FROM rv.dbo.k EXCEPT ALL SELECT * FROM src.dbo.k AT (VERSION => 5))),
+       (SELECT count(*) FROM (SELECT * FROM src.dbo.k AT (VERSION => 5) EXCEPT ALL SELECT * FROM rv.dbo.k));
+----
+true	0	0	0
+
+statement ok
+UPDATE rv.__mssql_backup.columns SET max_length = 1 WHERE name = 'note';
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'rv', foreign_writes := 'ignore', until := getvariable('v7'));
+----
+2
+
+query I
+SELECT max_length FROM rv.__mssql_backup.columns WHERE name = 'note';
+----
+40
+
+statement ok
+UPDATE rv.__mssql_backup.tables SET status = 'dropped' WHERE table_name = 'k';
+
+statement ok
+DROP TABLE rv.dbo.k;
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'rv', foreign_writes := 'ignore', until := getvariable('v9'));
+----
+2
+
+query TIIITT
+SELECT status, (SELECT count(*) FROM rv.__mssql_backup.tables), (SELECT count(*) FROM (SELECT * FROM rv.dbo.k EXCEPT ALL SELECT * FROM src.dbo.k AT (VERSION => 9))),
+       (SELECT count(*) FROM (SELECT * FROM src.dbo.k AT (VERSION => 9) EXCEPT ALL SELECT * FROM rv.dbo.k)), sorting, partitioning
+FROM rv.__mssql_backup.tables WHERE table_name = 'k';
+----
+live	1	0	0	v DESC	bucket(2, id)
+
+statement ok
+DETACH rv;
+
+# Appliers at once, each table loaded by one of them and each version applied once (the head's count moved by every
+# commit, a load's too: the others plan again).
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_three.ducklake' AS three (DATA_PATH '{TEST_DIR}/tables_three/');
+
+statement ok
+CREATE TABLE ran (applier INTEGER, version BIGINT);
+
+concurrentloop i 0 3
+
+statement ok
+INSERT INTO ran SELECT {i}, version FROM mssql_backup_apply('src', 'three', tables := ['dbo.k', 'dbo.h*', 'dbo.control']);
+
+endloop
+
+query II
+SELECT count(*), count(DISTINCT version) FROM ran;
+----
+21	21
+
+query II
+SELECT count(*), count(DISTINCT object_id) FROM three.__mssql_backup.tables;
+----
+7	7
+
+query I
+SELECT count(*) FROM ducklake_snapshots('three') WHERE starts_with(commit_extra_info, '{"loading"');
+----
+7
+
+statement ok
+DETACH three;
+
+statement ok
+DETACH lake;
+
+# A table another writer made and dropped before the applier's first commit is the lake's own history, not a foreign
+# write to a table the registry follows.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_before.ducklake' AS before (DATA_PATH '{TEST_DIR}/tables_before/');
+
+statement ok
+CREATE SCHEMA before.dbo;
+
+statement ok
+CREATE TABLE before.dbo.k (x INTEGER);
+
+statement ok
+DROP TABLE before.dbo.k;
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'before', tables := ['dbo.k'], until := getvariable('v3'));
+----
+3
+
+statement ok
+DETACH before;
+
+# A key column renamed (keys: sp_rename of c_rename's primary key column): the registry's key takes its new name, which
+# the next step's statements match by.
+statement ok
+ATTACH 'test/data/backup/keys/*.bak' AS keys (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_keys.ducklake' AS lkeys (DATA_PATH '{TEST_DIR}/tables_keys/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('keys', 'lkeys');
+----
+2
+
+query T
+SELECT key_columns FROM lkeys.__mssql_backup.tables WHERE table_name = 'c_rename';
+----
+[{'column_id': 1, 'name': rid, 'duckdb_name': rid}]
+
+query I
+SELECT count(*) FROM (SELECT * FROM lkeys.dbo.c_rename EXCEPT ALL SELECT * FROM keys.dbo.c_rename);
+----
+0
+
+statement ok
+DETACH lkeys;
+
+# A table renamed at the source (chain_shapes: ren_old to ren_new at csh_log2) follows in the lake, through a temporary
+# name.
+statement ok
+ATTACH 'test/data/backup/chain_shapes/*.[bt][ar][kn]' AS sh (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_shapes.ducklake' AS lsh (DATA_PATH '{TEST_DIR}/tables_shapes/');
+
+statement ok
+SET VARIABLE s3 = (SELECT backup_set_guid FROM mssql_backup_snapshots('sh') WHERE snapshot_id = 3);
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_apply('sh', 'lsh', tables := ['dbo.ren*'], until := getvariable('s3'));
+----
+true
+
+query TTT
+SELECT table_name, lake_table, status FROM lsh.__mssql_backup.tables;
+----
+ren_new	ren_new	live
+
+query III
+SELECT (SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lsh' AND table_name LIKE 'ren%'),
+       (SELECT count(*) FROM (SELECT * FROM lsh.dbo.ren_new EXCEPT ALL SELECT * FROM sh.dbo.ren_new AT (VERSION => 3))),
+       (SELECT count(*) FROM (SELECT * FROM sh.dbo.ren_new AT (VERSION => 3) EXCEPT ALL SELECT * FROM lsh.dbo.ren_new));
+----
+1	0	0
+
+statement ok
+DETACH lsh;
+
+# The DuckLake profile's types (D6): a vector a LIST, a geography's CRS kept in the registry, a column set left out (and
+# recorded), a sql_variant's time(7) and datetimeoffset(7) with the 100 ns digit truncated as their columns are read.
+statement ok
+ATTACH 'test/data/backup/vector/*.bak' AS vec (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_types.ducklake' AS types (DATA_PATH '{TEST_DIR}/tables_types/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('vec', 'types');
+----
+2
+
+query I
+SELECT DISTINCT data_type FROM duckdb_columns() WHERE database_name = 'types' AND data_type LIKE 'FLOAT%' ORDER BY 1;
+----
+FLOAT[]
+
+statement ok
+DETACH types;
+
+statement ok
+ATTACH 'test/data/backup/clr_types/*.bak' AS clr (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_clr.ducklake' AS lclr (DATA_PATH '{TEST_DIR}/tables_clr/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('clr', 'lclr');
+----
+2
+
+query TTT
+SELECT DISTINCT duckdb_type, lake_type, crs FROM lclr.__mssql_backup.columns WHERE crs IS NOT NULL;
+----
+GEOMETRY('OGC:CRS84')	GEOMETRY	OGC:CRS84
+
+statement ok
+DETACH lclr;
+
+statement ok
+ATTACH 'test/data/backup/sparse/*.bak' AS sp (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_sparse.ducklake' AS lsp (DATA_PATH '{TEST_DIR}/tables_sparse/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('sp', 'lsp');
+----
+2
+
+query TTT
+SELECT name, sql_type, lake_type FROM lsp.__mssql_backup.columns c JOIN lsp.__mssql_backup.tables t USING (object_id)
+WHERE t.table_name = 'colset_sparse' AND c.lake_type IS NULL;
+----
+cs	xml	NULL
+
+query I
+SELECT count(*) FROM (SELECT * FROM lsp.dbo.colset_sparse EXCEPT ALL SELECT * FROM sp.dbo.colset_sparse);
+----
+0
+
+statement ok
+DETACH lsp;
+
+statement ok
+ATTACH 'test/data/backup/variant/*.bak' AS var (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_variant.ducklake' AS lvar (DATA_PATH '{TEST_DIR}/tables_variant/');
+
+# Into Parquet, where DuckLake refuses the tags D6 retags.
+statement ok
+CALL lvar.set_option('data_inlining_row_limit', 0);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('var', 'lvar');
+----
+2
+
+query TT
+SELECT v::VARCHAR, variant_typeof(v) FROM lvar.dbo.v_edges WHERE id = 24;
+----
+10:00:00.123456	TIME_MICROS
+
+query II
+SELECT (SELECT count(*) FROM var.dbo.v_edges WHERE variant_typeof(v) IN ('TIME_NANOS', 'TIMESTAMP_NANOS_TZ', 'TIMESTAMP_SEC', 'TIMESTAMP_MILIS')) > 0,
+       (SELECT count(*) FROM lvar.dbo.v_edges WHERE variant_typeof(v) IN ('TIME_NANOS', 'TIMESTAMP_NANOS_TZ', 'TIMESTAMP_SEC', 'TIMESTAMP_MILIS'));
+----
+true	0
+
+statement ok
+DETACH lvar;
+
+# json (SQL Server 2025): a VARIANT in the lake by default, the DuckLake profile's (owner, 2026-12-21: Parquet prunes
+# rowgroups by a VARIANT's statistics), never a JSON -- a value DuckDB's JSON refuses (a lone surrogate's escape) left
+# the Parquet file unreadable. Written into Parquet, not inlined (review of #851): DuckDB 2.0.1's Parquet writer shreds
+# every distinct key of a VARIANT into a column of its own, so a json column whose documents hold more than 1000
+# distinct keys when its table is made is a VARCHAR, its text, with the reason in the registry (j_corpus, j_row, j_page:
+# documents of 1000 to 70,000 keys); the others are VARIANTs, their text read as DuckDB's JSON -> VARIANT cast reads it
+# (that document NULL), as the source attached with json_as 'variant' reads it -- an integer of 2^63 or more a
+# DECIMAL(20,0) (mssql_backup_lake_variant: a UINT64 past 2^63, which DuckLake refuses in Parquet).
+statement ok
+ATTACH 'test/data/backup/json/*.bak' AS js (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'test/data/backup/json/*.bak' AS jv (TYPE mssql_backup, history true, recovery true, json_as 'variant');
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_json.ducklake' AS ljs (DATA_PATH '{TEST_DIR}/tables_json/');
+
+statement ok
+CALL ljs.set_option('data_inlining_row_limit', 0);
+
+statement error
+SELECT * FROM mssql_backup_apply('js', 'ljs', json_type := 'json');
+----
+json_type is 'variant' or 'varchar'
+
+query I
+SELECT count(*) FROM mssql_backup_apply('js', 'ljs');
+----
+2
+
+query TTTT
+SELECT t.table_name, c.name, c.lake_type, c.note LIKE '%more than 1000 distinct keys%'
+FROM ljs.__mssql_backup.columns c JOIN ljs.__mssql_backup.tables t USING (object_id) WHERE c.sql_type = 'json' ORDER BY 1, 2;
+----
+j_added	jd	VARIANT	NULL
+j_added	jn	VARIANT	NULL
+j_corpus	j	VARCHAR	true
+j_mod	j	VARIANT	NULL
+j_page	j	VARCHAR	true
+j_row	j	VARCHAR	true
+j_rows	j	VARIANT	NULL
+
+query T
+SELECT value FROM ljs.__mssql_backup.config WHERE key = 'json_type';
+----
+variant
+
+# The text column: every document exactly, the lone surrogate's too.
+query II
+SELECT (SELECT count(*) FROM (SELECT id, j FROM ljs.dbo.j_corpus EXCEPT ALL SELECT id, j::VARCHAR FROM js.dbo.j_corpus)),
+       (SELECT count(*) FROM (SELECT id, j::VARCHAR FROM js.dbo.j_corpus EXCEPT ALL SELECT id, j FROM ljs.dbo.j_corpus));
+----
+0	0
+
+# The VARIANT columns: as the source read with json_as 'variant' gives them.
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM ljs.dbo.j_rows EXCEPT ALL SELECT * FROM jv.dbo.j_rows)),
+       (SELECT count(*) FROM (SELECT * FROM jv.dbo.j_rows EXCEPT ALL SELECT * FROM ljs.dbo.j_rows));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM ljs.dbo.j_mod EXCEPT ALL SELECT * FROM jv.dbo.j_mod)),
+       (SELECT count(*) FROM (SELECT * FROM jv.dbo.j_mod EXCEPT ALL SELECT * FROM ljs.dbo.j_mod));
+----
+0	0
+
+statement ok
+DETACH ljs;
+
+# The source attached with json_as 'variant': the same columns VARIANTs, kept as read, and the same ones text.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_json_variant.ducklake' AS ljv (DATA_PATH '{TEST_DIR}/tables_json_variant/');
+
+statement ok
+CALL ljv.set_option('data_inlining_row_limit', 0);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('jv', 'ljv');
+----
+2
+
+query TTT
+SELECT DISTINCT c.duckdb_type, c.lake_type, c.note IS NOT NULL FROM ljv.__mssql_backup.columns c WHERE c.sql_type = 'json' ORDER BY ALL;
+----
+VARIANT	VARCHAR	true
+VARIANT	VARIANT	false
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM ljv.dbo.j_rows EXCEPT ALL SELECT * FROM jv.dbo.j_rows)),
+       (SELECT count(*) FROM (SELECT * FROM jv.dbo.j_rows EXCEPT ALL SELECT * FROM ljv.dbo.j_rows));
+----
+0	0
+
+statement ok
+DETACH ljv;
+
+# json_type := 'varchar': every json column its text; a later call giving 'variant' makes the tables whose json columns
+# turn VARIANTs again (another lake table) and leaves those that stay text (probed first), and is recorded. A call
+# giving another json_type with nothing to apply is refused.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_json_text.ducklake' AS ljt (DATA_PATH '{TEST_DIR}/tables_json_text/');
+
+statement ok
+CALL ljt.set_option('data_inlining_row_limit', 0);
+
+statement ok
+SET VARIABLE j1 = (SELECT backup_set_guid FROM mssql_backup_snapshots('js') WHERE snapshot_id = 1);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('js', 'ljt', json_type := 'varchar', until := getvariable('j1'));
+----
+1
+
+query TTI
+SELECT DISTINCT c.lake_type, (SELECT value FROM ljt.__mssql_backup.config WHERE key = 'json_type'),
+       (SELECT count(*) FROM (SELECT id, j::VARCHAR FROM js.dbo.j_corpus AT (VERSION => 1) EXCEPT ALL SELECT id, j FROM ljt.dbo.j_corpus))
+FROM ljt.__mssql_backup.columns c WHERE sql_type = 'json';
+----
+VARCHAR	varchar	0
+
+statement ok
+SET VARIABLE rows_id = (SELECT table_id FROM ducklake_table_info('ljt') WHERE table_name = 'j_rows');
+
+statement ok
+SET VARIABLE corpus_id = (SELECT table_id FROM ducklake_table_info('ljt') WHERE table_name = 'j_corpus');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('js', 'ljt', json_type := 'variant');
+----
+1
+
+query TTTT
+SELECT (SELECT value FROM ljt.__mssql_backup.config WHERE key = 'json_type'),
+       (SELECT lake_type FROM ljt.__mssql_backup.columns c JOIN ljt.__mssql_backup.tables t USING (object_id) WHERE t.table_name = 'j_rows' AND c.name = 'j'),
+       (SELECT table_id FROM ducklake_table_info('ljt') WHERE table_name = 'j_rows') <> getvariable('rows_id'),
+       (SELECT table_id FROM ducklake_table_info('ljt') WHERE table_name = 'j_corpus') = getvariable('corpus_id');
+----
+variant	VARIANT	true	true
+
+statement error
+SELECT * FROM mssql_backup_apply('js', 'ljt', json_type := 'varchar');
+----
+takes effect at a version applied
+
+statement ok
+DETACH ljt;
+
+# TRUNCATEs, a SWITCH OUT, partitions, REBUILDs (moves): each version equals the source.
+statement ok
+ATTACH 'test/data/backup/moves/moves_*.[bt][ar][kn]' AS mv (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_moves.ducklake' AS lmv (DATA_PATH '{TEST_DIR}/tables_moves/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('mv', 'lmv');
+----
+3
+
+statement ok
+CREATE TABLE mv_applied AS SELECT v.snapshot_id AS version, s.snapshot_id AS sid FROM lmv.__mssql_backup.imports i
+JOIN mssql_backup_snapshots('mv') v USING (backup_set_guid)
+JOIN ducklake_snapshots('lmv') s ON s.author = 'mssql_backup_apply'
+ AND starts_with(s.commit_extra_info, '{"backup_set_guid":"' || i.backup_set_guid::VARCHAR || '"')
+WHERE i.role = 'snapshot';
+
+loop n 1 4
+
+statement ok
+SET VARIABLE cmp = (SELECT string_agg(format('SELECT {} AS t, (SELECT count(*) FROM (SELECT {} FROM lmv.{}.{} AT (VERSION => {}) EXCEPT ALL SELECT {} FROM mv.{}.{} AT (VERSION => {}))) AS lake_only, (SELECT count(*) FROM (SELECT {} FROM mv.{}.{} AT (VERSION => {}) EXCEPT ALL SELECT {} FROM lmv.{}.{} AT (VERSION => {}))) AS src_only',
+    '''' || t.table_name || '''', c, s, n, a.sid, c, s, n, {n}, c, s, n, {n}, c, s, n, a.sid), ' UNION ALL ')
+  FROM (SELECT t.table_name, '"' || t.schema_name || '"' AS s, '"' || t.table_name || '"' AS n,
+          array_to_string(list_transform(t.columns, lambda c: '"' || c.duckdb_name || '"') || CASE WHEN r.key_columns = [] THEN ['_mssql_rid'] ELSE [] END, ', ') AS c
+        FROM mssql_backup_tables('mv', version := {n}, recovery := true) t JOIN lmv.__mssql_backup.tables r USING (object_id)
+        WHERE t.type = 'U' AND NOT t.is_ms_shipped) t, mv_applied a WHERE a.version = {n});
+
+query I
+SELECT count(*) FROM query(getvariable('cmp')) WHERE lake_only <> 0 OR src_only <> 0;
+----
+0
+
+endloop
+
+# A layout a call gave that names a column the source renamed since (keys: c_rename's id became rid): the remake follows
+# it by column id instead of failing every later call (review of #851; a column gone: ducklake_apply_identity.test).
+statement ok
+ATTACH 'test/data/backup/keys/*.bak' AS kl (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_layout.ducklake' AS lkl (DATA_PATH '{TEST_DIR}/tables_layout/');
+
+statement ok
+SET VARIABLE kl1 = (SELECT backup_set_guid FROM mssql_backup_snapshots('kl') WHERE snapshot_id = 1);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('kl', 'lkl', tables := ['dbo.c_rename'], until := getvariable('kl1'),
+       sorting := MAP {'dbo.c_rename': 'id DESC'}, partitioning := MAP {'dbo.c_rename': 'bucket(4, id)'});
+----
+1
+
+query I
+SELECT count(*) FROM mssql_backup_apply('kl', 'lkl');
+----
+1
+
+query TTT
+SELECT sorting, partitioning, layout_reason FROM lkl.__mssql_backup.tables WHERE table_name = 'c_rename';
+----
+rid DESC	bucket(4, rid)	sorting given; partitioning given
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM lkl.dbo.c_rename EXCEPT ALL SELECT * FROM kl.dbo.c_rename)),
+       (SELECT count(*) FROM (SELECT * FROM kl.dbo.c_rename EXCEPT ALL SELECT * FROM lkl.dbo.c_rename));
+----
+0	0
