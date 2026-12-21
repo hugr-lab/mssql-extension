@@ -1,0 +1,4 @@
+schema_name|table_name|partition_number|filegroup|rows|compression
+-----------|----------|----------------|---------|----|-----------
+dbo|d_rows|1|PRIMARY|200|NONE
+dbo|m_cci|1|NULL|NULL|COLUMNSTORE

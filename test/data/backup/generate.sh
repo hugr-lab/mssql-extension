@@ -80,5 +80,7 @@ OUT="${HERE}/moves" VERSION="${VERSION}" FIXTURES=moves "${HERE}/../../backup/ge
 # A database with a memory-optimized filegroup beside disk-based tables, a plain and a compressed full, a log backup
 # and a differential (spec 101 part 2: its container a PH6S block of its own).
 OUT="${HERE}/in_memory" VERSION="${VERSION}" FIXTURES=in_memory "${HERE}/../../backup/gen/generate.sh"
+# A memory-optimized table with a clustered columnstore index, a compressed full the oracle lane does not restore.
+OUT="${HERE}/in_memory_cci" VERSION="${VERSION}" FIXTURES=in_memory_cci "${HERE}/../../backup/gen/generate.sh"
 # Values stored off row changed every way, then a shrink (spec 085 PR 4c-3, the LOB tail).
 OUT="${HERE}/lob_changes" VERSION="${VERSION}" FIXTURES=lob_changes exec "${HERE}/../../backup/gen/generate.sh"

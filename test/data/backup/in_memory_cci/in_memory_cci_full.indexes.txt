@@ -1,0 +1,5 @@
+schema_name|table_name|index_id|index_name|type|is_unique|is_primary_key|is_unique_constraint|has_filter|is_disabled|is_hypothetical|key_columns|included_columns
+-----------|----------|--------|----------|----|---------|--------------|--------------------|----------|-----------|---------------|-----------|----------------
+dbo|d_rows|1|PK__d_rows__3213E83F01DA8C5D|1|1|1|0|0|0|0|1|NULL
+dbo|m_cci|1|cci|5|0|0|0|0|0|0|NULL|1,2
+dbo|m_cci|2|PK__m_cci__3213E83EC5285648|2|1|1|0|0|0|0|1|NULL

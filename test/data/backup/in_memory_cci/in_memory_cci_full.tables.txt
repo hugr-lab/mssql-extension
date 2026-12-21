@@ -1,0 +1,4 @@
+schema_name|table_name|object_id|shape|partition_count|row_count|created|modified
+-----------|----------|---------|-----|---------------|---------|-------|--------
+dbo|d_rows|1221579390|clustered|1|200|2026-12-21 15:16:23.450|2026-12-21 15:16:23.450
+dbo|m_cci|1253579504|columnstore|1|NULL|2026-12-21 15:16:23.453|2026-12-21 15:16:23.453

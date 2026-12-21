@@ -846,13 +846,21 @@ no output). A count leaving it shorter than a header is no block.
 **Testing.**
 - **Fixture `in_memory`** (generate.sh, every version; 2025's committed under test/data/backup/in_memory). It holds:
   - a disk-based clustered table and a heap;
-  - memory-optimized tables: a nonclustered and a hash key, a column of most types, an nvarchar(max), SCHEMA_ONLY,
-    a clustered columnstore index;
+  - memory-optimized tables: a nonclustered and a hash key, a column of most types, an nvarchar(max), SCHEMA_ONLY;
   - a CHECKPOINT, then a plain full and a compressed copy-only full;
   - changes before and after a CHECKPOINT, then a log backup and a differential over the plain full.
 
   On this Mac's emulation the 2025 server sometimes died running it (a communication failure at the first
   memory-optimized table); a second run went through.
+- **Fixture `in_memory_cci`** (every version; 2025's committed): a memory-optimized table with a clustered
+  columnstore index beside a disk-based table, a compressed full. Read by the SQL test and `compare_catalog.py`, not
+  restored by the lane. In `in_memory` its RESTORE's recovery failed now and then on the lane's runners (4 of 48
+  restores over three runs, on 2019 and 2022), and the server's log said why. SQL Server's XTP engine, restarting
+  the database within the RESTORE, "could not clean up root row within 10 seconds", then failed compiling the tables
+  ("File error during C code generation. The error code was 13", 41311), and the RESTORE ended in 3414. Without it,
+  every In-Memory restore of a run passed (16 of 16).
+- **Restores in the lane.** `compare_rows.sh`'s `moves_of` puts a set's container (Type S) into a directory of its
+  own, and `server_log` prints the server's log after a failed RESTORE.
 - **Oracle lane.** `compare_rows.sh`'s QUIET (`in_memory_full`, `in_memory_xpress`), OVERLAYS (`in_memory_over`) and
   RECOVERY (`in_memory_full`):
   - the disk-based tables against RESTORE;

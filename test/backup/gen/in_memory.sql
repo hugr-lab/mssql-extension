@@ -32,10 +32,6 @@ CREATE TABLE dbo.m_hash (id int NOT NULL PRIMARY KEY NONCLUSTERED HASH WITH (BUC
 	WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_AND_DATA);
 CREATE TABLE dbo.m_schema_only (id int NOT NULL PRIMARY KEY NONCLUSTERED, v int NULL)
 	WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_ONLY);
--- A clustered columnstore index on a memory-optimized table: its rowsets are not in the FX filegroup (review of #845:
--- found by sysschobjs.status2 alone, it read as 0 rows).
-CREATE TABLE dbo.m_cci (id int NOT NULL PRIMARY KEY NONCLUSTERED, v int NOT NULL, INDEX cci CLUSTERED COLUMNSTORE)
-	WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_AND_DATA);
 GO
 INSERT dbo.d_keyed SELECT TOP (500) n, CONCAT(N'keyed ', n), n * 1.25 FROM
 	(SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) n FROM sys.all_objects a CROSS JOIN sys.all_objects b) x;
@@ -49,8 +45,6 @@ INSERT dbo.m_rows SELECT TOP (400) n, n % 256, n - 200, n * 1000000007, n * 0.00
 INSERT dbo.m_rows (id) VALUES (100000);
 INSERT dbo.m_hash SELECT TOP (300) n, n * 7 FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) n FROM sys.all_objects) x;
 INSERT dbo.m_schema_only VALUES (1, 1), (2, 2);
-INSERT dbo.m_cci SELECT TOP (5000) n, n % 97 FROM
-	(SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) n FROM sys.all_objects a CROSS JOIN sys.all_objects b) x;
 GO
 -- Its rows in the checkpoint files (DATA / DELTA / LARGE DATA), not only in the log.
 CHECKPOINT;
