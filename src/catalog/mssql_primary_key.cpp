@@ -2,6 +2,7 @@
 // Feature: 001-pk-rowid-semantics
 
 #include "catalog/mssql_primary_key.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include "catalog/mssql_column_info.hpp"
 #include "duckdb/common/exception.hpp"
@@ -232,11 +233,24 @@ bool RowIdKeyInfo::AppendCandidateRow(RowIdKeyInfo &info, const vector<string> &
 	return true;
 }
 
-void RowIdKeyInfo::FinalizeChoice(const string &database_collation, MSSQLDatetime2Read datetime2_read) {
+void RowIdKeyInfo::FinalizeChoice(const string &database_collation, MSSQLDatetime2Read datetime2_read,
+								  const vector<MSSQLColumnInfo> *table_columns) {
 	columns.clear();
 	rejections.clear();
 	index_name.clear();
 	source = RowIdKeySource::NONE;
+
+	// A key column the table's columns leave out (a graph table's internal graph_id, under the unique index every node
+	// and edge has): no rowid of it can be read or matched (rowid_key_detail::Unusable).
+	if (table_columns) {
+		for (auto &candidate : candidates_) {
+			for (auto &col : candidate.columns) {
+				col.not_listed =
+					std::none_of(table_columns->begin(), table_columns->end(),
+								 [&col](const MSSQLColumnInfo &listed) { return listed.name == col.name; });
+			}
+		}
+	}
 
 	// A datetime2(7) key column read in microseconds is time(7)'s case (spec 093 D8): no literal matches it.
 	if (datetime2_read == MSSQLDatetime2Read::Microseconds) {

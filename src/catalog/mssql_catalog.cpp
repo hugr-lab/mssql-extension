@@ -95,6 +95,9 @@ MSSQLCatalog::MSSQLCatalog(AttachedDatabase &db, const string &context_name,
 	// Create metadata cache with TTL from settings (0 = manual refresh only)
 	int64_t cache_ttl = 0;	// Default: manual refresh only
 	metadata_cache_ = make_uniq<MSSQLMetadataCache>(cache_ttl, startup_.datetime2_read, startup_.geometry_as);
+	// Whether sys.columns has graph_type, asked as each metadata query is built: on a connection whose open read the
+	// server's version (lazy validation reads none at ATTACH). The catalog owns the cache.
+	metadata_cache_->SetGraphColumnsSource([this]() { return GetDmlCapabilities().graph_tables; });
 
 	// Configure catalog visibility filters from connection info (Spec 033)
 	if (!connection_info_->schema_filter.empty()) {
@@ -613,7 +616,6 @@ void MSSQLCatalog::QueryDatabaseCollation() {
 			server_properties_->product_major_version = -1;
 			server_properties_->read = false;
 		}
-
 		if (!collation.empty()) {
 			database_collation_ = collation;
 			database_code_page_ = code_page;

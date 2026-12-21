@@ -113,7 +113,7 @@ WHERE o.type IN ('U', 'V')
 
 // Single-table metadata, first statement of the batch: the OBJECT row -- type,
 // row count, physical shape -- for ONE table. Its columns are the second
-// statement (COLUMN_DISCOVERY_SQL_TEMPLATE) and its keys the third.
+// statement (ColumnDiscoverySql) and its keys the third.
 //
 // Spec 084 F2/F5: the row count used to sit in the same SELECT list as the
 // columns, and the server ran OBJECTPROPERTYEX once per COLUMN row, ~110 logical
@@ -177,7 +177,14 @@ static const char *BULK_SCHEMA_EXCLUSIONS = R"(s.schema_id NOT IN (3, 4)
   AND o.type IN ('U', 'V')
   AND o.is_ms_shipped = 0)";
 
-static string BuildBulkMetadataBatch(const string &scope, bool rc_pass) {
+// A graph node's / edge's internal columns -- graph_id, from / to id and object id (graph_type 1, 3, 4, 6, 7) -- which
+// no query may name (13908, "Cannot access internal graph column"): left out, as SELECT * leaves them. Its $node_id /
+// $edge_id / $from_id / $to_id (2, 5, 8), the JSON the server computes from them, stay. Only where sys.columns has
+// graph_type (DmlCapabilities::graph_tables).
+static const char *GRAPH_INTERNAL_COLUMNS_FILTER =
+	"\n  AND (c.graph_type IS NULL OR c.graph_type NOT IN (1, 3, 4, 6, 7))";
+
+static string BuildBulkMetadataBatch(const string &scope, bool rc_pass, bool graph_columns) {
 	string batch;
 	string row_count = ROW_COUNT_EXPRESSION;  // issue #752: OBJECTPROPERTYEX of a table only
 	string rc_join;
@@ -225,7 +232,7 @@ FROM sys.schemas s
 INNER JOIN sys.objects o ON o.schema_id = s.schema_id
 INNER JOIN sys.columns c ON c.object_id = o.object_id
 WHERE )" + string(BULK_SCHEMA_EXCLUSIONS) +
-			 scope + ";\n";
+			 scope + (graph_columns ? GRAPH_INTERNAL_COLUMNS_FILTER : "") + ";\n";
 	// Spec 084 D5: every object's usable unique keys, so a table a bulk load
 	// published carries its rowid key (pk_loaded) and a transaction does not
 	// discover it again per table on the pinned connection (measured: 22 key
@@ -241,7 +248,8 @@ WHERE )" + string(BULK_SCHEMA_EXCLUSIONS) +
 
 // Query to discover columns in a table/view
 // Note: ISNULL is used for collation_name to avoid NBCROW parsing issues with NULL values
-static const char *COLUMN_DISCOVERY_SQL_TEMPLATE = R"(
+static string ColumnDiscoverySql(bool graph_columns) {
+	return string(R"(
 SELECT
     c.name AS column_name,
     c.column_id,
@@ -254,9 +262,11 @@ SELECT
     c.is_identity,
     CAST(COLLATIONPROPERTY(c.collation_name, 'CodePage') AS INT) AS code_page
 FROM sys.columns c
-WHERE c.object_id = OBJECT_ID(QUOTENAME(@s) + N'.' + QUOTENAME(@t))
+WHERE c.object_id = OBJECT_ID(QUOTENAME(@s) + N'.' + QUOTENAME(@t)))") +
+		   (graph_columns ? GRAPH_INTERNAL_COLUMNS_FILTER : "") + R"(
 ORDER BY c.column_id
 )";
+}
 
 // COLLATIONPROPERTY(name, 'CodePage') as the server sends it: an int, NULL for a
 // non-text column (and for a collation the server has no page for, which
@@ -594,7 +604,7 @@ bool MSSQLMetadataCache::GetTableMetadata(optional_ptr<ClientContext> context, t
 	// not once per column.
 	const tds::Request query_request =
 		MetadataRequest(no_lock_wait_,
-						string(SINGLE_TABLE_OBJECT_SQL_TEMPLATE) + ";\n" + COLUMN_DISCOVERY_SQL_TEMPLATE + ";\n" +
+						string(SINGLE_TABLE_OBJECT_SQL_TEMPLATE) + ";\n" + ColumnDiscoverySql(GraphColumns()) + ";\n" +
 							mssql::RowIdKeyInfo::DiscoverySqlTemplate(),
 						"@s sysname, @t sysname", {{"s", schema_name}, {"t", table_name}});
 
@@ -668,7 +678,7 @@ bool MSSQLMetadataCache::GetTableMetadata(optional_ptr<ClientContext> context, t
 					return;
 				}
 				if (result_set == 1) {
-					// COLUMN_DISCOVERY_SQL_TEMPLATE: the eight column fields, then
+					// ColumnDiscoverySql: the eight column fields, then
 					// is_identity and code_page.
 					if (values.size() >= 8) {
 						table_meta.columns.push_back(ColumnFromRow(values, 0, 8, 9, database_collation_,
@@ -698,7 +708,7 @@ bool MSSQLMetadataCache::GetTableMetadata(optional_ptr<ClientContext> context, t
 
 	// Cache the result (slot is already in the map)
 	// Spec 077 W1: the key result set was every unique index; choose now.
-	table_meta.pk_info.FinalizeChoice(database_collation_, datetime2_read_);
+	table_meta.pk_info.FinalizeChoice(database_collation_, datetime2_read_, &table_meta.columns);
 	table_meta.pk_loaded = true;
 	table_meta.columns_load_state = CacheLoadState::LOADED;
 	table_meta.columns_last_refresh = std::chrono::steady_clock::now();
@@ -1034,7 +1044,7 @@ void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext>
 		}
 	}
 	const bool rc_pass = !one_schema && !narrowed && row_count_pass_;
-	const string batch = BuildBulkMetadataBatch(scope, rc_pass);
+	const string batch = BuildBulkMetadataBatch(scope, rc_pass, GraphColumns());
 	const tds::Request request = one_schema ? MetadataRequest(no_lock_wait_, batch, "@s sysname", {{"s", *one_schema}})
 											: MetadataRequest(no_lock_wait_, batch);
 
@@ -1126,7 +1136,7 @@ void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext>
 			// Spec 077 W1's choice over the unique indexes the third result set
 			// listed -- "no usable key" is an answer too, so every table is
 			// pk_loaded (MSSQLTableEntry seeds its key from it).
-			it->second.pk_info.FinalizeChoice(database_collation_, datetime2_read_);
+			it->second.pk_info.FinalizeChoice(database_collation_, datetime2_read_, &columns);
 			it->second.pk_loaded = true;
 			it->second.columns_load_state = CacheLoadState::LOADED;
 			it->second.columns_last_refresh = now;

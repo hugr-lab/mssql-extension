@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -316,6 +317,14 @@ public:
 	// Set database default collation
 	void SetDatabaseCollation(const string &collation, int32_t code_page);
 
+	//! DmlCapabilities::graph_tables, asked as a metadata query is built -- on a connection, whose open read the
+	//! server's version (under lazy validation, or after the plain collation query, not read at ATTACH): sys.columns
+	//! has graph_type, and a graph node's / edge's internal columns are left out of its columns (no query may name
+	//! them, 13908). Set once, by the catalog that owns the cache, before any load.
+	void SetGraphColumnsSource(std::function<bool()> source) {
+		graph_columns_source_ = std::move(source);
+	}
+
 	// Spec 084 D1: whether the whole-catalog load may take its row counts from one
 	// pass over sys.dm_db_partition_stats. Off on Fabric / Synapse, where the DMV
 	// and table variables are unverified. Set once at catalog init.
@@ -466,10 +475,14 @@ private:
 	const MSSQLCatalogFilter *filter_ = nullptr;		  // Set once at catalog init, before any concurrency
 	unordered_map<string, MSSQLSchemaMetadata> schemas_;  // Cached schemas
 	std::chrono::steady_clock::time_point last_refresh_;  // Last refresh timestamp (backward compat)
-	int32_t database_code_page_ = 0;		   // COLLATIONPROPERTY(database collation, 'CodePage'), issue #361
-	string database_collation_;				   // Database default collation
-	const MSSQLDatetime2Read datetime2_read_;  // The catalog's, fixed at ATTACH (spec 093 D8)
-	const tds::GeometryAs geometry_as_;		   // The catalog's, fixed at ATTACH (spec 093 T5)
+	int32_t database_code_page_ = 0;			  // COLLATIONPROPERTY(database collation, 'CodePage'), issue #361
+	string database_collation_;					  // Database default collation
+	const MSSQLDatetime2Read datetime2_read_;	  // The catalog's, fixed at ATTACH (spec 093 D8)
+	const tds::GeometryAs geometry_as_;			  // The catalog's, fixed at ATTACH (spec 093 T5)
+	std::function<bool()> graph_columns_source_;  // SetGraphColumnsSource
+	bool GraphColumns() const {
+		return graph_columns_source_ && graph_columns_source_();
+	}
 
 	// Atomics, NOT guarded by mutex_ (issue #178 D4): written by EnsureCacheLoaded
 	// on every catalog lookup while loaders concurrently read them mid-query

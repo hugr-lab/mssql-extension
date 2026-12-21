@@ -1,0 +1,212 @@
+# name: test/sql/catalog/graph_tables.test
+# description: graph node and edge tables read and written through TYPE mssql -- their internal graph columns, which no query may name (13908), left out
+# group: [catalog]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN - the run's database (scripts/ci/test_db.sh)
+#
+# A node (`AS NODE`) stores a hidden graph_id, an edge (`AS EDGE`) a graph_id and its ends' object and graph ids;
+# sys.columns lists them (graph_type 1, 3, 4, 6, 7), but the server refuses any query that names one: "Cannot access
+# internal graph column" (13908). The catalog listed them, so SELECT * from any graph table failed. Now a graph
+# table has the columns its SELECT * returns on the server: $node_id / $edge_id / $from_id / $to_id (the JSON the
+# server computes from those ids) and its own. Its one unique index of its own is on graph_id, so a node with no
+# other unique key has no rowid: the key choice rejects a key it cannot read.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+SET memory_limit = '16GB';
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS gt (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('gt', 'DROP TABLE IF EXISTS dbo.gt_friend; DROP TABLE IF EXISTS dbo.gt_person; DROP TABLE IF EXISTS dbo.gt_tag;
+	CREATE TABLE dbo.gt_person (id int NOT NULL PRIMARY KEY, name nvarchar(20) NOT NULL) AS NODE;
+	CREATE TABLE dbo.gt_tag (label nvarchar(20) NULL) AS NODE;
+	CREATE TABLE dbo.gt_friend (since int NULL) AS EDGE;
+	INSERT INTO dbo.gt_person VALUES (1, N''ann''), (2, N''bob''), (3, N''cid'');
+	INSERT INTO dbo.gt_tag VALUES (N''red''), (N''blue'');
+	INSERT INTO dbo.gt_friend ($from_id, $to_id, since) SELECT a.$node_id, b.$node_id, 2000 + a.id * 10 + b.id FROM dbo.gt_person a, dbo.gt_person b WHERE a.id < b.id;');
+
+statement ok
+SELECT mssql_invalidate_cache('gt');
+
+# A table read before any listing: its own one-batch load (columns and keys)
+query I
+SELECT count(*) FROM (SELECT * FROM gt.dbo.gt_friend);
+----
+3
+
+statement ok
+SELECT mssql_invalidate_cache('gt');
+
+# The columns: a $ column and the table's own, none of the internal ones (the listing's bulk load)
+query T
+SELECT list(regexp_replace(column_name, '_[0-9A-F]{32}$', '') ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'gt' AND table_name = 'gt_person';
+----
+[$node_id, id, name]
+
+query T
+SELECT list(regexp_replace(column_name, '_[0-9A-F]{32}$', '') ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'gt' AND table_name = 'gt_friend';
+----
+[$edge_id, $from_id, $to_id, since]
+
+# Read: the server's JSON ids
+query IT
+SELECT id, COLUMNS('\$node_id_.*') FROM gt.dbo.gt_person ORDER BY id;
+----
+1	{"type":"node","schema":"dbo","table":"gt_person","id":0}
+2	{"type":"node","schema":"dbo","table":"gt_person","id":1}
+3	{"type":"node","schema":"dbo","table":"gt_person","id":2}
+
+query I
+SELECT count(*) FROM gt.dbo.gt_friend;
+----
+3
+
+# An edge's ends joined to their nodes in DuckDB, by the JSON ids
+query TTI
+WITH n(node_id, id, name) AS (SELECT * FROM gt.dbo.gt_person), e(edge_id, from_id, to_id, since) AS (SELECT * FROM gt.dbo.gt_friend)
+SELECT a.name, b.name, e.since FROM e JOIN n a ON a.node_id = e.from_id JOIN n b ON b.node_id = e.to_id
+ORDER BY e.since;
+----
+ann	bob	2012
+ann	cid	2013
+bob	cid	2023
+
+# A filter, and an aggregate the remote-pushdown writer sends whole
+query I
+SELECT count(*) FROM gt.dbo.gt_person WHERE name <> 'bob';
+----
+2
+
+query I
+SELECT max(since) FROM gt.dbo.gt_friend;
+----
+2023
+
+# rowid: the primary key of a node that has one; none for a node whose one unique index is on graph_id
+query I
+SELECT rowid FROM gt.dbo.gt_person WHERE name = 'cid';
+----
+3
+
+statement error
+SELECT rowid FROM gt.dbo.gt_tag;
+----
+<REGEX>:.*Referenced column "rowid" not found.*
+
+# Writes: a node with a key, one without, an edge
+statement ok
+UPDATE gt.dbo.gt_person SET name = 'ANN' WHERE id = 1;
+
+statement ok
+UPDATE gt.dbo.gt_tag SET label = 'RED' WHERE label = 'red';
+
+statement ok
+DELETE FROM gt.dbo.gt_tag WHERE label = 'blue';
+
+statement ok
+UPDATE gt.dbo.gt_friend SET since = since + 1 WHERE since < 2020;
+
+statement ok
+INSERT INTO gt.dbo.gt_person (id, name) VALUES (4, 'dee');
+
+query IT
+SELECT id, name FROM gt.dbo.gt_person ORDER BY id;
+----
+1	ANN
+2	bob
+3	cid
+4	dee
+
+query T
+SELECT label FROM gt.dbo.gt_tag;
+----
+RED
+
+query I
+SELECT list(since ORDER BY since) FROM gt.dbo.gt_friend;
+----
+[2013, 2014, 2023]
+
+# The same writes row by row: a node keyed by its primary key, one and an edge with no key (by every column they read)
+statement ok
+SET mssql_dml_pushdown = false;
+
+statement ok
+UPDATE gt.dbo.gt_person SET name = 'Ann' WHERE id = 1;
+
+statement ok
+UPDATE gt.dbo.gt_tag SET label = 'Red' WHERE label = 'RED';
+
+statement ok
+UPDATE gt.dbo.gt_friend SET since = since + 100 WHERE since = 2023;
+
+statement ok
+DELETE FROM gt.dbo.gt_person WHERE id = 4;
+
+statement ok
+RESET mssql_dml_pushdown;
+
+query T
+SELECT list(name ORDER BY id) FROM gt.dbo.gt_person;
+----
+[Ann, bob, cid]
+
+query T
+SELECT label FROM gt.dbo.gt_tag;
+----
+Red
+
+query I
+SELECT list(since ORDER BY since) FROM gt.dbo.gt_friend;
+----
+[2013, 2014, 2123]
+
+# Inside a transaction: the transaction's own metadata load
+statement ok
+SELECT mssql_invalidate_cache('gt');
+
+statement ok
+BEGIN;
+
+query I
+SELECT count(*) FROM (SELECT * FROM gt.dbo.gt_friend);
+----
+3
+
+statement ok
+COMMIT;
+
+# Under lazy validation the server's version is read on the first connection, not at ATTACH: still left out
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS gt_lazy (TYPE mssql, lazy_validation true);
+
+query T
+SELECT list(regexp_replace(column_name, '_[0-9A-F]{32}$', '') ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'gt_lazy' AND table_name = 'gt_person';
+----
+[$node_id, id, name]
+
+statement ok
+DETACH gt_lazy;
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS gt_lazy (TYPE mssql, lazy_validation true);
+
+query I
+SELECT count(*) FROM (SELECT * FROM gt_lazy.dbo.gt_friend);
+----
+3
+
+statement ok
+DETACH gt_lazy;
+
+statement ok
+SELECT mssql_exec('gt', 'DROP TABLE dbo.gt_friend; DROP TABLE dbo.gt_person; DROP TABLE dbo.gt_tag');
+
+statement ok
+DETACH gt;
