@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves table_kinds"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -74,7 +74,9 @@
 # rebuilt, shrunk, identical rows, a row deleted while another takes its values, values off row, PAGE and ROW forms, a
 # column widened) and rowsets a TRUNCATE empties (one past 128 extents) or a SWITCH OUT takes, then moves_changes.sql's changes, a log backup and a differential (spec
 # 089 PR 1c: moves_full, moves_log -- the step's TRUNCATEs read from the log --, moves_diff, paired as moves_over; 2025's
-# committed under test/data/backup/moves); vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
+# committed under test/data/backup/moves); table_kinds.sql, kinds of table no other fixture holds -- ledger tables (2022 on)
+# with a history, change tracking's and a Service Broker queue's internal tables holding rows, change data capture's
+# tables (table_kinds_full; 2025's committed under test/data/backup/table_kinds); vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
 # dimension limits) in every storage form and off row, then vector_changes.sql's changes and a differential
 # (spec 093 T8d: vector_full, vector_diff, paired as vector_over; skipped before 2025, which has no vector;
 # committed under test/data/backup/vector);
@@ -175,7 +177,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves table_kinds}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -755,6 +757,14 @@ for fixture in ${FIXTURES}; do
 		run_sql datetime2_changes.sql
 		sets+=("datetime2_full|datetime2_full.bak" "datetime2_diff|datetime2_diff.bak")
 		overlays+=("datetime2_over|datetime2_full|datetime2_diff")
+		;;
+	table_kinds)
+		# Kinds of table no other fixture holds (owner, 2026-12-21; PR 1a): ledger tables (2022 on), the internal tables of
+		# change tracking and a Service Broker queue holding messages, change data capture's tables; one quiet full,
+		# compressed. Run by default; its rows compared with RESTORE (compare_rows.sh's QUIET, cdc's tables too), its
+		# other tables read whole (compare_catalog.py); 2025's committed under test/data/backup/table_kinds.
+		golden bak_table_kinds table_kinds_full
+		sets+=("table_kinds_full|table_kinds_full.bak")
 		;;
 	keys)
 		# Every index form and the keys spec 089 D4 picks (PR 1b), compressed; then keys_changes.sql's key changes and

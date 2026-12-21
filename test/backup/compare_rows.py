@@ -284,20 +284,21 @@ def main():
         sys.exit(compare_log(session, args, paths))
 
     ok, tables = session.query(
-        f"SELECT schema_name, table_name, shape, decodable, reason, fuzzy_status, open_transactions, stale_transactions, "
-        f"row_count, "
+        f"SELECT schema_name, table_name, is_ms_shipped, shape, decodable, reason, fuzzy_status, open_transactions, "
+        f"stale_transactions, row_count, "
         f"to_json([{{'name': c.name, 'decodable': c.decodable, 'reason': c.reason, 'system_type_id': c.system_type_id, "
         f"'duckdb_type': c.duckdb_type}} "
         f"FOR c IN columns]) AS columns "
         # The user tables, which the RESTOREd database gives through TYPE mssql (a system or internal table is
-        # read through the DAC only); compare_catalog.py reads every other table whole.
+        # read through the DAC only); compare_catalog.py reads every other table whole. Change data capture's tables
+        # (schema cdc, user tables the server ships: the table_kinds fixture) too, through a query of the server.
         # Restore mode (spec 090 PR 2) lists the final catalog: a table created in the tail is there, one dropped not.
         f"FROM mssql_backup_tables({paths}{opts}{', recovery := true' if args.recovery else ''}) "
-        f"WHERE type = 'U' AND NOT is_ms_shipped ORDER BY schema_name, table_name")
+        f"WHERE type = 'U' AND (NOT is_ms_shipped OR schema_name = 'cdc') ORDER BY schema_name, table_name")
     if not ok:
         sys.exit(f"compare_rows: mssql_backup_tables failed on {args.backup}:\n{tables}")
 
-    compared, failures, rows_total = 0, [], 0
+    compared, failures, rows_total, queues_compared = 0, [], 0, 0
     if args.recovery:
         # The final catalog's user tables are the RESTOREd database's, by name (a created, dropped or renamed one).
         ok, server_tables = session.query(
@@ -306,7 +307,7 @@ def main():
         if not ok:
             failures.append(f"the RESTOREd database's tables: {server_tables}")
         else:
-            ours = {(t["schema_name"], t["table_name"]) for t in tables}
+            ours = {(t["schema_name"], t["table_name"]) for t in tables if t["is_ms_shipped"] in (False, "false")}
             theirs = {(t["schema_name"], t["table_name"]) for t in server_tables}
             for s_, t_ in sorted(ours - theirs):
                 failures.append(f"{s_}.{t_}: in the recovered catalog, not in the RESTOREd database")
@@ -353,6 +354,9 @@ def main():
             select = ", ".join(ident(c) for c in cols)
             scan = f"mssql_backup_scan({paths}, {sql_string(schema)}, {sql_string(table)}{scan_opts})"
             server = f"srv.{ident(schema)}.{ident(table)}"
+            if t["is_ms_shipped"] in (True, "true"):
+                # Not in TYPE mssql's catalog (it lists no table the server ships): the server's own query of it.
+                server = "mssql_scan('srv', " + sql_string(f"SELECT * FROM {tsql_ident(schema)}.{tsql_ident(table)}") + ")"
             ok, result = session.query(
                 f"SELECT (SELECT count(*) FROM (SELECT {select} FROM {scan} EXCEPT ALL SELECT {select} FROM {server})) "
                 f"AS only_backup, (SELECT count(*) FROM (SELECT {select} FROM {server} EXCEPT ALL "
@@ -547,6 +551,45 @@ def main():
         compared += 1
         rows_total += backup_rows
 
+    # A Service Broker queue's messages (table_kinds): its internal table, queue_messages_<object id>, against the
+    # queue's own view on the RESTOREd database (object ids are kept by RESTORE). Not under load (--fuzzy) or recovery.
+    # Every queue, the database's own system queues too (empty); one named in --whole is required to be compared.
+    if not args.fuzzy and not args.recovery:
+        ok, queues = session.query(
+            f"SELECT table_name FROM mssql_backup_tables({paths}{opts}) "
+            "WHERE schema_name = 'sys' AND type = 'IT' AND table_name LIKE 'queue_messages_%' ORDER BY table_name")
+        if not ok:
+            failures.append(f"the queues' internal tables: {queues.splitlines()[0] if queues else 'failed'}")
+            queues = []
+        for q in queues:
+            table = q["table_name"]
+            where = f"sys.{table} (queue)"
+            view_sql = ("SELECT SCHEMA_NAME(q.schema_id) AS schema_name, q.name AS queue_name "
+                        "FROM sys.internal_tables it JOIN sys.service_queues q ON q.object_id = it.parent_object_id "
+                        f"WHERE it.name = N'{table}'")
+            ok, named = session.query(f"SELECT * FROM mssql_scan('srv', {sql_string(view_sql)})")
+            if not ok or len(named) != 1:
+                failures.append(f"{where}: its queue on the server: {named if not ok else 'not found'}")
+                continue
+            queue = f"{tsql_ident(named[0]['schema_name'])}.{tsql_ident(named[0]['queue_name'])}"
+            columns = ("status, priority, queuing_order, conversation_group_id, conversation_handle, "
+                       "message_sequence_number, service_id, service_contract_id, message_type_id, validation")
+            scan = (f"(SELECT {columns}, binary_message_body AS body FROM mssql_backup_scan({paths}, 'sys', "
+                    f"{sql_string(table)}{scan_opts}))")
+            server = ("mssql_scan('srv', " +
+                      sql_string(f"SELECT {columns}, message_body AS body FROM {queue}") + ")")
+            ok, result = session.query(
+                f"SELECT (SELECT count(*) FROM (SELECT * FROM {scan} EXCEPT ALL SELECT * FROM {server})) AS only_backup, "
+                f"(SELECT count(*) FROM (SELECT * FROM {server} EXCEPT ALL SELECT * FROM {scan})) AS only_server, "
+                f"(SELECT count(*) FROM {scan}) AS backup_rows")
+            if not ok or (int(result[0]["only_backup"]), int(result[0]["only_server"])) != (0, 0):
+                failures.append(f"{where}: {result.splitlines()[0] if not ok else result[0]}")
+                print(f"  DIFF {where}")
+                continue
+            print(f"  ok   {where}: {result[0]['backup_rows']} messages, as {queue} gives them")
+            listed.add(f"{named[0]['schema_name']}.{named[0]['queue_name']}")
+            queues_compared += 1  # not in `compared`, which --min-tables bounds: every database has empty system queues
+
     # Spec 086 acceptance 2: a compressed table <x>_row beside its uncompressed twin <x>_plain (the same rows,
     # cd.sql) reads alike, _mssql_rid included -- the key bytes are the uncompressed form's.
     # Not on a backup taken under load (--fuzzy): its tables may differ, which the status checks above judge.
@@ -618,7 +661,7 @@ def main():
         for t in sorted(allowed - named):
             failures.append(f"{t}: the set's expected list names it unrecoverable, and it was recovered (update the list)")
     print(f"compare_rows: {args.backup}: {compared} tables and indexed views, {rows_total} rows compared, "
-          f"{len(failures)} failures")
+          f"{queues_compared} queues, {len(failures)} failures")
     for f in failures:
         print(f"  FAIL {f}")
     if failures or compared < args.min_tables:

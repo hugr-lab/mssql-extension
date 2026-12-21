@@ -1,0 +1,10 @@
+schema_name|table_name|index_id|index_name|type|is_unique|is_primary_key|is_unique_constraint|has_filter|is_disabled|is_hypothetical|key_columns|included_columns
+-----------|----------|--------|----------|----|---------|--------------|--------------------|----------|-----------|---------------|-----------|----------------
+dbo|cdc_item|1|PK__cdc_item__3213E83F4653E22D|1|1|1|0|0|0|0|1|NULL
+dbo|ct_before|1|PK__ct_befor__3213E83F1A100E78|1|1|1|0|0|0|0|1|NULL
+dbo|ct_item|1|PK__ct_item__3213E83F6A51E550|1|1|1|0|0|0|0|1|NULL
+dbo|ct_page|1|PK__ct_page__3213E83F879531F9|1|1|1|0|0|0|0|1|NULL
+dbo|ct_row|1|PK__ct_row__3213E83F0858295D|1|1|1|0|0|0|0|1|NULL
+dbo|l_account|1|PK__l_accoun__3213E83F3667291B|1|1|1|0|0|0|0|1|NULL
+dbo|l_account_history|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|l_audit|0|NULL|0|0|0|0|0|0|0|NULL|NULL

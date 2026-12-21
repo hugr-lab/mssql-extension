@@ -1,0 +1,173 @@
+# name: test/sql/backup/mssql_backup_table_kinds.test
+# description: kinds of table no other fixture holds, read from the committed table_kinds sample (SQL Server 2025) -- ledger tables, change-tracked tables and change tracking's side tables, a Service Broker queue's messages, change data capture's tables
+# group: [mssql]
+#
+# test/backup/gen/table_kinds.sql (PR 1a), compared with RESTORE on every version in the oracle lane
+# (compare_rows.sh's QUIET, cdc's tables too; compare_catalog.py reads the internal tables whole). The internal
+# tables' names carry their parents' object ids, fixed for this sample: regenerating it (test/data/backup/generate.sh)
+# renames them here. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '16GB';
+
+# Every table the fixture made reads: none is refused
+query TTTI
+SELECT schema_name, table_name, type, row_count FROM mssql_backup_tables('test/data/backup/table_kinds/table_kinds_full.bak')
+WHERE (schema_name IN ('dbo', 'cdc') AND table_name <> 'systranschemas') OR table_name LIKE 'change_tracking%' OR table_name = 'queue_messages_1509580416'
+ORDER BY 1, 2;
+----
+cdc	captured_columns	U	2
+cdc	change_tables	U	1
+cdc	dbo_cdc_item_CT	U	6
+cdc	ddl_history	U	0
+cdc	index_columns	U	1
+cdc	lsn_time_mapping	U	5
+dbo	cdc_item	U	2
+dbo	ct_before	U	4
+dbo	ct_item	U	3
+dbo	ct_page	U	2002
+dbo	ct_row	U	3
+dbo	l_account	U	2
+dbo	l_account_history	U	3
+dbo	l_audit	U	3
+sys	change_tracking_1317579732	IT	8
+sys	change_tracking_1365579903	IT	2
+sys	change_tracking_1397580017	IT	3
+sys	change_tracking_1429580131	IT	22
+sys	queue_messages_1509580416	IT	3
+
+query I
+SELECT count(*) FROM mssql_backup_tables('test/data/backup/table_kinds/table_kinds_full.bak') WHERE NOT decodable;
+----
+0
+
+# A change-tracked table: change tracking adds an 8-byte column to its rows that no syscolpars names (rscolid
+# 0x08000002); the table read with its own columns, which it was not before
+query ITT
+SELECT * FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'ct_item') ORDER BY id;
+----
+1	11	a
+2	21	b
+4	40	x
+
+# Its side table, an internal table: a row a change (four inserts, three updates, a delete), keyed by the row's key
+query TI
+SELECT sys_change_operation, count(*) FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'sys', 'change_tracking_1317579732') GROUP BY ALL ORDER BY 1;
+----
+D	1
+I	4
+U	3
+
+query T
+SELECT list(k_id_00000001 ORDER BY k_id_00000001) FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'sys', 'change_tracking_1317579732');
+----
+[1, 1, 2, 2, 3, 3, 4, 4]
+
+# Tracking enabled on a table holding rows: the rows written before it have no such column, the ones changed or
+# added after it do -- both read
+query ITT
+SELECT * FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'ct_before') ORDER BY id;
+----
+1	10	a
+2	21	b
+3	30	c
+4	40	d
+
+# The same, ROW-compressed (the column in a CD record) and PAGE-compressed (rebuilt, its pages compressed before
+# tracking began; 20 rows updated after it, two added)
+query ITT
+SELECT * FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'ct_row') ORDER BY id;
+----
+2	20	B
+3	30	c
+4	40	d
+
+query IIII
+SELECT count(*), sum(id), sum(v), count(DISTINCT s) FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'ct_page');
+----
+2002	2005003	8003	14
+
+query TI
+SELECT sys_change_operation, count(*) FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'sys', 'change_tracking_1429580131') GROUP BY ALL ORDER BY 1;
+----
+I	2
+U	20
+
+# A queue's messages, unreceived, in the order sent: two short bodies and one of 4000 bytes, nvarchar's UTF-16 ("mess")
+query III
+SELECT queuing_order, status, octet_length(binary_message_body) FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'sys', 'queue_messages_1509580416') ORDER BY queuing_order;
+----
+0	1	22
+1	1	22
+2	1	4000
+
+query T
+SELECT hex(binary_message_body[1:8]) FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'sys', 'queue_messages_1509580416') WHERE queuing_order = 0;
+----
+6D00650073007300
+
+# Change data capture: the change table's rows as sp_cdc_scan wrote them -- three inserts, an update's before and
+# after images, a delete
+query IIT
+SELECT __$operation, id, v FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'cdc', 'dbo_cdc_item_CT') ORDER BY __$start_lsn, __$seqval, __$operation;
+----
+2	1	one
+2	2	two
+2	3	three
+3	2	two
+4	2	TWO
+1	3	three
+
+query IT
+SELECT id, v FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'cdc_item') ORDER BY id;
+----
+1	one
+2	TWO
+
+# Ledger tables: GENERATED ALWAYS ledger columns, the updatable one's history holding the rows it replaced
+query ITTII
+SELECT id, owner, balance, ledger_start_transaction_id IS NOT NULL, ledger_end_transaction_id IS NULL FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'l_account') ORDER BY id;
+----
+1	ann	110.00	true	true
+2	bob	260.50	true	true
+
+query IT
+SELECT id, balance FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'l_account_history') ORDER BY id;
+----
+1	100.00
+2	250.50
+3	0.00
+
+query T
+SELECT list(msg ORDER BY id) FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'l_audit');
+----
+[opened, credited, closed]
+
+# The same through an attached backup
+statement ok
+ATTACH 'test/data/backup/table_kinds/table_kinds_full.bak' AS tk (TYPE mssql_backup);
+
+query I
+SELECT count(*) FROM tk.dbo.ct_item;
+----
+3
+
+query I
+SELECT count(*) FROM tk.dbo.ct_page WHERE v >= 100;
+----
+20
+
+query I
+SELECT count(*) FROM tk.cdc.dbo_cdc_item_CT;
+----
+6
+
+query I
+SELECT count(*) FROM tk.sys.queue_messages_1509580416;
+----
+3
+
+statement ok
+DETACH tk;

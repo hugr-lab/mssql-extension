@@ -1,0 +1,10 @@
+schema_name|table_name|partition_number|filegroup|rows|compression
+-----------|----------|----------------|---------|----|-----------
+dbo|cdc_item|1|PRIMARY|2|NONE
+dbo|ct_before|1|PRIMARY|4|NONE
+dbo|ct_item|1|PRIMARY|3|NONE
+dbo|ct_page|1|PRIMARY|2002|PAGE
+dbo|ct_row|1|PRIMARY|3|ROW
+dbo|l_account|1|PRIMARY|2|NONE
+dbo|l_account_history|1|PRIMARY|3|PAGE
+dbo|l_audit|1|PRIMARY|3|NONE

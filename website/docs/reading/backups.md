@@ -443,6 +443,13 @@ hashes. Whoever holds the backup can read all of it anyway; protecting a backup 
 resource database's tables (`sys.trace_xe_event_map`, ...) are listed by the database but stored in
 `mssqlsystemresource`, which a database's backup does not hold: they are not listed.
 
+The tables a feature adds to a database are read as the server holds them. Change tracking's side table is
+`sys.change_tracking_<object id>`, a row per change with its operation and the row's key; a change-tracked
+table reads with its own columns. Change data capture's tables are user tables of schema `cdc`
+(`cdc.<capture instance>_CT` with its `__$` columns, `cdc.lsn_time_mapping`, ...). A ledger table reads
+with its `GENERATED ALWAYS` ledger columns, and an updatable one's history table holds the rows it replaced.
+A Service Broker queue's unreceived messages are `sys.queue_messages_<object id>`, each body a `BLOB`.
+
 ## Rows
 
 `mssql_backup_scan(path, schema, table)` reads a table's rows from a full backup -- any table, those of

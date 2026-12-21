@@ -31,6 +31,8 @@ constexpr uint16_t BACK_POINTER_BYTES = 10;
 
 // A physical column is numbered by a 16-bit null bit.
 constexpr size_t MAX_PHYSICAL_COLUMNS = 65535;
+//! The rscolids of the columns the engine adds to a table's rows, with no syscolpars row (change tracking's).
+constexpr int32_t INTERNAL_RSCOLID = 0x08000000;
 
 PhysicalColumn Literal(const char *name, uint8_t xtype, int16_t offset, uint16_t null_bit, uint16_t length = 0) {
 	PhysicalColumn c;
@@ -1092,7 +1094,9 @@ RowsetLayout BootstrapTables::LayoutOf(int32_t object_id, const SysRowset &base)
 		// (measured: cs_basic's gone): unnamed, which no reader of the table's columns takes.
 		if (!c.Dropped() && !c.Uniquifier() && base.owner_type != 2) {
 			auto named = column_index_.find(std::make_pair(object_id, r.rscolid));
-			if (named == column_index_.end() && base.owner_type == 3) {
+			// A column the engine adds to a table's rows and to no syscolpars (rscolid 0x08000000 and up): change
+			// tracking's 8-byte one (measured on 2017-2025: 0x08000002, a bigint after the table's own) -- unnamed too.
+			if (named == column_index_.end() && (base.owner_type == 3 || r.rscolid >= INTERNAL_RSCOLID)) {
 				layout.columns.push_back(std::move(c));
 				continue;
 			}

@@ -48,17 +48,23 @@ OVERLAYS_2025="${OVERLAYS_2025-vector_over json_over sets_zstd_over}"
 # Spec 101 part 1 on every version: files of several backup sets, each set restored WITH FILE = n (positions.txt) --
 # a later full, another database's, and every pair of one file.
 QUIET_SETS="${QUIET_SETS-sets_plain_1 sets_plain_4 sets_comp_1 sets_stripe_1}"
+# Kinds of table no other fixture holds (table_kinds) on every version, its tables compared whole (WHOLE, WHOLE_2022).
+QUIET_KINDS="${QUIET_KINDS-table_kinds_full}"
 OVERLAYS_SETS="${OVERLAYS_SETS-sets_plain_over sets_comp_over sets_stripe_over}"
 # Tables a quiet set must compare whole (set=schema.table,...): listed, not skipped, no column left out -- the
 # version-gated cells a fixture exists for fail if they become unreadable, not pass with the rest (the review of #793).
-# WHOLE_2025 adds 2025's.
-WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered}"
+# WHOLE_2022 adds 2022's and 2025's, WHOLE_2025 2025's. A queue is named as such (its messages compared with its view).
+WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered table_kinds_full=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q}"
+WHOLE_2022="${WHOLE_2022-table_kinds_full=dbo.l_account,dbo.l_account_history,dbo.l_audit}"
 WHOLE_2025="${WHOLE_2025-columnstore_gated_full=dbo.cs_json,dbo.cs_vector}"
 of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
 	printf '%s\n' $2 | awk -F= -v n="$1" '$1 == n { print $2 }'
 }
 QUIET_REQUIRED=""
-[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_CS} ${QUIET_SETS}"; QUIET_REQUIRED="${QUIET_CS} ${QUIET_SETS}"; }
+[ -z "${QUIET}" ] || {
+	QUIET="${QUIET} ${QUIET_CS} ${QUIET_SETS} ${QUIET_KINDS}"
+	QUIET_REQUIRED="${QUIET_CS} ${QUIET_SETS} ${QUIET_KINDS}"
+}
 [ -z "${OVERLAYS}" ] || OVERLAYS="${OVERLAYS} ${OVERLAYS_CS} ${OVERLAYS_SETS}"
 if [ "${VERSION}" = 2022 ] || [ "${VERSION}" = 2025 ]; then
 	[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_GATED}"; QUIET_REQUIRED="${QUIET_REQUIRED} ${QUIET_GATED}"; }
@@ -139,7 +145,9 @@ while IFS='|' read -r name files; do
 	moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
 		"${DIR}/${name}.filelistonly.txt")"
 	position="$(position_of "${name}")"
-	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${from} WITH FILE = ${position}, REPLACE, RECOVERY${moves}" 2>&1)"; then
+	# KEEP_CDC: a RESTORE drops change data capture's tables otherwise (table_kinds); nothing where there are none. The
+	# other paths' RESTOREs restore no database with CDC: a fixture that does adds it there (compare_rows.py lists cdc's).
+	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${from} WITH FILE = ${position}, REPLACE, RECOVERY, KEEP_CDC${moves}" 2>&1)"; then
 		echo "ERROR: RESTORE of ${name} failed:" >&2
 		echo "${restored}" | tail -5 >&2
 		failed=$((failed + 1))
@@ -147,6 +155,10 @@ while IFS='|' read -r name files; do
 		continue
 	fi
 	whole="$(of_set "${name}" "${WHOLE}")"
+	if [ "${VERSION}" = 2022 ] || [ "${VERSION}" = 2025 ]; then
+		more="$(of_set "${name}" "${WHOLE_2022}")"
+		whole="${whole}${whole:+${more:+,}}${more}"
+	fi
 	if [ "${VERSION}" = 2025 ]; then
 		more="$(of_set "${name}" "${WHOLE_2025}")"
 		whole="${whole}${whole:+${more:+,}}${more}"
