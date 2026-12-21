@@ -512,10 +512,16 @@ EXPLAIN SELECT string_agg(name ORDER BY id), string_agg(name ORDER BY day) FROM 
 ----
 physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
 
+# A code-page varchar key: ordered by its UTF-8 bytes, DuckDB's order (#515).
 query II
 EXPLAIN SELECT string_agg(name ORDER BY legacy) FROM ra_on.dbo.ra_t;
 ----
-physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+physical_plan	<REGEX>:.*WITHIN GROUP \(ORDER BY .*CAST\(CAST\(CAST\(\[legacy\] AS nvarchar\(10\)\) COLLATE Latin1_General_100_[A-Z0-9_]*_UTF8 AS varchar\([0-9]+\)\) AS varbinary\([0-9]+\)\).*
+
+query I
+SELECT (SELECT string_agg(name ORDER BY legacy, id) FROM ra_on.dbo.ra_t) IS NOT DISTINCT FROM (SELECT string_agg(name ORDER BY legacy, id) FROM ra_off.dbo.ra_t);
+----
+true
 
 query II
 EXPLAIN SELECT string_agg(CAST(n AS VARCHAR)) FROM ra_on.dbo.ra_t;

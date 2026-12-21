@@ -16,7 +16,7 @@ bool OrderKeyReadTruncates(const MSSQLColumnInfo &column) {
 }
 
 bool OrderKeyFragment(const MSSQLColumnInfo &column, const std::string &fragment, bool is_column, bool limited,
-					  bool is_last_key, std::string &out_fragment) {
+					  bool converts, bool is_last_key, std::string &out_fragment) {
 	// Issue #556: `time(7)` / `datetimeoffset(7)` are read with the 100 ns digit
 	// dropped, so two stored values 100 ns apart read as ONE DuckDB value. As the
 	// last key that is harmless -- rows DuckDB sees as equal may come back in
@@ -36,7 +36,20 @@ bool OrderKeyFragment(const MSSQLColumnInfo &column, const std::string &fragment
 		out_fragment = "CAST(" + fragment + " AS varbinary(" + std::to_string(column.max_length) + "))";
 		return true;
 	}
+	if (limited && is_column && converts && column.OrdersLikeDuckDBAsUtf8Bytes()) {
+		out_fragment = column.Utf8BytesSql(fragment);
+		return true;
+	}
 	return false;
+}
+
+std::string BytesTieBreak(const std::string &fragment, const std::string &column_sql, const MSSQLColumnInfo &column,
+						  bool descending) {
+	if (fragment == column_sql) {
+		return std::string();
+	}
+	const std::string value = column.IsBlankPadded() ? "RTRIM(" + column_sql + ")" : column_sql;
+	return ", DATALENGTH(" + value + (descending ? ") DESC" : ") ASC");
 }
 
 bool OrderTerm(const std::string &fragment, const std::string &column_ref, OrderType order_type,

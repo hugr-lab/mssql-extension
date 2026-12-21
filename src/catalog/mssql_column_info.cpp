@@ -558,6 +558,50 @@ bool MSSQLColumnInfo::OrdersLikeDuckDBAsBytes() const {
 	return lower_type == "varchar";
 }
 
+bool MSSQLColumnInfo::WritesUtf8Bytes() const {
+	const string lower_type = StringUtil::Lower(sql_type_name);
+	if (comparison_differs ||
+		!(lower_type == "char" || lower_type == "varchar" || lower_type == "nchar" || lower_type == "nvarchar")) {
+		return false;
+	}
+	// A conversion picks its UTF-8 collation by the column's (Utf8BytesSql): not with the column's unknown. (A UTF-8
+	// column, which needs none, has its collation's name too.)
+	return !collation_name.empty();
+}
+
+bool MSSQLColumnInfo::OrdersLikeDuckDBAsUtf8Bytes() const {
+	return max_length > 0 && WritesUtf8Bytes();
+}
+
+//! `name(k)`, or `name(max)` for a MAX column or past `bound`.
+static string SizedOrMax(const char *name, size_t k, bool is_max, size_t bound) {
+	if (is_max || k > bound) {
+		return string(name) + "(max)";
+	}
+	return string(name) + "(" + std::to_string(k == 0 ? 1 : k) + ")";
+}
+
+string MSSQLColumnInfo::Utf8BytesSql(const string &column_sql) const {
+	const string value = IsBlankPadded() ? "RTRIM(" + column_sql + ")" : column_sql;
+	const bool is_max = max_length < 0;
+	const size_t length = is_max ? 0 : static_cast<size_t>(max_length);
+	if (!is_unicode && is_utf8) {
+		return "CAST(" + value + " AS " + SizedOrMax("varbinary", length, is_max, 8000) + ")";
+	}
+	const size_t chars = is_unicode ? length / 2 : length;
+	// A value COLLATEd from a collation to its own _UTF8 twin converts in the twin's code page, not UTF-8. Measured on
+	// 2025 with every one of the server's 5540 collations as the source: through Latin1_General_100_BIN2_UTF8 each gave
+	// UTF-8 but Latin1_General_100_BIN2, its twin (1252's bytes: 0xE9 for é, ?? for a surrogate pair); through
+	// Latin1_General_100_CI_AS_SC_UTF8 each but its own twin, Latin1_General_100_CI_AS_SC. So BIN2_UTF8, and for that
+	// one column CI_AS_SC_UTF8. Varbinary compares no collation either way.
+	const char *utf8 = StringUtil::CIEquals(collation_name, "Latin1_General_100_BIN2")
+						   ? "Latin1_General_100_CI_AS_SC_UTF8"
+						   : "Latin1_General_100_BIN2_UTF8";
+	return "CAST(CAST(CAST(" + value + " AS " + SizedOrMax("nvarchar", chars, is_max, 4000) + ") COLLATE " + utf8 +
+		   " AS " + SizedOrMax("varchar", 3 * chars, is_max, 8000) + ") AS " +
+		   SizedOrMax("varbinary", 3 * chars, is_max, 8000) + ")";
+}
+
 bool MSSQLColumnInfo::IsBlankPadded() const {
 	return StringUtil::CIEquals(sql_type_name, "char") || StringUtil::CIEquals(sql_type_name, "nchar");
 }

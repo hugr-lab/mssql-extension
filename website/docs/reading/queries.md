@@ -273,7 +273,9 @@ below.
 
 **ORDER BY.** An `ORDER BY` goes to the server wherever the server orders its
 keys as DuckDB does — numbers, dates, a nullable key (its `NULL`s placed by an
-extra key), a bounded UTF-8 `varchar` (as its bytes) — at the top and inside a
+extra key), a bounded UTF-8 `varchar` (as its bytes), on SQL Server 2019 and
+later any other bounded string as its UTF-8 bytes where that sends more to the
+server (below) — at the top and inside a
 subquery, a CTE or a set operation's member alike (there written
 `ORDER BY … OFFSET 0 ROWS`, which T-SQL requires). The server sorts even where
 nothing outside needs the order: a query asked for it. When a key is one the
@@ -306,9 +308,9 @@ value, one partition:
 SELECT count(DISTINCT legacy) FROM sqlserver.dbo.t;   -- 2 pushed, 4 in DuckDB
 ```
 
-Orders stay DuckDB's: a string `ORDER BY` is sent only for a bounded UTF-8
-`varchar`, compared as bytes, and DuckDB sorts every other string key (see
-ORDER BY above); `min` / `max` of a string is never pushed. A `GROUP BY` or
+Orders stay DuckDB's: a string `ORDER BY` is sent only as the value's UTF-8
+bytes, which order as DuckDB orders strings, and DuckDB sorts every other string
+key (see ORDER BY above); `min` / `max` of a string is never pushed. A `GROUP BY` or
 `DISTINCT` on a string with an `ORDER BY` on it groups on the server too, as
 the same query without the `ORDER BY` does; a group's value is then the
 spelling the server picks among its members (`'a'` or `'A'`), and under a
@@ -426,16 +428,24 @@ only when SQL Server sorts it the way DuckDB would:
 - a bounded `varchar(n)` under a **UTF-8** collation (any: `_BIN2_UTF8`, such
   as the extension's CTAS default, or a case-insensitive `_UTF8` one), and only
   **under a LIMIT**: it is ordered by its bytes, `CAST(col AS varbinary(n))`,
-  which is DuckDB's order. Not `char(n)`, which is stored blank-padded and read
-  trimmed, and not `varchar(max)`. The one remaining difference is a trailing NUL
-  character, which the server's comparison ignores (`ab` and `ab` + NUL tie).
+  which is DuckDB's order. A `char(n)`, stored blank-padded and read trimmed,
+  goes trimmed (next item); not `varchar(max)`. A trailing NUL character, which the server's
+  comparison ignores (`ab` and `ab` + NUL tie), is ordered by the value's length.
   Ordered as text the server would pad with spaces — `ab` equal to `ab `, and
   `ab` + TAB before `ab` — hence the bytes; and since a key over bytes cannot
   use an index, a plain ORDER BY on the column is left to DuckDB;
-- never a code-page `varchar` (its bytes are the code page's), a `char(n)`, a
-  `varchar(max)`, an `nvarchar` /
-  `nchar` under any collation (UTF-16 order puts a character above the BMP, an
-  emoji, before U+E000–U+FFFF; DuckDB after), a string-valued function of a key
+- on SQL Server 2019 and later (and Azure SQL, Fabric), under a LIMIT, any other
+  bounded `char`, `varchar`, `nchar` or `nvarchar`, whatever its collation, by
+  the UTF-8 bytes of the value DuckDB reads: a `char(n)` / `nchar(n)` trimmed,
+  converted to `nvarchar` and then to UTF-8 on the server (a code page as the
+  extension reads it, a lone surrogate as U+FFFD). In a statement sent whole the
+  same key goes inside a subquery, a CTE, a window or an aggregate's `ORDER BY`;
+  a statement's own `ORDER BY` with no `LIMIT` is sorted by DuckDB, since every
+  row comes back anyway and the conversion costs the server CPU;
+- never a `varchar(max)` / `nvarchar(max)`, a string before SQL Server 2019
+  other than a UTF-8 `varchar` (a code page's bytes are its own; UTF-16 order
+  puts a character above the BMP, an emoji, before U+E000–U+FFFF; DuckDB after),
+  a string-valued function of a key
   (`upper(name)`), a date part of a `datetimeoffset` (the server takes it in
   the value's own offset, DuckDB in the session time zone), a
   `uniqueidentifier` (SQL Server compares its last six bytes first),

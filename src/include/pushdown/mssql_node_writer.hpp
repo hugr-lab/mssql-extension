@@ -949,6 +949,10 @@ private:
 	std::vector<OutputColumn> outputs_;
 	//! Inside WHERE / a WHEN: a division there is vetoed (see WriteDivide).
 	int predicate_depth_ = 0;
+	//! #515: the ORDER BY being written may order a char / nvarchar / nchar / code-page varchar by its UTF-8 bytes
+	//! (SQLWriterOptions::utf8_collations): false only for a vehicle's own ORDER BY with no LIMIT / OFFSET, which
+	//! DuckDB sorts as well once every row is here (WriteOrderOrLeaveIt).
+	bool own_order_converts_ = true;
 	//! Spec 080 PR 3d: the SELECT of an INSERT ... SELECT, whose values never
 	//! leave the server -- a column is written as itself, not through the read
 	//! expression a client needs (a code-page varchar's NVARCHAR cast).

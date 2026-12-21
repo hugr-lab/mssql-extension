@@ -951,11 +951,11 @@ query I
 2
 99
 
-# nvarchar never orders like DuckDB (#362).
+# nvarchar never orders like DuckDB as itself (#362); by its UTF-8 bytes it does, under the LIMIT (#515).
 query II
 EXPLAIN SELECT id FROM rp_on.dbo.rp_t ORDER BY name LIMIT 2;
 ----
-physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+physical_plan	<REGEX>:.*SELECT TOP \(2\) \[id\] FROM \[dbo\]\.\[rp_t\] ORDER BY .*CAST\(CAST\(CAST\(\[rp_t\]\.\[name\] AS nvarchar\(50\)\) COLLATE Latin1_General_100_[A-Z0-9_]*_UTF8 AS varchar\([0-9]+\)\) AS varbinary\([0-9]+\)\) ASC, DATALENGTH\(\[rp_t\]\.\[name\]\) ASC.*
 
 query I
 SELECT id FROM rp_on.dbo.rp_t ORDER BY name LIMIT 2;

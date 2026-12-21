@@ -19,16 +19,6 @@ void NodeWriter::OrderDirection(const OrderByNode &node, OrderType &type, OrderB
 	}
 }
 
-//! A key ordered by its bytes (`CAST(col AS varbinary(n))`, OrderKeyFragment): the server pads the shorter of two
-//! values with zero bytes, so 'ab' and 'ab' + CHAR(0) tie there, where DuckDB puts the prefix first. The length,
-//! in the key's direction, breaks that tie as DuckDB does.
-static void AppendBytesTieBreak(const std::string &fragment, const std::string &column_sql, OrderType type,
-								std::string &term) {
-	if (fragment != column_sql) {
-		term += ", DATALENGTH(" + column_sql + (type == OrderType::DESCENDING ? ") DESC" : ") ASC");
-	}
-}
-
 //! Whether `key` is among `keys` already; it joins them when it is not. A key already sorted by cannot
 //! reorder anything, and the server refuses a repeated ORDER BY item (169) where DuckDB takes it.
 static bool SeenBefore(std::vector<std::string> &keys, const std::string &key) {
@@ -50,14 +40,14 @@ bool NodeWriter::WriteSortKeyTerm(const OrderByNode &node, const Operand &key, b
 	// the column is (an empty group, a FILTER).
 	if (key.column && node.expression->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 		std::string fragment;
-		if (!OrderKeyFragment(*key.column, key.sql, true, true, is_last_key, fragment)) {
+		if (!OrderKeyFragment(*key.column, key.sql, true, true, options_.utf8_collations, is_last_key, fragment)) {
 			return Veto("an ordering by " + key.column->name + ": the server does not order " +
 						key.column->sql_type_name + " as DuckDB does");
 		}
 		if (!OrderTerm(fragment, key.sql, type, null_order, key.column->is_nullable, true, term)) {
 			return Veto("an ordering by " + key.column->name + ": NULL placement");
 		}
-		AppendBytesTieBreak(fragment, key.sql, type, term);
+		term += BytesTieBreak(fragment, key.sql, *key.column, type == OrderType::DESCENDING);
 		return true;
 	}
 	if (!key.orderable) {
@@ -195,14 +185,15 @@ bool NodeWriter::WriteOrderTerm(const OrderByNode &node, idx_t index, const Oper
 	// Under DISTINCT neither the bytes key nor the NULL-placing CASE is a
 	// result column (145): the key must be sent as it is. Elsewhere both are
 	// written whatever the LIMIT (the ORDER BY rule, owner 2026-10-21).
-	if (!OrderKeyFragment(column, column_ref, true, !distinct_, is_last_key, fragment)) {
+	if (!OrderKeyFragment(column, column_ref, true, !distinct_, options_.utf8_collations && own_order_converts_,
+						  is_last_key, fragment)) {
 		return Veto("ORDER BY " + column.name + ": the server does not order " + column.sql_type_name +
 					" as DuckDB does");
 	}
 	if (!OrderTerm(fragment, column_ref, type, null_order, column.is_nullable, !distinct_, term)) {
 		return Veto("ORDER BY " + column.name + " under DISTINCT: NULL placement");
 	}
-	AppendBytesTieBreak(fragment, column_ref, type, term);
+	term += BytesTieBreak(fragment, column_ref, column, type == OrderType::DESCENDING);
 	return true;
 }
 
@@ -298,31 +289,54 @@ bool NodeWriter::ResultColumnPosition(const ParsedExpression &key, idx_t &positi
 
 bool NodeWriter::WriteOrderOrLeaveIt(const SelectModifiers &modifiers, std::string &order_sql, bool &sorted_here) {
 	sorted_here = true;
-	if (!modifiers.order || WriteOrder(*modifiers.order, order_sql)) {
+	const bool may_leave = options_.sort_in_duckdb && !cte_parent_;
+	// #515: a string key converted to its UTF-8 bytes costs the server a conversion per row. Where DuckDB can sort the
+	// node's rows instead (a vehicle's own ORDER BY with no LIMIT / OFFSET: every row comes here anyway), it does.
+	const bool converts = !may_leave || modifiers.Limited() || modifiers.offset_value > 0;
+	const auto mark = params_->params.size();
+	own_order_converts_ = converts;
+	const bool written = !modifiers.order || WriteOrder(*modifiers.order, order_sql);
+	own_order_converts_ = true;
+	if (written) {
 		return true;
 	}
 	// The ORDER BY rule: a key the server orders otherwise (a string under its collation, D4) -- or any key the
 	// server cannot be asked to order by -- is DuckDB's to sort, above a vehicle of this node alone. A nested node's
 	// is not: nothing sorts between it and the statement around it.
-	if (!options_.sort_in_duckdb || cte_parent_) {
+	if (!may_leave) {
 		return false;
 	}
-	std::vector<WrittenQuery::SortKey> keys;
-	for (auto &order : modifiers.order->orders) {
-		WrittenQuery::SortKey key{0, order.type, order.null_order};
-		// A key whose value is the server's otherwise (a division's NULL where DuckDB has inf, a float
-		// aggregate's last bits) would be sorted and cut here by that value: other rows (review of #760).
-		if (!ResultColumnPosition(*order.expression, key.position) || OutputDiverges(outputs_[key.position - 1])) {
-			return false;
+	const auto leave_to_duckdb = [&]() {
+		std::vector<WrittenQuery::SortKey> keys;
+		for (auto &order : modifiers.order->orders) {
+			WrittenQuery::SortKey key{0, order.type, order.null_order};
+			// A key whose value is the server's otherwise (a division's NULL where DuckDB has inf, a float
+			// aggregate's last bits) would be sorted and cut here by that value: other rows (review of #760).
+			if (!ResultColumnPosition(*order.expression, key.position) || OutputDiverges(outputs_[key.position - 1])) {
+				return false;
+			}
+			keys.push_back(key);
 		}
-		keys.push_back(key);
+		// Every key is a column or a position here, which WriteOrder renders with no parameter: none to take back.
+		order_sql.clear();
+		why_.clear();
+		out_.sorted_in_duckdb = std::move(keys);
+		sorted_here = false;
+		return true;
+	};
+	if (leave_to_duckdb()) {
+		return true;
 	}
-	// Every key is a column or a position here, which WriteOrder renders with no parameter: none to take back.
+	if (converts) {
+		return false;  // the conversion was tried already
+	}
+	// #515: DuckDB cannot sort it either (a key that is no result column): the server can, a string key by its UTF-8
+	// bytes after all. What the first try wrote is taken back.
+	params_->params.resize(mark);
+	param_values_->resize(mark);
 	order_sql.clear();
 	why_.clear();
-	out_.sorted_in_duckdb = std::move(keys);
-	sorted_here = false;
-	return true;
+	return WriteOrder(*modifiers.order, order_sql);
 }
 
 }  // namespace node_writer

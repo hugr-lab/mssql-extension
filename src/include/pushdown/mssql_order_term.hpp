@@ -30,14 +30,25 @@ bool OrderKeyReadTruncates(const MSSQLColumnInfo &column);
 //! mapped function of it). The column's own order when the server's is
 //! DuckDB's (`OrdersLikeDuckDB`, #362); its bytes -- `CAST(… AS varbinary(n))`
 //! -- for a bare UTF-8 varchar under a LIMIT (`limited`), where the key not
-//! being sargable costs N rows rather than the table. False otherwise.
+//! being sargable costs N rows rather than the table. With `converts`, any
+//! other bounded char / varchar / nchar / nvarchar too, by its UTF-8 bytes
+//! (`MSSQLColumnInfo::Utf8BytesSql`, #515): the server has UTF-8 collations and
+//! the caller takes a conversion per row. False otherwise.
 //!
 //! `is_last_key`: this key is the LAST of its order. A truncated-read column
 //! (`OrderKeyReadTruncates`) is pushed only there (#556), and the parameter has
 //! no default so a new caller cannot skip the question -- the answer needs the
 //! key LIST, which this function never sees.
 bool OrderKeyFragment(const MSSQLColumnInfo &column, const std::string &fragment, bool is_column, bool limited,
-					  bool is_last_key, std::string &out_fragment);
+					  bool converts, bool is_last_key, std::string &out_fragment);
+
+//! The term after a key ordered by its bytes (`fragment`, OrderKeyFragment, other than `column_sql`): the server pads
+//! the shorter of two values with zero bytes, so 'ab' and 'ab' + CHAR(0) tie there, where DuckDB puts the prefix first.
+//! `, DATALENGTH(…)` in the key's direction breaks that tie as DuckDB does -- in any encoding, the two differing only
+//! in trailing NULs -- of the value as read: a char(n) / nchar(n) trimmed (its stored length is n). Empty for a key
+//! ordered as itself.
+std::string BytesTieBreak(const std::string &fragment, const std::string &column_sql, const MSSQLColumnInfo &column,
+						  bool descending);
 
 //! The ORDER BY term for one key, with DuckDB's NULL placement.
 //!

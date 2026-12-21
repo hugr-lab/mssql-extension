@@ -110,12 +110,24 @@ SELECT id, u8 || '.' FROM ro_on.dbo.ro_t ORDER BY u8, id;
 3	NULL
 
 # -----------------------------------------------------------------------------
-# A key the server orders otherwise, at the top: the node goes without its ORDER BY / LIMIT; DuckDB sorts.
+# A key the server orders otherwise, at the top: with no LIMIT the node goes without its ORDER BY; DuckDB sorts,
+# every row being here anyway. Under a LIMIT the server orders it by its UTF-8 bytes, DuckDB's order (#515), and cuts.
 # -----------------------------------------------------------------------------
+query II
+EXPLAIN SELECT name, count(*) AS n FROM ro_on.dbo.ro_t GROUP BY name ORDER BY name;
+----
+physical_plan	<REGEX>:.*(ORDER_BY|Order By).*SELECT \[name\], COUNT_BIG\(\*\) AS \[n\] FROM \[dbo\]\.\[ro_t\] GROUP BY \[name\].*
+
 query II
 EXPLAIN SELECT name, count(*) AS n FROM ro_on.dbo.ro_t GROUP BY name ORDER BY name LIMIT 2;
 ----
-physical_plan	<REGEX>:.*Top N.*SELECT \[name\], COUNT_BIG\(\*\) AS \[n\] FROM \[dbo\]\.\[ro_t\] GROUP BY \[name\].*
+physical_plan	<REGEX>:.*SELECT TOP \(2\) \[name\], COUNT_BIG\(\*\) AS \[n\] FROM \[dbo\]\.\[ro_t\] GROUP BY \[name\] ORDER BY CAST\(CAST\(CAST\(\[ro_t\]\.\[name\] AS nvarchar\(10\)\) COLLATE Latin1_General_100_[A-Z0-9_]*_UTF8 AS varchar\([0-9]+\)\) AS varbinary\([0-9]+\)\) ASC, DATALENGTH\(\[ro_t\]\.\[name\]\) ASC.*
+
+query II
+SELECT name, count(*) AS n FROM ro_on.dbo.ro_t GROUP BY name ORDER BY name LIMIT 2;
+----
+Z	1
+a	2
 
 query II
 SELECT name, count(*) AS n FROM ro_on.dbo.ro_t GROUP BY name ORDER BY name;
