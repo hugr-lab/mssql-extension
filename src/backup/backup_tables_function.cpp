@@ -424,9 +424,10 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 	// D11 (task 27): the table's status from the tail over the copies, kept per unit. The tail not read: TailOrWarn
 	// said why. A TDE database's not read -- no secret holding its DEK (spec 101 part 5: its log is read under it) --:
 	// every table's status is 'unknown', which fuzzy := 'error' refuses.
-	Value raw = tde ? Value("unknown") : Value(LogicalType::VARCHAR);
+	// Spec 101 part 2 step A: a memory-optimized table's changes are LOP_HK records, no unit's -- 'unknown' as well.
+	Value raw = tde || t.memory_optimized ? Value("unknown") : Value(LogicalType::VARCHAR);
 	Value open(LogicalType::INTEGER), stale(LogicalType::INTEGER);
-	if (tail) {
+	if (tail && !t.memory_optimized) {
 		const TableFuzziness fuzzy = memo.Of(*tail, BaseUnitsOf(t), pages, records, page_budget, hold);
 		raw = Text(fuzzy.Status());
 		open = Value::INTEGER(static_cast<int32_t>(fuzzy.open_transactions));

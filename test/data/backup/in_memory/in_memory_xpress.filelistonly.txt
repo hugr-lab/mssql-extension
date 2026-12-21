@@ -1,0 +1,5 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+bak_in_memory|/var/opt/mssql/data/bak_in_memory.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|BF7EC422-BD61-4052-8B7B-F6E715212993|0|0|3473408|4096|1|NULL|44000000125600001|C3EE08B1-88D4-4486-8203-3175A7F12A19|0|1|NULL|NULL
+bak_in_memory_log|/var/opt/mssql/data/bak_in_memory_log.ldf|L|NULL|8388608|2199023255552|2|0|0|967A612A-43DB-42E7-BD3B-37EC8516DE1B|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+bak_in_memory_mod|/var/opt/mssql/data/bak_in_memory_mod|S|fg_mem|0|0|65537|44000000024800003|0|01A4D86A-DF83-4CFB-AEA7-F27988712EAB|0|0|1069678592|4096|2|NULL|44000000125600001|C3EE08B1-88D4-4486-8203-3175A7F12A19|0|1|NULL|NULL

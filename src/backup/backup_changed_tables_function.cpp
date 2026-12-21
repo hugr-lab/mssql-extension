@@ -447,6 +447,11 @@ void PrepareLists(ClientContext &context, ChangedTablesState &state, TableWork &
 	if (!t.new_table) {
 		return;	 // dropped: its events say it
 	}
+	if (t.new_table->memory_optimized || (t.old_table && t.old_table->memory_optimized)) {
+		// Spec 101 part 2 step A: its changes are no page's -- never "unchanged" for want of pages.
+		t.unlisted = "it is memory-optimized (In-Memory OLTP's checkpoint files and log records, not read yet)";
+		return;
+	}
 	ListBytes lists(state);
 	std::vector<PagePointer> new_pages, old_pages;
 	try {

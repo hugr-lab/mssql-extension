@@ -724,6 +724,49 @@ int main() {
 		why = reason_after([&](BootstrapTables &t) { declared(t, "created").scale = 4; });
 		Check(has(why, "column created is stored as xtype 42") && has(why, "scale 3"),
 			  "a datetime2 stored with another scale than declared: " + why);
+		// Spec 101 part 2 step A: a FILESTREAM column (syscolpars status 0x20) is never a pointer's bytes read as a
+		// value; a memory-optimized table (sysschobjs.status2 0x8, whatever its filegroups: review of #845) is not
+		// read.
+		why = reason_after([&](BootstrapTables &t) { declared(t, "price").status |= COLUMN_FILESTREAM; });
+		Check(has(why, "column price is FILESTREAM"), "a FILESTREAM column: the table not read: " + why);
+		why = reason_after([&](BootstrapTables &t) {
+			for (auto &o : t.objects) {
+				if (o.id == object_id) {
+					o.status2 |= OBJECT_MEMORY_OPTIMIZED;
+				}
+			}
+		});
+		Check(has(why, "a memory-optimized table"), "a memory-optimized table by its flag: not read: " + why);
+		// The flag as the bootstrap reads it: a sysschobjs row with no status2 (written before the server had the
+		// column) is an object that is not memory-optimized, not an unreadable backup (review of #845).
+		{
+			const RowsetLayout &l = BootstrapLayout("sysschobjs");
+			auto object_of = [&](bool has_status2) {
+				SystemRow row;
+				row.values.resize(l.columns.size());
+				auto set = [&](const char *column, const std::string &bytes) {
+					SystemValue &v = row.values[l.IndexOf(column)];
+					v.is_null = false;
+					v.bytes = bytes;
+				};
+				set("id", std::string("\x01\x00\x00\x00", 4));
+				set("name", std::string("t\0", 2));
+				set("nsid", std::string("\x01\x00\x00\x00", 4));
+				set("status", std::string(4, '\0'));
+				set("type", "U ");
+				set("pid", std::string(4, '\0'));
+				set("created", std::string(8, '\0'));
+				set("modified", std::string(8, '\0'));
+				if (has_status2) {
+					set("status2", std::string("\x08\x00\x00\x00", 4));
+				}
+				BootstrapTables out;
+				AddBootstrapRow(out, "sysschobjs", row);
+				return out.objects.at(0);
+			};
+			Check(object_of(true).status2 == OBJECT_MEMORY_OPTIMIZED, "sysschobjs.status2 read: 0x8");
+			Check(object_of(false).status2 == 0, "a sysschobjs row with no status2: 0, the row read");
+		}
 		why = reason_after([&](BootstrapTables &t) {
 			SysRsCol &c = stored(t, "id");
 			c.offset = static_cast<int16_t>(-c.offset);

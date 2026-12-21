@@ -73,7 +73,8 @@ ContainerHeader ReadContainerHeader(const RandomAccess &file);
 
 //! One block of the chain, as its 28-byte header describes it.
 struct ChainBlock {
-	uint8_t kind = 0;		// 0x21 compressed, 0x23 stored; encrypted (spec 087): 0x31, 0x33; TDE (E4c): 0x61, 0x71
+	uint8_t kind = 0;		// 0x21 compressed, 0x23 stored; encrypted (spec 087): 0x31, 0x33; TDE (E4c): 0x61, 0x71;
+							// 0x20 a pad of no output (spec 101 part 2, E4)
 	uint64_t physical = 0;	// its header's file offset
 	uint32_t payload = 0;	// payload bytes after the header, on disk
 	uint32_t plain = 0;		// the payload's plaintext length (an encrypted block's ciphertext is longer)
@@ -146,8 +147,8 @@ ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size
 								   uint32_t position);
 
 //! The chain of `file`, one block after its head SFMB (`marks`), walked header by header (the payloads are skipped,
-//! not read). Ends at the first header whose kind is neither 0x21 nor 0x23. Every length is checked against the file
-//! and the 64 KB block limit.
+//! not read). Ends at the first header of no kind known (0x21 / 0x23, their encrypted and TDE forms, 0x20 a pad of no
+//! output). Every length is checked against the file and the 64 KB block limit.
 BlockChain WalkChain(const RandomAccess &file, const ContainerFilemarks &marks);
 
 //! One entry of the seek index after the chain: a block that starts at `logical`.

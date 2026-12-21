@@ -50,10 +50,16 @@ def try_query(self, statement):
 DuckDB.try_query = try_query
 
 
+# sqlcmd's own lines among a golden's rows: "(N rows affected)" (a golden written without NOCOUNT), and the ANSI
+# warning an aggregate over a NULL writes (the views query, beside a memory-optimized table's clustered columnstore:
+# spec 101 part 2).
+SQLCMD_NOISE = re.compile(r"\(\d+ rows? affected\)|Warning: Null value is eliminated by an aggregate or other SET operation\.")
+
+
 def parse_golden(text):
-    """compare_info's, with sqlcmd's "(N rows affected)" lines dropped (a golden written without NOCOUNT)."""
+    """compare_info's, with sqlcmd's own lines dropped (SQLCMD_NOISE)."""
     return compare_info.parse_golden(
-        "\n".join(line for line in text.splitlines() if not re.fullmatch(r"\(\d+ rows? affected\)", line.strip())))
+        "\n".join(line for line in text.splitlines() if not SQLCMD_NOISE.fullmatch(line.strip())))
 
 
 class Comparison:
@@ -214,8 +220,8 @@ def compare_partitioning(c, db, name, arg, texts):
 
     ours = keyed(db.query(
         "SELECT schema_name, table_name, p.partition_number::VARCHAR AS partition_number, p.filegroup, "
-        "p.rows::VARCHAR AS rows, upper(p.compression) AS compression, shape FROM "
-        f"(SELECT schema_name, table_name, shape, unnest(partitions) AS p FROM mssql_backup_tables({arg}) "
+        "p.rows::VARCHAR AS rows, upper(p.compression) AS compression, shape, reason FROM "
+        f"(SELECT schema_name, table_name, shape, reason, unnest(partitions) AS p FROM mssql_backup_tables({arg}) "
         f"WHERE {USER_TABLE})"),
         "schema_name", "table_name", "partition_number")
     theirs = keyed(parse_golden(texts[f"{name}.partitions.txt"]), "schema_name", "table_name", "partition_number")
@@ -224,6 +230,13 @@ def compare_partitioning(c, db, name, arg, texts):
         for field in ("filegroup", "rows", "compression"):
             if field == "rows" and ours[k]["shape"] == "columnstore":
                 c.skip(f"{name}: {'.'.join(k)} rows (a clustered columnstore: tombstone delta stores, spec 088)")
+                continue
+            if field == "rows" and (ours[k]["reason"] or "").startswith(MEMORY_OPTIMIZED):
+                c.skip(f"{name}: {'.'.join(k)} rows (a memory-optimized table: not read until spec 101 part 2 step B)")
+                continue
+            if field == "filegroup" and (ours[k]["reason"] or "").startswith(MEMORY_OPTIMIZED):
+                # The golden's partitions query joins FG filegroups only (catalog_golden.sql): its FX filegroup, NULL.
+                c.skip(f"{name}: {'.'.join(k)} filegroup (a memory-optimized table's, FX: not in the golden's query)")
                 continue
             c.check(f"{name}: {'.'.join(k)}", field, ours[k][field], theirs[k][field])
 
@@ -241,6 +254,8 @@ SYSTEM_TYPE_NAMES = {
 
 # A user table, as sys.tables lists the golden's (is_ms_shipped = 0): what the server's catalog is compared on.
 USER_TABLE = "type = 'U' AND NOT is_ms_shipped"
+# Spec 101 part 2 step A: the reason a memory-optimized table is listed with (its rows and counts not read yet).
+MEMORY_OPTIMIZED = "a memory-optimized table"
 
 
 INDEX_TYPES = {"0": "heap", "1": "clustered", "2": "nonclustered", "3": "xml", "4": "spatial",
@@ -280,7 +295,7 @@ def compare_indexes(c, db, name, arg, texts):
 
 def compare_set(c, db, name, arg, texts):
     tables = db.query("SELECT schema_name, table_name, object_id::VARCHAR AS object_id, shape, "
-                      "partition_count::VARCHAR AS partition_count, row_count::VARCHAR AS row_count, "
+                      "partition_count::VARCHAR AS partition_count, row_count::VARCHAR AS row_count, reason, "
                       f"created::VARCHAR AS created, modified::VARCHAR AS modified FROM mssql_backup_tables({arg}) "
                       f"WHERE {USER_TABLE}")
     columns = db.query("SELECT schema_name, table_name, c.column_id::VARCHAR AS column_id, c.name, c.sql_type, "
@@ -310,6 +325,9 @@ def compare_set(c, db, name, arg, texts):
             # rowgroup metadata (spec 088) tells them apart -- not compared until then (owner, #551).
             if field == "row_count" and o["shape"] == "columnstore":
                 c.skip(f"{where} row_count (a clustered columnstore: tombstone delta stores, spec 088)")
+                continue
+            if field == "row_count" and (o["reason"] or "").startswith(MEMORY_OPTIMIZED):
+                c.skip(f"{where} row_count (a memory-optimized table: not read until spec 101 part 2 step B)")
                 continue
             c.check(where, field, o[field], t[field])
         for field in ("created", "modified"):

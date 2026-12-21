@@ -24,6 +24,11 @@ static constexpr uint8_t KIND_ENCRYPTED_STORED = 0x33;
 // too when the backup is encrypted (0x71). Only compressed ones were seen.
 static constexpr uint8_t KIND_TDE_COMPRESSED = 0x61;
 static constexpr uint8_t KIND_TDE_ENCRYPTED_COMPRESSED = 0x71;
+// Spec 101 part 2 (E4): a block of no output, its zeros taking the file to a 4 KB boundary -- seen in a compressed
+// backup of a database with a memory-optimized filegroup, before its container's tree (u16 2820 @2, the next block
+// 24 + 2820 bytes on, at 4 KB). Its unit byte is 0.
+static constexpr uint8_t KIND_PAD = 0x20;
+static constexpr uint32_t PAD_HEAD = 24;  // the bytes of a pad block besides its u16's count
 // E4c: where such a header keeps the wrapped DEK, and its media label.
 static constexpr size_t TDE_DEK_AT = 0x214;
 static constexpr uint64_t TDE_TAPE_AT = 0x438;
@@ -155,6 +160,19 @@ static bool ParseBlockHeader(const RandomAccess &file, const uint8_t *bytes, uin
 							 ChainBlock &block) {
 	ByteReader r(bytes, BLOCK_HEADER, "a container block header", at);
 	const uint8_t kind = r.U8(0);
+	if (kind == KIND_PAD) {
+		const uint32_t count = r.U16(2);
+		if (r.U8(1) != 0 || PAD_HEAD + count < BLOCK_HEADER || PAD_HEAD + count > file.Size() - at) {
+			return false;
+		}
+		block.kind = kind;
+		block.physical = at;
+		block.logical = logical;
+		block.output = 0;
+		block.plain = 0;
+		block.payload = PAD_HEAD + count - BLOCK_HEADER;
+		return true;
+	}
 	if (kind != KIND_COMPRESSED && kind != KIND_STORED && kind != KIND_ENCRYPTED_COMPRESSED &&
 		kind != KIND_ENCRYPTED_STORED && kind != KIND_TDE_COMPRESSED && kind != KIND_TDE_ENCRYPTED_COMPRESSED) {
 		return false;
@@ -487,6 +505,9 @@ static const uint8_t *Plaintext(const RandomAccess &file, const ChainBlock &bloc
 //! decrypted with `keys` and decoded; `what` names it in an error.
 static std::vector<uint8_t> DecodeBlock(const RandomAccess &file, const ChainBlock &block, const BlockDecoder &decoder,
 										const ContainerKeys &keys, const char *what) {
+	if (block.output == 0) {
+		return {};	// a pad block (E4)
+	}
 	auto bytes = Read(file, block.physical, BLOCK_HEADER + block.payload, what);
 	std::vector<uint8_t> scratch;
 	const uint8_t *payload = Plaintext(file, block, bytes.data(), bytes.data() + BLOCK_HEADER, keys, scratch);
@@ -559,7 +580,7 @@ bool OpenChainFromTail(const RandomAccess &file, const ContainerFilemarks &marks
 		return false;
 	}
 	located.checkpoints.push_back(block);
-	// A block takes at least a header and a byte of payload and outputs at most 64 KB, so the data
+	// A block takes at least a header and a byte of payload and outputs at most 64 KB (a pad block none), so the data
 	// set's offset at a physical offset is bounded: a crafted entry cannot claim more, or wrap.
 	auto max_logical = [start](uint64_t physical) { return (physical - start) / (BLOCK_HEADER + 1) * MAX_BLOCK; };
 	for (const auto &entry : entries) {
@@ -694,6 +715,10 @@ ContainerStream::Shared ContainerStream::Decode(const ChainBlock &block) const {
 
 ContainerStream::Shared ContainerStream::DecodeBytes(const ChainBlock &block, const uint8_t *bytes) const {
 	auto d = std::make_shared<DecodedBlock>();
+	if (block.output == 0) {
+		d->block = block;  // a pad block (E4): nothing to decode
+		return d;
+	}
 	// An encrypted block's plaintext in a buffer of the thread's own (the window's bytes are kept for the
 	// next read and must stay the file's).
 	static thread_local std::vector<uint8_t> scratch;

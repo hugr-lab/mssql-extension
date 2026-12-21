@@ -68,13 +68,15 @@ struct Packed {
 	Bytes file;
 	std::vector<uint64_t> block_physical;
 	std::vector<uint64_t> block_logical;
-	uint64_t index_at = 0;	// the seek index's offset (0: none)
+	uint64_t index_at = 0;				 // the seek index's offset (0: none)
+	std::vector<uint64_t> pad_physical;	 // pad blocks' offsets (spec 101 part 2)
 };
 
 //! The data set in a container of stored blocks of `units` × 512 bytes each (the last shorter, and
 //! the blocks of `block_units` of their own sizes), with a seek index naming `index_blocks`.
 Packed Pack(const Bytes &data, uint8_t units, const std::vector<size_t> &index_blocks, uint32_t flags = 0x3,
-			bool xor_compress = false, bool tail = false, const std::map<size_t, uint8_t> &block_units = {}) {
+			bool xor_compress = false, bool tail = false, const std::map<size_t, uint8_t> &block_units = {},
+			const std::vector<size_t> &pad_before = {}) {
 	Packed p;
 	p.file.assign(8192, 0);
 	std::memcpy(&p.file[0], "MSSQLBAK", 8);
@@ -92,6 +94,19 @@ Packed Pack(const Bytes &data, uint8_t units, const std::vector<size_t> &index_b
 	Put16(p.file, 4096 + 50, Xor16(p.file, 4096, 50));
 	size_t logical = 0;
 	while (logical < data.size()) {
+		if (std::find(pad_before.begin(), pad_before.end(), p.block_physical.size()) != pad_before.end()) {
+			// Spec 101 part 2 (E4): a pad block, kind 0x20, no output, to the next 4 KB boundary (one past it when
+			// fewer than its 28 bytes are left): the next block 24 + its u16 bytes on.
+			size_t to = (p.file.size() + 4095) / 4096 * 4096;
+			if (to - p.file.size() < 28) {
+				to += 4096;
+			}
+			Bytes pad(to - p.file.size(), 0);
+			pad[0] = 0x20;
+			p.pad_physical.push_back(p.file.size());
+			Put16(pad, 2, static_cast<uint16_t>(pad.size() - 24));
+			p.file.insert(p.file.end(), pad.begin(), pad.end());
+		}
 		const auto own = block_units.find(p.block_physical.size());
 		const size_t block_units_here = own == block_units.end() ? units : own->second;
 		size_t out = std::min<size_t>(block_units_here * 512, data.size() - logical);
@@ -1296,6 +1311,38 @@ int main() {
 			Check(ErrorOf([&]() { LocateFilemarks(cut, 4096, 2); }).find("no filemark list") != std::string::npos,
 				  "sets_comp cut short: a later set is refused by name");
 		}
+	}
+
+	{
+		// Spec 101 part 2 (E4): pad blocks (0x20, no output, to a 4 KB boundary) in the chain -- before blocks 1, 20,
+		// 21 (two in a row) and 50 -- are walked over: the chain, FindBlock and the stream
+		// give the data set as if they were not there; a pad whose count leaves it shorter than a header, or that runs
+		// past the file, is no block.
+		Bytes data = DataSet();
+		auto packed = Pack(data, 1, {}, 0x3, false, false, {}, {1, 20, 21, 50});
+		MemoryAccess file("synthetic_pad.bak", packed.file.data(), packed.file.size());
+		auto chain = WalkChain(file, LocateFilemarks(file, 4096));
+		Check(chain.block_count == packed.block_physical.size() + 4 && chain.logical_size == data.size(),
+			  "pad blocks: walked, counted as blocks, no output");
+		bool found_all = true;
+		for (size_t i = 0; i < packed.block_logical.size(); i++) {
+			const uint64_t first = packed.block_logical[i];
+			auto a = FindBlock(file, chain, first);
+			found_all = found_all && a.physical == packed.block_physical[i] && a.output > 0;
+		}
+		Check(found_all, "pad blocks: FindBlock finds every block of output, never a pad");
+		ContainerStream padded(file, chain, BlockDecoder());
+		Bytes all(data.size());
+		padded.ReadAt(0, all.data(), all.size());
+		Check(all == data, "pad blocks: the stream returns the data set");
+		Check(packed.pad_physical.size() == 4 && packed.block_physical[1] % 4096 == 0,
+			  "pad blocks: four, the block after each on a 4 KB boundary");
+		Bytes broken = packed.file;
+		Put16(broken, packed.pad_physical[0] + 2, 2);  // 24 + 2 bytes: shorter than a block header
+		MemoryAccess short_pad("synthetic_pad_short.bak", broken.data(), broken.size());
+		auto cut = WalkChain(short_pad, LocateFilemarks(short_pad, 4096));
+		Check(cut.block_count == 1 && cut.logical_size == packed.block_logical[1],
+			  "pad blocks: one shorter than a header is no block -- the chain ends before it");
 	}
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;

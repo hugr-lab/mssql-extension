@@ -1,0 +1,4 @@
+in_memory_full|in_memory_full.bak
+in_memory_xpress|in_memory_xpress.bak
+in_memory_log|in_memory_log.trn
+in_memory_diff|in_memory_diff.bak

@@ -620,6 +620,71 @@ int main() {
 			  "a list short of the head that is not full places nothing (the file walked whole instead)");
 	}
 
+	{
+		// Spec 101 part 2 (E4): a memory-optimized filegroup's container, a PH6S block between the data and the tail --
+		// a directory, a file in two pieces (a differential's), an empty file, a gap, the end and its pad -- walked to
+		// the end record; MSTL follows where the end record says. A log backup's: the end record alone. SFIN type 7 is
+		// the container ('S'), any other type not 1 / 2 refused by name.
+		Options o;
+		o.container = {{2, 4096, 0, 0, 0, 0}, {1, 4096, 8192, 12288, 0, 0}, {1, 4096, 4096, 12288, 8192, 0},
+					   {1, 4096, 0, 0, 0, 0}, {4, 4096, 0, 0, 0, 20480},	{8, 4096, 0, 0, 0, 65536}};
+		auto image = BuildImage(o);
+		MemoryAccess file("synthetic_ph6s.bak", image.data(), image.size());
+		auto layout = WalkMtf(file);
+		std::string types;
+		for (auto &b : layout.blocks) {
+			types += b.type + " ";
+		}
+		const auto *ph6s = layout.Find("PH6S");
+		const auto *mstl = layout.Find("MSTL");
+		Check(types == "TAPE SFMB SSET VOLB MSDA PH6S MSTL MSLS SFMB " && ph6s && mstl && ph6s->streams.empty() &&
+				  ph6s->end == mstl->offset &&
+				  ph6s->end - ph6s->offset == 3072 + 3 * 4096 + 8192 + 2 * 4096 + 20480 + 65536,
+			  "PH6S: its tree walked to the end record, the next block where it says (" + types + ")");
+		Options log;
+		log.with_msda = false;
+		log.container = {{8, 4096, 0, 0, 0, 1048576}};
+		auto log_image = BuildImage(log);
+		MemoryAccess log_file("synthetic_ph6s.trn", log_image.data(), log_image.size());
+		auto log_layout = WalkMtf(log_file);
+		Check(log_layout.Find("PH6S") && log_layout.Find("PH6S")->end == log_layout.Find("MSTL")->offset,
+			  "PH6S: a log backup's, the end record alone");
+		auto broken = [&](size_t record, size_t at, const std::vector<uint8_t> &bytes) {
+			Bytes b = image;
+			size_t off = ph6s->offset + 3072;
+			const size_t sizes[] = {4096, 4096 + 8192, 4096 + 4096, 4096, 20480};
+			for (size_t i = 0; i < record; i++) {
+				off += sizes[i];
+			}
+			std::copy(bytes.begin(), bytes.end(), b.begin() + off + at);
+			MemoryAccess f("synthetic_ph6s_broken.bak", b.data(), b.size());
+			return ErrorOf([&]() { WalkMtf(f); });
+		};
+		Check(broken(1, 2, {3, 0}).find("a PH6S tree record of kind 3") != std::string::npos,
+			  "PH6S: a record of a kind not known is refused by name");
+		Check(broken(2, 0, {0, 0}).find("no record of the PH6S block's tree") != std::string::npos,
+			  "PH6S: a record that is not one where the one before ended is refused");
+		Check(broken(1, 52, {0xFF, 0xFF, 0xFF, 0x7F}).find("not past itself within") != std::string::npos,
+			  "PH6S: a piece past the file's end is refused");
+		Check(broken(1, 56, {16, 0, 0, 0}).find("shorter than its fields") != std::string::npos,
+			  "PH6S: a header shorter than its fields is refused");
+		Check(broken(5, 4, {32, 0, 0, 0}).find("not past itself within") != std::string::npos,
+			  "PH6S: an end record whose pad does not cover it is refused");
+
+		o.sfin_type = 7;
+		auto container_file = BuildImage(o);
+		MemoryAccess cf("synthetic_ph6s_7.bak", container_file.data(), container_file.size());
+		auto set = ReadBackupSet(cf, WalkMtf(cf));
+		Check(!set.files.empty() && set.files[0].type == 'S', "SFIN type 7: the container, 'S'");
+		o.sfin_type = 9;
+		auto unknown_file = BuildImage(o);
+		MemoryAccess uf("synthetic_ph6s_9.bak", unknown_file.data(), unknown_file.size());
+		Check(ErrorOf([&]() {
+				  ReadBackupSet(uf, WalkMtf(uf));
+			  }).find("has type 9, not data (1), log (2) or a container (7)") != std::string::npos,
+			  "SFIN type 9: refused by name");
+	}
+
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;
 	return failures ? 1 : 0;
 }

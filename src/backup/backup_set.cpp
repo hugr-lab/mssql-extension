@@ -337,11 +337,13 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 			f.present = (record.U32(8) & SFIN_PRESENT) != 0;
 			f.file_id = record.U32(20);
 			const uint32_t type = record.U32(28);
-			if (type != 1 && type != 2) {
+			// Spec 101 part 2 (E4): 7 is a memory-optimized filegroup's container (FILELISTONLY's S, file id 65537
+			// on 2022 and 2025), its content the PH6S block's tree, not pages.
+			if (type != 1 && type != 2 && type != 7) {
 				record.Fail(28, "file " + std::to_string(f.file_id) + " has type " + std::to_string(type) +
-									", neither data (1) nor log (2): a file type the reader does not know");
+									", not data (1), log (2) or a container (7): a file type the reader does not know");
 			}
-			f.type = type == 1 ? 'D' : 'L';
+			f.type = type == 1 ? 'D' : type == 2 ? 'L' : 'S';
 			f.filegroup_id = record.U32(36);
 			f.size_bytes = record.U64(40);
 			f.logical_name = ReadRecordString(record, 48);

@@ -115,6 +115,7 @@ const CodeName OPERATION_NAMES[] = {
 	{0x8c, "LOP_HOBT_DELTA"},
 	{0x8d, "LOP_LOCK_XACT"},
 	{0x8f, "LOP_MIGRATE_LOCKS"},
+	{0x92, "LOP_MODIFY_STREAMFILE_HDR"},  // spec 101 part 2 (E4): a memory-optimized filegroup's container
 	{0x96, "LOP_BEGIN_CKPT"},
 	{0x98, "LOP_XACT_CKPT"},
 	{0x99, "LOP_END_CKPT"},
@@ -124,6 +125,8 @@ const CodeName OPERATION_NAMES[] = {
 	{0xd6, "LOP_BULK_EXT_ALLOCATION"},	// met on 2017, 2022, 2025 (tail_window: rollback_grown)
 	{0xdd, "LOP_INVALIDATE_CACHE"},		// met on 2025 (tail_window: DDL)
 	{0xdf, "LOP_CSI_ROWGROUP"},			// met on 2019 - 2025 (columnstore_window: a rowgroup's state changed)
+	{0xe6, "LOP_HK"},					// spec 101 part 2 (E4): a memory-optimized table's changes, 2022 / 2025
+	{0xe9, "LOP_HK_DEPLOYED"},			// spec 101 part 2 (E4): In-Memory OLTP set up in the database
 };
 
 const CodeName CONTEXT_NAMES[] = {

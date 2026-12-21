@@ -305,6 +305,9 @@ struct SysRowset {
 	uint8_t compression = 0;  // cmprlevel: 0 none, 1 row, 2 page, 3 columnstore
 };
 
+//! sysschobjs.status2's memory-optimized bit (OBJTAB2_HEKATON).
+static constexpr int32_t OBJECT_MEMORY_OPTIMIZED = 0x8;
+
 struct SysObject {
 	int32_t id = 0;
 	std::string name;
@@ -314,6 +317,9 @@ struct SysObject {
 	int32_t parent_id = 0;
 	std::string created;  // datetime, 8 raw bytes
 	std::string modified;
+	//! sysschobjs.status2: 0x8 a memory-optimized table (OBJTAB2_HEKATON, sys.tables.is_memory_optimized; spec 101
+	//! part 2).
+	int32_t status2 = 0;
 };
 
 struct SysColumn {

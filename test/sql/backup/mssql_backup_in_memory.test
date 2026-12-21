@@ -1,0 +1,207 @@
+# name: test/sql/backup/mssql_backup_in_memory.test
+# description: Spec 101 part 2 step A: a database with a memory-optimized filegroup -- its backups read, its memory-optimized tables listed, not read
+# group: [mssql]
+#
+# The committed in_memory fixture (test/backup/gen/in_memory.sql, then in_memory_changes.sql; 2025). The memory-optimized
+# filegroup's container is carried as a PH6S block of its own -- a full's and a differential's file tree, a log
+# backup's end record alone (E4) -- and a compressed backup takes a pad block before it. Step A walks it: every backup
+# of the database opens, its disk-based tables read as any; a memory-optimized table is listed with its reason, its
+# counts unknown, refused by name when read, and never reported unchanged between two versions. Step B reads it. The
+# oracle lane compares the disk-based tables with RESTORE on every version. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB'
+
+statement ok
+SET VARIABLE d = 'test/data/backup/in_memory/'
+
+# The container is the file list's third file, as FILELISTONLY gives it (S).
+query TT
+SELECT backup_type, list(f.type || ':' || f.file_id || ':' || f.logical_name ORDER BY f.file_id)
+FROM (SELECT backup_type, unnest(files) f FROM mssql_backup_info(getvariable('d') || 'in_memory_full.bak')) GROUP BY ALL
+----
+full	['data:1:bak_in_memory', 'log:2:bak_in_memory_log', 'filestream:65537:bak_in_memory_mod']
+
+query TT
+SELECT backup_type, list(f.type ORDER BY f.file_id)
+FROM (SELECT backup_type, unnest(files) f FROM mssql_backup_info(getvariable('d') || 'in_memory_xpress.bak')) GROUP BY ALL
+----
+full	[data, log, filestream]
+
+query TT
+SELECT backup_type, list(f.type ORDER BY f.file_id)
+FROM (SELECT backup_type, unnest(files) f FROM mssql_backup_info(getvariable('d') || 'in_memory_log.trn')) GROUP BY ALL
+----
+log	[data, log, filestream]
+
+query TT
+SELECT backup_type, list(f.type ORDER BY f.file_id)
+FROM (SELECT backup_type, unnest(files) f FROM mssql_backup_info(getvariable('d') || 'in_memory_diff.bak')) GROUP BY ALL
+----
+differential	[data, log, filestream]
+
+# The memory-optimized tables: listed, not decodable, their counts unknown (their rowsets' counts are 0).
+query TTITT
+SELECT table_name, shape, row_count, decodable, reason FROM mssql_backup_tables(getvariable('d') || 'in_memory_full.bak')
+WHERE NOT is_ms_shipped ORDER BY table_name
+----
+d_heap	heap	300	true	NULL
+d_keyed	clustered	500	true	NULL
+m_hash	heap	NULL	false	a memory-optimized table: its rows are in the In-Memory OLTP checkpoint files, not read yet
+m_rows	heap	NULL	false	a memory-optimized table: its rows are in the In-Memory OLTP checkpoint files, not read yet
+m_schema_only	heap	NULL	false	a memory-optimized table: its rows are in the In-Memory OLTP checkpoint files, not read yet
+
+# Its status is not judged by unit (its changes are LOP_HK records, no unit's): unknown.
+query TT
+SELECT table_name, fuzzy_status FROM mssql_backup_tables(getvariable('d') || 'in_memory_full.bak')
+WHERE NOT is_ms_shipped ORDER BY table_name
+----
+d_heap	consistent
+d_keyed	consistent
+m_hash	unknown
+m_rows	unknown
+m_schema_only	unknown
+
+# Its indexes list no included column, as sys.index_columns gives them (sysiscols holds every column as included).
+query TII
+SELECT table_name, index_id, len(included_columns) FROM mssql_backup_indexes(getvariable('d') || 'in_memory_full.bak')
+WHERE table_name LIKE 'm\_%' ESCAPE '\' ORDER BY ALL
+----
+m_hash	0	0
+m_hash	2	0
+m_rows	0	0
+m_rows	2	0
+m_schema_only	0	0
+m_schema_only	2	0
+
+query I
+SELECT count(*) FILTER (WHERE p.rows IS NULL) FROM (SELECT unnest(partitions) p FROM mssql_backup_tables(getvariable('d') || 'in_memory_full.bak') WHERE table_name LIKE 'm\_%' ESCAPE '\')
+----
+3
+
+# The disk-based tables read: plain, compressed (the pad block), over the differential, recovered.
+query II
+SELECT count(*), sum(id) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'd_keyed')
+----
+500	125250
+
+query II
+SELECT count(*), sum(id) FROM mssql_backup_scan(getvariable('d') || 'in_memory_xpress.bak', 'dbo', 'd_keyed')
+----
+500	125250
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('d') || 'in_memory_xpress.bak', 'dbo', 'd_heap')
+----
+300
+
+query II
+SELECT count(*), count(*) FILTER (WHERE v LIKE '% changed') FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'd_keyed', diff := getvariable('d') || 'in_memory_diff.bak')
+----
+481	40
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'd_heap', diff := getvariable('d') || 'in_memory_diff.bak', recovery := true)
+----
+301
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'd_keyed', recovery := true)
+----
+500
+
+# A memory-optimized table read: refused by name, never read as empty.
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'm_rows')
+----
+dbo.m_rows is not read: a memory-optimized table
+
+# One with a clustered columnstore index too (in_memory_cci, a fixture of its own the oracle lane does not restore): its
+# rowsets are not in the FX filegroup, its object's flag says it (review of #845: it read as 0 rows of 5000).
+query TTITT
+SELECT table_name, shape, row_count, decodable, fuzzy_status FROM mssql_backup_tables('test/data/backup/in_memory_cci/in_memory_cci_full.bak')
+WHERE NOT is_ms_shipped ORDER BY table_name
+----
+d_rows	clustered	200	true	consistent
+m_cci	columnstore	NULL	false	unknown
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_cci/in_memory_cci_full.bak', 'dbo', 'm_cci')
+----
+dbo.m_cci is not read: a memory-optimized table
+
+query I
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_cci/in_memory_cci_full.bak', 'dbo', 'd_rows')
+----
+200
+
+query TII
+SELECT table_name, index_id, len(included_columns) FROM mssql_backup_indexes('test/data/backup/in_memory_cci/in_memory_cci_full.bak')
+WHERE table_name = 'm_cci' ORDER BY ALL
+----
+m_cci	1	2
+m_cci	2	0
+
+# The log's In-Memory records, by their names (fn_dblog's).
+query TI
+SELECT operation, count(*) > 0 FROM mssql_backup_transaction_records(getvariable('d') || 'in_memory_log.trn')
+WHERE operation IN ('LOP_HK', 'LOP_MODIFY_STREAMFILE_HDR') GROUP BY ALL ORDER BY 1
+----
+LOP_HK	true
+LOP_MODIFY_STREAMFILE_HDR	true
+
+# Attached: the disk-based tables read, a memory-optimized one refused by name.
+statement ok
+ATTACH 'test/data/backup/in_memory/in_memory_full.bak' AS bk (TYPE mssql_backup)
+
+query I
+SELECT count(*) FROM bk.dbo.d_heap
+----
+300
+
+statement error
+SELECT count(*) FROM bk.dbo.m_hash
+----
+dbo.m_hash is not read: a memory-optimized table
+
+statement ok
+DETACH bk
+
+# Its history: the full, the copy-only compressed full, the log backup, the differential. Between two versions a
+# memory-optimized table is listed as changed, its pages not listed, why in reason -- never left out as unchanged
+# (its changes are LOP_HK records, no page's).
+statement ok
+ATTACH 'test/data/backup/in_memory/in_memory_*.[bt][ar][kn]' AS ch (TYPE mssql_backup, history true, recovery true)
+
+query IT
+SELECT snapshot_id, backup_type FROM mssql_backup_snapshots('ch') ORDER BY 1
+----
+1	full
+2	full
+3	log
+4	differential
+
+query I
+SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', 'd_keyed', version := 3)
+----
+481
+
+query TTITT
+SELECT name, row_changes, est_pages, status, reason LIKE '%its pages are not listed: it is memory-optimized%'
+FROM mssql_backup_changed_tables('ch', start_version := 1, end_version := 3) WHERE NOT is_ms_shipped ORDER BY name
+----
+d_heap	true	2	recovered	NULL
+d_keyed	true	13	recovered	NULL
+m_hash	true	NULL	unrecoverable	true
+m_rows	true	NULL	unrecoverable	true
+m_schema_only	true	NULL	unrecoverable	true
+
+statement error
+SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'm_rows', start_version := 1, end_version := 3)
+----
+dbo.m_rows is not read: a memory-optimized table
+
+statement ok
+DETACH ch

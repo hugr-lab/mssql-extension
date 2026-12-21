@@ -309,7 +309,7 @@ def compare_set(c, name, files, info, file_rows, header, label, filelist):
                               ("max_size_bytes", "MaxSize"), ("create_lsn", "CreateLSN"),
                               ("filegroup_id", "FileGroupId")]:
             c.check(fw, field, of_file(field), row[theirs])
-        c.check(fw, "type", of_file("type"), {"D": "data", "L": "log"}.get(row["Type"], row["Type"]))
+        c.check(fw, "type", of_file("type"), {"D": "data", "L": "log", "S": "filestream"}.get(row["Type"], row["Type"]))
         # A zero GUID is none: a tail-log backup with incomplete metadata records none for a data file it could not
         # read (spec 090 C4b-2); the reader says NULL, FILELISTONLY zeros.
         zero = "00000000-0000-0000-0000-000000000000"

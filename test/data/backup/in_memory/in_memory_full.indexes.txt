@@ -1,0 +1,10 @@
+schema_name|table_name|index_id|index_name|type|is_unique|is_primary_key|is_unique_constraint|has_filter|is_disabled|is_hypothetical|key_columns|included_columns
+-----------|----------|--------|----------|----|---------|--------------|--------------------|----------|-----------|---------------|-----------|----------------
+dbo|d_heap|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|d_keyed|1|PK__d_keyed__3213E83F8077516E|1|1|1|0|0|0|0|1|NULL
+dbo|m_hash|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|m_hash|2|PK__m_hash__3213E83EB88FD87C|7|1|1|0|0|0|0|1|NULL
+dbo|m_rows|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|m_rows|2|PK__m_rows__3213E83E58D9B6A4|2|1|1|0|0|0|0|1|NULL
+dbo|m_schema_only|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|m_schema_only|2|PK__m_schema__3213E83E7856CDDA|2|1|1|0|0|0|0|1|NULL
