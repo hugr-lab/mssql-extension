@@ -114,8 +114,11 @@ struct RowIdKeyInfo {
 	//! publish the result into exists / source / index_name / columns /
 	//! rejections / rowid_type. Idempotent on an empty candidate list.
 	//! `datetime2_read`: the catalog's (spec 093 D8) -- a key column's read type, and whether a
-	//! datetime2(7) one is read one-to-one.
-	void FinalizeChoice(const string &database_collation, MSSQLDatetime2Read datetime2_read);
+	//! datetime2(7) one is read one-to-one. `table_columns`: the table's columns as loaded; a candidate with a key
+	//! column not among them -- a graph table's internal graph_id, which no query may name (13908), under the unique
+	//! index every node and edge has -- is rejected (null: no such check).
+	void FinalizeChoice(const string &database_collation, MSSQLDatetime2Read datetime2_read,
+						const vector<MSSQLColumnInfo> *table_columns = nullptr);
 
 	//! The W5b refusal for a statement that needs rowid on this table: what
 	//! was looked for, what was found, why each candidate was rejected, and

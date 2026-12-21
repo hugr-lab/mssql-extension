@@ -45,6 +45,16 @@ WHERE status = 'active'
 LIMIT 100;
 ```
 
+### Graph tables
+
+A graph node or edge table (`CREATE TABLE … AS NODE` / `AS EDGE`, SQL Server 2017 and later, Azure SQL)
+has the columns its `SELECT *` returns on the server: `$node_id_…` (a node) or `$edge_id_…`, `$from_id_…` and
+`$to_id_…` (an edge), JSON text such as `{"type":"node","schema":"dbo","table":"person","id":0}`, and its
+own columns. The internal columns behind them (`graph_id_…`, `from_obj_id_…`, `from_id_…`, `to_obj_id_…`,
+`to_id_…`) are not listed: SQL Server lets no query read them. In DuckDB a `$` name is written double-quoted (`SELECT "$node_id_…" FROM …`), or reached by `COLUMNS('\$node_id_.*')`. A node or edge with no unique key of its own
+has no `rowid` — its one unique index is on the internal `graph_id_…` — so an `UPDATE` / `DELETE` of it goes
+whole to the server or through its keyless path.
+
 ### The default schema is `dbo`
 
 After `USE <catalog>`, unqualified names resolve against `dbo`:

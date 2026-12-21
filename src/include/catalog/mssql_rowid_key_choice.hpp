@@ -47,6 +47,9 @@ struct RowIdKeyColumn {
 	//! A datetime2(7) the catalog reads in microseconds (spec 093 D8, MSSQLColumnInfo::ReadsDatetime2Truncated):
 	//! set by RowIdKeyInfo::FinalizeChoice from the catalog's answer before the choice runs.
 	bool datetime2_truncated = false;
+	//! Not among the table's columns as read (a graph table's internal graph_id, which no query may name: 13908): set
+	//! by RowIdKeyInfo::FinalizeChoice from the table's columns before the choice runs.
+	bool not_listed = false;
 };
 
 struct RowIdKeyCandidate {
@@ -202,6 +205,18 @@ inline RowIdKeyRejection Unusable(const RowIdKeyCandidate &c) {
 	}
 	if (!r.reason.empty()) {
 		return r;
+	}
+	for (size_t i = 0; i < c.columns.size(); i++) {
+		const auto &col = c.columns[i];
+		if (col.not_listed) {
+			r.reason = "its key column '" + col.name +
+					   "' is not among the table's columns as read (a graph table's internal column, which no query "
+					   "may name), so no rowid of it can be read";
+			r.unmatchable = true;
+			r.fault = RowIdKeyFault::NotRead;
+			r.column = static_cast<int32_t>(i);
+			return r;
+		}
 	}
 	for (size_t i = 0; i < c.columns.size(); i++) {
 		const auto &col = c.columns[i];

@@ -49,6 +49,11 @@ struct DmlCapabilities {
 	//! Spec 094 P0: the server has the _UTF8 collations (SQL Server 2019+, Azure SQL Database and Managed Instance,
 	//! Fabric), so a string converts to its UTF-8 bytes there: a join's range on a string is sent as them.
 	bool utf8_collations = false;
+	//! The server has graph tables (SQL Server 2017+, Azure SQL Database and Managed Instance, a SQL database in
+	//! Fabric) and sys.columns their
+	//! graph_type: a node's / an edge's internal graph columns, which no query may read (13908), are left out of its
+	//! columns (MSSQLMetadataCache::SetGraphColumns).
+	bool graph_tables = false;
 
 	//! Synapse keeps today's path: no stage, no pushdown, and (since its keys are
 	//! NOT ENFORCED) no keyed UPDATE / DELETE either.
@@ -84,6 +89,10 @@ struct DmlCapabilities {
 			caps.keyless_dml = true;
 			caps.null_safe_operator = product_major_version >= SQL_SERVER_2022 || azure_sql;
 			caps.utf8_collations = product_major_version >= SQL_SERVER_2019 || azure_sql;
+			// A SQL database in Fabric runs Azure SQL Database's engine, with its sys.columns (its version is not
+			// SQL Server's).
+			caps.graph_tables =
+				product_major_version >= SQL_SERVER_2017 || azure_sql || edition == EngineEdition::FABRIC_SQL_DATABASE;
 			break;
 		case DmlPlatform::Fabric:
 			// Per Microsoft Learn (2026-10): MERGE is GA; the BCP API (INSERT
@@ -99,6 +108,8 @@ struct DmlCapabilities {
 			caps.stage_bulk = true;
 			caps.keyless_dml = true;
 			caps.utf8_collations = true;  // a Fabric Warehouse's default collation is Latin1_General_100_BIN2_UTF8
+			// A Warehouse has no graph tables; a SQL database in Fabric is Azure SQL Database's engine.
+			caps.graph_tables = edition == EngineEdition::FABRIC_SQL_DATABASE;
 			break;
 		case DmlPlatform::Synapse:
 			break;
