@@ -1139,6 +1139,10 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      or the reverse, another schema) is dropped and made again from Q; a `table_reload`, a key change, a break, a lost P
      or a lagging P on another fork replaces its rows (`DELETE`, then `INSERT … AT (VERSION)`); a rename at the source
      is an `ALTER TABLE … RENAME`. `mirror` ends right in all of them; DuckLake's row lineage does not survive them.
+   - A column is told by its `column_id` as well as its name and type: one dropped and added again under both holds other
+     values, and the two ALTERs are metadata only, no row change to list (review of #851). A `dropped` registry row is a
+     table the lake lacks: one the source has again under its object id (a RESTORE of an earlier full) is loaded like any
+     other and its old row replaced. `lake_identity` holds both (`ducklake_apply_identity.test`).
    - D6 as built: a fixed-size array a LIST; `GEOMETRY('…')` a `GEOMETRY`, the CRS in `columns.crs`; a sql_variant's
      `TIMESTAMP_SEC` / `TIMESTAMP_MILIS` a `TIMESTAMP`, `TIME_NANOS` / `TIMESTAMP_NANOS_TZ` truncated to microseconds
      through the value's text (DuckDB's cast rounds, and the reader truncates the columns of those types), a `UINT64` past

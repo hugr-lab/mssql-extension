@@ -1,0 +1,4 @@
+li_full1|li_full1.bak
+li_log1|li_log1.trn
+li_full2|li_full2.bak
+li_diff2|li_diff2.bak

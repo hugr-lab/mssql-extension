@@ -1,0 +1,173 @@
+# name: test/sql/ducklake/ducklake_apply_identity.test
+# description: Review of #851: a column dropped and added again under its name and type is another column, its table made again; a table dropped at the source and back under its object id after a RESTORE is loaded again and followed. Every snapshot equals the source's version
+# group: [ducklake]
+#
+# test/data/backup/lake_identity (test/backup/gen/lake_identity.sql): version 1 the full; 2 a log backup after x was
+# dropped and t.v / d.v dropped and added again (NULL, DEFAULT 99: metadata only, no row change to list); 3 a full after
+# version 1's was restored over the database (x back, t.v and d.v as they were); 4 a differential after rows of x changed.
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+ATTACH 'test/data/backup/lake_identity/li_*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+query II
+SELECT snapshot_id, history_break FROM mssql_backup_snapshots('src') ORDER BY 1;
+----
+1	false
+2	false
+3	true
+4	false
+
+# The feed says nothing of t's rows in the step: only the columns' ids tell
+query II
+SELECT name, row_changes FROM mssql_backup_changed_tables('src', start_version := 1, end_version := 2) WHERE name IN ('d', 't') ORDER BY 1;
+----
+d	false
+t	false
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity.ducklake' AS lake (DATA_PATH '{TEST_DIR}/identity/');
+
+# The plan of all four steps: x made at the first and again at the third, and moved by its key once, at the fourth (one
+# row of it in the registry's next state, not its dropped one beside the live one)
+query III
+SELECT step, count(*) FILTER (WHERE starts_with(statement, 'CREATE TABLE lake.dbo.x')),
+       count(*) FILTER (WHERE starts_with(statement, 'MERGE INTO lake.dbo.x'))
+FROM mssql_backup_apply_plan('src', 'lake') GROUP BY 1 ORDER BY 1;
+----
+1	1	0
+2	0	0
+3	1	0
+4	0	1
+
+query II
+SELECT tables_changed, tables_skipped FROM mssql_backup_apply('src', 'lake') ORDER BY snapshot_id;
+----
+4	[]
+3	[]
+4	[]
+1	[]
+
+statement ok
+CREATE TABLE applied AS SELECT v.snapshot_id AS version, s.snapshot_id AS sid FROM lake.__mssql_backup.imports i
+JOIN mssql_backup_snapshots('src') v USING (backup_set_guid)
+JOIN ducklake_snapshots('lake') s ON s.author = 'mssql_backup_apply'
+ AND starts_with(s.commit_extra_info, '{"backup_set_guid":"' || i.backup_set_guid::VARCHAR || '"')
+WHERE i.role = 'snapshot';
+
+loop n 1 5
+
+statement ok
+SET VARIABLE sid = (SELECT sid FROM applied WHERE version = {n});
+
+# Every table of the source's version, and rows equal both ways
+statement ok
+SET VARIABLE cmp = (SELECT string_agg(format('SELECT (SELECT count(*) FROM (SELECT id{} FROM lake.dbo.{} AT (VERSION => {}) EXCEPT ALL SELECT id{} FROM src.dbo.{} AT (VERSION => {}))) + (SELECT count(*) FROM (SELECT id{} FROM src.dbo.{} AT (VERSION => {}) EXCEPT ALL SELECT id{} FROM lake.dbo.{} AT (VERSION => {}))) AS differ',
+    c, t, getvariable('sid'), c, t, {n}, c, t, {n}, c, t, getvariable('sid')), ' UNION ALL ')
+  FROM (SELECT table_name AS t, CASE WHEN len(columns) = 2 THEN ', v' ELSE '' END AS c
+        FROM mssql_backup_tables('src', version := {n}, recovery := true) WHERE type = 'U' AND NOT is_ms_shipped));
+
+query I
+SELECT sum(differ) FROM query(getvariable('cmp'));
+----
+0
+
+endloop
+
+# As values: the column added again, then the RESTORE's
+statement ok
+SET VARIABLE second = (SELECT sid FROM applied WHERE version = 2);
+
+query I
+SELECT list((id, v) ORDER BY id) FROM lake.dbo.t AT (VERSION => getvariable('second'));
+----
+[(1, NULL), (2, NULL), (3, NULL)]
+
+query I
+SELECT list((id, v) ORDER BY id) FROM lake.dbo.d AT (VERSION => getvariable('second'));
+----
+[(1, 99), (2, 99)]
+
+query I
+SELECT list((id, v) ORDER BY id) FROM lake.dbo.t;
+----
+[(1, 10), (2, 20), (3, 30)]
+
+# x is gone at version 2, back at 3 and followed at 4
+statement error
+SELECT * FROM lake.dbo.x AT (VERSION => getvariable('second'));
+----
+does not exist
+
+query I
+SELECT list((id, v) ORDER BY id) FROM lake.dbo.x;
+----
+[(1, 1), (2, 20), (3, 3)]
+
+# One registry row a table, live, its columns once
+query III
+SELECT t.table_name, t.status, (SELECT count(*) FROM lake.__mssql_backup.columns c WHERE c.object_id = t.object_id) FROM lake.__mssql_backup.tables t ORDER BY 1;
+----
+d	live	2
+keep	live	1
+t	live	2
+x	live	2
+
+# Nothing left to apply
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake');
+----
+0
+
+# A step a call: the registry read back between them (its columns' ids, its dropped row)
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity_steps.ducklake' AS steps (DATA_PATH '{TEST_DIR}/identity_steps/');
+
+loop n 1 5
+
+statement ok
+SET VARIABLE upto = (SELECT snapshot_time FROM mssql_backup_snapshots('src') WHERE snapshot_id = {n});
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'steps', until := getvariable('upto'));
+----
+1
+
+query I
+SELECT (SELECT list((id, v) ORDER BY id) FROM steps.dbo.t) IS NOT DISTINCT FROM (SELECT list((id, v) ORDER BY id) FROM src.dbo.t AT (VERSION => {n}));
+----
+true
+
+endloop
+
+query I
+SELECT list((id, v) ORDER BY id) FROM steps.dbo.x;
+----
+[(1, 1), (2, 20), (3, 3)]
+
+# x back in the step's own transaction too
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity_atomic.ducklake' AS atomic (DATA_PATH '{TEST_DIR}/identity_atomic/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'atomic', initial_load := 'atomic');
+----
+4
+
+query I
+SELECT list((id, v) ORDER BY id) FROM atomic.dbo.x;
+----
+[(1, 1), (2, 20), (3, 3)]

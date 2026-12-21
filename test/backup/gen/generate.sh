@@ -57,6 +57,9 @@
 # partition switched in with no shrink (PR 4c-3: switch_full, switch_diff; not run by default; committed under test/data/backup/switch_in, made by its generate.sh);
 # history_break.sql, a full restored over its database between two fulls (review of #612: break_before, break_after;
 # not run by default; committed under test/data/backup/history_break, made by its generate.sh);
+# lake_identity.sql, a column dropped and added again under its name and type, and a table dropped, then back under its
+# object id after a RESTORE of an earlier full (review of #851: li_full1, li_log1, li_full2, li_diff2; not run by default;
+# committed under test/data/backup/lake_identity, made by its generate.sh);
 # clr.sql, CLR columns of every storage form: a Format.Native user type (test/clr's assembly) stored at a fixed
 # offset as binary, a user type past 8000 bytes, hierarchyid and geometry, uncompressed, ROW, PAGE and a heap
 # (clr_full; not run by default; committed under test/data/backup/clr, made by its generate.sh); clr_types.sql,
@@ -1495,6 +1498,10 @@ for fixture in ${FIXTURES}; do
 	history_break)
 		# A full restored over its database between two fulls (review of #612): a new recovery fork.
 		sets+=("break_before|break_before.bak" "break_after|break_after.bak")
+		;;
+	lake_identity)
+		# A column dropped and added again under its name, a table dropped and back after a RESTORE (review of #851).
+		sets+=("li_full1|li_full1.bak" "li_log1|li_log1.trn" "li_full2|li_full2.bak" "li_diff2|li_diff2.bak")
 		;;
 	clr)
 		# CLR columns of every storage form (a Format.Native user type at a fixed offset, described as binary).
