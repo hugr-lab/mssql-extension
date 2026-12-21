@@ -1079,9 +1079,91 @@ is applied by D7's comparison at each step that lists it: correct, slower)
        rename: the snapshot log lists a renamed table's later writes under it).
      - The tables' options (`tables`, `schemas`, `modes`, `retain`, `keep_history`, `unrecoverable`,
        `initial_load`, `partitioning`, `sorting`, `retention`) and `mssql_backup_import_status` come with the tasks
-       that use them (9-12, 14). A lake a 2a build applied has no table in its registry, so a later build loads each
-       table at its next step (D11: a table not yet in the lake).
+       that use them (9-12, 14). (PR 2b: a registry a 2a build made lacks `tables` and `columns` and is refused as one
+       lacking a table; 2a was never released.)
      - The side connection sets no TimeZone (ICU may not be loaded); task 9's casts name UTC themselves (D5).
+
+   **Tasks 9-12 cut into slices (owner, 2026-12-21).** Each slice is a vertical one, a PR whose tests check every lake
+   snapshot against the source's version: **PR 2b**, the tables in `mirror` (the registry's `tables` / `columns`, the
+   scope, D6's types, D12's sort, D11's loads in both forms, D3 / D4's rows, the unrecoverable policy's `skip` and
+   `strict`, `mssql_backup_import_status`); **PR 2c**, D5's DDL and D7's comparison by key, the views, D12's partition
+   proposal, D5's promotion measurement; **PR 2d**, `accumulate` / `retain`, `keep_history` (D10), `as_read` and its
+   healing, D8's lagging tables grouped by P. Task 13 follows them.
+
+   **PR 2b as built (2026-12-21).**
+   - The source must be attached with `recovery true` (no dirt in the lake, R§4): refused by name otherwise. Every
+     listing and change function the applier calls passes `recovery := true` as well.
+   - The scope: `tables :=` GLOBs over `schema.table`, `schemas :=` over schema names, case-insensitive; a table is in
+     it when either matches (none given: every user table, `type 'U'`, not `is_ms_shipped`). Fixed at the first step in
+     `config` (`tables` / `schemas`, a VARCHAR[] literal); a call giving another is refused.
+   - Lake tables are made under the source's schema and table names and found by them. DuckLake numbers a table at the
+     commit that makes it (`ducklake_table_info` lists no table of the open transaction), so the registry cannot record
+     the id in the same transaction; a table gone from the lake (dropped, or renamed by hand: DQ-27) is refused by name
+     until the ids join the registry.
+   - The registry's `tables.applied_backup_set` is NULL while a table moves with every step (the head's version), set
+     only while it lags (D8) or after a load ahead of its step: a step updates no row of a table it did not change.
+   - D11's `per_table`: each load is a commit of its own before the step (CREATE, `INSERT … SELECT … FROM src.s.t AS s
+     AT (VERSION => n)`, its registry rows, Q's `imports` row as `loading`, the head row's count + 1, a commit message
+     whose extra_info begins with `{"loading":`). Every commit moving the count, a step reads it in each of its
+     transactions and plans again when another applier's commit moved it; between its own commits it keeps its plan, so a
+     version of ten thousand new tables lists the source once, not once a table. A table the source created in the step
+     loads in the step's transaction (D11), and so does one whose name a table dropped in the step frees.
+   - A step's statements run in phases, so no name is taken before it is freed (D5's order): the tables dropped (at the
+     source, or to be made again), every rename to a temporary name (`__mssql_apply_rename_<object_id>`: a swap in one
+     step), the final names, each table's rows, the tables made in the step last. A table the lake lacks whose name a
+     table of the lake gives up in the step loads in the step, after them.
+   - A table that holds a version after the step's Q (loaded ahead of a step cut short) has its rows replaced by Q's, so
+     the snapshot holds Q's; one skipped under a lost P keeps that P, which the next step does not find and replaces.
+   - A step that read the source by version numbers checks before each COMMIT that they still name the versions it
+     planned with: a refresh in another connection renumbers them (DQ-48), and the step is then planned again over the
+     versions read anew.
+   - A source table with a column named as one the change feed adds (`change_type`, `_mssql_rid`, `_mssql_old_rid`,
+     `_mssql_cause`) is skipped with that reason whatever the policy: `mssql_backup_table_changes` would list the name
+     twice, which DuckDB refuses.
+   - D3 / D4 in `mirror`: a table with row changes reads its change set once into a temporary table (DuckDB lets the
+     side transaction write it beside the lake). By key: the removed rows with `_mssql_cause` deleted, then the keys
+     removed and not added again, then one `MERGE` of the added rows (`WHEN MATCHED AND` a value differs: a REBUILD's rows
+     touch nothing); a keyless table: the `delete` rows by `_mssql_rid`, then one `MERGE` of the postimages matched at
+     `coalesce(_mssql_old_rid, _mssql_rid)` (a move takes its new rid) and the inserts. The output's counts are D3's
+     classification of the set.
+   - D4's kept key: the registry's key is the one the rows are matched by while the feed (given it, `keys :=`) names no
+     `table_key_changed`, its columns named as Q names them (a key column renamed is the same column: `keys`'
+     `c_rename`); Q's pick (`is_row_key`) is taken for a table made or replaced.
+   - PR 2b's interim, replaced by 2c: a table whose lake columns would change (a column event, a keyed table made keyless
+     or the reverse, another schema) is dropped and made again from Q; a `table_reload`, a key change, a break, a lost P
+     or a lagging P on another fork replaces its rows (`DELETE`, then `INSERT … AT (VERSION)`); a rename at the source
+     is an `ALTER TABLE … RENAME`. `mirror` ends right in all of them; DuckLake's row lineage does not survive them.
+   - D6 as built: a fixed-size array a LIST; `GEOMETRY('…')` a `GEOMETRY`, the CRS in `columns.crs`; a sql_variant's
+     `TIMESTAMP_SEC` / `TIMESTAMP_MILIS` a `TIMESTAMP`, `TIME_NANOS` / `TIMESTAMP_NANOS_TZ` truncated to microseconds
+     through the value's text (DuckDB's cast rounds, and the reader truncates the columns of those types), a `UINT64` past
+     2^63 a `DECIMAL(20,0)` -- at the top level only: a nested one under `json_as := 'variant'` is not retagged yet. A
+     column the scan does not read (a column set) is left out of the lake and recorded with no `lake_type`.
+   - D12 as built: the sort is the clustered rowstore key when every key column's SQL type orders in DuckDB as on disk
+     (integers, decimals, money, floats, dates and times; no string, binary or uniqueidentifier); the call's `sorting` /
+     `partitioning` (`MAP {'schema.table': text}`, DuckLake's syntax) win. mssql-ducklake 022 D5's partition proposal
+     comes with PR 2c.
+   - D13 over the imported tables: another author's snapshots in the step's range, from the applier's first commit on
+     (what other writers did before it is the lake's own history), name tables by id; those ids are mapped to names
+     through `ducklake_table_info`, and only the registered tables of those names are read (`ducklake_table_changes` for
+     rows, DESCRIBE against `columns`' lake types). A table made under a registered table's name is matched by the
+     snapshot log's name, quoted as DuckDB quotes it. A table gone from the lake is refused whatever the policy.
+   - Review of PR 2b (a fresh agent's): a renamed key column left the registry's key under its old name (every later
+     step failed); a table skipped under a lost P was taken for the head's; a swap of two names, or a name freed and taken
+     in one step, failed every call; versions renumbered by another connection's refresh were read under the old numbers;
+     a table made and dropped before the first commit was a foreign write; a quoted name in the snapshot log went unseen;
+     a table loaded ahead of a later version was left there -- all fixed as above.
+   - Measured: the committed `chain`'s 21 versions apply in 4 s (12 loads, then 21 snapshots), every snapshot equal to the
+     source's version (257 table versions, 1.57 M rows, a keyless table's rids included), and so do `moves`,
+     `history_break`, `chain_fulls`, `chain_shapes`, `chain_open_ddl`, the window fixtures (`ddl_window`, `row_window`,
+     `page_window`, `xml_window`, `columnstore_window`, `undo_keys`), `keys`, `lob_changes`, `bulk_logged`,
+     `boot_change`, `columnstore_more` / `_rebuild`, `vector`, `xml`, `sparse`, `clr_types`, `datetime2`; `variant` but
+     for D6's truncated digit.
+   - Found, open: the `json` fixture holds a value DuckDB's JSON type refuses (a lone surrogate, `{"\uD800":…}`). DuckLake
+     writes it into Parquet as JSON and cannot read the file back ("Malformed JSON … no low surrogate"), so the table
+     is unreadable. D6 keeps JSON a JSON column; the owner's call whether it is VARCHAR in the lake instead.
+   - Found, 090's (reported): the `chain` history without its differentials does not read version 14 (c12's log, the
+     BULK_LOGGED window, over the full and its logs): a page an earlier log of the path formatted, on the catalog's
+     system-table walk. `ducklake_apply.test`'s steps over that history stop at version 13 until the fix.
 9. DDL planner: events → DDL by mode (D5), the DuckLake profile's types (D6), the layout proposal (D12),
    the registry's columns and views — 6 d
 10. Rows: the change set classified by key, equal updates dropped, TRUNCATE / SWITCH OUT first (by

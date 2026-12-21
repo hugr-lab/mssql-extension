@@ -12,7 +12,7 @@ statement ok
 SET memory_limit = '8GB';
 
 statement ok
-ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true);
+ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
 
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/apply.ducklake' AS lake (DATA_PATH '{TEST_DIR}/apply/');
@@ -78,27 +78,29 @@ SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'lake' AND schema_na
 
 # The plan of an empty lake under 'latest': one step, the registry made in it, the 20 older versions passed over.
 query IIIII
-SELECT step, version, backup_type, transition, count(*) FROM mssql_backup_apply_plan('src', 'lake', step := 'latest')
+SELECT step, version, backup_type, transition, count(*) FROM mssql_backup_apply_plan('src', 'lake', tables := ['none.none'], step := 'latest')
 GROUP BY ALL;
 ----
-1	21	log	first	8
+1	21	log	first	10
 
-query II
-SELECT statement_index, regexp_extract(statement, '^\w+( \w+)?') FROM mssql_backup_apply_plan('src', 'lake', step := 'latest')
-ORDER BY 1;
+query III
+SELECT commit_index, statement_index, regexp_extract(statement, '^\w+( \w+)?') FROM mssql_backup_apply_plan('src', 'lake', tables := ['none.none'], step := 'latest')
+ORDER BY 2;
 ----
-1	CREATE SCHEMA
-2	CREATE TABLE
-3	CREATE TABLE
-4	INSERT INTO
-5	INSERT INTO
-6	INSERT INTO
-7	INSERT INTO
-8	CALL ducklake_set_commit_message
+1	1	CREATE SCHEMA
+1	2	CREATE TABLE
+1	3	CREATE TABLE
+1	4	CREATE TABLE
+1	5	CREATE TABLE
+1	6	INSERT INTO
+1	7	INSERT INTO
+1	8	INSERT INTO
+1	9	INSERT INTO
+1	10	CALL ducklake_set_commit_message
 
 # dry_run gives the plan, and applies nothing.
 query I
-SELECT count(*) > 0 FROM mssql_backup_apply('src', 'lake', dry_run := true);
+SELECT count(*) > 0 FROM mssql_backup_apply('src', 'lake', tables := ['none.none'], dry_run := true);
 ----
 true
 
@@ -113,7 +115,7 @@ SET VARIABLE v3 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHE
 
 query IITIII
 SELECT version, backup_type = 'full', transition, versions_skipped, tables_changed, retries
-FROM mssql_backup_apply('src', 'lake', until := getvariable('v3')) ORDER BY version;
+FROM mssql_backup_apply('src', 'lake', tables := ['none.none'], until := getvariable('v3')) ORDER BY version;
 ----
 1	true	first	0	0	0
 2	false	step	0	0	0
@@ -143,8 +145,10 @@ SELECT key, value = getvariable('v3')::VARCHAR, commits FROM lake.__mssql_backup
 ----
 head	true	3
 registry_version	false	NULL
+schemas	false	NULL
 source_database	false	NULL
 source_family	false	NULL
+tables	false	NULL
 
 # The database the registry follows, from the first version.
 query TT
@@ -301,7 +305,7 @@ statement ok
 SET VARIABLE v5 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 5);
 
 query IT
-SELECT version, backup_type FROM mssql_backup_apply('src', 'lost', step := 'latest', until := getvariable('v5'));
+SELECT version, backup_type FROM mssql_backup_apply('src', 'lost', tables := ['none.none'], step := 'latest', until := getvariable('v5'));
 ----
 5	differential
 
@@ -309,7 +313,12 @@ statement ok
 DETACH src;
 
 statement ok
-ATTACH 'test/data/backup/chain/chain_c*_[fl]*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true);
+ATTACH 'test/data/backup/chain/chain_c*_[fl]*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+# Up to version 13 (c11's log) in this history: the catalog of c12's log, the BULK_LOGGED window, over the full and its
+# logs is not read yet (spec 090 chain mode; with the differentials it is).
+statement ok
+SET VARIABLE n13 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 13);
 
 query I
 SELECT count(*) FROM mssql_backup_snapshots('src') WHERE backup_set_guid = getvariable('v5');
@@ -319,10 +328,10 @@ SELECT count(*) FROM mssql_backup_snapshots('src') WHERE backup_set_guid = getva
 # Each version past v5's LastLSN, the first by key; the log backups before v5 not applied again, nor c03's, taken
 # right after the differential with nothing between them (one LastLSN, one state).
 query IT
-SELECT transition, count(*) FROM mssql_backup_apply('src', 'lost') GROUP BY ALL ORDER BY 1;
+SELECT transition, count(*) FROM mssql_backup_apply('src', 'lost', until := getvariable('n13')) GROUP BY ALL ORDER BY 1;
 ----
 lost_base	1
-step	10
+step	7
 
 query T
 SELECT applied_from = getvariable('v5') FROM lost.__mssql_backup.imports WHERE transition = 'lost_base';
@@ -364,7 +373,7 @@ statement ok
 SET VARIABLE u7 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 7);
 
 query I
-SELECT count(*) FROM mssql_backup_apply('src', 'up', until := getvariable('u6'));
+SELECT count(*) FROM mssql_backup_apply('src', 'up', tables := ['none.none'], until := getvariable('u6'));
 ----
 6
 
@@ -445,13 +454,13 @@ DETACH up;
 
 # Another recovery fork (a restore between two fulls): the step across it is compared by key.
 statement ok
-ATTACH 'test/data/backup/history_break/*.bak' AS hb (TYPE mssql_backup, history true);
+ATTACH 'test/data/backup/history_break/*.bak' AS hb (TYPE mssql_backup, history true, recovery true);
 
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/apply_break.ducklake' AS brk (DATA_PATH '{TEST_DIR}/apply_break/');
 
 query IT
-SELECT version, transition FROM mssql_backup_apply('hb', 'brk') ORDER BY version;
+SELECT version, transition FROM mssql_backup_apply('hb', 'brk', tables := ['none.none']) ORDER BY version;
 ----
 1	first
 2	history_break
@@ -474,32 +483,33 @@ CREATE TABLE applied (applier INTEGER, version BIGINT);
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/apply_three.ducklake' AS three (DATA_PATH '{TEST_DIR}/apply_three/');
 
+# (A variable is the session's: each connection of the loop names version 13 by its backup set.)
 concurrentloop i 0 3
 
 statement ok
-INSERT INTO applied SELECT {i}, version FROM mssql_backup_apply('src', 'three');
+INSERT INTO applied SELECT {i}, version FROM mssql_backup_apply('src', 'three', tables := ['none.none'], until := '15afefab-0a11-498b-b8e4-6235dc2705ac');
 
 endloop
 
 query II
 SELECT count(*), count(DISTINCT version) FROM applied;
 ----
-16	16
+13	13
 
 query III
 SELECT count(*), count(DISTINCT backup_set_guid), bool_and(role = 'snapshot') FROM three.__mssql_backup.imports;
 ----
-16	16	true
+13	13	true
 
 query I
 SELECT commits FROM three.__mssql_backup.config WHERE key = 'head';
 ----
-16
+13
 
 query I
 SELECT count(*) FROM ducklake_snapshots('three') WHERE author = 'mssql_backup_apply';
 ----
-16
+13
 
 # Another database's backups refused with nothing to apply too: history_break's, all finished before the head (no
 # step), are not read as a lake up to date. The same database with nothing new is no step and no error.
@@ -519,7 +529,7 @@ SELECT * FROM mssql_backup_apply_plan('hb', 'three');
 the lake's registry follows the backups of database
 
 query I
-SELECT count(*) FROM mssql_backup_apply_plan('src', 'three');
+SELECT count(*) FROM mssql_backup_apply_plan('src', 'three', until := getvariable('n13'));
 ----
 0
 
@@ -532,7 +542,7 @@ statement ok
 ATTACH 'ducklake:{TEST_DIR}/apply_desc.ducklake' AS dsc (DATA_PATH '{TEST_DIR}/apply_desc/');
 
 query IIT
-SELECT DISTINCT step, version, transition FROM mssql_backup_apply_plan('hb', 'dsc') ORDER BY step ASC;
+SELECT DISTINCT step, version, transition FROM mssql_backup_apply_plan('hb', 'dsc', tables := ['none.none']) ORDER BY step ASC;
 ----
 1	1	first
 2	2	history_break
@@ -543,7 +553,7 @@ SELECT current_setting('default_order');
 DESC
 
 query II
-SELECT version, transition = 'first' FROM mssql_backup_apply('hb', 'dsc') ORDER BY version ASC;
+SELECT version, transition = 'first' FROM mssql_backup_apply('hb', 'dsc', tables := ['none.none']) ORDER BY version ASC;
 ----
 1	true
 2	false
@@ -561,17 +571,17 @@ statement ok
 ATTACH 'ducklake:{TEST_DIR}/apply_lock.ducklake' AS lck (DATA_PATH '{TEST_DIR}/apply_lock/');
 
 query II
-SELECT version, transition FROM mssql_backup_apply('hb', 'lck') ORDER BY version ASC;
+SELECT version, transition FROM mssql_backup_apply('hb', 'lck', tables := ['none.none']) ORDER BY version ASC;
 ----
 1	first
 2	history_break
 
 query I
-SELECT count(*) FROM mssql_backup_apply('src', 'three');
+SELECT count(*) FROM mssql_backup_apply('src', 'three', until := getvariable('n13'));
 ----
 0
 
 query I
-SELECT count(*) FROM mssql_backup_apply_plan('src', 'three');
+SELECT count(*) FROM mssql_backup_apply_plan('src', 'three', until := getvariable('n13'));
 ----
 0

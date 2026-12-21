@@ -5,15 +5,17 @@
 //
 // Spec 089 task 8: the applier's registry in the lake, schema __mssql_backup -- `imports`, a row per source version
 // seen (the one a step applied, role `snapshot`, and those it passed over, `skipped`), and `config`: the database the
-// registry follows (its family GUID) and the `head` row, which every commit of the applier updates (D13: two
-// appliers then conflict at COMMIT, even on a step that changes no table). The statements that write it, and what
-// reads it. The per-table parts (`tables`, `columns`, `views`) come with the tasks that fill them (9-12). [DuckDB]
+// registry follows (its family GUID), its scope (the `tables` / `schemas` patterns) and the `head` row, which every
+// commit of the applier updates (D13: two appliers then conflict at COMMIT, even on a step that changes no table);
+// since PR 2b `tables`, a row per source table the lake holds, and `columns`, its columns' SQL Server
+// descriptions (D5, D6). The statements that write it, and what reads it. `views` comes with PR 2c. [DuckDB]
 //===----------------------------------------------------------------------===//
 
 #pragma once
 
 #include "backup/backup_apply_session.hpp"
 #include "backup/backup_apply_steps.hpp"
+#include "backup/backup_apply_tables.hpp"
 
 #include <string>
 #include <vector>
@@ -24,7 +26,7 @@ namespace backup {
 
 constexpr const char *REGISTRY_SCHEMA = "__mssql_backup";
 //! The registry's layout, in `config` (key 'registry_version'): what a later build reads to add what it lacks.
-constexpr int64_t REGISTRY_VERSION = 1;
+constexpr int64_t REGISTRY_VERSION = 2;
 
 //! `lake`.__mssql_backup.`table`, quoted.
 std::string RegistryTable(const std::string &lake, const std::string &table);
@@ -52,6 +54,14 @@ struct RegistryState {
 	//! The database the registry follows: its family GUID and name, from the first step's version.
 	std::string source_family;
 	std::string source_database;
+	//! The head row's commit counter: every commit of the applier adds one (D13), a load of a table (D11) too. A step
+	//! planned at one count is planned again when another applier's commit moved it.
+	int64_t commits = 0;
+	//! The head row is there (a first table's load makes it naming no version, D11).
+	bool head_row = false;
+	//! The scope the first step fixed (`config`), and whether one is there.
+	TableScope scope;
+	bool scope_set = false;
 };
 
 RegistryState ReadRegistry(ApplySession &session, const std::string &lake);
@@ -78,11 +88,15 @@ std::string InsertImportsSql(const std::string &lake, const std::vector<const st
 							 const std::string &role, const std::string &applied_from, const std::string &transition,
 							 const std::vector<int64_t> &foreign_snapshots, int64_t checked_through);
 
-//! The head row: INSERTed with the first commit, UPDATEd by every later one (D13).
+//! The head row: INSERTed with the first commit, UPDATEd by every later one (D13). `backup_set` empty: its count only
+//! (a table's load before its step commits, D11), the version it names kept -- a first one names none.
 std::string HeadSql(const std::string &lake, const std::string &backup_set, bool first);
 
-//! The `config` rows the registry starts with: its layout version and the database it follows.
-std::string ConfigStartSql(const std::string &lake, const SourceVersion &first);
+//! The `config` rows the registry starts with: its layout version, the database it follows and the scope.
+std::string ConfigStartSql(const std::string &lake, const SourceVersion &first, const TableScope &scope);
+
+//! Q's `imports` row with role `loading` goes when its step commits (D11).
+std::string DropLoadingSql(const std::string &lake, const std::string &backup_set);
 
 }  // namespace backup
 }  // namespace mssql

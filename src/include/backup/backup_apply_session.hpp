@@ -38,6 +38,12 @@ struct ApplyRows {
 	const std::vector<Value> &operator[](size_t i) const {
 		return rows[i];
 	}
+	std::vector<std::vector<Value>>::const_iterator begin() const {
+		return rows.begin();
+	}
+	std::vector<std::vector<Value>>::const_iterator end() const {
+		return rows.end();
+	}
 };
 
 class ApplySession {

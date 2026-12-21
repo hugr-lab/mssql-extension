@@ -54,9 +54,10 @@ src/
                         # streamed once a backup (cached, an unreadable log too), merged over the logs between two states
                         # in LastLSN order, the older state's own among them (ReadLoggedTruncates, at init); what the
                         # change functions read a truncate by when its reload took back the page it freed),
-                        # backup_apply_function / _registry / _session / _steps (spec 089 PR 2: mssql_backup_apply -- a history applied
-                        # to an attached DuckLake, a snapshot a version, each step on a side Connection (CreateInternal) in its own
-                        # transaction; the registry in the lake's schema __mssql_backup; PlanSteps DuckDB-free),
+                        # backup_apply_function / _registry / _session / _steps / _tables (spec 089 PR 2: mssql_backup_apply -- a
+                        # history applied to an attached DuckLake, a snapshot a version, each step on a side Connection (CreateInternal)
+                        # in its own transaction; the registry in the lake's schema __mssql_backup; PlanSteps DuckDB-free; PR 2b: the
+                        # tables in mirror -- made and loaded a commit each, then moved by key or rid -- and mssql_backup_import_status),
                         # backup_info_function / _tables_function (+ _function_common; mssql_backup_indexes since spec 089 PR 1b, over
                         # backup_indexes: sysidxstats / sysiscols as sys.indexes / sys.index_columns, D4's PickRowKey); mssql_backup_catalog is
                         # the scan's (schema sys).
@@ -132,7 +133,8 @@ test/
                         # extension_config.cmake under MSSQL_TEST_SPATIAL -- ci.yml's build, `make MSSQL_TEST_SPATIAL=1`)
     ducklake/           # Spec 089 task 7: what the backup applier assumes of DuckLake -- the promotion rule, its
                         # statements over inlined data, the conflict rule and the snapshot log's kinds, the types, an
-                        # encrypted lake (`require ducklake`: linked in under MSSQL_TEST_DUCKLAKE -- ci.yml's build,
+                        # encrypted lake; the applier itself (ducklake_apply*.test: every snapshot against the source's
+                        # version) (`require ducklake`: linked in under MSSQL_TEST_DUCKLAKE -- ci.yml's build,
                         # `make MSSQL_TEST_DUCKLAKE=1`; no server; `make test-ducklake`)
     types/              # Spec 093 types on any server: hierarchyid (H1 vs ToString()); a user CLR type
                         # (MSSQL_TEST_CLR=1; assembly from test/clr/build.sh, a .NET SDK container)

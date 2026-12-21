@@ -2280,16 +2280,36 @@ the caller's transaction. The steps come from `PlanSteps` (`backup_apply_steps`,
   it), and the caller's query holds the function's state: the session is dropped when the steps end or one fails.
 - **The applier's commits are told by their author** (`mssql_backup_apply`) and their extra_info, which begins with the
   backup set: how `mssql_backup_lake_snapshot` finds a version's snapshot (DuckLake numbers it at commit) and how the
-  foreign-write check tells the applier's snapshots from other writers'.
+  foreign-write check tells the applier's snapshots from other writers'. A table's load before its step (below) begins
+  with `{"loading":`, never a version's.
+
+**The tables (PR 2b, `mirror`; `backup_apply_tables`).** A step plans each table from the source's listings at Q
+(`mssql_backup_tables`, `mssql_backup_indexes` under recovery) and the registry's `tables` / `columns`:
+
+- **Each table moves from its own version** (D8): the head's while `applied_backup_set` is NULL, else the one it holds
+  (it lagged at an unrecoverable step, or was loaded ahead of its step). The feed is asked once a P
+  (`mssql_backup_changed_tables`, the registry's keys given: D4's kept key), and a table with row changes reads its change
+  set once (`mssql_backup_table_changes` into a temporary table) for D3's statements: by key -- the rows a TRUNCATE or a
+  SWITCH OUT removed, the keys removed and not added again, one MERGE --, or by `_mssql_rid` for a keyless table.
+- **A table the lake lacks is loaded in a commit of its own before its step** (`per_table`), each such commit moving
+  the head row's count: two appliers loading at once conflict, and a step whose count another commit moved is planned
+  again; between its own commits a step keeps its plan. The step's commit makes the loaded tables follow the head.
+- **Lake tables are found by name.** DuckLake gives a table its id at commit, after the statements that made it, so the
+  registry records the names it made the table under; a table gone from the lake (dropped or renamed by another writer)
+  is refused.
+- **What 2c and 2d replace**: a table whose columns changed is made again from Q, and a reload, a key change, a break or
+  a lost P replaces its rows; D5's DDL and D7's comparison by key come with PR 2c, the modes and the history log with 2d.
 
 ```mermaid
 flowchart LR
   call["CALL mssql_backup_apply(src, lake)"] --> side["ApplySession<br/>(side Connection)"]
-  side -->|"per step: BEGIN"| head["read the registry<br/>(head, checked_through)"]
-  head --> plan["PlanSteps<br/>(versions after head)"]
+  side -->|"per commit: BEGIN"| head["read the registry<br/>(head and its count, checked_through)"]
+  head -->|"count moved: plan again"| plan["PlanSteps, then PlanStepWork<br/>(changed_tables per P, the tables at Q)"]
+  plan --> loads["a table the lake lacks:<br/>CREATE + INSERT … AT (VERSION),<br/>registry rows, head count +1"]
+  loads -->|"COMMIT a table"| lake[("DuckLake")]
   plan --> fw["foreign writes?<br/>(snapshot log, DESCRIBE)"]
-  fw --> stmts["imports rows,<br/>head UPDATE,<br/>commit message"]
-  stmts -->|"COMMIT: one snapshot"| lake[("DuckLake")]
+  fw --> stmts["per table: table_changes into a temp table,<br/>DELETE + MERGE by key or rid;<br/>imports rows, head UPDATE, commit message"]
+  stmts -->|"COMMIT: one snapshot"| lake
   stmts -.->|"conflict: retry"| head
 ```
 
@@ -2308,7 +2328,7 @@ flowchart LR
 | 060 | `codec/target_string_type` — a string column's stated SQL Server type on the `LogicalType` (layer 5), read by both DDL translators and the BCP metadata builders. **Layer 3 now reports it**: `MSSQLTableEntry` hands DuckDB `MSSQLColumnInfo::NativeDuckDBType()` rather than a bare VARCHAR, gated by `mssql_catalog_native_types` — which is why the filter encoder had to learn to see through the no-op cast DuckDB inserts. `MSSQLCatalog` gains the collation rules (`ResolveVarcharCollation`, `WireVarcharCollation`) and the endpoint guarantees (`RequiresSingleByteText`, `ValidateStringTargets`, `ValidateTableOptions`) so CREATE TABLE, CTAS and COPY cannot drift apart on them |
 | 079 | The remote-pushdown path (above): `pushdown/` — the thread-local table resolution, the T-SQL writer (the one list of what pushes), `mssql::OrderTerm` / `OrderKeyFragment` shared with `MSSQLOptimizer`; `mssql_scan` / `mssql_scan_params` gain `column_types` and an EXPLAIN rendering |
 | 085 | The backup reader above (`src/backup/`, no TDS, no catalog): `ByteSource` over DuckDB's file system, the MTF walk, the MSSQLBAK container with XPRESS / ZSTD, the backup set's headers, `OpenedHeaders`, `PageIndex` / `PassSearch` / `AllocationMap`; `mssql_backup_info` |
-| 089 | The change feed's functions over the backup reader (PR 1a-1d), and the applier above (PR 2): a side connection a step, the registry in the lake (`__mssql_backup`), read in the step's transaction, its head row updated by every commit |
+| 089 | The change feed's functions over the backup reader (PR 1a-1d), and the applier above (PR 2): a side connection a step, the registry in the lake (`__mssql_backup`), read in the step's transaction, its head row updated by every commit; the tables in `mirror` (PR 2b), each moving from its own version, loaded a commit each |
 | 090 | Restore mode above (PR 1): `backup_recovery` -- `RecoveredPage` (D8's page model), `RecoverTail` (redo, then undo of the transactions open at LastLSN), `PlanRecovery` (units, guards, the catalog rows a DDL changes) -- and the `RecoveredPages` overlay a second `PageStore` reads first; `OpenedBackup::Recovered`, a cached stage beside the fuzzy summary |
 | 057 | The write path above. `codec::ResolveWriteColumnOps` resolves a `ScatterArm` per column so the encode loop carries no type test, and one `RowFallback` takes the whole chunk row-major. Both sinks become `ParallelSink`, with writers claimed per thread against a `parallel_writer_limit` (spec 070 W2 makes that claim a per-chunk retry behind a columnstore warm-up gate). CTAS stops using the transaction's pinned connection entirely — its DDL and its rows both go to pool connections, so `ROLLBACK` undoes neither and the compensation is `mssql_ctas_drop_on_failure`'s DROP, wired to `~CTASExecutionState` as well as to the sink's catch blocks. `LogicalTypeId::UTINYINT` becomes the resolved type of a SQL Server `tinyint` column (one unsigned byte), leaving `TINYINT` to mean a signed source that travels as a smallint |
 
