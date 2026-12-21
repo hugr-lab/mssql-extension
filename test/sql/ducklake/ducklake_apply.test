@@ -500,3 +500,78 @@ query I
 SELECT count(*) FROM ducklake_snapshots('three') WHERE author = 'mssql_backup_apply';
 ----
 16
+
+# Another database's backups refused with nothing to apply too: history_break's, all finished before the head (no
+# step), are not read as a lake up to date. The same database with nothing new is no step and no error.
+query T
+SELECT (SELECT max(snapshot_time) FROM mssql_backup_snapshots('hb')) < (SELECT max(backup_finish_date) FROM three.__mssql_backup.imports);
+----
+true
+
+statement error
+SELECT * FROM mssql_backup_apply('hb', 'three');
+----
+the lake's registry follows the backups of database
+
+statement error
+SELECT * FROM mssql_backup_apply_plan('hb', 'three');
+----
+the lake's registry follows the backups of database
+
+query I
+SELECT count(*) FROM mssql_backup_apply_plan('src', 'three');
+----
+0
+
+# The side connection's settings are its own: the caller's default_order (a SET of it is global) is kept, and the
+# plan and the steps are the same under it (the second step lists the registry's foreign writes).
+statement ok
+SET default_order = 'DESC';
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/apply_desc.ducklake' AS dsc (DATA_PATH '{TEST_DIR}/apply_desc/');
+
+query IIT
+SELECT DISTINCT step, version, transition FROM mssql_backup_apply_plan('hb', 'dsc') ORDER BY step ASC;
+----
+1	1	first
+2	2	history_break
+
+query T
+SELECT current_setting('default_order');
+----
+DESC
+
+query II
+SELECT version, transition = 'first' FROM mssql_backup_apply('hb', 'dsc') ORDER BY version ASC;
+----
+1	true
+2	false
+
+query T
+SELECT current_setting('default_order');
+----
+DESC
+
+# Under a locked configuration, which refuses a SET of either setting: steps applied, and nothing to apply.
+statement ok
+SET lock_configuration = true;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/apply_lock.ducklake' AS lck (DATA_PATH '{TEST_DIR}/apply_lock/');
+
+query II
+SELECT version, transition FROM mssql_backup_apply('hb', 'lck') ORDER BY version ASC;
+----
+1	first
+2	history_break
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'three');
+----
+0
+
+query I
+SELECT count(*) FROM mssql_backup_apply_plan('src', 'three');
+----
+0

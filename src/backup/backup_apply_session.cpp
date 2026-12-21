@@ -13,6 +13,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/query_result.hpp"
+#include "duckdb/main/settings.hpp"
 
 namespace duckdb {
 namespace mssql {
@@ -43,10 +44,11 @@ void CopySessionExtensionSettings(ClientContext &from, ClientContext &to) {
 
 ApplySession::ApplySession(ClientContext &caller) : caller_(caller), connection_(Connection::CreateInternal(caller)) {
 	CopySessionExtensionSettings(caller_, *connection_.context);
-	// A global SET of these would change what the applier reads: the versions' order, its errors' text (DuckLake sets
-	// both on its own connections).
-	Query("SET default_order = 'ASC'");
-	Query("SET errors_as_json = false");
+	// A global SET of these would change what the applier reads: its listings' order, its errors' text. Set in this
+	// connection's session, as DuckLake sets them on its own: a SET statement of default_order (GLOBAL_DEFAULT) would
+	// change every connection's, and lock_configuration refuses one.
+	Settings::Set<DefaultOrderSetting>(*connection_.context, SetScope::SESSION, Value("ASC"));
+	Settings::Set<ErrorsAsJSONSetting>(*connection_.context, SetScope::SESSION, Value::BOOLEAN(false));
 }
 
 ApplyRows ApplySession::Query(const std::string &sql) {

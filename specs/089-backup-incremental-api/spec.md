@@ -1028,10 +1028,16 @@ is applied by D7's comparison at each step that lists it: correct, slower)
        version of another family is refused (two databases restored from one backup share one: not told apart). A
        lake with the applier's snapshots and no registry (dropped, renamed), or a registry lacking a table, is refused
        rather than given a new one, which would apply every version again.
-     - The side connection sets `default_order` ASC and `errors_as_json` false, as DuckLake does on its own: a global
-       SET of either would reverse the versions' order or wrap the errors the applier reads. It is dropped when the
-       steps end or one fails: its context's base is the caller's, which holds the function's state until the query
-       is cleaned up.
+     - The side connection sets `default_order` ASC and `errors_as_json` false in its own session
+       (`Settings::Set(…, SetScope::SESSION, …)`), as DuckLake does on its own: a global SET of either would reverse
+       the order of the applier's listings or wrap the errors it reads. Not by a SET statement (review of #844): one
+       of `default_order`, a GLOBAL_DEFAULT setting, is global, so it reset every connection's, and
+       `lock_configuration` refuses it. It is dropped when the steps end or one fails: its context's base is the
+       caller's, which holds the function's state until the query is cleaned up.
+     - With nothing to apply, a source holding no version of the registry's database is refused (review of #844):
+       another database's backups all finished before the head plan no step, and were read as a lake up to date. Not
+       by its newest version: a history keeps a database recreated under its name (another family GUID), and a call
+       `until` cuts short of it must still be a no-op; a step of it is refused when planned.
      - The source's versions are read once a call (`mssql_backup_snapshots`), and the registry's rows and a commit's
        extra_info are made from them: binding the function per statement built every version's row each time.
      - A lost P is followed by the versions past its LastLSN, not its finish time, which is a second's: `chain`'s c03

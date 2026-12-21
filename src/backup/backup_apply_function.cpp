@@ -488,6 +488,21 @@ void RequireSameSource(const RegistryState &registry, const SourceVersion &q) {
 	}
 }
 
+//! Nothing to apply: a source holding no version of the registry's database is refused -- another database's backups
+//! all older than the head plan no step, and would read as a lake up to date. Not its newest version: a history keeps
+//! a database recreated under its name (another family GUID), which a step refuses only once it is planned.
+void RequireSourceOfRegistry(const RegistryState &registry, const ApplyState &state) {
+	if (registry.source_family.empty() || state.versions.empty()) {
+		return;
+	}
+	for (const auto &v : state.versions) {
+		if (v.family == registry.source_family) {
+			return;
+		}
+	}
+	RequireSameSource(registry, state.versions.back());
+}
+
 void Initialize(ClientContext &context, const ApplyBindData &bind, ApplyState &state) {
 	state.session = make_uniq<ApplySession>(context);
 	if (bind.refresh && !bind.plan_only) {
@@ -501,6 +516,9 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 	state.registry = ReadRegistry(*state.session, bind.lake);
 	RequireUsableRegistry(*state.session, bind, state.registry);
 	auto steps = Plan(state, bind.options);
+	if (steps.empty()) {
+		RequireSourceOfRegistry(state.registry, state);
+	}
 	bool registry = state.registry.complete;
 	bool head_row = state.registry.head.applied;
 	int32_t number = 0;
@@ -547,6 +565,7 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 			RequireUsableRegistry(session, bind, state.registry);
 			const auto steps = Plan(state, bind.options);
 			if (steps.empty()) {
+				RequireSourceOfRegistry(state.registry, state);
 				session.Rollback();
 				return false;
 			}
