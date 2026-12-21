@@ -139,7 +139,8 @@
 # internal table restore mode does not recover, given new units there (unrecoverable read as copied: JudgeAsCopied),
 # another's nodes changed by committed rows and by xml_window_open.sql's transaction, left open past the end, a third's
 # untouched; xml_window_full compared in restore mode, xml_window_after the RESTORE's rows; every version; committed
-# under test/data/backup/xml_window;
+# under test/data/backup/xml_window; ddl_window, columnstore_window, row_window, page_window and xml_window each made
+# again when its backup missed its window, up to WINDOW_ATTEMPTS backups (default 3: window_again);
 # chain.sql, spec 089 PR 1a's chain fixture: one database under FULL recovery changed point by point (chain_c00 ...
 # chain_c14), a BACKUP LOG at every point and a differential over c00's full at c03, c06, c09, c10 and c14 --
 # transactions open across points (T0's TABLOCK load at the full, T1 committed after c03, T2 rolled back after c09, T3
@@ -363,6 +364,35 @@ hold_open() {	# $1 = fixture, $2 = database
 		sleep 1
 	done
 	[ "${left}" = 0 ] || held_failed "$1" "transaction did not end 60 s after it was asked to"
+}
+# Spec 090: a window fixture (ddl_window, columnstore_window, row_window, page_window, xml_window) whose backup missed its
+# window -- its last data pass checkpointed after the changes it was to hold in its tail began: the runner's timing, the
+# fixture's own check says so -- is made again, its database too, before it fails: up to WINDOW_ATTEMPTS backups
+# (default 3; a miss is seen now and then on 2019 / 2022 runners, main's lane too). The transaction the fixture left
+# open across the backup's end is ended as the fixture ends it, its sessions waited out, its FIFO's files removed, and
+# $1.sql run again (it drops and makes its databases). Test-only: WINDOW_FORCE_MISSES=n takes each such fixture's first
+# n backups for misses, so the way back is run where the windows hold.
+[[ "${WINDOW_ATTEMPTS:-3}" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: WINDOW_ATTEMPTS=${WINDOW_ATTEMPTS}: a number from 1" >&2; exit 2; }
+[[ "${WINDOW_FORCE_MISSES:-0}" =~ ^[0-9]+$ ]] || { echo "ERROR: WINDOW_FORCE_MISSES=${WINDOW_FORCE_MISSES}: a number from 0" >&2; exit 2; }
+window_again() {	# $1 = fixture, $2 = its database, $3 = its control database, $4 = its FIFO's name, $5 = the miss, $6 = attempt
+	echo ">> $1: missed its window (attempt $6 of ${WINDOW_ATTEMPTS:-3}): $5; making it again"
+	[ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning::$1 missed its window on attempt $6: $5"
+	sql -Q "UPDATE $3.dbo.phase SET n = 3" >/dev/null || true
+	local left=""
+	for _ in $(seq 1 60); do
+		left="$(scalar "SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE database_id IN (DB_ID('$2'), DB_ID('$3')) AND session_id <> @@SPID" || true)"
+		[ "${left}" = 0 ] && break
+		sleep 1
+	done
+	if [ "${left}" != 0 ]; then
+		echo ">> $1: ${left:-unknown} sessions still in its databases after 60 s: ended"
+		sql -Q "ALTER DATABASE $2 SET SINGLE_USER WITH ROLLBACK IMMEDIATE; ALTER DATABASE $3 SET SINGLE_USER WITH ROLLBACK IMMEDIATE" ||
+			echo ">> $1: its sessions could not be ended" >&2
+	fi
+	# The attempt's logs go too: a later failure shows its own.
+	docker exec "${CONTAINER}" rm -f "${DIR}/$4.fifo" "${DIR}/$4.h1" "${DIR}/$4.g1" "${DIR}/$4.h2" "${DIR}/$4.g2" "${DIR}/$1_full.bak" \
+		"/tmp/$1_open.log" "/tmp/$1_backup.log"
+	run_sql "$1.sql" || { echo "ERROR: the $1 fixture could not be made again after it missed its window ($5)" >&2; exit 1; }
 }
 for fixture in ${FIXTURES}; do
 	if [ "${fixture}" = large ]; then
@@ -985,68 +1015,77 @@ for fixture in ${FIXTURES}; do
 		dw_lsn_le() {	# $1 <= $2, two LSNs of that form (digits: past bash's integers)
 			[ "${#1}" -lt "${#2}" ] || { [ "${#1}" -eq "${#2}" ] && [[ ! "$1" > "$2" ]]; }
 		}
-		dw_with="CHECKSUM, BUFFERCOUNT = 2, MAXTRANSFERSIZE = 65536, NAME = 'ddl_window_full'"
-		sql -Q "BACKUP DATABASE bak_ddl_window TO DISK = '${DIR}/ddl_window_trial.bak' WITH FORMAT, INIT, COPY_ONLY, ${dw_with}" >/dev/null
-		pass2="$(docker exec "${CONTAINER}" sh -c "grep -obUa MSDA '${DIR}/ddl_window_trial.bak' | awk -F: '\$1 % 512 == 0 { n++; if (n == 2) print \$1 }'")"
-		log_at="$(docker exec "${CONTAINER}" sh -c "grep -obUa MQTL '${DIR}/ddl_window_trial.bak' | awk -F: '\$1 % 4 == 0 { print \$1; exit }'")"
-		docker exec "${CONTAINER}" rm -f "${DIR}/ddl_window_trial.bak" "${DIR}/ddl_window_chain.bak" "${DIR}/ddl_window_chain.trn"
-		# Two holds, as tail_window's: 512 KiB in (the first data pass), where the filler is changed so the second pass
-		# copies its extents again, then 256 KiB past the second pass's start, where ddl_window_hold.sql runs, the
-		# catalog's pages copied already. 2017 copies the data once: one hold, 512 KiB before its log.
-		if [ -n "${pass2}" ]; then
-			hold1=8
-			hold2=$(((pass2 + 65535) / 65536 + 4 - hold1))
-			[ "${hold2}" -gt 0 ] || dw_failed "second data pass at ${pass2}, before the first hold"
-		else
-			[ -n "${log_at}" ] || dw_failed "trial backup has neither a second data pass nor a log stream"
-			hold1=$(((log_at - 524288) / 65536))
-			hold2=0
-			[ "${hold1}" -gt 8 ] || dw_failed "log stream at ${log_at}, too close to the data's start"
-		fi
-		echo ">> ddl_window: the reader holds at ${hold1} and $((hold1 + hold2)) blocks of 64 KiB"
-		docker exec "${CONTAINER}" sh -c "rm -f ${DIR}/dw.fifo ${DIR}/dw.h1 ${DIR}/dw.g1 ${DIR}/dw.h2 ${DIR}/dw.g2 && mkfifo ${DIR}/dw.fifo"
-		docker exec -d "${CONTAINER}" sh -c "{ dd bs=65536 count=${hold1} iflag=fullblock 2>/dev/null; touch ${DIR}/dw.h1;
-			while [ ! -e ${DIR}/dw.g1 ]; do sleep 0.2; done; dd bs=65536 count=${hold2} iflag=fullblock 2>/dev/null;
-			touch ${DIR}/dw.h2; while [ ! -e ${DIR}/dw.g2 ]; do sleep 0.2; done; cat; } <${DIR}/dw.fifo >${DIR}/ddl_window_full.bak"
-		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/ddl_window_backup.log 2>&1' sh \
-			"${SQLCMD[@]}" -S localhost -U sa -Q "BACKUP DATABASE bak_ddl_window TO DISK = '${DIR}/dw.fifo' WITH FORMAT, INIT, ${dw_with}"
-		backing_up="SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests WHERE command LIKE 'BACKUP%') THEN 1 ELSE 0 END"
-		for hold in 1 2; do
-			for _ in $(seq 1 300); do
-				docker exec "${CONTAINER}" test -e "${DIR}/dw.h${hold}" && break
-				sleep 0.2
-			done
-			docker exec "${CONTAINER}" test -e "${DIR}/dw.h${hold}" || dw_failed "reader did not reach hold ${hold} in 60 s"
-			[ "$(scalar "${backing_up}" || true)" = 1 ] || dw_failed "backup was not running at hold ${hold}"
-			if [ "${hold}" = 2 ] || [ -z "${pass2}" ]; then
-				dw_before_hold="$(dw_lsn)" || dw_failed "could not read the log's end before ddl_window_hold.sql"
-				run_sql ddl_window_hold.sql
-				docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/ddl_window_open.log 2>&1' sh \
-					"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/ddl_window_open.sql
-				dw_wait "SELECT CASE WHEN (SELECT n FROM dw_control.dbo.opened WITH (READUNCOMMITTED)) = 1 THEN 1 ELSE 0 END" ||
-					dw_failed "open transaction did not make its changes in 60 s"
+		# Spec 090: up to WINDOW_ATTEMPTS backups (window_again): a miss is a matter of the runner's timing.
+		for attempt in $(seq 1 "${WINDOW_ATTEMPTS:-3}"); do
+			dw_with="CHECKSUM, BUFFERCOUNT = 2, MAXTRANSFERSIZE = 65536, NAME = 'ddl_window_full'"
+			sql -Q "BACKUP DATABASE bak_ddl_window TO DISK = '${DIR}/ddl_window_trial.bak' WITH FORMAT, INIT, COPY_ONLY, ${dw_with}" >/dev/null
+			pass2="$(docker exec "${CONTAINER}" sh -c "grep -obUa MSDA '${DIR}/ddl_window_trial.bak' | awk -F: '\$1 % 512 == 0 { n++; if (n == 2) print \$1 }'")"
+			log_at="$(docker exec "${CONTAINER}" sh -c "grep -obUa MQTL '${DIR}/ddl_window_trial.bak' | awk -F: '\$1 % 4 == 0 { print \$1; exit }'")"
+			docker exec "${CONTAINER}" rm -f "${DIR}/ddl_window_trial.bak" "${DIR}/ddl_window_chain.bak" "${DIR}/ddl_window_chain.trn"
+			# Two holds, as tail_window's: 512 KiB in (the first data pass), where the filler is changed so the second pass
+			# copies its extents again, then 256 KiB past the second pass's start, where ddl_window_hold.sql runs, the
+			# catalog's pages copied already. 2017 copies the data once: one hold, 512 KiB before its log.
+			if [ -n "${pass2}" ]; then
+				hold1=8
+				hold2=$(((pass2 + 65535) / 65536 + 4 - hold1))
+				[ "${hold2}" -gt 0 ] || dw_failed "second data pass at ${pass2}, before the first hold"
 			else
-				sql -Q "USE bak_ddl_window; UPDATE dbo.filler SET n = n + 1; CHECKPOINT" >/dev/null
+				[ -n "${log_at}" ] || dw_failed "trial backup has neither a second data pass nor a log stream"
+				hold1=$(((log_at - 524288) / 65536))
+				hold2=0
+				[ "${hold1}" -gt 8 ] || dw_failed "log stream at ${log_at}, too close to the data's start"
 			fi
-			docker exec "${CONTAINER}" touch "${DIR}/dw.g${hold}"
-			[ -n "${pass2}" ] || docker exec "${CONTAINER}" touch "${DIR}/dw.g2"
-			[ -n "${pass2}" ] || break
+			echo ">> ddl_window: the reader holds at ${hold1} and $((hold1 + hold2)) blocks of 64 KiB"
+			docker exec "${CONTAINER}" sh -c "rm -f ${DIR}/dw.fifo ${DIR}/dw.h1 ${DIR}/dw.g1 ${DIR}/dw.h2 ${DIR}/dw.g2 && mkfifo ${DIR}/dw.fifo"
+			docker exec -d "${CONTAINER}" sh -c "{ dd bs=65536 count=${hold1} iflag=fullblock 2>/dev/null; touch ${DIR}/dw.h1;
+				while [ ! -e ${DIR}/dw.g1 ]; do sleep 0.2; done; dd bs=65536 count=${hold2} iflag=fullblock 2>/dev/null;
+				touch ${DIR}/dw.h2; while [ ! -e ${DIR}/dw.g2 ]; do sleep 0.2; done; cat; } <${DIR}/dw.fifo >${DIR}/ddl_window_full.bak"
+			docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/ddl_window_backup.log 2>&1' sh \
+				"${SQLCMD[@]}" -S localhost -U sa -Q "BACKUP DATABASE bak_ddl_window TO DISK = '${DIR}/dw.fifo' WITH FORMAT, INIT, ${dw_with}"
+			backing_up="SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests WHERE command LIKE 'BACKUP%') THEN 1 ELSE 0 END"
+			for hold in 1 2; do
+				for _ in $(seq 1 300); do
+					docker exec "${CONTAINER}" test -e "${DIR}/dw.h${hold}" && break
+					sleep 0.2
+				done
+				docker exec "${CONTAINER}" test -e "${DIR}/dw.h${hold}" || dw_failed "reader did not reach hold ${hold} in 60 s"
+				[ "$(scalar "${backing_up}" || true)" = 1 ] || dw_failed "backup was not running at hold ${hold}"
+				if [ "${hold}" = 2 ] || [ -z "${pass2}" ]; then
+					dw_before_hold="$(dw_lsn)" || dw_failed "could not read the log's end before ddl_window_hold.sql"
+					run_sql ddl_window_hold.sql
+					docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/ddl_window_open.log 2>&1' sh \
+						"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/ddl_window_open.sql
+					dw_wait "SELECT CASE WHEN (SELECT n FROM dw_control.dbo.opened WITH (READUNCOMMITTED)) = 1 THEN 1 ELSE 0 END" ||
+						dw_failed "open transaction did not make its changes in 60 s"
+				else
+					sql -Q "USE bak_ddl_window; UPDATE dbo.filler SET n = n + 1; CHECKPOINT" >/dev/null
+				fi
+				docker exec "${CONTAINER}" touch "${DIR}/dw.g${hold}"
+				[ -n "${pass2}" ] || docker exec "${CONTAINER}" touch "${DIR}/dw.g2"
+				[ -n "${pass2}" ] || break
+			done
+			dw_wait "SELECT 1 - (${backing_up#SELECT })" || dw_failed "backup did not end 60 s after the reader went on"
+			if docker exec "${CONTAINER}" grep -v -e DiskChangeFileSize -e '^Processed ' -e '^Msg 3634' -e '^Msg 3013' -e 'successfully processed' -e 'terminating abnormally' -e '^ *$' /tmp/ddl_window_backup.log; then
+				dw_failed "backup said more than its FIFO's size error"
+			fi
+			sql -Q "RESTORE VERIFYONLY FROM DISK = '${DIR}/ddl_window_full.bak'" >/dev/null || dw_failed "backup does not verify"
+			# The window, as tail_window's check reads it: the last data pass checkpoints where it starts (CheckpointLSN),
+			# and ddl_window_hold.sql's DDL must come after it, else the copy holds it and the set tests no DDL in the
+			# tail. Refused: a lane that missed it would pass without the case.
+			dw_checkpoint="$(sql -Q "SET NOCOUNT ON; RESTORE HEADERONLY FROM DISK = '${DIR}/ddl_window_full.bak'" -s '|' -W |
+				awk -F'|' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "CheckpointLSN") c = i } NR == 3 && c { print $c }')"
+			for v in "${dw_checkpoint}" "${dw_before_hold}"; do
+				[[ "${v}" =~ ^[0-9]+$ ]] || dw_failed "an LSN of its window check is not a number: '${v}'"
+			done
+			if [ "${attempt}" -gt "${WINDOW_FORCE_MISSES:-0}" ] && dw_lsn_le "${dw_checkpoint}" "${dw_before_hold}"; then
+				break
+			fi
+			missed="its last data pass checkpointed at ${dw_checkpoint}, after ddl_window_hold.sql began (${dw_before_hold})"
+			[ "${attempt}" -gt "${WINDOW_FORCE_MISSES:-0}" ] || missed="WINDOW_FORCE_MISSES takes attempt ${attempt} for a miss"
+			[ "${attempt}" -lt "${WINDOW_ATTEMPTS:-3}" ] ||
+				dw_failed "missed its window in every one of ${attempt} attempts, the last: ${missed}; generate it again"
+			window_again "ddl_window" "bak_ddl_window" "dw_control" "dw" "${missed}" "${attempt}"
 		done
-		dw_wait "SELECT 1 - (${backing_up#SELECT })" || dw_failed "backup did not end 60 s after the reader went on"
-		if docker exec "${CONTAINER}" grep -v -e DiskChangeFileSize -e '^Processed ' -e '^Msg 3634' -e '^Msg 3013' -e 'successfully processed' -e 'terminating abnormally' -e '^ *$' /tmp/ddl_window_backup.log; then
-			dw_failed "backup said more than its FIFO's size error"
-		fi
-		sql -Q "RESTORE VERIFYONLY FROM DISK = '${DIR}/ddl_window_full.bak'" >/dev/null || dw_failed "backup does not verify"
-		# The window, as tail_window's check reads it: the last data pass checkpoints where it starts (CheckpointLSN),
-		# and ddl_window_hold.sql's DDL must come after it, else the copy holds it and the set tests no DDL in the
-		# tail. Refused: a lane that missed it would pass without the case.
-		dw_checkpoint="$(sql -Q "SET NOCOUNT ON; RESTORE HEADERONLY FROM DISK = '${DIR}/ddl_window_full.bak'" -s '|' -W |
-			awk -F'|' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "CheckpointLSN") c = i } NR == 3 && c { print $c }')"
-		for v in "${dw_checkpoint}" "${dw_before_hold}"; do
-			[[ "${v}" =~ ^[0-9]+$ ]] || dw_failed "an LSN of its window check is not a number: '${v}'"
-		done
-		dw_lsn_le "${dw_checkpoint}" "${dw_before_hold}" ||
-			dw_failed "missed its window: its last data pass checkpointed at ${dw_checkpoint}, after ddl_window_hold.sql began (${dw_before_hold}); generate it again"
 		echo ">> ddl_window: the window held (CheckpointLSN ${dw_checkpoint})"
 		sql -Q "UPDATE dw_control.dbo.phase SET n = 3" >/dev/null
 		dw_wait "SELECT CASE WHEN (SELECT n FROM dw_control.dbo.opened) = 2 THEN 1 ELSE 0 END" ||
@@ -1082,69 +1121,78 @@ for fixture in ${FIXTURES}; do
 		cw_lsn_le() {	# $1 <= $2, two LSNs of that form (digits: past bash's integers)
 			[ "${#1}" -lt "${#2}" ] || { [ "${#1}" -eq "${#2}" ] && [[ ! "$1" > "$2" ]]; }
 		}
-		cw_with="CHECKSUM, BUFFERCOUNT = 2, MAXTRANSFERSIZE = 65536, NAME = 'columnstore_window_full'"
-		sql -Q "BACKUP DATABASE bak_cs_window TO DISK = '${DIR}/columnstore_window_trial.bak' WITH FORMAT, INIT, COPY_ONLY, ${cw_with}" >/dev/null
-		pass2="$(docker exec "${CONTAINER}" sh -c "grep -obUa MSDA '${DIR}/columnstore_window_trial.bak' | awk -F: '\$1 % 512 == 0 { n++; if (n == 2) print \$1 }'")"
-		log_at="$(docker exec "${CONTAINER}" sh -c "grep -obUa MQTL '${DIR}/columnstore_window_trial.bak' | awk -F: '\$1 % 4 == 0 { print \$1; exit }'")"
-		docker exec "${CONTAINER}" rm -f "${DIR}/columnstore_window_trial.bak" "${DIR}/columnstore_window_chain.bak" "${DIR}/columnstore_window_chain.trn"
-		# Two holds, as tail_window's: 512 KiB in (the first data pass), where the filler is changed so the second pass
-		# copies its extents again, then 256 KiB past the second pass's start, where columnstore_window_hold.sql runs,
-		# the tables' pages copied already (the second pass copies only the extents the first saw change: the
-		# filler's). 2017 copies the data once: one hold, 512 KiB before its log.
-		if [ -n "${pass2}" ]; then
-			hold1=8
-			hold2=$(((pass2 + 65535) / 65536 + 4 - hold1))
-			[ "${hold2}" -gt 0 ] || cw_failed "second data pass at ${pass2}, before the first hold"
-		else
-			[ -n "${log_at}" ] || cw_failed "trial backup has neither a second data pass nor a log stream"
-			hold1=$(((log_at - 524288) / 65536))
-			hold2=0
-			[ "${hold1}" -gt 8 ] || cw_failed "log stream at ${log_at}, too close to the data's start"
-		fi
-		echo ">> columnstore_window: the reader holds at ${hold1} and $((hold1 + hold2)) blocks of 64 KiB"
-		docker exec "${CONTAINER}" sh -c "rm -f ${DIR}/cw.fifo ${DIR}/cw.h1 ${DIR}/cw.g1 ${DIR}/cw.h2 ${DIR}/cw.g2 && mkfifo ${DIR}/cw.fifo"
-		docker exec -d "${CONTAINER}" sh -c "{ dd bs=65536 count=${hold1} iflag=fullblock 2>/dev/null; touch ${DIR}/cw.h1;
-			while [ ! -e ${DIR}/cw.g1 ]; do sleep 0.2; done; dd bs=65536 count=${hold2} iflag=fullblock 2>/dev/null;
-			touch ${DIR}/cw.h2; while [ ! -e ${DIR}/cw.g2 ]; do sleep 0.2; done; cat; } <${DIR}/cw.fifo >${DIR}/columnstore_window_full.bak"
-		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/columnstore_window_backup.log 2>&1' sh \
-			"${SQLCMD[@]}" -S localhost -U sa -Q "BACKUP DATABASE bak_cs_window TO DISK = '${DIR}/cw.fifo' WITH FORMAT, INIT, ${cw_with}"
-		backing_up="SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests WHERE command LIKE 'BACKUP%') THEN 1 ELSE 0 END"
-		for hold in 1 2; do
-			for _ in $(seq 1 300); do
-				docker exec "${CONTAINER}" test -e "${DIR}/cw.h${hold}" && break
-				sleep 0.2
-			done
-			docker exec "${CONTAINER}" test -e "${DIR}/cw.h${hold}" || cw_failed "reader did not reach hold ${hold} in 60 s"
-			[ "$(scalar "${backing_up}" || true)" = 1 ] || cw_failed "backup was not running at hold ${hold}"
-			if [ "${hold}" = 2 ] || [ -z "${pass2}" ]; then
-				cw_before_hold="$(cw_lsn)" || cw_failed "could not read the log's end before columnstore_window_hold.sql"
-				run_sql columnstore_window_hold.sql
-				docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/columnstore_window_open.log 2>&1' sh \
-					"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/columnstore_window_open.sql
-				cw_wait "SELECT CASE WHEN (SELECT n FROM cw_control.dbo.opened WITH (READUNCOMMITTED)) = 1 THEN 1 ELSE 0 END" ||
-					cw_failed "open transaction did not make its changes in 60 s"
+		# Spec 090: up to WINDOW_ATTEMPTS backups (window_again): a miss is a matter of the runner's timing.
+		for attempt in $(seq 1 "${WINDOW_ATTEMPTS:-3}"); do
+			cw_with="CHECKSUM, BUFFERCOUNT = 2, MAXTRANSFERSIZE = 65536, NAME = 'columnstore_window_full'"
+			sql -Q "BACKUP DATABASE bak_cs_window TO DISK = '${DIR}/columnstore_window_trial.bak' WITH FORMAT, INIT, COPY_ONLY, ${cw_with}" >/dev/null
+			pass2="$(docker exec "${CONTAINER}" sh -c "grep -obUa MSDA '${DIR}/columnstore_window_trial.bak' | awk -F: '\$1 % 512 == 0 { n++; if (n == 2) print \$1 }'")"
+			log_at="$(docker exec "${CONTAINER}" sh -c "grep -obUa MQTL '${DIR}/columnstore_window_trial.bak' | awk -F: '\$1 % 4 == 0 { print \$1; exit }'")"
+			docker exec "${CONTAINER}" rm -f "${DIR}/columnstore_window_trial.bak" "${DIR}/columnstore_window_chain.bak" "${DIR}/columnstore_window_chain.trn"
+			# Two holds, as tail_window's: 512 KiB in (the first data pass), where the filler is changed so the second pass
+			# copies its extents again, then 256 KiB past the second pass's start, where columnstore_window_hold.sql runs,
+			# the tables' pages copied already (the second pass copies only the extents the first saw change: the
+			# filler's). 2017 copies the data once: one hold, 512 KiB before its log.
+			if [ -n "${pass2}" ]; then
+				hold1=8
+				hold2=$(((pass2 + 65535) / 65536 + 4 - hold1))
+				[ "${hold2}" -gt 0 ] || cw_failed "second data pass at ${pass2}, before the first hold"
 			else
-				sql -Q "USE bak_cs_window; UPDATE dbo.filler SET n = n + 1; CHECKPOINT" >/dev/null
+				[ -n "${log_at}" ] || cw_failed "trial backup has neither a second data pass nor a log stream"
+				hold1=$(((log_at - 524288) / 65536))
+				hold2=0
+				[ "${hold1}" -gt 8 ] || cw_failed "log stream at ${log_at}, too close to the data's start"
 			fi
-			docker exec "${CONTAINER}" touch "${DIR}/cw.g${hold}"
-			[ -n "${pass2}" ] || docker exec "${CONTAINER}" touch "${DIR}/cw.g2"
-			[ -n "${pass2}" ] || break
+			echo ">> columnstore_window: the reader holds at ${hold1} and $((hold1 + hold2)) blocks of 64 KiB"
+			docker exec "${CONTAINER}" sh -c "rm -f ${DIR}/cw.fifo ${DIR}/cw.h1 ${DIR}/cw.g1 ${DIR}/cw.h2 ${DIR}/cw.g2 && mkfifo ${DIR}/cw.fifo"
+			docker exec -d "${CONTAINER}" sh -c "{ dd bs=65536 count=${hold1} iflag=fullblock 2>/dev/null; touch ${DIR}/cw.h1;
+				while [ ! -e ${DIR}/cw.g1 ]; do sleep 0.2; done; dd bs=65536 count=${hold2} iflag=fullblock 2>/dev/null;
+				touch ${DIR}/cw.h2; while [ ! -e ${DIR}/cw.g2 ]; do sleep 0.2; done; cat; } <${DIR}/cw.fifo >${DIR}/columnstore_window_full.bak"
+			docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/columnstore_window_backup.log 2>&1' sh \
+				"${SQLCMD[@]}" -S localhost -U sa -Q "BACKUP DATABASE bak_cs_window TO DISK = '${DIR}/cw.fifo' WITH FORMAT, INIT, ${cw_with}"
+			backing_up="SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests WHERE command LIKE 'BACKUP%') THEN 1 ELSE 0 END"
+			for hold in 1 2; do
+				for _ in $(seq 1 300); do
+					docker exec "${CONTAINER}" test -e "${DIR}/cw.h${hold}" && break
+					sleep 0.2
+				done
+				docker exec "${CONTAINER}" test -e "${DIR}/cw.h${hold}" || cw_failed "reader did not reach hold ${hold} in 60 s"
+				[ "$(scalar "${backing_up}" || true)" = 1 ] || cw_failed "backup was not running at hold ${hold}"
+				if [ "${hold}" = 2 ] || [ -z "${pass2}" ]; then
+					cw_before_hold="$(cw_lsn)" || cw_failed "could not read the log's end before columnstore_window_hold.sql"
+					run_sql columnstore_window_hold.sql
+					docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/columnstore_window_open.log 2>&1' sh \
+						"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/columnstore_window_open.sql
+					cw_wait "SELECT CASE WHEN (SELECT n FROM cw_control.dbo.opened WITH (READUNCOMMITTED)) = 1 THEN 1 ELSE 0 END" ||
+						cw_failed "open transaction did not make its changes in 60 s"
+				else
+					sql -Q "USE bak_cs_window; UPDATE dbo.filler SET n = n + 1; CHECKPOINT" >/dev/null
+				fi
+				docker exec "${CONTAINER}" touch "${DIR}/cw.g${hold}"
+				[ -n "${pass2}" ] || docker exec "${CONTAINER}" touch "${DIR}/cw.g2"
+				[ -n "${pass2}" ] || break
+			done
+			cw_wait "SELECT 1 - (${backing_up#SELECT })" || cw_failed "backup did not end 60 s after the reader went on"
+			if docker exec "${CONTAINER}" grep -v -e DiskChangeFileSize -e '^Processed ' -e '^Msg 3634' -e '^Msg 3013' -e 'successfully processed' -e 'terminating abnormally' -e '^ *$' /tmp/columnstore_window_backup.log; then
+				cw_failed "backup said more than its FIFO's size error"
+			fi
+			sql -Q "RESTORE VERIFYONLY FROM DISK = '${DIR}/columnstore_window_full.bak'" >/dev/null || cw_failed "backup does not verify"
+			# The window, as tail_window's check reads it: the last data pass checkpoints where it starts (CheckpointLSN),
+			# and columnstore_window_hold.sql's changes must come after it, else the copy holds them and the set tests no
+			# columnstore change in the tail. Refused: a lane that missed it would pass without the case.
+			cw_checkpoint="$(sql -Q "SET NOCOUNT ON; RESTORE HEADERONLY FROM DISK = '${DIR}/columnstore_window_full.bak'" -s '|' -W |
+				awk -F'|' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "CheckpointLSN") c = i } NR == 3 && c { print $c }')"
+			for v in "${cw_checkpoint}" "${cw_before_hold}"; do
+				[[ "${v}" =~ ^[0-9]+$ ]] || cw_failed "an LSN of its window check is not a number: '${v}'"
+			done
+			if [ "${attempt}" -gt "${WINDOW_FORCE_MISSES:-0}" ] && cw_lsn_le "${cw_checkpoint}" "${cw_before_hold}"; then
+				break
+			fi
+			missed="its last data pass checkpointed at ${cw_checkpoint}, after columnstore_window_hold.sql began (${cw_before_hold})"
+			[ "${attempt}" -gt "${WINDOW_FORCE_MISSES:-0}" ] || missed="WINDOW_FORCE_MISSES takes attempt ${attempt} for a miss"
+			[ "${attempt}" -lt "${WINDOW_ATTEMPTS:-3}" ] ||
+				cw_failed "missed its window in every one of ${attempt} attempts, the last: ${missed}; generate it again"
+			window_again "columnstore_window" "bak_cs_window" "cw_control" "cw" "${missed}" "${attempt}"
 		done
-		cw_wait "SELECT 1 - (${backing_up#SELECT })" || cw_failed "backup did not end 60 s after the reader went on"
-		if docker exec "${CONTAINER}" grep -v -e DiskChangeFileSize -e '^Processed ' -e '^Msg 3634' -e '^Msg 3013' -e 'successfully processed' -e 'terminating abnormally' -e '^ *$' /tmp/columnstore_window_backup.log; then
-			cw_failed "backup said more than its FIFO's size error"
-		fi
-		sql -Q "RESTORE VERIFYONLY FROM DISK = '${DIR}/columnstore_window_full.bak'" >/dev/null || cw_failed "backup does not verify"
-		# The window, as tail_window's check reads it: the last data pass checkpoints where it starts (CheckpointLSN),
-		# and columnstore_window_hold.sql's changes must come after it, else the copy holds them and the set tests no
-		# columnstore change in the tail. Refused: a lane that missed it would pass without the case.
-		cw_checkpoint="$(sql -Q "SET NOCOUNT ON; RESTORE HEADERONLY FROM DISK = '${DIR}/columnstore_window_full.bak'" -s '|' -W |
-			awk -F'|' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "CheckpointLSN") c = i } NR == 3 && c { print $c }')"
-		for v in "${cw_checkpoint}" "${cw_before_hold}"; do
-			[[ "${v}" =~ ^[0-9]+$ ]] || cw_failed "an LSN of its window check is not a number: '${v}'"
-		done
-		cw_lsn_le "${cw_checkpoint}" "${cw_before_hold}" ||
-			cw_failed "missed its window: its last data pass checkpointed at ${cw_checkpoint}, after columnstore_window_hold.sql began (${cw_before_hold}); generate it again"
 		echo ">> columnstore_window: the window held (CheckpointLSN ${cw_checkpoint})"
 		sql -Q "UPDATE cw_control.dbo.phase SET n = 3" >/dev/null
 		cw_wait "SELECT CASE WHEN (SELECT n FROM cw_control.dbo.opened) = 2 THEN 1 ELSE 0 END" ||
@@ -1182,68 +1230,77 @@ for fixture in ${FIXTURES}; do
 		rw_lsn_le() {	# $1 <= $2, two LSNs of that form (digits: past bash's integers)
 			[ "${#1}" -lt "${#2}" ] || { [ "${#1}" -eq "${#2}" ] && [[ ! "$1" > "$2" ]]; }
 		}
-		rw_with="CHECKSUM, BUFFERCOUNT = 2, MAXTRANSFERSIZE = 65536, NAME = '${fixture}_full'"
-		sql -Q "BACKUP DATABASE bak_${fixture} TO DISK = '${DIR}/${fixture}_trial.bak' WITH FORMAT, INIT, COPY_ONLY, ${rw_with}" >/dev/null
-		pass2="$(docker exec "${CONTAINER}" sh -c "grep -obUa MSDA '${DIR}/${fixture}_trial.bak' | awk -F: '\$1 % 512 == 0 { n++; if (n == 2) print \$1 }'")"
-		log_at="$(docker exec "${CONTAINER}" sh -c "grep -obUa MQTL '${DIR}/${fixture}_trial.bak' | awk -F: '\$1 % 4 == 0 { print \$1; exit }'")"
-		docker exec "${CONTAINER}" rm -f "${DIR}/${fixture}_trial.bak" "${DIR}/${fixture}_chain.bak"
-		# Two holds, as columnstore_window's: 512 KiB in (the first data pass), where the filler is changed so the second
-		# pass copies its extents again, then 256 KiB past the second pass's start, where ${fixture}_hold.sql runs, the
-		# tables' pages copied already. 2017 copies the data once: one hold, 512 KiB before its log.
-		if [ -n "${pass2}" ]; then
-			hold1=8
-			hold2=$(((pass2 + 65535) / 65536 + 4 - hold1))
-			[ "${hold2}" -gt 0 ] || rw_failed "second data pass at ${pass2}, before the first hold"
-		else
-			[ -n "${log_at}" ] || rw_failed "trial backup has neither a second data pass nor a log stream"
-			hold1=$(((log_at - 524288) / 65536))
-			hold2=0
-			[ "${hold1}" -gt 8 ] || rw_failed "log stream at ${log_at}, too close to the data's start"
-		fi
-		echo ">> ${fixture}: the reader holds at ${hold1} and $((hold1 + hold2)) blocks of 64 KiB"
-		docker exec "${CONTAINER}" sh -c "rm -f ${DIR}/${fixture}.fifo ${DIR}/${fixture}.h1 ${DIR}/${fixture}.g1 ${DIR}/${fixture}.h2 ${DIR}/${fixture}.g2 && mkfifo ${DIR}/${fixture}.fifo"
-		docker exec -d "${CONTAINER}" sh -c "{ dd bs=65536 count=${hold1} iflag=fullblock 2>/dev/null; touch ${DIR}/${fixture}.h1;
-			while [ ! -e ${DIR}/${fixture}.g1 ]; do sleep 0.2; done; dd bs=65536 count=${hold2} iflag=fullblock 2>/dev/null;
-			touch ${DIR}/${fixture}.h2; while [ ! -e ${DIR}/${fixture}.g2 ]; do sleep 0.2; done; cat; } <${DIR}/${fixture}.fifo >${DIR}/${fixture}_full.bak"
-		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c "\"\$@\" >/tmp/${fixture}_backup.log 2>&1" sh \
-			"${SQLCMD[@]}" -S localhost -U sa -Q "BACKUP DATABASE bak_${fixture} TO DISK = '${DIR}/${fixture}.fifo' WITH FORMAT, INIT, ${rw_with}"
-		backing_up="SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests WHERE command LIKE 'BACKUP%') THEN 1 ELSE 0 END"
-		for hold in 1 2; do
-			for _ in $(seq 1 300); do
-				docker exec "${CONTAINER}" test -e "${DIR}/${fixture}.h${hold}" && break
-				sleep 0.2
-			done
-			docker exec "${CONTAINER}" test -e "${DIR}/${fixture}.h${hold}" || rw_failed "reader did not reach hold ${hold} in 60 s"
-			[ "$(scalar "${backing_up}" || true)" = 1 ] || rw_failed "backup was not running at hold ${hold}"
-			if [ "${hold}" = 2 ] || [ -z "${pass2}" ]; then
-				rw_before_hold="$(rw_lsn)" || rw_failed "could not read the log's end before ${fixture}_hold.sql"
-				run_sql "${fixture}_hold.sql"
-				docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c "\"\$@\" >/tmp/${fixture}_open.log 2>&1" sh \
-					"${SQLCMD[@]}" -S localhost -U sa -b -v GEN=/tmp/gen WINDOW=row_window WINDOW_COMPRESSION=ROW -i "/tmp/gen/${fixture}_open.sql"
-				rw_wait "SELECT CASE WHEN (SELECT n FROM ${fixture}_control.dbo.opened WITH (READUNCOMMITTED)) = 1 THEN 1 ELSE 0 END" ||
-					rw_failed "open transaction did not make its changes in 60 s"
+		# Spec 090: up to WINDOW_ATTEMPTS backups (window_again): a miss is a matter of the runner's timing.
+		for attempt in $(seq 1 "${WINDOW_ATTEMPTS:-3}"); do
+			rw_with="CHECKSUM, BUFFERCOUNT = 2, MAXTRANSFERSIZE = 65536, NAME = '${fixture}_full'"
+			sql -Q "BACKUP DATABASE bak_${fixture} TO DISK = '${DIR}/${fixture}_trial.bak' WITH FORMAT, INIT, COPY_ONLY, ${rw_with}" >/dev/null
+			pass2="$(docker exec "${CONTAINER}" sh -c "grep -obUa MSDA '${DIR}/${fixture}_trial.bak' | awk -F: '\$1 % 512 == 0 { n++; if (n == 2) print \$1 }'")"
+			log_at="$(docker exec "${CONTAINER}" sh -c "grep -obUa MQTL '${DIR}/${fixture}_trial.bak' | awk -F: '\$1 % 4 == 0 { print \$1; exit }'")"
+			docker exec "${CONTAINER}" rm -f "${DIR}/${fixture}_trial.bak" "${DIR}/${fixture}_chain.bak"
+			# Two holds, as columnstore_window's: 512 KiB in (the first data pass), where the filler is changed so the second
+			# pass copies its extents again, then 256 KiB past the second pass's start, where ${fixture}_hold.sql runs, the
+			# tables' pages copied already. 2017 copies the data once: one hold, 512 KiB before its log.
+			if [ -n "${pass2}" ]; then
+				hold1=8
+				hold2=$(((pass2 + 65535) / 65536 + 4 - hold1))
+				[ "${hold2}" -gt 0 ] || rw_failed "second data pass at ${pass2}, before the first hold"
 			else
-				sql -Q "USE bak_${fixture}; UPDATE dbo.filler SET n = n + 1; CHECKPOINT" >/dev/null
+				[ -n "${log_at}" ] || rw_failed "trial backup has neither a second data pass nor a log stream"
+				hold1=$(((log_at - 524288) / 65536))
+				hold2=0
+				[ "${hold1}" -gt 8 ] || rw_failed "log stream at ${log_at}, too close to the data's start"
 			fi
-			docker exec "${CONTAINER}" touch "${DIR}/${fixture}.g${hold}"
-			[ -n "${pass2}" ] || docker exec "${CONTAINER}" touch "${DIR}/${fixture}.g2"
-			[ -n "${pass2}" ] || break
+			echo ">> ${fixture}: the reader holds at ${hold1} and $((hold1 + hold2)) blocks of 64 KiB"
+			docker exec "${CONTAINER}" sh -c "rm -f ${DIR}/${fixture}.fifo ${DIR}/${fixture}.h1 ${DIR}/${fixture}.g1 ${DIR}/${fixture}.h2 ${DIR}/${fixture}.g2 && mkfifo ${DIR}/${fixture}.fifo"
+			docker exec -d "${CONTAINER}" sh -c "{ dd bs=65536 count=${hold1} iflag=fullblock 2>/dev/null; touch ${DIR}/${fixture}.h1;
+				while [ ! -e ${DIR}/${fixture}.g1 ]; do sleep 0.2; done; dd bs=65536 count=${hold2} iflag=fullblock 2>/dev/null;
+				touch ${DIR}/${fixture}.h2; while [ ! -e ${DIR}/${fixture}.g2 ]; do sleep 0.2; done; cat; } <${DIR}/${fixture}.fifo >${DIR}/${fixture}_full.bak"
+			docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c "\"\$@\" >/tmp/${fixture}_backup.log 2>&1" sh \
+				"${SQLCMD[@]}" -S localhost -U sa -Q "BACKUP DATABASE bak_${fixture} TO DISK = '${DIR}/${fixture}.fifo' WITH FORMAT, INIT, ${rw_with}"
+			backing_up="SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests WHERE command LIKE 'BACKUP%') THEN 1 ELSE 0 END"
+			for hold in 1 2; do
+				for _ in $(seq 1 300); do
+					docker exec "${CONTAINER}" test -e "${DIR}/${fixture}.h${hold}" && break
+					sleep 0.2
+				done
+				docker exec "${CONTAINER}" test -e "${DIR}/${fixture}.h${hold}" || rw_failed "reader did not reach hold ${hold} in 60 s"
+				[ "$(scalar "${backing_up}" || true)" = 1 ] || rw_failed "backup was not running at hold ${hold}"
+				if [ "${hold}" = 2 ] || [ -z "${pass2}" ]; then
+					rw_before_hold="$(rw_lsn)" || rw_failed "could not read the log's end before ${fixture}_hold.sql"
+					run_sql "${fixture}_hold.sql"
+					docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c "\"\$@\" >/tmp/${fixture}_open.log 2>&1" sh \
+						"${SQLCMD[@]}" -S localhost -U sa -b -v GEN=/tmp/gen WINDOW=row_window WINDOW_COMPRESSION=ROW -i "/tmp/gen/${fixture}_open.sql"
+					rw_wait "SELECT CASE WHEN (SELECT n FROM ${fixture}_control.dbo.opened WITH (READUNCOMMITTED)) = 1 THEN 1 ELSE 0 END" ||
+						rw_failed "open transaction did not make its changes in 60 s"
+				else
+					sql -Q "USE bak_${fixture}; UPDATE dbo.filler SET n = n + 1; CHECKPOINT" >/dev/null
+				fi
+				docker exec "${CONTAINER}" touch "${DIR}/${fixture}.g${hold}"
+				[ -n "${pass2}" ] || docker exec "${CONTAINER}" touch "${DIR}/${fixture}.g2"
+				[ -n "${pass2}" ] || break
+			done
+			rw_wait "SELECT 1 - (${backing_up#SELECT })" || rw_failed "backup did not end 60 s after the reader went on"
+			if docker exec "${CONTAINER}" grep -v -e DiskChangeFileSize -e '^Processed ' -e '^Msg 3634' -e '^Msg 3013' -e 'successfully processed' -e 'terminating abnormally' -e '^ *$' "/tmp/${fixture}_backup.log"; then
+				rw_failed "backup said more than its FIFO's size error"
+			fi
+			sql -Q "RESTORE VERIFYONLY FROM DISK = '${DIR}/${fixture}_full.bak'" >/dev/null || rw_failed "backup does not verify"
+			# The window, as columnstore_window's: ${fixture}_hold.sql's changes after the last data pass's checkpoint, else
+			# the copy holds them and the set tests no redo of ROW (page_window: PAGE) records. Refused: a lane that missed
+			# it would pass without the case.
+			rw_checkpoint="$(sql -Q "SET NOCOUNT ON; RESTORE HEADERONLY FROM DISK = '${DIR}/${fixture}_full.bak'" -s '|' -W |
+				awk -F'|' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "CheckpointLSN") c = i } NR == 3 && c { print $c }')"
+			for v in "${rw_checkpoint}" "${rw_before_hold}"; do
+				[[ "${v}" =~ ^[0-9]+$ ]] || rw_failed "an LSN of its window check is not a number: '${v}'"
+			done
+			if [ "${attempt}" -gt "${WINDOW_FORCE_MISSES:-0}" ] && rw_lsn_le "${rw_checkpoint}" "${rw_before_hold}"; then
+				break
+			fi
+			missed="its last data pass checkpointed at ${rw_checkpoint}, after ${fixture}_hold.sql began (${rw_before_hold})"
+			[ "${attempt}" -gt "${WINDOW_FORCE_MISSES:-0}" ] || missed="WINDOW_FORCE_MISSES takes attempt ${attempt} for a miss"
+			[ "${attempt}" -lt "${WINDOW_ATTEMPTS:-3}" ] ||
+				rw_failed "missed its window in every one of ${attempt} attempts, the last: ${missed}; generate it again"
+			window_again "${fixture}" "bak_${fixture}" "${fixture}_control" "${fixture}" "${missed}" "${attempt}"
 		done
-		rw_wait "SELECT 1 - (${backing_up#SELECT })" || rw_failed "backup did not end 60 s after the reader went on"
-		if docker exec "${CONTAINER}" grep -v -e DiskChangeFileSize -e '^Processed ' -e '^Msg 3634' -e '^Msg 3013' -e 'successfully processed' -e 'terminating abnormally' -e '^ *$' "/tmp/${fixture}_backup.log"; then
-			rw_failed "backup said more than its FIFO's size error"
-		fi
-		sql -Q "RESTORE VERIFYONLY FROM DISK = '${DIR}/${fixture}_full.bak'" >/dev/null || rw_failed "backup does not verify"
-		# The window, as columnstore_window's: ${fixture}_hold.sql's changes after the last data pass's checkpoint, else
-		# the copy holds them and the set tests no redo of ROW (page_window: PAGE) records. Refused: a lane that missed
-		# it would pass without the case.
-		rw_checkpoint="$(sql -Q "SET NOCOUNT ON; RESTORE HEADERONLY FROM DISK = '${DIR}/${fixture}_full.bak'" -s '|' -W |
-			awk -F'|' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "CheckpointLSN") c = i } NR == 3 && c { print $c }')"
-		for v in "${rw_checkpoint}" "${rw_before_hold}"; do
-			[[ "${v}" =~ ^[0-9]+$ ]] || rw_failed "an LSN of its window check is not a number: '${v}'"
-		done
-		rw_lsn_le "${rw_checkpoint}" "${rw_before_hold}" ||
-			rw_failed "missed its window: its last data pass checkpointed at ${rw_checkpoint}, after ${fixture}_hold.sql began (${rw_before_hold}); generate it again"
 		echo ">> ${fixture}: the window held (CheckpointLSN ${rw_checkpoint})"
 		sql -Q "UPDATE ${fixture}_control.dbo.phase SET n = 3" >/dev/null
 		rw_wait "SELECT CASE WHEN (SELECT n FROM ${fixture}_control.dbo.opened) = 2 THEN 1 ELSE 0 END" ||
