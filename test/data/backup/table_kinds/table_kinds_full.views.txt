@@ -1,0 +1,4 @@
+schema_name|view_name|object_id|is_encrypted|definition_length|definition_sha256|is_indexed|row_count
+-----------|---------|---------|------------|-----------------|-----------------|----------|---------
+dbo|l_account_Ledger|1269579561|0|819|136C4DF60583A8E8E1F13DE9F48F61757C1E988D7F26B3DB7AB8711C5046B82B|0|NULL
+dbo|l_audit_Ledger|1301579675|0|270|8AD48A8CE8C84CC8E9029A275F7970714CD30D8232BB543D2952DC9818813F28|0|NULL
