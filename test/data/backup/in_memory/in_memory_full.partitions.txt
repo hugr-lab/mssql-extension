@@ -2,6 +2,7 @@ schema_name|table_name|partition_number|filegroup|rows|compression
 -----------|----------|----------------|---------|----|-----------
 dbo|d_heap|1|PRIMARY|300|NONE
 dbo|d_keyed|1|PRIMARY|500|NONE
+dbo|m_cci|1|NULL|NULL|COLUMNSTORE
 dbo|m_hash|1|NULL|300|NONE
 dbo|m_rows|1|NULL|401|NONE
 dbo|m_schema_only|1|NULL|2|NONE

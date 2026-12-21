@@ -724,6 +724,19 @@ int main() {
 		why = reason_after([&](BootstrapTables &t) { declared(t, "created").scale = 4; });
 		Check(has(why, "column created is stored as xtype 42") && has(why, "scale 3"),
 			  "a datetime2 stored with another scale than declared: " + why);
+		// Spec 101 part 2 step A: a FILESTREAM column (syscolpars status 0x20) is never a pointer's bytes read as a
+		// value; a memory-optimized table (sysschobjs.status2 0x8, whatever its filegroups: review of #845) is not
+		// read.
+		why = reason_after([&](BootstrapTables &t) { declared(t, "price").status |= COLUMN_FILESTREAM; });
+		Check(has(why, "column price is FILESTREAM"), "a FILESTREAM column: the table not read: " + why);
+		why = reason_after([&](BootstrapTables &t) {
+			for (auto &o : t.objects) {
+				if (o.id == object_id) {
+					o.status2 |= OBJECT_MEMORY_OPTIMIZED;
+				}
+			}
+		});
+		Check(has(why, "a memory-optimized table"), "a memory-optimized table by its flag: not read: " + why);
 		why = reason_after([&](BootstrapTables &t) {
 			SysRsCol &c = stored(t, "id");
 			c.offset = static_cast<int16_t>(-c.offset);

@@ -50,10 +50,16 @@ def try_query(self, statement):
 DuckDB.try_query = try_query
 
 
+# sqlcmd's own lines among a golden's rows: "(N rows affected)" (a golden written without NOCOUNT), and the ANSI
+# warning an aggregate over a NULL writes (the views query, beside a memory-optimized table's clustered columnstore:
+# spec 101 part 2).
+SQLCMD_NOISE = re.compile(r"\(\d+ rows? affected\)|Warning: Null value is eliminated by an aggregate or other SET operation\.")
+
+
 def parse_golden(text):
-    """compare_info's, with sqlcmd's "(N rows affected)" lines dropped (a golden written without NOCOUNT)."""
+    """compare_info's, with sqlcmd's own lines dropped (SQLCMD_NOISE)."""
     return compare_info.parse_golden(
-        "\n".join(line for line in text.splitlines() if not re.fullmatch(r"\(\d+ rows? affected\)", line.strip())))
+        "\n".join(line for line in text.splitlines() if not SQLCMD_NOISE.fullmatch(line.strip())))
 
 
 class Comparison:

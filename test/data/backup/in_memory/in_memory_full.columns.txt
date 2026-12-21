@@ -5,6 +5,8 @@ dbo|d_heap|2|v|varchar|sys|167|40|0|0|SQL_Latin1_General_CP1_CI_AS|1|0|0|0|0|0
 dbo|d_keyed|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|d_keyed|2|v|nvarchar|sys|231|80|0|0|SQL_Latin1_General_CP1_CI_AS|0|0|0|0|0|0
 dbo|d_keyed|3|d|decimal|sys|106|9|18|4|NULL|1|0|0|0|0|0
+dbo|m_cci|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
+dbo|m_cci|2|v|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|m_hash|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|m_hash|2|v|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|m_rows|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0

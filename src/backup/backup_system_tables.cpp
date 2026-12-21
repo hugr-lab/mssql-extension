@@ -72,7 +72,9 @@ const std::map<std::string, RowsetLayout> &Literals() {
 					   {Literal("id", XTYPE_INT, 4, 1), Literal("name", XTYPE_NVARCHAR, -1, 2, 256),
 						Literal("nsid", XTYPE_INT, 8, 3), Literal("status", XTYPE_INT, 13, 5),
 						Literal("type", XTYPE_CHAR, 17, 6, 2), Literal("pid", XTYPE_INT, 19, 7),
-						Literal("created", XTYPE_DATETIME, 28, 10), Literal("modified", XTYPE_DATETIME, 36, 11)})},
+						Literal("created", XTYPE_DATETIME, 28, 10), Literal("modified", XTYPE_DATETIME, 36, 11),
+						// Spec 101 part 2: status2, its 0x8 a memory-optimized table (OBJTAB2_HEKATON).
+						Literal("status2", XTYPE_INT, 44, 12)})},
 		{"syscolpars",
 		 LiteralLayout("syscolpars", {Literal("id", XTYPE_INT, 4, 1), Literal("number", XTYPE_SMALLINT, 8, 2),
 									  Literal("colid", XTYPE_INT, 10, 3), Literal("name", XTYPE_NVARCHAR, -1, 4, 256),
@@ -1468,7 +1470,8 @@ void AddBootstrapRow(BootstrapTables &out, const std::string &table, const Syste
 		static const RowsetLayout &l = BootstrapLayout("sysschobjs");
 		static const size_t id = l.IndexOf("id"), name = l.IndexOf("name"), nsid = l.IndexOf("nsid"),
 							status = l.IndexOf("status"), type = l.IndexOf("type"), pid = l.IndexOf("pid"),
-							created = l.IndexOf("created"), modified = l.IndexOf("modified");
+							created = l.IndexOf("created"), modified = l.IndexOf("modified"),
+							status2 = l.IndexOf("status2");
 		SysObject o;
 		o.id = static_cast<int32_t>(RequiredInt(l, r, id));
 		o.name = ValueText(l, name, Required(l, r, name));
@@ -1478,6 +1481,7 @@ void AddBootstrapRow(BootstrapTables &out, const std::string &table, const Syste
 		o.parent_id = static_cast<int32_t>(RequiredInt(l, r, pid));
 		o.created = Required(l, r, created).bytes;
 		o.modified = Required(l, r, modified).bytes;
+		o.status2 = static_cast<int32_t>(RequiredInt(l, r, status2));
 		out.objects.push_back(std::move(o));
 	} else if (table == "syscolpars") {
 		static const RowsetLayout &l = BootstrapLayout("syscolpars");

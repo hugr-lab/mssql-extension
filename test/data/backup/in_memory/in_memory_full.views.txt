@@ -1,2 +1,3 @@
+Warning: Null value is eliminated by an aggregate or other SET operation.
 schema_name|view_name|object_id|is_encrypted|definition_length|definition_sha256|is_indexed|row_count
 -----------|---------|---------|------------|-----------------|-----------------|----------|---------

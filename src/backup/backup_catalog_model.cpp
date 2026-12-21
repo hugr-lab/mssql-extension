@@ -1360,10 +1360,12 @@ CatalogTable ModelBuilder::Describe(const SysObject &o, const std::string &schem
 	});
 	t.shape = summary.columnstore ? TableShape::Columnstore : summary.heap ? TableShape::Heap : TableShape::Clustered;
 	DescribePartitioning(partition_catalog_, type_names_, summary.heap ? 0 : 1, check_, t);
-	// Spec 101 part 2 (E4): a memory-optimized table's rowsets are in its FX filegroup with no page: its rows are in
-	// the container's checkpoint files and the log's LOP_HK records, its rowsets' counts 0. Read by part 2's later
-	// step; until then named, never read as empty.
-	// Their counts (sysrowsets' rcrows: 0) are not the table's either: unknown.
+	// Spec 101 part 2 (E4): a memory-optimized table -- the object's flag (sysschobjs.status2 0x8, what sys.tables and
+	// sys.index_columns read), or a rowset in an FX filegroup -- has its rows in the container's checkpoint files and
+	// the log's LOP_HK records, not in pages: its rowsets' counts (0) are not its rows either, and a clustered
+	// columnstore index on it keeps its rowsets out of the FX filegroup (review of #845: read as 0 rows). Read by part
+	// 2's step B; until then named, never read as empty.
+	t.memory_optimized = (o.status2 & OBJECT_MEMORY_OPTIMIZED) != 0;
 	for (const auto &p : t.partitions) {
 		t.memory_optimized = t.memory_optimized || partition_catalog_.memory_optimized.count(p.filegroup_id) != 0;
 	}
@@ -1391,7 +1393,7 @@ CatalogTable ModelBuilder::Describe(const SysObject &o, const std::string &schem
 		}
 	}
 	DecideDecodable(tables_, defaults_, summary.rowset_of, t);
-	if (t.shape == TableShape::Columnstore) {
+	if (t.shape == TableShape::Columnstore && !t.memory_optimized) {
 		DescribeColumnstore(t);
 		// What DescribeColumnstore could not describe (its metadata, a delta store's layout) is in the reason.
 		t.decodable = t.decodable && t.reason.empty();

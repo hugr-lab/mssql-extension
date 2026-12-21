@@ -809,8 +809,12 @@ no output). A count leaving it shorter than a header is no block.
 - Any other type but 1 / 2 is refused by name, as before.
 
 **The tables.**
-- **A memory-optimized table** is one with its rowsets in a filegroup of data-space type FX (sysclsobjs class 31;
-  `CatalogTable::memory_optimized`). Its rowsets' counts are 0, not its rows. It is listed (`mssql_backup_tables`):
+- **A memory-optimized table** is one whose object says so (`sysschobjs.status2` 0x8, OBJTAB2_HEKATON, what
+  `sys.tables.is_memory_optimized` and `sys.index_columns` read; the bootstrap reads it at record offset 44), or one
+  with a rowset in a filegroup of data-space type FX (sysclsobjs class 31): `CatalogTable::memory_optimized`. The flag
+  is the rule. A clustered columnstore index on a memory-optimized table keeps its rowsets out of the FX filegroup
+  (oluies's review of #845: read as 0 rows of 5000), and its columnstore description (`DescribeColumnstore`) is not
+  made. Its rowsets' counts are 0, not its rows. It is listed (`mssql_backup_tables`):
   - `decodable` false, `row_count` and its partitions' `rows` NULL;
   - the reason "a memory-optimized table: its rows are in the In-Memory OLTP checkpoint files, not read yet".
   
@@ -822,9 +826,9 @@ no output). A count leaving it shorter than a header is no block.
   - `fuzzy_status` is 'unknown', as a TDE database's is without its key;
   - under recovery `CoverageOf` names it unrecoverable, with why -- not "as copied": it has no pages -- so every
     listing agrees with the scan's refusal (#813's rule); `changed_tables`' `status` is 'unrecoverable'.
-- **Its indexes** list no included column but in index 1. This is `sys.index_columns`' own filter
-  (`sysschobjs.status2` 0x8, OBJTAB2_HEKATON): sysiscols holds every column of the row as included. Measured
-  against the golden; `compare_catalog.py` finds 0 differences on the fixture.
+- **Its indexes** list no included column but in index 1 (a clustered columnstore's). This is
+  `sys.index_columns`' own filter (`sysschobjs.status2` 0x8, OBJTAB2_HEKATON): sysiscols holds every column of the row
+  as included. Measured against the golden; `compare_catalog.py` finds 0 differences on the fixture.
 - **FILESTREAM, until a sample from Windows.** A FILESTREAM column's in-row value points to its file. Not read:
   - a user table with a FILESTREAM column (syscolpars status 0x20, `sys.columns.is_filestream`'s bit: the catalog's
     definition, not measured);
@@ -842,7 +846,8 @@ no output). A count leaving it shorter than a header is no block.
 **Testing.**
 - **Fixture `in_memory`** (generate.sh, every version; 2025's committed under test/data/backup/in_memory). It holds:
   - a disk-based clustered table and a heap;
-  - memory-optimized tables: a nonclustered and a hash key, a column of most types, an nvarchar(max), SCHEMA_ONLY;
+  - memory-optimized tables: a nonclustered and a hash key, a column of most types, an nvarchar(max), SCHEMA_ONLY,
+    a clustered columnstore index;
   - a CHECKPOINT, then a plain full and a compressed copy-only full;
   - changes before and after a CHECKPOINT, then a log backup and a differential over the plain full.
 

@@ -49,6 +49,7 @@ WHERE NOT is_ms_shipped ORDER BY table_name
 ----
 d_heap	heap	300	true	NULL
 d_keyed	clustered	500	true	NULL
+m_cci	columnstore	NULL	false	a memory-optimized table: its rows are in the In-Memory OLTP checkpoint files, not read yet
 m_hash	heap	NULL	false	a memory-optimized table: its rows are in the In-Memory OLTP checkpoint files, not read yet
 m_rows	heap	NULL	false	a memory-optimized table: its rows are in the In-Memory OLTP checkpoint files, not read yet
 m_schema_only	heap	NULL	false	a memory-optimized table: its rows are in the In-Memory OLTP checkpoint files, not read yet
@@ -60,15 +61,19 @@ WHERE NOT is_ms_shipped ORDER BY table_name
 ----
 d_heap	consistent
 d_keyed	consistent
+m_cci	unknown
 m_hash	unknown
 m_rows	unknown
 m_schema_only	unknown
 
-# Its indexes list no included column, as sys.index_columns gives them (sysiscols holds every column as included).
+# Its indexes list no included column but in index 1 (a clustered columnstore's), as sys.index_columns gives them
+# (sysiscols holds every column as included).
 query TII
 SELECT table_name, index_id, len(included_columns) FROM mssql_backup_indexes(getvariable('d') || 'in_memory_full.bak')
 WHERE table_name LIKE 'm\_%' ESCAPE '\' ORDER BY ALL
 ----
+m_cci	1	2
+m_cci	2	0
 m_hash	0	0
 m_hash	2	0
 m_rows	0	0
@@ -79,7 +84,7 @@ m_schema_only	2	0
 query I
 SELECT count(*) FILTER (WHERE p.rows IS NULL) FROM (SELECT unnest(partitions) p FROM mssql_backup_tables(getvariable('d') || 'in_memory_full.bak') WHERE table_name LIKE 'm\_%' ESCAPE '\')
 ----
-3
+4
 
 # The disk-based tables read: plain, compressed (the pad block), over the differential, recovered.
 query II
@@ -117,6 +122,12 @@ statement error
 SELECT count(*) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'm_rows')
 ----
 dbo.m_rows is not read: a memory-optimized table
+
+# One with a clustered columnstore index too: its rowsets are not in the FX filegroup, its flag says it (review of #845).
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'm_cci')
+----
+dbo.m_cci is not read: a memory-optimized table
 
 # The log's In-Memory records, by their names (fn_dblog's).
 query TI
@@ -168,6 +179,7 @@ FROM mssql_backup_changed_tables('ch', start_version := 1, end_version := 3) WHE
 ----
 d_heap	true	2	recovered	NULL
 d_keyed	true	13	recovered	NULL
+m_cci	true	NULL	unrecoverable	true
 m_hash	true	NULL	unrecoverable	true
 m_rows	true	NULL	unrecoverable	true
 m_schema_only	true	NULL	unrecoverable	true

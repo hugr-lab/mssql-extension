@@ -164,9 +164,6 @@ std::string IndexTypeName(uint8_t type) {
 	}
 }
 
-// sysschobjs.status2: a memory-optimized table (sys.index_columns' definition).
-static constexpr int64_t OBJTAB2_HEKATON = 0x8;
-
 IndexCatalog ReadIndexCatalog(const PageStore &store, const BootstrapTables &tables,
 							  const std::unordered_set<int32_t> *objects) {
 	IndexCatalog out;
@@ -185,7 +182,7 @@ IndexCatalog ReadIndexCatalog(const PageStore &store, const BootstrapTables &tab
 		return tables.InRowUnit(layout.rowset_id, name);
 	};
 	// Both tables warmed together where that pays (a remote file: spec 097 task 5), not one round each.
-	WarmSystemTables(store, tables, {"sysidxstats", "sysiscols", "sysschobjs"});
+	WarmSystemTables(store, tables, {"sysidxstats", "sysiscols"});
 	std::map<std::pair<int32_t, int32_t>, CatalogIndex> indexes;
 	RowsetLayout idx;
 	const SysAllocUnit idx_unit = open("sysidxstats", idx);
@@ -217,17 +214,10 @@ IndexCatalog ReadIndexCatalog(const PageStore &store, const BootstrapTables &tab
 	// column but in index 1 -- sys.index_columns' own filter (ISC_IC_INCLUDED, OBJTAB2_HEKATON): sysiscols holds every
 	// column of its rows as included.
 	std::set<int32_t> hekaton;
-	{
-		RowsetLayout sch;
-		const SysAllocUnit sch_unit = open("sysschobjs", sch);
-		const size_t oid = sch.IndexOf("id"), status2 = sch.IndexOf("status2");
-		ForEachRowsetRow(store, sch_unit, sch, [&](const SystemRow &row) {
-			const int32_t object = static_cast<int32_t>(ValueInt(sch, oid, row.values[oid]));
-			if ((!objects || objects->count(object)) && !row.values[status2].is_null &&
-				(ValueInt(sch, status2, row.values[status2]) & OBJTAB2_HEKATON) != 0) {
-				hekaton.insert(object);
-			}
-		});
+	for (const auto &o : tables.objects) {
+		if ((o.status2 & OBJECT_MEMORY_OPTIMIZED) != 0 && (!objects || objects->count(o.id))) {
+			hekaton.insert(o.id);
+		}
 	}
 	RowsetLayout isc;
 	const SysAllocUnit isc_unit = open("sysiscols", isc);
