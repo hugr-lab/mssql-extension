@@ -1,0 +1,250 @@
+# name: test/sql/ducklake/ducklake_types.test
+# description: Spec 089 task 7, D6: what DuckLake keeps of the reader's types -- a GEOMETRY loses its CRS (stored as geometry: a geography column reads back as GEOMETRY, ST_CRS NULL); a VARIANT holds what Parquet's VARIANT holds (TIMESTAMP_SEC, TIMESTAMP_MILIS, TIME_NANOS, TIMESTAMP_NANOS_TZ and a UINT64 of 2^63 or more refuse the whole write of a column of mixed tags, as a sql_variant column is; in Parquet a UINT8 comes back an INT16, a UINT64 an INT64, a decimal of mixed tags with its scale but not its precision; inlined rows keep their tags until flushed; no value changes), which the DuckLake profile's retagging and the oracle lane's comparison by value rest on; JSON round-trips. At the DuckLake the duckdb submodule pins (08089b16), checked on every bump (specs/089-backup-incremental-api/measured/T7-ducklake.md)
+# group: [ducklake]
+
+require ducklake
+
+require parquet
+
+require icu
+
+require json
+
+statement ok
+SET TimeZone = 'UTC';
+
+# The tags the reader gives a sql_variant (codec/variant/variant_envelope.cpp) and a JSON integer under json_as :=
+# 'variant' (codec/json/json_codec.cpp), each beside the SQL Server type it comes from; and the profile's retag of a
+# UINT64 of 2^63 or more, DECIMAL(20,0).
+statement ok
+CREATE TABLE src AS SELECT * FROM (VALUES
+    (1, 'bit', (true)::VARIANT),
+    (2, 'tinyint', (200::UTINYINT)::VARIANT),
+    (3, 'smallint', (-300::SMALLINT)::VARIANT),
+    (4, 'int', (-2000000000::INTEGER)::VARIANT),
+    (5, 'bigint', (9000000000000000000::BIGINT)::VARIANT),
+    (6, 'real', (1.5::FLOAT)::VARIANT),
+    (7, 'float', (1.5::DOUBLE)::VARIANT),
+    (8, 'decimal(9,2)', (3.25::DECIMAL(9,2))::VARIANT),
+    (9, 'smallmoney', (1234.5678::DECIMAL(10,4))::VARIANT),
+    (10, 'decimal(18,4)', (12345678901234.5678::DECIMAL(18,4))::VARIANT),
+    (11, 'money', (922337203685477.5807::DECIMAL(19,4))::VARIANT),
+    (12, 'decimal(25,3)', (1234567890123456789012.345::DECIMAL(25,3))::VARIANT),
+    (13, 'decimal(38,0)', (12345678901234567890123456789012345678::DECIMAL(38,0))::VARIANT),
+    (14, 'nvarchar', ('text')::VARIANT),
+    (15, 'varbinary', ('\x00\xff'::BLOB)::VARIANT),
+    (16, 'uniqueidentifier', ('7d4bd1b2-0c5e-4a3e-9a63-1f0f1d2a5b6c'::UUID)::VARIANT),
+    (17, 'date', (DATE '2024-02-29')::VARIANT),
+    (18, 'time(0-6)', (TIME '12:34:56.789')::VARIANT),
+    (19, 'datetime2(4-6)', (TIMESTAMP '2024-02-29 12:34:56.123456')::VARIANT),
+    (20, 'datetime2(7)', (TIMESTAMP_NS '2024-02-29 12:34:56.1234567')::VARIANT),
+    (21, 'datetimeoffset(0-6)', (TIMESTAMPTZ '2024-02-29 12:34:56.123456+00')::VARIANT),
+    (22, 'json integer >= 0', (42::UBIGINT)::VARIANT),
+    (23, 'json integer 2^63-1', (9223372036854775807::UBIGINT)::VARIANT),
+    (24, 'retag of 2^63..2^64-1', (18446744073709551615::DECIMAL(20,0))::VARIANT),
+    (31, 'time(7)', ('12:34:56.1234567'::TIME_NS)::VARIANT),
+    (32, 'datetime2(0)', (TIMESTAMP_S '2024-02-29 12:34:00')::VARIANT),
+    (33, 'datetime2(1-3)', (TIMESTAMP_MS '2024-02-29 12:34:56.123')::VARIANT),
+    (34, 'datetimeoffset(7)', ('2024-02-29 12:34:56.1234567+00'::TIMESTAMPTZ_NS)::VARIANT),
+    (35, 'json integer 2^63', (9223372036854775808::UBIGINT)::VARIANT),
+    (36, 'json integer 2^64-1', (18446744073709551615::UBIGINT)::VARIANT),
+    (99, 'an INT32', (1::INTEGER)::VARIANT)) t(k, source, v);
+
+query IT
+SELECT k, variant_typeof(v) FROM src WHERE k > 30 AND k < 99 ORDER BY k;
+----
+31	TIME_NANOS
+32	TIMESTAMP_SEC
+33	TIMESTAMP_MILIS
+34	TIMESTAMP_NANOS_TZ
+35	UINT64
+36	UINT64
+
+foreach inline 0 1000
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/types_{inline}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/types_{inline}/', DATA_INLINING_ROW_LIMIT {inline});
+
+# A geography column: the CRS is lost, inlined or in Parquet, and after a re-attach (D6: it goes to the registry).
+statement ok
+CREATE TABLE lake.g (k INTEGER, g GEOMETRY('OGC:CRS84'), p GEOMETRY);
+
+statement ok
+INSERT INTO lake.g VALUES (1, 'POINT(30 10)'::GEOMETRY('OGC:CRS84'), 'POINT(1 2)'::GEOMETRY),
+    (2, 'POLYGON((0 0, 1 0, 1 1, 0 0))'::GEOMETRY('OGC:CRS84'), NULL);
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE lake.g) WHERE column_name = 'g';
+----
+g	GEOMETRY
+
+query ITTT
+SELECT k, g::VARCHAR, typeof(g), ST_CRS(g) FROM lake.g ORDER BY k;
+----
+1	POINT (30 10)	GEOMETRY	NULL
+2	POLYGON ((0 0, 1 0, 1 1, 0 0))	GEOMETRY	NULL
+
+query T
+SELECT column_type FROM __ducklake_metadata_lake.ducklake_column WHERE column_name = 'g';
+----
+geometry
+
+# Each refused tag refuses the whole write beside an INT32, as in a sql_variant column, inlined or in Parquet.
+foreach refused 31 32 33 34
+
+statement error
+CREATE TABLE lake.probe AS SELECT k, v FROM src WHERE k IN ({refused}, 99);
+----
+Can't convert VARIANT of type
+
+endloop
+
+foreach refused 35 36
+
+statement error
+CREATE TABLE lake.probe AS SELECT k, v FROM src WHERE k IN ({refused}, 99);
+----
+can't be cast
+
+endloop
+
+# Neither DuckDB type a sql_variant never gives is held either.
+statement error
+CREATE TABLE lake.probe AS SELECT (12345678901234567890123::HUGEINT)::VARIANT AS v;
+----
+can't be cast
+
+statement error
+CREATE TABLE lake.probe AS SELECT (INTERVAL 3 DAY)::VARIANT AS v;
+----
+Can't convert VARIANT of type 'INTERVAL'
+
+# The other tags written together: every value comes back, whatever its tag.
+statement ok
+CREATE TABLE lake.v AS SELECT k, v FROM src WHERE k < 30;
+
+query I
+SELECT count(*) FROM lake.v JOIN src USING (k) WHERE lake.v.v::VARCHAR = src.v::VARCHAR;
+----
+24
+
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/types_{inline}.ducklake' AS lake;
+
+query I
+SELECT count(*) FROM lake.v JOIN src USING (k) WHERE lake.v.v::VARCHAR = src.v::VARCHAR;
+----
+24
+
+statement ok
+DETACH lake;
+
+endloop
+
+# In Parquet the column of mixed tags changes the tags of a UINT8, a UINT64 and a decimal's precision; no value changes.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/types_0.ducklake' AS lake (DATA_INLINING_ROW_LIMIT 0);
+
+query ITT
+SELECT k, variant_typeof(src.v), variant_typeof(lake.v.v) FROM lake.v JOIN src USING (k)
+WHERE variant_typeof(src.v) <> variant_typeof(lake.v.v) ORDER BY k;
+----
+2	UINT8	INT16
+8	DECIMAL(9, 2)	DECIMAL(3, 2)
+9	DECIMAL(10, 4)	DECIMAL(8, 4)
+11	DECIMAL(19, 4)	DECIMAL(38, 4)
+12	DECIMAL(25, 3)	DECIMAL(38, 3)
+22	UINT64	INT64
+23	UINT64	INT64
+24	DECIMAL(20, 0)	DECIMAL(38, 0)
+
+# A column of one tag is written shredded: a decimal keeps its precision, a UINT8 still comes back an INT16; a
+# TIMESTAMP_NANOS_TZ alone is held.
+statement ok
+CREATE TABLE lake.one (k INTEGER, v VARIANT);
+
+statement ok
+INSERT INTO lake.one SELECT k, v FROM src WHERE k = 2;
+
+statement ok
+INSERT INTO lake.one SELECT k, v FROM src WHERE k = 8;
+
+statement ok
+INSERT INTO lake.one SELECT k, v FROM src WHERE k = 34;
+
+query ITT
+SELECT k, variant_typeof(v), v::VARCHAR FROM lake.one ORDER BY k;
+----
+2	INT16	200
+8	DECIMAL(9, 2)	3.25
+34	TIMESTAMP_NANOS_TZ	2024-02-29 12:34:56.1234567+00
+
+statement ok
+DETACH lake;
+
+# Inlined rows keep their tags until a flush writes them to Parquet; then they change as above. A TIMESTAMP_NANOS_TZ
+# alone is refused inlined.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/types_1000.ducklake' AS lake (DATA_INLINING_ROW_LIMIT 1000);
+
+query I
+SELECT count(*) FROM lake.v JOIN src USING (k) WHERE variant_typeof(src.v) <> variant_typeof(lake.v.v);
+----
+0
+
+statement error
+INSERT INTO lake.v SELECT k, v FROM src WHERE k = 34;
+----
+Can't convert VARIANT of type 'TIMESTAMP_NANOS_TZ'
+
+statement ok
+CALL ducklake_flush_inlined_data('lake');
+
+query ITT
+SELECT k, variant_typeof(src.v), variant_typeof(lake.v.v) FROM lake.v JOIN src USING (k)
+WHERE variant_typeof(src.v) <> variant_typeof(lake.v.v) ORDER BY k;
+----
+2	UINT8	INT16
+8	DECIMAL(9, 2)	DECIMAL(3, 2)
+9	DECIMAL(10, 4)	DECIMAL(8, 4)
+11	DECIMAL(19, 4)	DECIMAL(38, 4)
+12	DECIMAL(25, 3)	DECIMAL(38, 3)
+22	UINT64	INT64
+23	UINT64	INT64
+24	DECIMAL(20, 0)	DECIMAL(38, 0)
+
+query I
+SELECT count(*) FROM lake.v JOIN src USING (k) WHERE lake.v.v::VARCHAR = src.v::VARCHAR;
+----
+24
+
+statement ok
+DETACH lake;
+
+# JSON round-trips, inlined and in Parquet.
+foreach inline 0 1000
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/types_json_{inline}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/types_json_{inline}/', DATA_INLINING_ROW_LIMIT {inline});
+
+statement ok
+CREATE TABLE lake.j AS SELECT k, to_json(v) AS j FROM src WHERE k < 30;
+
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/types_json_{inline}.ducklake' AS lake;
+
+query TI
+SELECT typeof(j), count(*) FROM lake.j JOIN src USING (k) WHERE j::VARCHAR = to_json(src.v)::VARCHAR GROUP BY ALL;
+----
+JSON	24
+
+statement ok
+DETACH lake;
+
+endloop

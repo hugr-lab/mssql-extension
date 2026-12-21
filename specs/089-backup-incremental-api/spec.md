@@ -790,11 +790,11 @@ A step:
 
 | table | content |
 |---|---|
-| `imports` | one row per source file seen: kind, `is_copy_only`; backup set, family and fork GUIDs; first / last / checkpoint / database-backup LSNs; differential base; start and finish times; files; base (full, differential); transactions undone; role (`snapshot` / `base_only` / `waiting` / `skipped` / `loading`); `snapshot_id`; `expired` (files-as-base § The lake) |
+| `imports` | one row per source file seen: kind, `is_copy_only`; backup set, family and fork GUIDs; first / last / checkpoint / database-backup LSNs; differential base; start and finish times; files; base (full, differential); transactions undone; role (`snapshot` / `base_only` / `waiting` / `skipped` / `loading`); `expired` (files-as-base § The lake). No `snapshot_id` (PR 2a): DuckLake numbers a snapshot at its commit, after the step's statements ran; the commit is found by its author and its extra_info, which starts with the backup set |
 | `tables` | per source table: object id, source and lake names, mode and its parameters, `keep_history`, the key (D4), `applied_backup_set`, status (`live` / `dropped` / `inactive` / `loading`), whether its lake state is `as_read` (D2), the layout proposed and why |
 | `columns` | per column: SQL Server type text, length, collation, code page, nullability, default, computed text, identity seed and increment |
 | `views` | the views' T-SQL definitions per version (a lake cannot run them) |
-| `config` | the `head` row (D13), the `tables` patterns, the defaults, the retention policy |
+| `config` | the `head` row (D13), the registry's layout version, the `tables` patterns, the defaults, the retention policy |
 
 The commit's `extra_info` carries files-as-base's JSON (the file's kind, GUIDs, LSNs, times, files,
 base, transactions undone).
@@ -1004,6 +1004,64 @@ is applied by D7's comparison at each step that lists it: correct, slower)
 8. The side connection (prototyped first), `mssql_backup_apply` / `_apply_plan` / `_import_status` /
    `mssql_backup_lake_snapshot`, the registry and its `head` row, version selection and `step`,
    retries, the refusals, foreign writes (D13) — 5 d
+
+   **PR 2a, tasks 7 and 8 as built (2026-12-21).**
+   - Task 7: `test/sql/ducklake/` (D5's promotion rule, D3's statements, D13's conflicts and the snapshot log's kinds,
+     D6's types, DQ-28's encrypted lake), `make test-ducklake`; CI's build job links DuckLake in
+     (`MSSQL_TEST_DUCKLAKE`, at the duckdb submodule's `ducklake.cmake` commit and patches; its roaring through the
+     merged vcpkg manifest). Two findings beside T7's: an encrypted lake is written only through a crypto module other
+     than DuckDB's read-only built-in one -- httpfs's OpenSSL, which a lake written for real loads (the test forces
+     mbedtls) --; and a column of one VARIANT tag is written shredded and keeps a decimal's precision, where one of mixed
+     tags, as a sql_variant column is, loses it.
+   - Task 8: the side connection is `Connection::CreateInternal(caller)` -- its base context the caller's, so the
+     caller's interrupt and `max_execution_time` reach a running statement -- with the extension settings the
+     caller's session set copied in (`ApplySession`, as `DuckLakeTransaction::GetConnection` does); the prototype held:
+     the committed `chain`'s 21 versions are 21 snapshots of one call, and three appliers at once apply each version
+     once. `mssql_backup_apply`, `_apply_plan` and `mssql_backup_lake_snapshot`; the registry's `imports` and
+     `config`. Decided while building it:
+     - The registry is read in the step's own transaction. Read before BEGIN, a version another applier committed in
+       between was applied again with no DuckLake conflict: three appliers at once made 112 steps of 105 versions.
+       Read inside, the other commit is either seen or, both UPDATEing the head row, a conflict at COMMIT.
+     - A conflict after which the head moved is the other applier's progress and spends no retry; `conflict_retries`
+       bounds the others (a compaction, a flush, an ALTER).
+     - A registry follows one database: its first step records the version's family GUID and name in `config`, and a
+       version of another family is refused (two databases restored from one backup share one: not told apart). A
+       lake with the applier's snapshots and no registry (dropped, renamed), or a registry lacking a table, is refused
+       rather than given a new one, which would apply every version again.
+     - The side connection sets `default_order` ASC and `errors_as_json` false in its own session
+       (`Settings::Set(…, SetScope::SESSION, …)`), as DuckLake does on its own: a global SET of either would reverse
+       the order of the applier's listings or wrap the errors it reads. Not by a SET statement (review of #844): one
+       of `default_order`, a GLOBAL_DEFAULT setting, is global, so it reset every connection's, and
+       `lock_configuration` refuses it. It is dropped when the steps end or one fails: its context's base is the
+       caller's, which holds the function's state until the query is cleaned up.
+     - With nothing to apply, a source holding no version of the registry's database is refused (review of #844):
+       another database's backups all finished before the head plan no step, and were read as a lake up to date. Not
+       by its newest version: a history keeps a database recreated under its name (another family GUID), and a call
+       `until` cuts short of it must still be a no-op; a step of it is refused when planned.
+     - The source's versions are read once a call (`mssql_backup_snapshots`), and the registry's rows and a commit's
+       extra_info are made from them: binding the function per statement built every version's row each time.
+     - A lost P is followed by the versions past its LastLSN, not its finish time, which is a second's: `chain`'s c03
+       differential and the log backup after it finish in the same second (and share a LastLSN: one state).
+     - `step := INTERVAL i`: a version is applied when it finished at least `i` after the last one applied (the first
+       version of an empty lake). `until`: a backup set or a TIMESTAMP (a TIMESTAMPTZ is refused: a finish time has no
+       zone).
+     - Foreign writes cover the registry's own tables here, in another author's snapshots after the one the last step
+       checked through (`imports.checked_through`, its transaction's newest: a write committed while that step ran is
+       below its commit): its schema or a table made (`schemas_created` / `tables_created` -- dropped and made again,
+       its rows and columns as they were), their rows (`ducklake_table_changes` over the range, which a flush or a
+       compaction leaves empty), and their columns (DESCRIBE against the layout, nullability included; a comment,
+       partition or sort change keeps them). The range starts at the oldest snapshot left: a snapshot expired since
+       (a CHECKPOINT's expiry) is gone from the log, its writes not seen -- refusing every expiry would stop the
+       applier at each one.
+     - A lost P whose history went on in another recovery fork (a point-in-time restore) is followed by the versions
+       finished after it there: the new fork's LSNs start below the old one's. The imported tables
+       join with task 10, by the table ids the registry records at their creation (DuckLake keeps a table's id across a
+       rename: the snapshot log lists a renamed table's later writes under it).
+     - The tables' options (`tables`, `schemas`, `modes`, `retain`, `keep_history`, `unrecoverable`,
+       `initial_load`, `partitioning`, `sorting`, `retention`) and `mssql_backup_import_status` come with the tasks
+       that use them (9-12, 14). A lake a 2a build applied has no table in its registry, so a later build loads each
+       table at its next step (D11: a table not yet in the lake).
+     - The side connection sets no TimeZone (ICU may not be loaded); task 9's casts name UTC themselves (D5).
 9. DDL planner: events → DDL by mode (D5), the DuckLake profile's types (D6), the layout proposal (D12),
    the registry's columns and views — 6 d
 10. Rows: the change set classified by key, equal updates dropped, TRUNCATE / SWITCH OUT first (by

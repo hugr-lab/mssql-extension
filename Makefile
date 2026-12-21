@@ -28,6 +28,16 @@ else
     EXT_FLAGS += -DMSSQL_TEST_SPATIAL=OFF
 endif
 
+# Spec 089 PR 2: `make MSSQL_TEST_DUCKLAKE=1` links DuckLake in for test/sql/ducklake (extension_config.cmake), its
+# roaring (deletion vectors) through the merged vcpkg manifest as spatial's dependencies come. Opt-in for the same
+# reason as spatial. Passed either way: CMake would keep an earlier ON in its cache.
+ifeq ($(MSSQL_TEST_DUCKLAKE),1)
+    EXT_FLAGS += -DMSSQL_TEST_DUCKLAKE=ON
+    USE_MERGED_VCPKG_MANIFEST := 1
+else
+    EXT_FLAGS += -DMSSQL_TEST_DUCKLAKE=OFF
+endif
+
 # Build a DuckDB release pin AS that release. DuckDB 2.0's CMake labels every
 # build v<X.Y>.0-dev<N> unless told otherwise, the release tag's commit
 # included. A -dev build looks for extensions under its source id, where DuckDB
@@ -47,7 +57,7 @@ include extension-ci-tools/makefiles/duckdb_extension.Makefile
 # Custom targets (preserved from original Makefile)
 #
 
-.PHONY: azure-test code-pages-generate code-pages-tables code-pages-check-wire test-code-page test-code-page-portable bench-code-page bench-backup-xpress bench-code-page-tiers bench-code-page-column test-cpp test-cpp-run test-transaction-pin test-dml-vehicle test-backup-computed-key test-dead-connection test-rowid-debug vcpkg-setup docker-up docker-down docker-status integration-test test-all test-debug test-simple-query test-multi-instance-pool-isolation test-issue-96-attach-loop test-spec047-us1 test-result-stream-registry-isolation test-spec047-us3 test-token-cache-isolation test-spec047-us-sec test-concurrent-reads bench-build test-column-staging test-skip-form-equivalence test-row-reader-values test-row-stager test-row-stager-framing test-index-kind test-load-policy test-dml-capabilities counters-test joern-cpg joern-scan joern-shell fuzz-encode-replay fuzz-backup-replay test-backup-golden test-backup-strict-layout test-backup-read-ahead backup-oracle-build check-credential-logging leak-check help
+.PHONY: azure-test code-pages-generate code-pages-tables code-pages-check-wire test-code-page test-code-page-portable bench-code-page bench-backup-xpress bench-code-page-tiers bench-code-page-column test-cpp test-cpp-run test-transaction-pin test-dml-vehicle test-backup-computed-key test-dead-connection test-rowid-debug vcpkg-setup docker-up docker-down docker-status integration-test test-all test-debug test-simple-query test-multi-instance-pool-isolation test-issue-96-attach-loop test-spec047-us1 test-result-stream-registry-isolation test-spec047-us3 test-token-cache-isolation test-spec047-us-sec test-concurrent-reads bench-build test-column-staging test-skip-form-equivalence test-row-reader-values test-row-stager test-row-stager-framing test-index-kind test-load-policy test-dml-capabilities counters-test joern-cpg joern-scan joern-shell fuzz-encode-replay fuzz-backup-replay test-backup-golden test-backup-strict-layout test-backup-read-ahead test-ducklake backup-oracle-build check-credential-logging leak-check help
 
 # Bootstrap vcpkg if not present.
 # Spec 052 PR #127 CI fix: check for the toolchain file specifically, not just
@@ -706,6 +716,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_login_retry.cpp \
     test/cpp/codec/test_type_converter_fallback.cpp \
     test/cpp/backup/test_backup_allocation.cpp \
+    test/cpp/backup/test_backup_apply_steps.cpp \
     test/cpp/backup/test_backup_boot.cpp \
     test/cpp/backup/test_backup_bytes.cpp \
     test/cpp/backup/test_backup_cache.cpp \
@@ -1657,6 +1668,18 @@ test-backup-cd-roundtrip:
 		{ echo "MSSQL_TEST_BACKUP_CD_ROUNDTRIP=1 did not reach the scan" >&2; exit 1; }
 	MSSQL_TEST_BACKUP_CD_ROUNDTRIP=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
 		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests with every CD record written back"
+
+# Spec 089 task 7: what the applier assumes of DuckLake (test/sql/ducklake), at the DuckLake the duckdb submodule pins.
+# Needs a build with DuckLake linked in (`make MSSQL_TEST_DUCKLAKE=1`, ci.yml's build job), and the extensions the files
+# require beside it, checked first: without one, every file's `require` would skip it, and the run would count its
+# files as passed. Selected by name and counted through scripts/ci/run_sql_suite.sh, as the lanes above.
+test-ducklake:
+	@test "$$(build/release/duckdb -csv -noheader -c "SELECT count(*) FROM duckdb_extensions() \
+		WHERE extension_name IN ('ducklake', 'mssql', 'parquet', 'icu', 'json') \
+		AND install_mode = 'STATICALLY_LINKED';" | tail -1)" = "5" || \
+		{ echo "build/release lacks DuckLake (build with MSSQL_TEST_DUCKLAKE=1), or one of mssql, parquet, icu, json" >&2; exit 1; }
+	scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/ducklake \
+		$(words $(wildcard test/sql/ducklake/*.test)) "DuckLake SQL tests"
 
 # Spec 085 acceptance 2 over the committed samples: mssql_backup_info against the golden RESTORE
 # HEADERONLY / LABELONLY / FILELISTONLY beside them, field by field (test/backup/compare_info.py).

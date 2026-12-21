@@ -2257,6 +2257,42 @@ flowchart LR
   r2 -->|"s3:// through httpfs"| cmp
 ```
 
+### The applier (spec 089 PR 2)
+
+`mssql_backup_apply('src', 'lake')` reads the change feed above and writes an attached DuckLake through DuckDB's own
+SQL, never a lake object of its own. One CALL applies many versions, each a lake snapshot of its own, so it runs every
+step on a **side connection** (`ApplySession`, `backup_apply_session`: a `Connection` of the caller's database
+instance, the caller's session extension settings copied in) in a transaction of its own; the CALL is refused inside
+the caller's transaction. The steps come from `PlanSteps` (`backup_apply_steps`, DuckDB-free) over
+`mssql_backup_snapshots` and the registry's head; the registry is lake tables, schema `__mssql_backup`
+(`backup_apply_registry`). Invariants:
+
+- **The registry is read in the step's own transaction, and every commit UPDATEs its head row.** A commit of another
+  applier is then either seen by the step (its transaction's snapshot is after it) or a conflict at the step's COMMIT
+  (DuckLake's rule: an UPDATE conflicts with another's) -- no version is applied twice. Read before BEGIN, a commit in
+  between was neither (three appliers at once applied 7 of 105 versions twice).
+- **A conflict is retried from the registry read again**; one after which the head moved is another applier's
+  progress, at no cost to `conflict_retries`.
+- **A step checks for foreign writes from the snapshot the last step checked through**, its transaction's newest, not
+  from the applier's last commit: a write committed while that step ran is below its commit. The range starts at the
+  oldest snapshot left (expiry removes snapshots, and DuckLake's change functions look their start up exactly).
+- **The side connection lives for the CALL's steps only.** Its context's base is the caller's (so an interrupt reaches
+  it), and the caller's query holds the function's state: the session is dropped when the steps end or one fails.
+- **The applier's commits are told by their author** (`mssql_backup_apply`) and their extra_info, which begins with the
+  backup set: how `mssql_backup_lake_snapshot` finds a version's snapshot (DuckLake numbers it at commit) and how the
+  foreign-write check tells the applier's snapshots from other writers'.
+
+```mermaid
+flowchart LR
+  call["CALL mssql_backup_apply(src, lake)"] --> side["ApplySession<br/>(side Connection)"]
+  side -->|"per step: BEGIN"| head["read the registry<br/>(head, checked_through)"]
+  head --> plan["PlanSteps<br/>(versions after head)"]
+  plan --> fw["foreign writes?<br/>(snapshot log, DESCRIBE)"]
+  fw --> stmts["imports rows,<br/>head UPDATE,<br/>commit message"]
+  stmts -->|"COMMIT: one snapshot"| lake[("DuckLake")]
+  stmts -.->|"conflict: retry"| head
+```
+
 ---
 
 ## Per-spec map
@@ -2272,6 +2308,7 @@ flowchart LR
 | 060 | `codec/target_string_type` — a string column's stated SQL Server type on the `LogicalType` (layer 5), read by both DDL translators and the BCP metadata builders. **Layer 3 now reports it**: `MSSQLTableEntry` hands DuckDB `MSSQLColumnInfo::NativeDuckDBType()` rather than a bare VARCHAR, gated by `mssql_catalog_native_types` — which is why the filter encoder had to learn to see through the no-op cast DuckDB inserts. `MSSQLCatalog` gains the collation rules (`ResolveVarcharCollation`, `WireVarcharCollation`) and the endpoint guarantees (`RequiresSingleByteText`, `ValidateStringTargets`, `ValidateTableOptions`) so CREATE TABLE, CTAS and COPY cannot drift apart on them |
 | 079 | The remote-pushdown path (above): `pushdown/` — the thread-local table resolution, the T-SQL writer (the one list of what pushes), `mssql::OrderTerm` / `OrderKeyFragment` shared with `MSSQLOptimizer`; `mssql_scan` / `mssql_scan_params` gain `column_types` and an EXPLAIN rendering |
 | 085 | The backup reader above (`src/backup/`, no TDS, no catalog): `ByteSource` over DuckDB's file system, the MTF walk, the MSSQLBAK container with XPRESS / ZSTD, the backup set's headers, `OpenedHeaders`, `PageIndex` / `PassSearch` / `AllocationMap`; `mssql_backup_info` |
+| 089 | The change feed's functions over the backup reader (PR 1a-1d), and the applier above (PR 2): a side connection a step, the registry in the lake (`__mssql_backup`), read in the step's transaction, its head row updated by every commit |
 | 090 | Restore mode above (PR 1): `backup_recovery` -- `RecoveredPage` (D8's page model), `RecoverTail` (redo, then undo of the transactions open at LastLSN), `PlanRecovery` (units, guards, the catalog rows a DDL changes) -- and the `RecoveredPages` overlay a second `PageStore` reads first; `OpenedBackup::Recovered`, a cached stage beside the fuzzy summary |
 | 057 | The write path above. `codec::ResolveWriteColumnOps` resolves a `ScatterArm` per column so the encode loop carries no type test, and one `RowFallback` takes the whole chunk row-major. Both sinks become `ParallelSink`, with writers claimed per thread against a `parallel_writer_limit` (spec 070 W2 makes that claim a per-chunk retry behind a columnstore warm-up gate). CTAS stops using the transaction's pinned connection entirely — its DDL and its rows both go to pool connections, so `ROLLBACK` undoes neither and the compensation is `mssql_ctas_drop_on_failure`'s DROP, wired to `~CTASExecutionState` as well as to the sink's catch blocks. `LogicalTypeId::UTINYINT` becomes the resolved type of a SQL Server `tinyint` column (one unsigned byte), leaving `TINYINT` to mean a signed source that travels as a smallint |
 

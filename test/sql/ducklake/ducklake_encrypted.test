@@ -1,0 +1,60 @@
+# name: test/sql/ducklake/ducklake_encrypted.test
+# description: Spec 089 task 7, DQ-28: an encrypted lake takes the applier's statements (DELETE, the archive's UPDATE, MERGE), a compaction and a re-attach, its files encrypted Parquet (trailer PARE) -- so the applier accepts one (DQ-28 lost its reason: DuckLake writes every file itself). At the DuckLake the duckdb submodule pins (08089b16), checked on every bump (specs/089-backup-incremental-api/measured/T7-ducklake.md)
+# group: [ducklake]
+
+require ducklake
+
+require parquet
+
+# DuckDB writes an encrypted file only through a crypto module that is not its built-in read-only one: httpfs's
+# OpenSSL, which a lake written for real loads, or mbedtls when forced. The test build links no
+# httpfs, so the test forces mbedtls; what DuckLake does with an encrypted lake is the same under either.
+statement ok
+SET force_mbedtls_unsafe = 'true';
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/encrypted.ducklake' AS lake (DATA_PATH '{TEST_DIR}/encrypted/', DATA_INLINING_ROW_LIMIT 0, ENCRYPTED);
+
+statement ok
+CREATE TABLE lake.t (k INTEGER, v VARCHAR, _mssql_deleted_at TIMESTAMP);
+
+statement ok
+INSERT INTO lake.t SELECT i, 'v' || i, NULL FROM range(1, 11) r(i);
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM lake.t WHERE k = 2 AND _mssql_deleted_at IS NULL;
+
+statement ok
+UPDATE lake.t SET _mssql_deleted_at = TIMESTAMP '2026-12-18 10:00:00' WHERE k = 3 AND _mssql_deleted_at IS NULL;
+
+statement ok
+MERGE INTO lake.t USING (VALUES (4, 'v4*'), (5, 'v5'), (11, 'v11')) s(k, v)
+ON t.k = s.k AND t._mssql_deleted_at IS NULL
+WHEN MATCHED AND t.v IS DISTINCT FROM s.v THEN UPDATE SET v = s.v
+WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v);
+
+statement ok
+COMMIT;
+
+statement ok
+CALL ducklake_merge_adjacent_files('lake');
+
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/encrypted.ducklake' AS lake;
+
+query IIT
+SELECT count(*), count(_mssql_deleted_at), max(v) FILTER (WHERE k = 4) FROM lake.t;
+----
+10	1	v4*
+
+# Every file the lake wrote is encrypted Parquet.
+query T
+SELECT DISTINCT content[octet_length(content) - 3:] FROM read_blob('{TEST_DIR}/encrypted/**/*.parquet');
+----
+PARE

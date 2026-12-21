@@ -1,0 +1,577 @@
+# name: test/sql/ducklake/ducklake_apply.test
+# description: Spec 089 task 8: mssql_backup_apply over the committed chain fixture (21 versions: a full, differentials, log backups) into a DuckLake -- a lake snapshot a version applied, each step on the side connection in its own transaction; the registry (imports, config's head row); step 'each' / 'latest' / an interval and until; a call with nothing new a no-op; the plan; mssql_backup_lake_snapshot; another writer's change to the registry refused or accepted; a P no longer in the history and another recovery fork; two appliers at once ending as one applied once; the refusals
+# group: [ducklake]
+
+require ducklake
+
+require parquet
+
+require mssql
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/apply.ducklake' AS lake (DATA_PATH '{TEST_DIR}/apply/');
+
+# The refusals: a source that is not an attached backup, a target that is not a DuckLake or is read-only, a call
+# inside a transaction, options it cannot read.
+statement error
+SELECT * FROM mssql_backup_apply('nope', 'lake');
+----
+nope is not a backup attached as a catalog
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'memory');
+----
+the target must be a DuckLake
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'nope');
+----
+no database nope is attached
+
+statement ok
+BEGIN;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake');
+----
+runs outside a transaction
+
+statement ok
+ROLLBACK;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', step := 'sometimes');
+----
+step is 'each', 'latest' or an INTERVAL
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', step := INTERVAL 0 MINUTE);
+----
+step's interval must be positive
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', until := TIMESTAMPTZ '2026-12-20 11:38:30+00');
+----
+not a TIMESTAMP WITH TIME ZONE
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', until := '00000000-0000-0000-0000-000000000001');
+----
+is none of the source's versions
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', foreign_writes := 'maybe');
+----
+foreign_writes is 'refuse' or 'ignore'
+
+# Nothing was written by the refusals.
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'lake' AND schema_name = '__mssql_backup';
+----
+0
+
+# The plan of an empty lake under 'latest': one step, the registry made in it, the 20 older versions passed over.
+query IIIII
+SELECT step, version, backup_type, transition, count(*) FROM mssql_backup_apply_plan('src', 'lake', step := 'latest')
+GROUP BY ALL;
+----
+1	21	log	first	8
+
+query II
+SELECT statement_index, regexp_extract(statement, '^\w+( \w+)?') FROM mssql_backup_apply_plan('src', 'lake', step := 'latest')
+ORDER BY 1;
+----
+1	CREATE SCHEMA
+2	CREATE TABLE
+3	CREATE TABLE
+4	INSERT INTO
+5	INSERT INTO
+6	INSERT INTO
+7	INSERT INTO
+8	CALL ducklake_set_commit_message
+
+# dry_run gives the plan, and applies nothing.
+query I
+SELECT count(*) > 0 FROM mssql_backup_apply('src', 'lake', dry_run := true);
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'lake' AND schema_name = '__mssql_backup';
+----
+0
+
+# Up to version 3 (until := its backup set), a step a version.
+statement ok
+SET VARIABLE v3 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 3);
+
+query IITIII
+SELECT version, backup_type = 'full', transition, versions_skipped, tables_changed, retries
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v3')) ORDER BY version;
+----
+1	true	first	0	0	0
+2	false	step	0	0	0
+3	false	step	0	0	0
+
+# Each a lake snapshot, the applier's, its message naming the version and its extra_info files-as-base's JSON.
+query IIT
+SELECT count(*), count(DISTINCT snapshot_id), bool_and(author = 'mssql_backup_apply')
+FROM ducklake_snapshots('lake') WHERE commit_message LIKE '% version %';
+----
+3	3	true
+
+query T
+SELECT commit_extra_info LIKE '{"backup_set_guid":"' || getvariable('v3')::VARCHAR || '","backup_type":"log",%"applied_from":"%","transition":"step"}'
+FROM ducklake_snapshots('lake') WHERE snapshot_id = (SELECT max(snapshot_id) FROM ducklake_snapshots('lake'));
+----
+true
+
+# The registry: a row a version, the head at version 3 after three commits.
+query ITT
+SELECT count(*), bool_and(role = 'snapshot'), bool_and(NOT expired) FROM lake.__mssql_backup.imports;
+----
+3	true	true
+
+query TTI
+SELECT key, value = getvariable('v3')::VARCHAR, commits FROM lake.__mssql_backup.config ORDER BY key;
+----
+head	true	3
+registry_version	false	NULL
+source_database	false	NULL
+source_family	false	NULL
+
+# The database the registry follows, from the first version.
+query TT
+SELECT max(value) FILTER (WHERE key = 'source_database'), max(value) FILTER (WHERE key = 'source_family')
+    = (SELECT family_guid::VARCHAR FROM mssql_backup_snapshots('src') WHERE snapshot_id = 1)
+FROM lake.__mssql_backup.config;
+----
+bak_chain	true
+
+# The lake's name as attached, whatever its case in the call.
+query I
+SELECT count(*) FROM mssql_backup_apply_plan('SRC', 'LAKE', until := getvariable('v3'));
+----
+0
+
+# The registry's rows are the source's own (mssql_backup_snapshots'), finish and LSNs included.
+query I
+SELECT count(*) FROM lake.__mssql_backup.imports i JOIN mssql_backup_snapshots('src') s USING (backup_set_guid)
+WHERE i.backup_finish_date = s.snapshot_time AND i.last_lsn = s.last_lsn AND i.full_files = s.full_files;
+----
+3
+
+# 'latest' up to version 10: one step, versions 4-9 passed over and recorded so.
+statement ok
+SET VARIABLE v10 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 10);
+
+query IITI
+SELECT version, versions_skipped, transition, applied_from = getvariable('v3')
+FROM mssql_backup_apply('src', 'lake', step := 'latest', until := getvariable('v10'));
+----
+10	6	step	true
+
+query TI
+SELECT role, count(*) FROM lake.__mssql_backup.imports GROUP BY ALL ORDER BY 1;
+----
+skipped	6
+snapshot	4
+
+# An interval: a version applied when it finished at least that long after the last one applied (version 10 at
+# 11:38:30, then 11 and 12 at :37, 13-16 at :38, 17-18 at :39, 19 at :40, 20-21 at :41), up to a time.
+query II
+SELECT version, versions_skipped FROM mssql_backup_apply('src', 'lake', step := INTERVAL 2 SECOND,
+    until := TIMESTAMP '2026-12-20 11:38:40') ORDER BY version;
+----
+11	0
+17	5
+
+# mssql_backup_lake_snapshot: the snapshot holding the newest version applied that finished by a time -- version 17
+# at 11:38:39.
+statement ok
+SET VARIABLE v17 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 17);
+
+query TTT
+SELECT l.backup_set_guid = getvariable('v17'), l.backup_type,
+    l.snapshot_id = (SELECT snapshot_id FROM ducklake_snapshots('lake')
+                     WHERE starts_with(commit_extra_info, '{"backup_set_guid":"' || getvariable('v17')::VARCHAR))
+FROM mssql_backup_lake_snapshot('lake', TIMESTAMP '2026-12-20 11:38:39.5') l;
+----
+true	log	true
+
+query I
+SELECT count(*) FROM mssql_backup_lake_snapshot('lake', TIMESTAMP '2000-01-01');
+----
+0
+
+# Another writer's rows in the registry are a foreign write (D13): refused, nothing applied; a flush, a compaction
+# or a partition ALTER of it changes no row and is not one.
+statement ok
+CALL ducklake_flush_inlined_data('lake');
+
+statement ok
+CALL ducklake_merge_adjacent_files('lake');
+
+statement ok
+ALTER TABLE lake.__mssql_backup.imports SET PARTITIONED BY (backup_type);
+
+statement ok
+INSERT INTO lake.__mssql_backup.config VALUES ('mine', 'x', NULL);
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake');
+----
+wrote rows of the registry's __mssql_backup.config: a foreign write
+
+query I
+SELECT commits FROM lake.__mssql_backup.config WHERE key = 'head';
+----
+6
+
+# foreign_writes := 'ignore' accepts it, recorded with the step that did; the next step finds none.
+statement ok
+SET VARIABLE v20 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 20);
+
+query IT
+SELECT version, len(foreign_snapshots) = 1 FROM mssql_backup_apply('src', 'lake', foreign_writes := 'ignore',
+    step := 'latest', until := getvariable('v20'));
+----
+20	true
+
+query I
+SELECT len(foreign_snapshots) FROM lake.__mssql_backup.imports WHERE role = 'snapshot' AND len(foreign_snapshots) > 0;
+----
+1
+
+# A column of the registry changed is refused too; a comment on it is not.
+statement ok
+COMMENT ON TABLE lake.__mssql_backup.imports IS 'the applier''s';
+
+statement ok
+ALTER TABLE lake.__mssql_backup.config ADD COLUMN extra INTEGER;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake');
+----
+are not those the applier made
+
+statement ok
+ALTER TABLE lake.__mssql_backup.config DROP COLUMN extra;
+
+query IT
+SELECT version, transition FROM mssql_backup_apply('src', 'lake');
+----
+21	step
+
+# Each step checked through the snapshot its transaction saw, the next one checks from there.
+query T
+SELECT bool_and(checked_through IS NOT NULL) FROM lake.__mssql_backup.imports WHERE role = 'snapshot';
+----
+true
+
+# Nothing new: no step, no snapshot.
+statement ok
+SET VARIABLE snapshots = (SELECT max(snapshot_id) FROM ducklake_snapshots('lake'));
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake');
+----
+0
+
+query T
+SELECT max(snapshot_id) = getvariable('snapshots') FROM ducklake_snapshots('lake');
+----
+true
+
+statement ok
+DETACH lake;
+
+# A P no longer in the history (its files gone, D7): the versions past its LastLSN, the first compared by key. Up to
+# the differential of c03 (version 5), then the history without the differentials.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/apply_lost.ducklake' AS lost (DATA_PATH '{TEST_DIR}/apply_lost/');
+
+statement ok
+SET VARIABLE v5 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 5);
+
+query IT
+SELECT version, backup_type FROM mssql_backup_apply('src', 'lost', step := 'latest', until := getvariable('v5'));
+----
+5	differential
+
+statement ok
+DETACH src;
+
+statement ok
+ATTACH 'test/data/backup/chain/chain_c*_[fl]*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true);
+
+query I
+SELECT count(*) FROM mssql_backup_snapshots('src') WHERE backup_set_guid = getvariable('v5');
+----
+0
+
+# Each version past v5's LastLSN, the first by key; the log backups before v5 not applied again, nor c03's, taken
+# right after the differential with nothing between them (one LastLSN, one state).
+query IT
+SELECT transition, count(*) FROM mssql_backup_apply('src', 'lost') GROUP BY ALL ORDER BY 1;
+----
+lost_base	1
+step	10
+
+query T
+SELECT applied_from = getvariable('v5') FROM lost.__mssql_backup.imports WHERE transition = 'lost_base';
+----
+true
+
+query T
+SELECT min(last_lsn) > (SELECT last_lsn FROM lost.__mssql_backup.imports WHERE backup_set_guid = getvariable('v5'))
+FROM lost.__mssql_backup.imports WHERE transition IN ('lost_base', 'step');
+----
+true
+
+# A registry dropped from a lake the applier wrote is not made again (every version would be applied from the first).
+statement ok
+DROP TABLE lost.__mssql_backup.config;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lost');
+----
+but no registry
+
+statement error
+SELECT * FROM mssql_backup_apply_plan('src', 'lost');
+----
+but no registry
+
+statement ok
+DETACH lost;
+
+# The registry's upkeep against the lake's: snapshots expired, tables of it dropped or made again, columns made NOT
+# NULL. Up to version 6, then 7 (the history without differentials).
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/apply_upkeep.ducklake' AS up (DATA_PATH '{TEST_DIR}/apply_upkeep/');
+
+statement ok
+SET VARIABLE u6 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 6);
+
+statement ok
+SET VARIABLE u7 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 7);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'up', until := getvariable('u6'));
+----
+6
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'up', until := getvariable('u7'));
+----
+1
+
+statement ok
+SET VARIABLE s7 = (SELECT snapshot_id FROM ducklake_snapshots('up')
+    WHERE starts_with(commit_extra_info, '{"backup_set_guid":"' || getvariable('u7')::VARCHAR));
+
+# Another writer's snapshot after it, then version 7's commit expired: the next step checks from the oldest snapshot
+# left (a lookup of version 7's own snapshot would fail), and finds nothing foreign.
+statement ok
+CREATE TABLE up.main.other (k INTEGER);
+
+statement ok
+CALL ducklake_expire_snapshots('up', dry_run => false, versions => [getvariable('s7')]);
+
+query T
+SELECT count(*) = 0 FROM ducklake_snapshots('up') WHERE snapshot_id = getvariable('s7');
+----
+true
+
+# mssql_backup_lake_snapshot names version 7 with no snapshot (its commit expired), not version 6's.
+statement ok
+SET VARIABLE t7 = (SELECT snapshot_time FROM mssql_backup_snapshots('src') WHERE snapshot_id = 7);
+
+query TT
+SELECT snapshot_id IS NULL, backup_set_guid = getvariable('u7') FROM mssql_backup_lake_snapshot('up', getvariable('t7'));
+----
+true	true
+
+statement ok
+SET VARIABLE u8 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 8);
+
+query IT
+SELECT version, transition FROM mssql_backup_apply('src', 'up', step := 'latest', until := getvariable('u8'));
+----
+8	step
+
+# A column of the registry made NOT NULL is a change of its columns.
+statement ok
+ALTER TABLE up.__mssql_backup.imports ALTER COLUMN role SET NOT NULL;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'up');
+----
+the columns of the registry's table __mssql_backup.imports are not those the applier made
+
+statement ok
+ALTER TABLE up.__mssql_backup.imports ALTER COLUMN role DROP NOT NULL;
+
+# A table of the registry dropped and made again with its columns: its rows and columns look right, the snapshot that
+# made it does not.
+statement ok
+CREATE TABLE up.main.imports_copy AS SELECT * FROM up.__mssql_backup.imports;
+
+statement ok
+DROP TABLE up.__mssql_backup.imports;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'up');
+----
+lacks a table of imports, config
+
+statement ok
+CREATE TABLE up.__mssql_backup.imports AS SELECT * FROM up.main.imports_copy;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'up');
+----
+made the registry's __mssql_backup.imports: a foreign write
+
+statement ok
+DETACH up;
+
+# Another recovery fork (a restore between two fulls): the step across it is compared by key.
+statement ok
+ATTACH 'test/data/backup/history_break/*.bak' AS hb (TYPE mssql_backup, history true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/apply_break.ducklake' AS brk (DATA_PATH '{TEST_DIR}/apply_break/');
+
+query IT
+SELECT version, transition FROM mssql_backup_apply('hb', 'brk') ORDER BY version;
+----
+1	first
+2	history_break
+
+# A registry follows one database: another's backups refused.
+statement error
+SELECT * FROM mssql_backup_apply('src', 'brk');
+----
+the lake's registry follows the backups of database
+
+statement ok
+DETACH brk;
+
+# Appliers at once: each step committed by one of them -- the head read in the step's own transaction and moved from
+# its P only, so a step another applier committed is never applied again; a loser's conflict retried from the new
+# head -- and the lake ends as one applied once.
+statement ok
+CREATE TABLE applied (applier INTEGER, version BIGINT);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/apply_three.ducklake' AS three (DATA_PATH '{TEST_DIR}/apply_three/');
+
+concurrentloop i 0 3
+
+statement ok
+INSERT INTO applied SELECT {i}, version FROM mssql_backup_apply('src', 'three');
+
+endloop
+
+query II
+SELECT count(*), count(DISTINCT version) FROM applied;
+----
+16	16
+
+query III
+SELECT count(*), count(DISTINCT backup_set_guid), bool_and(role = 'snapshot') FROM three.__mssql_backup.imports;
+----
+16	16	true
+
+query I
+SELECT commits FROM three.__mssql_backup.config WHERE key = 'head';
+----
+16
+
+query I
+SELECT count(*) FROM ducklake_snapshots('three') WHERE author = 'mssql_backup_apply';
+----
+16
+
+# Another database's backups refused with nothing to apply too: history_break's, all finished before the head (no
+# step), are not read as a lake up to date. The same database with nothing new is no step and no error.
+query T
+SELECT (SELECT max(snapshot_time) FROM mssql_backup_snapshots('hb')) < (SELECT max(backup_finish_date) FROM three.__mssql_backup.imports);
+----
+true
+
+statement error
+SELECT * FROM mssql_backup_apply('hb', 'three');
+----
+the lake's registry follows the backups of database
+
+statement error
+SELECT * FROM mssql_backup_apply_plan('hb', 'three');
+----
+the lake's registry follows the backups of database
+
+query I
+SELECT count(*) FROM mssql_backup_apply_plan('src', 'three');
+----
+0
+
+# The side connection's settings are its own: the caller's default_order (a SET of it is global) is kept, and the
+# plan and the steps are the same under it (the second step lists the registry's foreign writes).
+statement ok
+SET default_order = 'DESC';
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/apply_desc.ducklake' AS dsc (DATA_PATH '{TEST_DIR}/apply_desc/');
+
+query IIT
+SELECT DISTINCT step, version, transition FROM mssql_backup_apply_plan('hb', 'dsc') ORDER BY step ASC;
+----
+1	1	first
+2	2	history_break
+
+query T
+SELECT current_setting('default_order');
+----
+DESC
+
+query II
+SELECT version, transition = 'first' FROM mssql_backup_apply('hb', 'dsc') ORDER BY version ASC;
+----
+1	true
+2	false
+
+query T
+SELECT current_setting('default_order');
+----
+DESC
+
+# Under a locked configuration, which refuses a SET of either setting: steps applied, and nothing to apply.
+statement ok
+SET lock_configuration = true;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/apply_lock.ducklake' AS lck (DATA_PATH '{TEST_DIR}/apply_lock/');
+
+query II
+SELECT version, transition FROM mssql_backup_apply('hb', 'lck') ORDER BY version ASC;
+----
+1	first
+2	history_break
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'three');
+----
+0
+
+query I
+SELECT count(*) FROM mssql_backup_apply_plan('src', 'three');
+----
+0

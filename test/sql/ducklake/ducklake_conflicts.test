@@ -1,0 +1,310 @@
+# name: test/sql/ducklake/ducklake_conflicts.test
+# description: Spec 089 task 7, D13: what two transactions on one lake do at COMMIT, the second to commit losing with "Transaction conflict" -- two steps that each update the registry's head row conflict, even changing no table, rows in Parquet or inlined; inserts into one table do not; a delete against another's insert or delete does; a step against a compaction of the files it deletes from, a flush of the inlined rows it deletes, a partition ALTER or a COMMENT of a table it inserts into; not against a compaction beside its inserts nor a table rename. What the applier rests on at the DuckLake the duckdb submodule pins (08089b16), checked on every bump (specs/089-backup-incremental-api/measured/T7-ducklake.md)
+# group: [ducklake]
+
+require ducklake
+
+require parquet
+
+foreach inline 0 1000
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/conflicts_{inline}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/conflicts_{inline}/', DATA_INLINING_ROW_LIMIT {inline});
+
+# The registry's head row (D13), and a table per case, its rows in three inserts (three files in Parquet).
+statement ok
+CREATE TABLE lake.config (k VARCHAR, last_backup_set VARCHAR, counter BIGINT);
+
+statement ok
+INSERT INTO lake.config VALUES ('head', 'bs0', 0);
+
+foreach t ins del deldel headt part cmt ren cmp cmpins flush
+
+statement ok
+CREATE TABLE lake.{t} (k INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO lake.{t} SELECT i, 'x' FROM range(0, 4) r(i);
+
+statement ok
+INSERT INTO lake.{t} SELECT i, 'x' FROM range(4, 7) r(i);
+
+statement ok
+INSERT INTO lake.{t} SELECT i, 'x' FROM range(7, 10) r(i);
+
+endloop
+
+statement ok
+CREATE TABLE lake.headt2 (k INTEGER, v VARCHAR);
+
+# Inserts into one table: both commit.
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO lake.ins VALUES (100, 'a');
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+INSERT INTO lake.ins VALUES (200, 'b');
+
+statement ok con2
+COMMIT;
+
+statement ok con1
+COMMIT;
+
+query I
+SELECT count(*) FROM lake.ins WHERE k >= 100;
+----
+2
+
+# A delete against an insert into its table.
+statement ok con1
+BEGIN;
+
+statement ok con1
+DELETE FROM lake.del WHERE k = 1;
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+INSERT INTO lake.del VALUES (200, 'b');
+
+statement ok con2
+COMMIT;
+
+statement error con1
+COMMIT;
+----
+Transaction conflict
+
+# A delete against a delete of other rows.
+statement ok con1
+BEGIN;
+
+statement ok con1
+DELETE FROM lake.deldel WHERE k = 1;
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+DELETE FROM lake.deldel WHERE k = 2;
+
+statement ok con2
+COMMIT;
+
+statement error con1
+COMMIT;
+----
+Transaction conflict
+
+# Two steps that change no table, each updating the head row: the second conflicts (D13's invariant).
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE lake.config SET last_backup_set = 'bs1', counter = counter + 1 WHERE k = 'head';
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+UPDATE lake.config SET last_backup_set = 'bs1', counter = counter + 1 WHERE k = 'head';
+
+statement ok con2
+COMMIT;
+
+statement error con1
+COMMIT;
+----
+Transaction conflict
+
+query II
+SELECT last_backup_set, counter FROM lake.config;
+----
+bs1	1
+
+# Two steps changing two other tables, each updating the head row.
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE lake.config SET last_backup_set = 'bs2', counter = counter + 1 WHERE k = 'head';
+
+statement ok con1
+INSERT INTO lake.headt VALUES (100, 'a');
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+UPDATE lake.config SET last_backup_set = 'bs2', counter = counter + 1 WHERE k = 'head';
+
+statement ok con2
+INSERT INTO lake.headt2 VALUES (100, 'a');
+
+statement ok con2
+COMMIT;
+
+statement error con1
+COMMIT;
+----
+Transaction conflict
+
+# A step inserting into a table against a partition ALTER of it, and against a COMMENT on it: conflicts.
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE lake.config SET counter = counter + 1 WHERE k = 'head';
+
+statement ok con1
+INSERT INTO lake.part VALUES (100, 'a');
+
+statement ok con2
+ALTER TABLE lake.part SET PARTITIONED BY (k);
+
+statement error con1
+COMMIT;
+----
+Transaction conflict
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE lake.config SET counter = counter + 1 WHERE k = 'head';
+
+statement ok con1
+INSERT INTO lake.cmt VALUES (100, 'a');
+
+statement ok con2
+COMMENT ON TABLE lake.cmt IS 'mine';
+
+statement error con1
+COMMIT;
+----
+Transaction conflict
+
+# ... against a rename of it: no conflict (DQ-27: a table renamed in the lake keeps its name).
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE lake.config SET counter = counter + 1 WHERE k = 'head';
+
+statement ok con1
+INSERT INTO lake.ren VALUES (100, 'a');
+
+statement ok con2
+ALTER TABLE lake.ren RENAME TO ren2;
+
+statement ok con1
+COMMIT;
+
+query I
+SELECT count(*) FROM lake.ren2 WHERE k = 100;
+----
+1
+
+statement ok
+DETACH lake;
+
+endloop
+
+# What depends on where the rows are. In Parquet: a step deleting from a file a compaction rewrote conflicts ("has
+# compacted it"); one inserting beside the files a compaction rewrote does not; a flush finds nothing inlined.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/conflicts_0.ducklake' AS lake;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE lake.config SET counter = counter + 1 WHERE k = 'head';
+
+statement ok con1
+DELETE FROM lake.cmp WHERE k = 1;
+
+statement ok con2
+CALL ducklake_merge_adjacent_files('lake', 'cmp');
+
+statement error con1
+COMMIT;
+----
+has compacted it
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE lake.config SET counter = counter + 1 WHERE k = 'head';
+
+statement ok con1
+INSERT INTO lake.cmpins VALUES (100, 'a');
+
+statement ok con2
+CALL ducklake_merge_adjacent_files('lake', 'cmpins');
+
+statement ok con1
+COMMIT;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE lake.config SET counter = counter + 1 WHERE k = 'head';
+
+statement ok con1
+DELETE FROM lake.flush WHERE k = 1;
+
+statement ok con2
+CALL ducklake_flush_inlined_data('lake', table_name => 'flush');
+
+statement ok con1
+COMMIT;
+
+statement ok
+DETACH lake;
+
+# Inlined: a compaction finds no file; a flush of the table a step deletes inlined rows from conflicts, as the head
+# row's own table would while its row is inlined (D13).
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/conflicts_1000.ducklake' AS lake;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE lake.config SET counter = counter + 1 WHERE k = 'head';
+
+statement ok con1
+DELETE FROM lake.cmp WHERE k = 1;
+
+statement ok con2
+CALL ducklake_merge_adjacent_files('lake', 'cmp');
+
+statement ok con1
+COMMIT;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE lake.config SET counter = counter + 1 WHERE k = 'head';
+
+statement ok con1
+DELETE FROM lake.flush WHERE k = 1;
+
+statement ok con2
+CALL ducklake_flush_inlined_data('lake', table_name => 'flush');
+
+statement error con1
+COMMIT;
+----
+Transaction conflict

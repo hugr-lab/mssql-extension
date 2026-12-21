@@ -1,5 +1,6 @@
 #include "mssql_extension.hpp"
 #include "azure/azure_test_function.hpp"
+#include "backup/backup_apply.hpp"
 #include "backup/backup_changes_function.hpp"
 #include "backup/backup_files.hpp"
 #include "backup/backup_info_function.hpp"
@@ -222,6 +223,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	mssql::backup::RegisterBackupKeySecret(loader);						// spec 087: key material only through a secret
 	mssql::backup::RegisterBackupInfoFunction(loader);
 	mssql::backup::RegisterBackupSnapshotsFunction(loader);
+	mssql::backup::RegisterBackupApplyFunctions(loader);  // spec 089 PR 2: the applier
 	mssql::backup::RegisterBackupTransactionsFunctions(loader);
 	mssql::backup::RegisterBackupChangesFunctions(loader);
 	mssql::backup::RegisterBackupChangedTablesFunction(loader);
