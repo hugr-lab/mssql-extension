@@ -44,7 +44,7 @@ Thumbs.db
 *.log
 *.bak
 # The committed backup samples (spec 085 task 10): synthetic, made on a clean instance by
-# test/data/backup/generate.sh (switch_in/, lob_changes/, open_tail/, history_break/, lake_identity/, bulk_logged/, clr/, clr_types/, sparse/, tail_window/, ddl_window/, columnstore_window/, variant/, datetime2/, vector/, json/, xml/, columnstore/, undo_keys/, row_window/, page_window/, xml_window/, chain/, chain_open_ddl/, sets/, keys/, stripe_tail/, stripe_trunc/, boot_change/, tde_tail/, moves/, chain_fulls/, chain_shapes/, chain_damaged/, table_kinds/, in_memory/, in_memory_cci/ and encryption/ too, databases of their own). No other .bak
+# test/data/backup/generate.sh (switch_in/, lob_changes/, open_tail/, history_break/, lake_identity/, lake_ddl/, bulk_logged/, clr/, clr_types/, sparse/, tail_window/, ddl_window/, columnstore_window/, variant/, datetime2/, vector/, json/, xml/, columnstore/, undo_keys/, row_window/, page_window/, xml_window/, chain/, chain_open_ddl/, sets/, keys/, stripe_tail/, stripe_trunc/, boot_change/, tde_tail/, moves/, chain_fulls/, chain_shapes/, chain_damaged/, table_kinds/, in_memory/, in_memory_cci/ and encryption/ too, databases of their own). No other .bak
 # is ever committed (spec 085 T4).
 !test/data/backup/*.bak
 !test/data/backup/switch_in/*.bak
@@ -52,6 +52,7 @@ Thumbs.db
 !test/data/backup/open_tail/*.bak
 !test/data/backup/history_break/*.bak
 !test/data/backup/lake_identity/*.bak
+!test/data/backup/lake_ddl/*.bak
 !test/data/backup/bulk_logged/*.bak
 !test/data/backup/clr/*.bak
 !test/data/backup/clr_types/*.bak

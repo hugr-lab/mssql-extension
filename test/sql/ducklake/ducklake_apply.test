@@ -81,7 +81,7 @@ query IIIII
 SELECT step, version, backup_type, transition, count(*) FROM mssql_backup_apply_plan('src', 'lake', tables := ['none.none'], step := 'latest')
 GROUP BY ALL;
 ----
-1	21	log	first	10
+1	21	log	first	11
 
 query III
 SELECT commit_index, statement_index, regexp_extract(statement, '^\w+( \w+)?') FROM mssql_backup_apply_plan('src', 'lake', tables := ['none.none'], step := 'latest')
@@ -92,11 +92,12 @@ ORDER BY 2;
 1	3	CREATE TABLE
 1	4	CREATE TABLE
 1	5	CREATE TABLE
-1	6	INSERT INTO
+1	6	CREATE TABLE
 1	7	INSERT INTO
 1	8	INSERT INTO
 1	9	INSERT INTO
-1	10	CALL ducklake_set_commit_message
+1	10	INSERT INTO
+1	11	CALL ducklake_set_commit_message
 
 # dry_run gives the plan, and applies nothing.
 query I

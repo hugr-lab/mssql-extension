@@ -1,5 +1,5 @@
 # name: test/sql/ducklake/ducklake_apply_identity.test
-# description: Review of #851: a column dropped and added again under its name and type is another column, its table made again; a table dropped at the source and back under its object id after a RESTORE is loaded again and followed; json integers DuckLake refuses kept exact; a given layout following its columns. Every snapshot equals the source's version
+# description: Review of #851: a column dropped and added again under its name and type is another column in the lake too; a table dropped at the source and back under its object id after a RESTORE is loaded again and followed; json integers DuckLake refuses kept exact; a given layout following its columns. Every snapshot equals the source's version
 # group: [ducklake]
 #
 # test/data/backup/lake_identity (test/backup/gen/lake_identity.sql): version 1 the full; 2 a log backup after x was
@@ -235,7 +235,7 @@ SELECT (SELECT list(doc::JSON::VARCHAR ORDER BY id) FROM lakep.dbo.j) = (SELECT 
 true
 
 # =============================================================================
-# A layout a call gave, on a table made again because its columns changed (review of #851)
+# A layout a call gave, on a table whose columns changed (review of #851)
 # =============================================================================
 
 # keys: dbo.c_rename's id is rid at version 2. The given sort and partitions follow it by its column id: replayed as
@@ -290,7 +290,7 @@ SELECT count(*) FROM mssql_backup_apply('ks', 'gone', tables := ['dbo.c_rename']
 query III
 SELECT sorting, partitioning, layout_reason FROM gone.__mssql_backup.tables;
 ----
-rid ASC	NULL	sorted by the clustered key (spec 089 D12); the sort given before (was_here DESC) names a column no longer there; the partitions given before (year(was_here)) name a column no longer there
+rid ASC	NULL	sorted by the clustered key (spec 089 D12); the sort given before (was_here DESC) names a column no longer there, or of another type; the partitions given before (year(was_here)) name a column no longer there, or of another type
 
 # One this call gives is not guessed at: a column that is not there is refused
 statement ok
@@ -323,7 +323,7 @@ SELECT status, sorting, layout_reason FROM back.__mssql_backup.tables WHERE tabl
 ----
 live	v DESC	sorting given
 
-# A layout given empty -- no sort, no partitions -- stays so when the table is made again
+# A layout given empty -- no sort, no partitions -- stays so when the columns change
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/identity_none.ducklake' AS bare (DATA_PATH '{TEST_DIR}/identity_none/');
 
@@ -343,7 +343,7 @@ SELECT sorting, partitioning, layout_reason FROM bare.__mssql_backup.tables;
 NULL	NULL	sorting given; partitioning given
 
 # A keyless table's own column in the lake, _mssql_rid, is no column of the source's and is there as long as the table is
-# keyless: a sort by it stays (the table made again by the registry's column id changed by hand)
+# keyless: a sort by it stays (v dropped and added again by the registry's column id changed by hand)
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/identity_rid.ducklake' AS byrid (DATA_PATH '{TEST_DIR}/identity_rid/');
 
@@ -385,7 +385,16 @@ statement ok
 UPDATE moved.__mssql_backup.columns SET lake_type = 'VARIANT', note = NULL WHERE sql_type = 'json';
 
 statement ok
-UPDATE moved.__mssql_backup.tables SET schema_name = 'elsewhere';
+CREATE SCHEMA moved.elsewhere;
+
+statement ok
+CREATE TABLE moved.elsewhere.j_page AS FROM moved.dbo.j_page;
+
+statement ok
+DROP TABLE moved.dbo.j_page;
+
+statement ok
+UPDATE moved.__mssql_backup.tables SET schema_name = 'elsewhere', lake_schema = 'elsewhere';
 
 query I
 SELECT count(*) FROM mssql_backup_apply('js', 'moved', tables := ['dbo.j_page'], foreign_writes := 'ignore');

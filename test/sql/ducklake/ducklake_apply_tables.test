@@ -277,7 +277,7 @@ statement ok
 DETACH scoped;
 
 # Review of #851, the registry's states made by hand (another writer's rows, accepted): a column dropped and added
-# again under its name -- its column id another -- makes the table again from Q, keeping the sort the first call gave;
+# again under its name -- its column id another -- is dropped and added in the lake too, keeping the sort the first call gave;
 # a column's description changed (a widened varchar) rewrites the registry's rows; a table the registry has as
 # dropped that the source has again is loaded again.
 statement ok
@@ -311,12 +311,13 @@ SELECT sorting, partitioning, layout_reason FROM rv.__mssql_backup.tables WHERE 
 ----
 v DESC	bucket(2, id)	sorting given; partitioning given
 
-# Made again: another lake table (its DuckLake id), not the registry's rows rewritten alone.
+# In place (PR 2c): the same lake table (its DuckLake id), the column another one, last, its values Q's; the sort by it
+# reset for the drop and set again.
 query IIII
-SELECT (SELECT table_id FROM ducklake_table_info('rv') WHERE table_name = 'k') <> getvariable('k_id'),
+SELECT (SELECT table_id FROM ducklake_table_info('rv') WHERE table_name = 'k') = getvariable('k_id'),
        (SELECT count(*) FROM rv.__mssql_backup.columns WHERE column_id > 100),
-       (SELECT count(*) FROM (SELECT * FROM rv.dbo.k EXCEPT ALL SELECT * FROM src.dbo.k AT (VERSION => 5))),
-       (SELECT count(*) FROM (SELECT * FROM src.dbo.k AT (VERSION => 5) EXCEPT ALL SELECT * FROM rv.dbo.k));
+       (SELECT count(*) FROM (SELECT id, v, note, pad FROM rv.dbo.k EXCEPT ALL SELECT * FROM src.dbo.k AT (VERSION => 5))),
+       (SELECT count(*) FROM (SELECT * FROM src.dbo.k AT (VERSION => 5) EXCEPT ALL SELECT id, v, note, pad FROM rv.dbo.k));
 ----
 true	0	0	0
 
@@ -698,7 +699,7 @@ SELECT count(*) FROM mssql_backup_apply('js', 'ljt', json_type := 'variant');
 query TTTT
 SELECT (SELECT value FROM ljt.__mssql_backup.config WHERE key = 'json_type'),
        (SELECT lake_type FROM ljt.__mssql_backup.columns c JOIN ljt.__mssql_backup.tables t USING (object_id) WHERE t.table_name = 'j_rows' AND c.name = 'j'),
-       (SELECT table_id FROM ducklake_table_info('ljt') WHERE table_name = 'j_rows') <> getvariable('rows_id'),
+       (SELECT table_id FROM ducklake_table_info('ljt') WHERE table_name = 'j_rows') = getvariable('rows_id'),
        (SELECT table_id FROM ducklake_table_info('ljt') WHERE table_name = 'j_corpus') = getvariable('corpus_id');
 ----
 variant	VARIANT	true	true

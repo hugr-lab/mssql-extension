@@ -100,6 +100,8 @@ struct RegisteredTable {
 		std::string lake_type;
 		//! Why it is not the profile's (SourceColumn::note): such a json column stays text.
 		std::string note;
+		//! The source's type: one changed though the lake's is the same had its values converted (PR 2c).
+		std::string sql_type;
 	};
 	std::vector<Column> columns;
 	//! Every column's SQL Server description as the registry keeps it (ColumnDescription), a column the lake leaves out
@@ -161,6 +163,31 @@ struct ChangedTable {
 std::map<int32_t, ChangedTable> ReadChangedTables(ApplySession &session, const std::string &source, int64_t from,
 												  int64_t to, const std::vector<RegisteredTable> &registered);
 
+//! A view of the source at Q, as the registry's `views` keeps it: a lake runs no T-SQL.
+struct SourceView {
+	int32_t object_id = 0;
+	std::string schema_name;
+	std::string view_name;
+	std::string definition;
+	bool is_encrypted = false;
+	//! Why there is no definition, else empty.
+	std::string reason;
+
+	bool operator==(const SourceView &o) const {
+		return object_id == o.object_id && schema_name == o.schema_name && view_name == o.view_name &&
+			   definition == o.definition && is_encrypted == o.is_encrypted && reason == o.reason;
+	}
+};
+
+//! The source's views at `version` in `scope` (its patterns over a view's name as over a table's), by object id.
+std::vector<SourceView> ReadSourceViews(ApplySession &session, const std::string &source, int64_t version,
+										const TableScope &scope);
+//! The registry's `views` rows, by object id.
+std::vector<SourceView> ReadRegisteredViews(ApplySession &session, const std::string &lake);
+//! The registry's `views` made `now` from `was`: the rows that differ, none when nothing does.
+std::vector<std::string> ViewsSql(const std::string &lake, const std::vector<SourceView> &was,
+								  const std::vector<SourceView> &now);
+
 //! `lake`.`schema`.`table`, quoted.
 std::string LakeTableName(const std::string &lake, const std::string &schema, const std::string &table);
 
@@ -169,7 +196,8 @@ std::string LakeTableName(const std::string &lake, const std::string &schema, co
 std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::string &source, int64_t version,
 										  const SourceTable &table);
 
-//! The lake table's rows replaced by the source's at `version`: a reload or a break, compared by key in 2c (D7).
+//! The lake table's rows replaced by the source's at `version`: what CompareSql (D7) does where the lake holds no value
+//! to tell a row by.
 std::vector<std::string> ReloadSql(const std::string &lake, const std::string &source, int64_t version,
 								   const SourceTable &table, const RegisteredTable &registered);
 

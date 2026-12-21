@@ -1,0 +1,310 @@
+# name: test/sql/ducklake/ducklake_apply_ddl.test
+# description: Spec 089 PR 2c: the source's schema changes made in the lake in place (D5) -- columns renamed (a swap too), added with a default, dropped, widened, of a type DuckLake does not change into --, a table's rows compared with the source's where no change set tells them (D7: another key, keyed made keyless and back, a table built anew under its name), the source's views in the registry. Every snapshot equals the source's version, and an untouched row keeps its lineage
+# group: [ducklake]
+#
+# test/data/backup/lake_ddl (test/backup/gen/lake_ddl.sql lists each version's changes).
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+statement ok
+ATTACH 'test/data/backup/lake_ddl/ld_*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+foreach rows inlined parquet
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ddl_{rows}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ddl_{rows}/');
+
+statement ok
+CALL lake.set_option('data_inlining_row_limit', CASE '{rows}' WHEN 'inlined' THEN 100000 ELSE 0 END);
+
+statement ok
+SET VARIABLE v1 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 1);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), partitioning := MAP {'dbo.small': 'year(p)'});
+----
+1
+
+# The lake's tables as made, and their rows' lineage
+statement ok
+CREATE OR REPLACE TABLE made AS SELECT table_name, table_id FROM ducklake_table_info('lake');
+
+statement ok
+CREATE OR REPLACE TABLE lineage AS SELECT 'ev' AS t, id::VARCHAR AS k, rowid AS r FROM lake.dbo.ev UNION ALL SELECT 'kc', id::VARCHAR, rowid FROM lake.dbo.kc
+UNION ALL SELECT 'kh', id::VARCHAR, rowid FROM lake.dbo.kh UNION ALL SELECT 'kd', id::VARCHAR, rowid FROM lake.dbo.kd
+UNION ALL SELECT 'kt', id::VARCHAR, rowid FROM lake.dbo.kt UNION ALL SELECT 'pk_wide', id::VARCHAR, rowid FROM lake.dbo.pk_wide
+UNION ALL SELECT 'so', id::VARCHAR, rowid FROM lake.dbo.so;
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('src', 'lake') ORDER BY 1;
+----
+2	0
+3	0
+4	0
+5	0
+6	0
+
+statement ok
+CREATE OR REPLACE TABLE applied AS SELECT v.snapshot_id AS version, s.snapshot_id AS sid FROM lake.__mssql_backup.imports i
+JOIN mssql_backup_snapshots('src') v USING (backup_set_guid)
+JOIN ducklake_snapshots('lake') s ON s.author = 'mssql_backup_apply'
+ AND starts_with(s.commit_extra_info, '{"backup_set_guid":"' || i.backup_set_guid::VARCHAR || '"')
+WHERE i.role = 'snapshot';
+
+# Every version: the same tables, their columns by name, their rows both ways, a keyless table's rids among them
+loop n 1 7
+
+statement ok
+SET VARIABLE sid = (SELECT sid FROM applied WHERE version = {n});
+
+statement ok
+SET VARIABLE cmp = (SELECT string_agg(format('SELECT {} AS t, (SELECT count(*) FROM (SELECT {} FROM lake.{} AT (VERSION => {}) EXCEPT ALL SELECT {} FROM src.{} AT (VERSION => {}))) + (SELECT count(*) FROM (SELECT {} FROM src.{} AT (VERSION => {}) EXCEPT ALL SELECT {} FROM lake.{} AT (VERSION => {}))) AS differ',
+    '''' || n || '''', c, n, getvariable('sid'), c, n, {n}, c, n, {n}, c, n, getvariable('sid')), ' UNION ALL ')
+  FROM (SELECT t.schema_name || '.' || t.table_name AS n,
+          array_to_string(list_transform(t.columns, lambda c: '"' || c.duckdb_name || '"') || CASE WHEN r.key_columns = [] THEN ['_mssql_rid'] ELSE [] END, ', ') AS c
+        FROM mssql_backup_tables('src', version := {n}, recovery := true) t
+        JOIN (FROM lake.__mssql_backup.tables AT (VERSION => getvariable('sid'))) r USING (object_id)
+        WHERE t.type = 'U' AND NOT t.is_ms_shipped AND r.status = 'live'));
+
+query II
+SELECT count(*), sum(differ) FROM query(getvariable('cmp'));
+----
+14	0
+
+endloop
+
+# Each table is the one first made (s1 and s2 swapped their names) but mv's, moved to another schema, which DuckLake has
+# no ALTER for
+query TI
+SELECT t.table_name, i.table_id = m.table_id FROM lake.__mssql_backup.tables t
+JOIN ducklake_table_info('lake') i ON i.table_name = t.lake_table
+JOIN made m ON m.table_name = CASE t.table_name WHEN 's1' THEN 's2' WHEN 's2' THEN 's1' ELSE t.table_name END
+WHERE t.status = 'live' ORDER BY 1;
+----
+ev	true
+hv	true
+kc	true
+kd	true
+kh	true
+kt	true
+mv	false
+pk_wide	true
+quiet	true
+rb	true
+s1	true
+s2	true
+small	true
+so	true
+
+# The rows that kept their lineage through every step, of those still there: all but the row of kc whose new key the
+# step that changed the key changed too, and the row of kd changed in the step that dropped its key
+query TII
+SELECT t, count(*), count(*) FILTER (WHERE l.r = n.r) FROM lineage l JOIN (
+  SELECT 'ev' AS t, id::VARCHAR AS k, rowid AS r FROM lake.dbo.ev UNION ALL SELECT 'kc', id::VARCHAR, rowid FROM lake.dbo.kc
+  UNION ALL SELECT 'kh', id::VARCHAR, rowid FROM lake.dbo.kh UNION ALL SELECT 'kd', id::VARCHAR, rowid FROM lake.dbo.kd WHERE id <> 9
+  UNION ALL SELECT 'kt', id, rowid FROM lake.dbo.kt UNION ALL SELECT 'pk_wide', id::VARCHAR, rowid FROM lake.dbo.pk_wide
+  UNION ALL SELECT 'so', id::VARCHAR, rowid FROM lake.dbo.so) n USING (t, k) GROUP BY 1 ORDER BY 1;
+----
+ev	399	399
+kc	399	398
+kd	399	398
+kh	399	399
+kt	400	400
+pk_wide	400	400
+so	400	400
+
+# small's sort by its key, reset for the key column made again, is set again; its partitions, given for a date, went when
+# the column came back an int
+query TTT
+SELECT sorting, partitioning, layout_reason LIKE '%the partitions given before (year(p)) name a column no longer there, or of another type' FROM lake.__mssql_backup.tables WHERE table_name = 'small';
+----
+id ASC	NULL	true
+
+# The step that changed the keys (4) wrote the rows that differ, not the tables: kc by its new key, rb the table built
+# anew (a column added, one row's v)
+statement ok
+SET VARIABLE sid = (SELECT sid FROM applied WHERE version = 4);
+
+query TI
+SELECT change_type, count(*) FROM ducklake_table_changes('lake', 'dbo', 'kc', getvariable('sid'), getvariable('sid')) GROUP BY 1 ORDER BY 1;
+----
+delete	2
+insert	1
+update_postimage	5
+update_preimage	5
+
+query TI
+SELECT change_type, count(*) FROM ducklake_table_changes('lake', 'dbo', 'rb', getvariable('sid'), getvariable('sid')) GROUP BY 1 ORDER BY 1;
+----
+delete	1
+insert	1
+update_postimage	399
+update_preimage	399
+
+# The views, as of each version
+query ITT
+SELECT a.version, v.view_name, v.definition LIKE '%, b FROM%' FROM applied a, lake.__mssql_backup.views v WHERE a.version = 6 ORDER BY 2;
+----
+6	v_ev	true
+
+statement ok
+SET VARIABLE sid = (SELECT sid FROM applied WHERE version = 2);
+
+query TT
+SELECT view_name, trim(definition, chr(13) || chr(10)) FROM lake.__mssql_backup.views AT (VERSION => getvariable('sid')) ORDER BY 1;
+----
+v_ev	CREATE VIEW dbo.v_ev AS SELECT id, a FROM dbo.ev;
+v_gone	CREATE VIEW dbo.v_gone AS SELECT 1 AS one;
+
+statement ok
+DETACH lake;
+
+endloop
+
+# A table that lagged from version 1 (its lake table and registry rows put back by hand, as an unrecoverable table's
+# stay) catches up at version 4 over the changes of three steps: its columns, and its rows from its own version (D8)
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ddl_lag.ducklake' AS lag (DATA_PATH '{TEST_DIR}/ddl_lag/');
+
+statement ok
+SET VARIABLE v3 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 3);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lag', tables := ['dbo.ev', 'dbo.kt'], until := getvariable('v1'));
+----
+1
+
+statement ok
+SET VARIABLE at1 = (SELECT max(snapshot_id) FROM ducklake_snapshots('lag'));
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lag', until := getvariable('v3'));
+----
+2
+
+foreach t ev kt
+
+statement ok
+DROP TABLE lag.dbo.{t};
+
+statement ok
+CREATE TABLE lag.dbo.{t} AS FROM src.dbo.{t} AT (VERSION => 1);
+
+endloop
+
+statement ok
+DELETE FROM lag.__mssql_backup.columns;
+
+statement ok
+INSERT INTO lag.__mssql_backup.columns FROM lag.__mssql_backup.columns AT (VERSION => getvariable('at1'));
+
+statement ok
+UPDATE lag.__mssql_backup.tables SET applied_backup_set = getvariable('v1'), reason = 'by hand';
+
+query II
+SELECT count(*), bool_and(lagging) FROM mssql_backup_import_status('lag');
+----
+2	true
+
+query II
+SELECT version, tables_changed FROM mssql_backup_apply('src', 'lag', foreign_writes := 'ignore') ORDER BY 1;
+----
+4	2
+5	1
+6	2
+
+query I
+SELECT count(*) FROM (SELECT id, a, b, c, d, dt, e FROM lag.dbo.ev EXCEPT ALL SELECT id, a, b, c, d, dt, e FROM src.dbo.ev);
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM lag.dbo.ev) = (SELECT count(*) FROM src.dbo.ev), (SELECT count(*) FROM (SELECT id, v FROM lag.dbo.kt EXCEPT ALL SELECT id, v FROM src.dbo.kt));
+----
+true	0
+
+query II
+SELECT count(*), bool_or(lagging) FROM mssql_backup_import_status('lag');
+----
+2	false
+
+# A rename onto a name whose lake table stays at its version (a table the step skips) waits: the table is followed under
+# its old lake name, and renamed once the name is free. The states made by hand: d_keyed as renamed at the source from
+# old_d, its name held by m_hash's lake table, a table the reader does not read
+statement ok
+ATTACH 'test/data/backup/in_memory/*.[bt][ar][kn]' AS im (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+SET VARIABLE im1 = (SELECT backup_set_guid FROM mssql_backup_snapshots('im') WHERE snapshot_id = 1);
+
+statement ok
+SET VARIABLE im3 = (SELECT backup_set_guid FROM mssql_backup_snapshots('im') WHERE snapshot_id = 3);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ddl_held.ducklake' AS held (DATA_PATH '{TEST_DIR}/ddl_held/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('im', 'held', until := getvariable('im1'));
+----
+1
+
+statement ok
+ALTER TABLE held.dbo.d_keyed RENAME TO old_d;
+
+statement ok
+CREATE TABLE held.dbo.d_keyed (x INTEGER);
+
+statement ok
+UPDATE held.__mssql_backup.tables SET table_name = 'old_d', lake_table = 'old_d' WHERE table_name = 'd_keyed';
+
+statement ok
+INSERT INTO held.__mssql_backup.tables SELECT * REPLACE (id.object_id AS object_id, 'm_hash' AS table_name, 'd_keyed' AS lake_table)
+FROM held.__mssql_backup.tables t, (SELECT object_id FROM mssql_backup_tables('im', recovery := true) WHERE table_name = 'm_hash') id WHERE t.table_name = 'old_d';
+
+statement ok
+INSERT INTO held.__mssql_backup.columns (object_id, column_id, name, duckdb_name, duckdb_type, sql_type, lake_type)
+SELECT object_id, 1, 'x', 'x', 'INTEGER', 'int', 'INTEGER' FROM held.__mssql_backup.tables WHERE table_name = 'm_hash';
+
+query II
+SELECT version, len(list_filter(tables_skipped, lambda t: t.table_name LIKE '%m_hash')) FROM mssql_backup_apply('im', 'held', foreign_writes := 'ignore', until := getvariable('im3')) ORDER BY 1;
+----
+2	1
+3	1
+
+query TTI
+SELECT table_name, lake_table, (SELECT count(*) FROM (FROM held.dbo.old_d EXCEPT ALL FROM im.dbo.d_keyed AT (VERSION => 3))) FROM held.__mssql_backup.tables WHERE table_name = 'd_keyed';
+----
+d_keyed	old_d	0
+
+statement ok
+DROP TABLE held.dbo.d_keyed;
+
+statement ok
+DELETE FROM held.__mssql_backup.tables WHERE table_name = 'm_hash';
+
+statement ok
+DELETE FROM held.__mssql_backup.columns WHERE lake_type = 'INTEGER' AND name = 'x' AND object_id NOT IN (SELECT object_id FROM held.__mssql_backup.tables);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('im', 'held', foreign_writes := 'ignore');
+----
+1
+
+query TTI
+SELECT table_name, lake_table, (SELECT count(*) FROM (FROM held.dbo.d_keyed EXCEPT ALL FROM im.dbo.d_keyed)) FROM held.__mssql_backup.tables WHERE table_name = 'd_keyed';
+----
+d_keyed	d_keyed	0
