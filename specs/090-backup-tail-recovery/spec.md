@@ -1138,6 +1138,36 @@ log backups (R§8 phase 4 stays out).
       it: `history_break` holds no log backup); and a tail-log backup at the end, one with incomplete metadata if a
       container can make it. A hole is a subset at test time (a log backup left out). 097 adds the other
       columnstore cases (below).
+    - *C4b as built (owner, 2026-12-20: a fixture of its own, `chain` kept as 089 and 097 pinned it; the changes
+      between any two versions -- rows, the tables changed, the schema -- the priority):* `chain_shapes` (2025,
+      committed; run by default): `csh_full1`, `csh_log1` and `csh_log2` with T open across both (it began before
+      `csh_log1`'s end), `csh_log3` (T TRUNCATEd `tr` and added a column, then committed: C3's reach-back -- the step
+      from `csh_log2`'s version reads `csh_log1` for T's BEGIN), `csh_copy` (copy-only), `csh_log4`, `csh_full2` in the
+      middle, `csh_log5`, `csh_diff2` over it, `csh_log6`; then `csh_full2` RESTOREd WITH REPLACE (a new recovery
+      fork): `csh_log7` across the fork point (left out, named), `csh_full3`, `csh_log8`, `csh_tail` (a tail-log
+      backup, NORECOVERY: a version like any other; `NO_TRUNCATE` is `COPY_ONLY` with `CONTINUE_AFTER_ERROR`, a
+      damaged database's, left to C4b-2 with HEADERONLY's damaged-metadata flags). DDL on the steps: a column added,
+      one widened, one dropped, a rename, a table made and dropped. A pause before each backup: HEADERONLY's finish
+      dates are to the second, and versions are numbered by them first (D12), so a quick generator interleaved the two
+      forks by LSN. Checked: every pair of its 13 versions by compare_feed.py (78; on 2022 and 2025) -- across the
+      break every table a reload, its rows the newer state's as inserts (`history_break`'s semantics) --, and for
+      every chain fixture now the schema too: `mssql_backup_schema_changes` names exactly the tables made, dropped,
+      renamed and the columns added, dropped, renamed or retyped between the two recovered catalogs, by object and
+      column id (by name across a break); `mssql_backup_chain_shapes.test` the versions, the reach-back, the copy-only
+      steps, the break, the tail-log's step, and a hole (the files without `csh_log2`: three log backups left out, the
+      step over it comparing every page); compare_rows' RECOVERY_CHAIN each version against RESTORE along its path.
+      Found and fixed: a log version of two log backups or more did not read a table whose page (lob's root) one of its
+      earlier log backups laid out over a zero unit of the base -- the scan looked the page up in the version's own
+      log's summary only (`ThrowPendingOrFormat`; now every file of its path).
+    - *C4b-2 as built:* `chain_damaged` (2025, committed; run by default): `cdm_full`, `cdm_log1`, then the database
+      taken offline, its data file removed (RECOVERY_PENDING), and `cdm_tail` WITH NO_TRUNCATE. HEADERONLY: IsCopyOnly
+      1, HasIncompleteMetaData 1, IsDamaged 0; Flags 0x680 (0x80 incomplete metadata, 0x400 copy-only, 0x200 on every
+      set; a NORECOVERY tail-log 0x300). Its FILELISTONLY lists the data file with no size, a zero UniqueId, not
+      present, and its SFGI names filegroup 1 DEFAULT. The reader reads it as a version over its path equal to RESTORE
+      (990 rows of k, v summing to 1192), so the flags are said (`mssql_backup_info`'s `is_damaged`,
+      `has_incomplete_metadata`, compare_info against HEADERONLY), never a refusal (the owner's "read the maximum");
+      filegroup 1 is named PRIMARY whatever its SFGI says, and a zero UniqueId is none. IsDamaged (0x20, as
+      documented: a backup WITH CONTINUE_AFTER_ERROR over a damaged page) is not met yet.
     - The committed `bulk_logged` set (a BULK_LOGGED window, a copy-only log backup with bulk data) is a case too.
     - RESTORE ... WITH RECOVERY at every point (STOPAT points with C5): every version's tables equal to it, on
       2017-2025 (acceptance 9).

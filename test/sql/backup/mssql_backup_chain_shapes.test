@@ -1,0 +1,244 @@
+# name: test/sql/backup/mssql_backup_chain_shapes.test
+# description: Spec 090 C4b: the changes between versions of a chain of every shape -- a copy-only log backup, a full in the middle and its differential, a RESTORE starting a new fork, a tail-log backup, a hole, a TRUNCATE read back to the older state's W
+# group: [mssql]
+#
+# test/data/backup/chain_shapes (test/backup/gen/chain_shapes*.sql, SQL Server 2025; made by generate.sh, run by default):
+# csh_full1, csh_log1 (T open), csh_log2 (DDL: c2 added to ddl_t, ren_old renamed ren_new, made created; T open),
+# csh_log3 (T TRUNCATEd tr, added ddl_t's t_col, committed), csh_copy (copy-only), csh_log4 (ddl_t.v int to bigint,
+# made dropped), csh_full2, csh_log5 (ddl_t's c2 dropped), csh_diff2, csh_log6; then csh_full2 RESTOREd WITH REPLACE (a
+# new recovery fork): csh_log7 (spanning the fork point: no version), csh_full3, csh_log8 (fork_t made), csh_tail
+# (NORECOVERY). compare_feed.py checks every pair (the older state plus the changes equals the newer; the schema's
+# changes against the two catalogs), compare_rows.sh's RECOVERY_CHAIN each version against RESTORE along its path.
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+CALL enable_logging(level := 'debug');
+
+statement ok
+ATTACH 'test/data/backup/chain_shapes/csh_*.[bt][ar][kn]' AS ch (TYPE mssql_backup, history true, recovery true);
+
+# 13 versions of 14 backups: csh_log7, across the fork point, is left out (D12: a state across a restore is not read
+# yet); the copy-only csh_copy a version of its own, on no other's path; csh_full3 past the break; the tail-log backup a
+# version over csh_log8.
+query ITTTI
+SELECT snapshot_id, backup_type, is_copy_only, history_break, len(log_files) FROM ch.snapshots() ORDER BY 1;
+----
+1	full	false	false	NULL
+2	log	false	false	1
+3	log	false	false	2
+4	log	false	false	3
+5	log	true	false	4
+6	log	false	false	4
+7	full	false	false	NULL
+8	log	false	false	1
+9	differential	false	false	NULL
+10	log	false	false	1
+11	full	false	true	NULL
+12	log	false	false	1
+13	log	false	false	2
+
+query T
+SELECT [regexp_extract(f, '[^/]+$') FOR f IN log_files] FROM ch.snapshots() WHERE snapshot_id IN (5, 6, 13) ORDER BY snapshot_id;
+----
+[csh_log1.trn, csh_log2.trn, csh_log3.trn, csh_copy.trn]
+[csh_log1.trn, csh_log2.trn, csh_log3.trn, csh_log4.trn]
+[csh_log8.trn, csh_tail.trn]
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE '%csh_log7.trn" is left out of the history: a log backup across the recovery fork point%';
+----
+true
+
+# A log version of two log backups or more reads the pages laid out in an earlier one of them: lob's root, laid out in
+# csh_log1 over a zero unit of csh_full1, in csh_log2's version; ddl_t's in csh_copy's (C4b: the scan looked for them in
+# the version's own log alone).
+# Every document whole (a value on a page passed over would read as NULL under the default fuzzy).
+query IIIIII
+SELECT (SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', 'lob', version := 3)),
+	(SELECT count(doc) FROM mssql_backup_scan('ch', 'dbo', 'lob', version := 3)),
+	(SELECT sum(length(doc)) FROM mssql_backup_scan('ch', 'dbo', 'lob', version := 3)),
+	(SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', 'ddl_t', version := 5)),
+	(SELECT sum(v) FROM mssql_backup_scan('ch', 'dbo', 'ddl_t', version := 5)),
+	(SELECT count(c2) FROM mssql_backup_scan('ch', 'dbo', 'ddl_t', version := 5));
+----
+100	100	378035	300	45150	100
+
+# The older state's W reached back along its path (C3's logged_to_watermark): T, open at csh_log2, began in csh_log1 and
+# TRUNCATEd tr after csh_log2, so the step from csh_log2's version reads csh_log1, csh_log2 and csh_log3 for it.
+statement ok
+CREATE TABLE before_truncates AS SELECT count(*) FILTER (WHERE message LIKE '%read from 3 backups%') AS n,
+	count(*) FILTER (WHERE message NOT LIKE '%read from 3 backups%') AS other
+FROM duckdb_logs WHERE message LIKE '%TRUNCATEs between the states read from%';
+
+query TT
+SELECT name, schema_events FROM mssql_backup_changed_tables('ch', start_version := 3, end_version := 4) WHERE name = 'tr';
+----
+tr	[table_truncated]
+
+# Read from the three (csh_log2's own and csh_log3, and csh_log1 for T's BEGIN), never from fewer.
+query II
+SELECT count(*) FILTER (WHERE message LIKE '%read from 3 backups%') - (SELECT n FROM before_truncates) > 0,
+	count(*) FILTER (WHERE message NOT LIKE '%read from 3 backups%') - (SELECT other FROM before_truncates)
+FROM duckdb_logs WHERE message LIKE '%TRUNCATEs between the states read from%';
+----
+true	0
+
+query TTI
+SELECT change_type, _mssql_cause, count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'tr', start_version := 3, end_version := 4)
+GROUP BY ALL ORDER BY ALL;
+----
+delete	truncate	500
+insert	NULL	10
+
+# The schema's changes from the first full to csh_log4's version: made created and dropped between them is none.
+query TTTTT
+SELECT change_type, name, column_name, sql_type, old_sql_type FROM mssql_backup_schema_changes('ch', start_version := 1, end_version := 6)
+WHERE NOT is_ms_shipped ORDER BY ALL;
+----
+column_added	ddl_t	c2	int	NULL
+column_added	ddl_t	t_col	int	NULL
+column_type_changed	ddl_t	v	bigint	int
+table_renamed	ren_new	NULL	NULL	NULL
+table_truncated	tr	NULL	NULL	NULL
+
+# The copy-only log backup: from csh_log3's version to it, and on from it to csh_log4's (whose path passes it by).
+query TTT
+SELECT name, row_changes, schema_events FROM mssql_backup_changed_tables('ch', start_version := 4, end_version := 5)
+WHERE NOT starts_with(name, 'sys') AND NOT starts_with(name, 'plan_persist') ORDER BY name;
+----
+k	true	NULL
+made	true	NULL
+
+query TTT
+SELECT name, row_changes, schema_events FROM mssql_backup_changed_tables('ch', start_version := 5, end_version := 6)
+WHERE NOT starts_with(name, 'sys') AND NOT starts_with(name, 'plan_persist') ORDER BY name;
+----
+ddl_t	true	[column_type_changed]
+h	true	NULL
+k	true	NULL
+made	false	[table_dropped]
+
+# Over the mid-chain full: its differential's log backup and the column dropped after the full.
+query TT
+SELECT change_type, name FROM mssql_backup_schema_changes('ch', start_version := 7, end_version := 10) WHERE NOT is_ms_shipped;
+----
+column_dropped	ddl_t
+
+# Across the RESTORE (a history break): every table reloads, its rows every row of the newer state as inserts.
+query TTI
+SELECT type, change_type, count(*) FROM mssql_backup_schema_changes('ch', start_version := 10, end_version := 11)
+GROUP BY ALL ORDER BY ALL;
+----
+IT	table_reload	43
+S	table_reload	72
+U	table_reload	7
+
+query TI
+SELECT change_type, count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 10, end_version := 11)
+GROUP BY ALL;
+----
+insert	1991
+
+query II
+WITH q AS (SELECT _mssql_rid, id, v, note FROM mssql_backup_scan('ch', 'dbo', 'k', version := 11)),
+	ins AS (SELECT _mssql_rid, id, v, note FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 10, end_version := 11))
+SELECT (SELECT count(*) FROM (FROM q EXCEPT ALL FROM ins)), (SELECT count(*) FROM (FROM ins EXCEPT ALL FROM q));
+----
+0	0
+
+# The tail-log backup's step on the new fork.
+query TTI
+SELECT 'fork_t', change_type, count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'fork_t', start_version := 12, end_version := 13)
+GROUP BY ALL
+UNION ALL
+SELECT 'k', change_type, count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 12, end_version := 13)
+GROUP BY ALL ORDER BY ALL;
+----
+fork_t	update_postimage	10
+fork_t	update_preimage	10
+k	delete	6
+
+statement ok
+DETACH ch
+
+# A hole: the files without csh_log2. csh_log3, csh_copy and csh_log4 are left out (past the hole) until csh_full2, a
+# base again; the step from csh_log1's version over the hole reads every page of the newer state (none of its log
+# backups starts where the older one's ends), and the older state plus its changes is the newer.
+statement ok
+SET VARIABLE hole = (SELECT list(file ORDER BY file) FROM glob('test/data/backup/chain_shapes/csh_*.[bt][ar][kn]')
+	WHERE file NOT LIKE '%csh_log2.trn');
+
+query IT
+SELECT snapshot_id, backup_type FROM mssql_backup_snapshots(getvariable('hole')) ORDER BY 1;
+----
+1	full
+2	log
+3	full
+4	log
+5	differential
+6	log
+7	full
+8	log
+9	log
+
+statement ok
+CREATE TABLE before_hole AS SELECT count(*) AS n FROM duckdb_logs
+WHERE message LIKE '%the step''s pages not read from its log backups: none of them starts at LSN%';
+
+query TI
+SELECT change_type, count(*) FROM mssql_backup_table_changes(getvariable('hole'), 'dbo', 'k', start_version := 2, end_version := 3,
+	recovery := true) GROUP BY ALL ORDER BY ALL;
+----
+delete	11
+insert	2
+update_postimage	82
+update_preimage	82
+
+query I
+SELECT count(*) - (SELECT n FROM before_hole) > 0 FROM duckdb_logs
+WHERE message LIKE '%the step''s pages not read from its log backups: none of them starts at LSN%';
+----
+true
+
+query II
+WITH c AS (FROM mssql_backup_table_changes(getvariable('hole'), 'dbo', 'k', start_version := 2, end_version := 3, recovery := true)),
+	p AS (SELECT _mssql_rid, id, v, note FROM mssql_backup_scan(getvariable('hole'), 'dbo', 'k', version := 2, recovery := true)),
+	q AS (SELECT _mssql_rid, id, v, note FROM mssql_backup_scan(getvariable('hole'), 'dbo', 'k', version := 3, recovery := true)),
+	applied AS (SELECT * FROM p WHERE _mssql_rid NOT IN (SELECT _mssql_rid FROM c WHERE change_type IN ('delete', 'update_preimage'))
+		UNION ALL SELECT _mssql_rid, id, v, note FROM c WHERE change_type IN ('insert', 'update_postimage'))
+SELECT (SELECT count(*) FROM (FROM applied EXCEPT ALL FROM q)), (SELECT count(*) FROM (FROM q EXCEPT ALL FROM applied));
+----
+0	0
+
+# C4b-2, test/data/backup/chain_damaged (chain_damaged*.sql, 2025): a tail-log backup WITH NO_TRUNCATE of a database
+# whose data file was removed (RECOVERY_PENDING) -- HEADERONLY's HasIncompleteMetaData, a copy-only log backup -- is a
+# version over its path, read as RESTORE of cdm_full, cdm_log1 and cdm_tail gives it: 990 rows of k, v summing to 1192
+# (measured on 2025).
+query TTTT
+SELECT backup_type, is_copy_only, is_damaged, has_incomplete_metadata FROM mssql_backup_info('test/data/backup/chain_damaged/cdm_tail.trn');
+----
+log	true	false	true
+
+query TTT
+SELECT [f.filegroup_name FOR f IN files], [f.unique_id IS NULL FOR f IN files], [f.is_present FOR f IN files]
+FROM mssql_backup_info('test/data/backup/chain_damaged/cdm_tail.trn');
+----
+[PRIMARY, NULL]	[true, false]	[false, true]
+
+query ITI
+SELECT snapshot_id, backup_type, len(log_files) FROM mssql_backup_snapshots('test/data/backup/chain_damaged/cdm_*.[bt][ar][kn]') ORDER BY 1;
+----
+1	full	NULL
+2	log	1
+3	log	2
+
+query IIT
+SELECT count(*), sum(v), (SELECT fuzzy_status FROM mssql_backup_tables('test/data/backup/chain_damaged/cdm_*.[bt][ar][kn]', version := 3,
+	recovery := true) WHERE table_name = 'k')
+FROM mssql_backup_scan('test/data/backup/chain_damaged/cdm_*.[bt][ar][kn]', 'dbo', 'k', version := 3, recovery := true);
+----
+990	1192	recovered

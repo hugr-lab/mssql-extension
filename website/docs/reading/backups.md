@@ -161,6 +161,7 @@ and any set to an encrypted media set.
 | `key_algorithm` | `VARCHAR` | the backup's key: `aes_128`, `aes_192`, `aes_256` or `triple_des_3key` (HEADERONLY's KeyAlgorithm); NULL without the key, which alone tells it |
 | `tde`, `tde_thumbprint` | `BOOLEAN`, `BLOB` | a backup of a TDE database, and the thumbprint of the certificate its database encryption key is wrapped by |
 | `has_backup_checksums` | `BOOLEAN` | `BACKUP … WITH CHECKSUM` |
+| `is_damaged`, `has_incomplete_metadata` | `BOOLEAN` | HEADERONLY's `IsDamaged` (a backup taken `WITH CONTINUE_AFTER_ERROR` of a damaged database) and `HasIncompleteMetaData` (a tail-log backup `WITH NO_TRUNCATE` of a database whose data file is gone): said, not refused -- such a tail-log backup is a version of a history and reads as `RESTORE` gives it |
 | `backup_size`, `compressed_size` | `BIGINT` | `BackupSize` / `CompressedBackupSize`; equal for an uncompressed backup; `compressed_size` NULL when the backup does not record it |
 | `page_count` | `BIGINT` | NULL for now |
 | `log_tail_bytes` | `BIGINT` | the bytes of log the backup carries |
@@ -931,6 +932,11 @@ recovery fork or another family GUID: the database restored or recreated between
 set in its files (`full_position`, `diff_position`, `log_positions`: see
 [Files of several backup sets](#files-of-several-backup-sets)). It takes
 files too, with no `ATTACH`, reading each one's header only.
+
+A tail-log backup is a version like any other log backup: the one taken `WITH NORECOVERY` before a restore, and one
+taken `WITH NO_TRUNCATE` of a damaged database (`mssql_backup_info`'s `has_incomplete_metadata`), read as `RESTORE`
+gives it. Across a restore's new recovery fork (`history_break`) every table reloads: the change functions list every
+row of the newer state as an insert.
 
 The `ATTACH` reads every file's header, one after another, and the default version's pages; nothing
 else until a version is read. Left out with a WARNING in `duckdb_logs`: a log backup no base reaches

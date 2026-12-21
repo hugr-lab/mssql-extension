@@ -1,0 +1,3 @@
+cdm_full|cdm_full.bak
+cdm_log1|cdm_log1.trn
+cdm_tail|cdm_tail.trn

@@ -1,0 +1,14 @@
+csh_full1|csh_full1.bak
+csh_log1|csh_log1.trn
+csh_log2|csh_log2.trn
+csh_log3|csh_log3.trn
+csh_copy|csh_copy.trn
+csh_log4|csh_log4.trn
+csh_full2|csh_full2.bak
+csh_log5|csh_log5.trn
+csh_diff2|csh_diff2.bak
+csh_log6|csh_log6.trn
+csh_log7|csh_log7.trn
+csh_full3|csh_full3.bak
+csh_log8|csh_log8.trn
+csh_tail|csh_tail.trn

@@ -96,6 +96,8 @@ std::vector<Column> Columns() {
 			{"tde", LogicalType::BOOLEAN},
 			{"tde_thumbprint", LogicalType::BLOB},
 			{"has_backup_checksums", LogicalType::BOOLEAN},
+			{"is_damaged", LogicalType::BOOLEAN},
+			{"has_incomplete_metadata", LogicalType::BOOLEAN},
 			{"backup_size", LogicalType::BIGINT},
 			{"compressed_size", LogicalType::BIGINT},
 			{"page_count", LogicalType::BIGINT},
@@ -291,6 +293,9 @@ std::vector<Value> InfoRow(const OpenedHeaders &opened) {
 	row.push_back(Value::BOOLEAN(tde));
 	row.push_back(tde ? Value::BLOB(dek_certificate.data(), dek_certificate.size()) : Value(LogicalType::BLOB));
 	row.push_back(Value::BOOLEAN(checksums));
+	// HEADERONLY's IsDamaged and HasIncompleteMetaData (spec 090 C4b-2): said, never a refusal.
+	row.push_back(Value::BOOLEAN(set.is_damaged));
+	row.push_back(Value::BOOLEAN(set.has_incomplete_metadata));
 	// The BackupSize the trailer records (checked against the layout's when the files were opened).
 	row.push_back(
 		Value::BIGINT(static_cast<int64_t>(set.recorded_backup_size ? set.recorded_backup_size : backup_size)));

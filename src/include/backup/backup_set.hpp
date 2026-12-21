@@ -153,6 +153,11 @@ struct BackupSetHeader {
 	//! HEADERONLY's HasBulkLoggedData: a log backup whose data section holds the extents of a minimally logged
 	//! operation (E25), whatever the recovery model at its end (bulk_logged's bl_log_bulk: FULL). Spec 090 C3.
 	bool has_bulk_logged_data = false;
+	//! HEADERONLY's IsDamaged (Flags 0x20: a backup taken WITH CONTINUE_AFTER_ERROR of a damaged database; the bit as
+	//! documented, not met yet) and HasIncompleteMetaData (Flags 0x80: a tail-log backup WITH NO_TRUNCATE of a database
+	//! whose data file is gone, measured on 2025: chain_damaged's cdm_tail). Read like any other: spec 090 C4b-2.
+	bool is_damaged = false;
+	bool has_incomplete_metadata = false;
 	//! A differential's base; zero for any other backup.
 	Lsn differential_base_lsn;
 	Guid differential_base_guid;

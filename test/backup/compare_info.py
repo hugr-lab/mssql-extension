@@ -276,6 +276,8 @@ def compare_set(c, name, files, info, file_rows, header, label, filelist):
     expect("tde", "true" if tde_thumbprints else "false")
     c.check(where, "tde_thumbprint", blob_hex(ours("tde_thumbprint")), tde_thumbprints[0] if tde_thumbprints else None)
     expect("has_backup_checksums", boolean(h["HasBackupChecksums"]))
+    expect("is_damaged", boolean(h["IsDamaged"]))
+    expect("has_incomplete_metadata", boolean(h["HasIncompleteMetaData"]))
     # sys.databases spells it BULK_LOGGED; HEADERONLY BULK-LOGGED.
     expect("recovery_model", None if h["RecoveryModel"] is None else h["RecoveryModel"].replace("-", "_"))
     for field in UNLOCATED:
@@ -308,7 +310,10 @@ def compare_set(c, name, files, info, file_rows, header, label, filelist):
                               ("filegroup_id", "FileGroupId")]:
             c.check(fw, field, of_file(field), row[theirs])
         c.check(fw, "type", of_file("type"), {"D": "data", "L": "log"}.get(row["Type"], row["Type"]))
-        c.check(fw, "unique_id", upper(of_file("unique_id")), row["UniqueId"])
+        # A zero GUID is none: a tail-log backup with incomplete metadata records none for a data file it could not
+        # read (spec 090 C4b-2); the reader says NULL, FILELISTONLY zeros.
+        zero = "00000000-0000-0000-0000-000000000000"
+        c.check(fw, "unique_id", upper(of_file("unique_id")), None if row["UniqueId"] == zero else row["UniqueId"])
         c.check(fw, "is_present", of_file("is_present"), {"1": "true", "0": "false"}.get(row["IsPresent"], row["IsPresent"]))
         c.check(fw, "tde_thumbprint", blob_hex(of_file("tde_thumbprint")), row.get("TDEThumbprint"))
         for field in FILE_UNLOCATED:
