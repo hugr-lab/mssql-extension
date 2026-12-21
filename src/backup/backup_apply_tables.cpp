@@ -181,6 +181,12 @@ std::string TableScope::Describe() const {
 
 std::string LakeTypeOf(const std::string &duckdb_type, std::string &crs) {
 	crs.clear();
+	if (duckdb_type == "JSON") {
+		// Never JSON (DuckDB's JSON is a type over VARCHAR): a value DuckDB's parser refuses (a lone surrogate's
+		// escape, which SQL Server keeps) is written into Parquet as JSON and makes the whole table unreadable there. A
+		// json column's lake type is the call's json_type (ReadSourceTables).
+		return "VARCHAR";
+	}
 	if (StringUtil::StartsWith(duckdb_type, "GEOMETRY(")) {
 		// GEOMETRY('OGC:CRS84'): DuckLake stores the type as `geometry`, with no CRS.
 		auto inner = duckdb_type.substr(9, duckdb_type.size() - 10);
@@ -211,6 +217,16 @@ std::string LakeTypeOf(const std::string &duckdb_type, std::string &crs) {
 
 std::string LakeValueExpression(const SourceColumn &column, const std::string &qualifier) {
 	const auto value = Column(qualifier, column.duckdb_name);
+	if (column.sql_type == "json" && column.lake_type == "VARCHAR") {
+		// The document's text: as read, or a VARIANT's (the source attached with json_as 'variant') as JSON.
+		return column.duckdb_type == "VARIANT" ? "CAST(CAST(" + value + " AS JSON) AS VARCHAR)"
+											   : "CAST(" + value + " AS VARCHAR)";
+	}
+	if (column.sql_type == "json" && column.lake_type == "VARIANT" && column.duckdb_type != "VARIANT") {
+		// The text as DuckDB's JSON -> VARIANT cast reads it, as the reader's json_as 'variant' does: a document DuckDB
+		// cannot read (a lone surrogate's escape) is NULL.
+		return "TRY_CAST(TRY_CAST(CAST(" + value + " AS VARCHAR) AS JSON) AS VARIANT)";
+	}
 	if (column.duckdb_type == "VARIANT") {
 		// D6: DuckLake refuses a write holding one of these tags. A sql_variant's datetime2(0-3) is a TIMESTAMP,
 		// exactly; its time(7) and datetimeoffset(7) lose the 100 ns digit, truncated as the columns of those types
@@ -233,7 +249,7 @@ std::string LakeValueExpression(const SourceColumn &column, const std::string &q
 }
 
 std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::string &source, int64_t version,
-										  const TableScope &scope) {
+										  const TableScope &scope, bool json_variant) {
 	const auto at = ", version := " + std::to_string(version) + ", recovery := true)";
 	const auto rows = session.Query(
 		"SELECT object_id, schema_name, table_name, fuzzy_status, decodable, reason, list_transform(columns, lambda c: "
@@ -276,6 +292,9 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 				continue;
 			}
 			c.lake_type = LakeTypeOf(c.duckdb_type, c.crs);
+			if (c.sql_type == "json") {
+				c.lake_type = json_variant ? "VARIANT" : "VARCHAR";	 // the call's json_type, whatever json_as read
+			}
 			t.columns.push_back(std::move(c));
 		}
 		// mssql_backup_table_changes adds these to a table's own columns, and a keyless table's lake form adds

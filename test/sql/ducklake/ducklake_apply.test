@@ -144,6 +144,7 @@ query TTI
 SELECT key, value = getvariable('v3')::VARCHAR, commits FROM lake.__mssql_backup.config ORDER BY key;
 ----
 head	true	3
+json_type	false	NULL
 registry_version	false	NULL
 schemas	false	NULL
 source_database	false	NULL

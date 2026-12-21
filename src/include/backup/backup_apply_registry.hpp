@@ -62,6 +62,8 @@ struct RegistryState {
 	//! The scope the first step fixed (`config`), and whether one is there.
 	TableScope scope;
 	bool scope_set = false;
+	//! The json columns' lake type the first step fixed (`config` key json_type: variant / varchar), empty when none.
+	std::string json_type;
 };
 
 RegistryState ReadRegistry(ApplySession &session, const std::string &lake);
@@ -93,7 +95,8 @@ std::string InsertImportsSql(const std::string &lake, const std::vector<const st
 std::string HeadSql(const std::string &lake, const std::string &backup_set, bool first);
 
 //! The `config` rows the registry starts with: its layout version, the database it follows and the scope.
-std::string ConfigStartSql(const std::string &lake, const SourceVersion &first, const TableScope &scope);
+std::string ConfigStartSql(const std::string &lake, const SourceVersion &first, const TableScope &scope,
+						   const std::string &json_type);
 
 //! Q's `imports` row with role `loading` goes when its step commits (D11).
 std::string DropLoadingSql(const std::string &lake, const std::string &backup_set);

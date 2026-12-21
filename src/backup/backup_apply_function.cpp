@@ -404,6 +404,9 @@ struct ApplyBindData : public TableFunctionData {
 	//! text.
 	std::map<std::string, std::string> sorting;
 	std::map<std::string, std::string> partitioning;
+	//! A json column's lake type, the target profile's (D6, D9): a VARIANT where the target holds one -- DuckLake does
+	//! --, else a VARCHAR (its text). Recorded at the first step in `config` (json_type), which a lake keeps.
+	std::string json_type = "variant";
 
 	bool SupportStatementCache() const override {
 		return false;
@@ -792,6 +795,11 @@ std::vector<std::string> TableLoadStatements(const ApplyBindData &bind, int64_t 
 	return sql;
 }
 
+//! The json columns' lake type: the one the lake was made with (`config`), else the target profile's.
+std::string JsonTypeOf(const ApplyBindData &bind, const RegistryState &registry) {
+	return registry.json_type.empty() ? bind.json_type : registry.json_type;
+}
+
 //! The tables' part of a step from the head P to Q, in `mirror` (PR 2b). Each registered table moves from its own
 //! version (D8): the head's, or the one it lags at; a table the source no longer has is dropped; one the lake lacks is
 //! loaded (D11), in the step's transaction when the source made it in the step or under 'atomic', else in a commit of
@@ -799,11 +807,11 @@ std::vector<std::string> TableLoadStatements(const ApplyBindData &bind, int64_t 
 //! has its rows replaced: D5's DDL and D7's comparison by key come with PR 2c. An unrecoverable table is skipped (it
 //! lags, D8) or refuses the step (`unrecoverable := 'strict'`).
 StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const ApplyState &state,
-					  const PlannedStep &step, const TableScope &scope,
+					  const PlannedStep &step, const TableScope &scope, const std::string &json_type,
 					  const std::vector<RegisteredTable> &registered) {
 	StepWork work;
 	const auto &q = state.versions[step.q];
-	auto source_tables = ReadSourceTables(session, bind.source, q.number, scope);
+	auto source_tables = ReadSourceTables(session, bind.source, q.number, scope, json_type == "variant");
 	std::map<int32_t, SourceTable *> by_id;
 	for (auto &t : source_tables) {
 		ApplyLayoutOptions(bind, t);
@@ -1055,7 +1063,7 @@ std::vector<std::string> LoadCommitStatements(const ApplyBindData &bind, const A
 	const auto &q = state.versions[step.q];
 	if (!registry.complete) {
 		statements = RegistryDdl(bind.lake);
-		statements.push_back(ConfigStartSql(bind.lake, q, scope));
+		statements.push_back(ConfigStartSql(bind.lake, q, scope, JsonTypeOf(bind, registry)));
 	}
 	for (const auto &s : load.sql) {
 		statements.push_back(s);
@@ -1086,7 +1094,7 @@ std::vector<PlannedStatement> StepStatements(const ApplyBindData &bind, const Ap
 		for (auto &s : RegistryDdl(bind.lake)) {
 			statements.push_back({std::move(s), ""});
 		}
-		statements.push_back({ConfigStartSql(bind.lake, q, scope), ""});
+		statements.push_back({ConfigStartSql(bind.lake, q, scope, JsonTypeOf(bind, registry)), ""});
 	}
 	for (const auto &s : work.statements) {
 		statements.push_back(s);
@@ -1147,7 +1155,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 	for (const auto &step : steps) {
 		const auto &q = state.versions[step.q];
 		RequireSameSource(state.registry, q);
-		auto work = PlanStepWork(session, bind, state, step, scope, registered);
+		auto work = PlanStepWork(session, bind, state, step, scope, JsonTypeOf(bind, state.registry), registered);
 		int32_t commit = 0;
 		auto emit = [&](const std::vector<std::string> &statements) {
 			commit++;
@@ -1244,7 +1252,7 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 				RequireSameSource(state.registry, state.versions[step.q]);
 				const auto registered =
 					state.registry.complete ? ReadRegisteredTables(session, bind.lake) : std::vector<RegisteredTable>();
-				work = PlanStepWork(session, bind, state, step, scope, registered);
+				work = PlanStepWork(session, bind, state, step, scope, JsonTypeOf(bind, state.registry), registered);
 				planned = true;
 				next_load = 0;
 			}

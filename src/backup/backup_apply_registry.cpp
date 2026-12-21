@@ -166,7 +166,7 @@ RegistryState ReadRegistry(ApplySession &session, const std::string &lake) {
 	}
 	const auto config =
 		session.Query("SELECT key, value, commits, TRY_CAST(value AS VARCHAR[]) FROM " + RegistryTable(lake, "config") +
-					  " WHERE key IN ('head', 'source_family', 'source_database', 'tables', 'schemas')");
+					  " WHERE key IN ('head', 'source_family', 'source_database', 'tables', 'schemas', 'json_type')");
 	for (size_t i = 0; i < config.size(); i++) {
 		const auto key = Text(config[i][0]);
 		if (key == "tables" || key == "schemas") {
@@ -182,6 +182,8 @@ RegistryState ReadRegistry(ApplySession &session, const std::string &lake) {
 			state.head.backup_set = Text(config[i][1]);
 			state.commits = BigintOr(config[i][2], 0);
 			state.head_row = true;
+		} else if (key == "json_type") {
+			state.json_type = Text(config[i][1]);
 		} else if (key == "source_family") {
 			state.source_family = Text(config[i][1]);
 		} else if (key == "source_database") {
@@ -294,12 +296,14 @@ std::string HeadSql(const std::string &lake, const std::string &backup_set, bool
 		   "commits = commits + 1 WHERE key = 'head'";
 }
 
-std::string ConfigStartSql(const std::string &lake, const SourceVersion &first, const TableScope &scope) {
+std::string ConfigStartSql(const std::string &lake, const SourceVersion &first, const TableScope &scope,
+						   const std::string &json_type) {
 	return "INSERT INTO " + RegistryTable(lake, "config") + " (key, value, commits) VALUES ('registry_version', '" +
 		   std::to_string(REGISTRY_VERSION) + "', NULL), ('source_family', " + SQLString::ToString(first.family) +
 		   ", NULL), ('source_database', " + SQLString::ToString(first.database_name) + ", NULL), ('tables', " +
 		   SQLString::ToString(TableScope::ConfigText(scope.tables)) + ", NULL), ('schemas', " +
-		   SQLString::ToString(TableScope::ConfigText(scope.schemas)) + ", NULL)";
+		   SQLString::ToString(TableScope::ConfigText(scope.schemas)) + ", NULL), ('json_type', " +
+		   SQLString::ToString(json_type) + ", NULL)";
 }
 
 std::string DropLoadingSql(const std::string &lake, const std::string &backup_set) {

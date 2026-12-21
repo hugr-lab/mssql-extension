@@ -10,6 +10,8 @@ require mssql
 
 require icu
 
+require json
+
 statement ok
 SET memory_limit = '8GB';
 
@@ -447,6 +449,67 @@ true	0
 
 statement ok
 DETACH lvar;
+
+# json (SQL Server 2025): a VARIANT in the lake, the DuckLake profile's (owner, 2026-12-21: Parquet prunes rowgroups by
+# a VARIANT's statistics; a VARCHAR only for a target that holds no VARIANT), never a JSON -- a value DuckDB's JSON
+# refuses (a lone surrogate's escape) left the Parquet file unreadable. The text read as DuckDB's JSON -> VARIANT cast
+# reads it, so the lake equals the source attached with json_as 'variant', that document NULL in both.
+statement ok
+ATTACH 'test/data/backup/json/*.bak' AS js (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'test/data/backup/json/*.bak' AS jv (TYPE mssql_backup, history true, recovery true, json_as 'variant');
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_json.ducklake' AS ljs (DATA_PATH '{TEST_DIR}/tables_json/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('js', 'ljs');
+----
+2
+
+query TT
+SELECT DISTINCT duckdb_type, lake_type FROM ljs.__mssql_backup.columns WHERE sql_type = 'json';
+----
+JSON	VARIANT
+
+query T
+SELECT value FROM ljs.__mssql_backup.config WHERE key = 'json_type';
+----
+variant
+
+query III
+SELECT (SELECT count(*) FROM (SELECT * FROM ljs.dbo.j_corpus EXCEPT ALL SELECT * FROM jv.dbo.j_corpus)),
+       (SELECT count(*) FROM (SELECT * FROM jv.dbo.j_corpus EXCEPT ALL SELECT * FROM ljs.dbo.j_corpus)),
+       (SELECT count(*) FROM js.dbo.j_corpus WHERE j::VARCHAR LIKE '%\uD800%') > 0;
+----
+0	0	true
+
+statement ok
+DETACH ljs;
+
+# The source attached with json_as 'variant': its VARIANT kept.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_json_variant.ducklake' AS ljv (DATA_PATH '{TEST_DIR}/tables_json_variant/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('jv', 'ljv');
+----
+2
+
+query TT
+SELECT DISTINCT duckdb_type, lake_type FROM ljv.__mssql_backup.columns WHERE sql_type = 'json';
+----
+VARIANT	VARIANT
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM ljv.dbo.j_corpus EXCEPT ALL SELECT * FROM jv.dbo.j_corpus)),
+       (SELECT count(*) FROM (SELECT * FROM jv.dbo.j_corpus EXCEPT ALL SELECT * FROM ljv.dbo.j_corpus));
+----
+0	0
+
+statement ok
+DETACH ljv;
 
 # TRUNCATEs, a SWITCH OUT, partitions, REBUILDs (moves): each version equals the source.
 statement ok

@@ -291,7 +291,13 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   - `vector` → `LIST(FLOAT)`: DuckLake has no ARRAY (`DL/common/ducklake_types.cpp:19-52,74-80`);
   - strings without a collation (DuckLake refuses collated VARCHAR, `:181-184`), the collation and code
     page kept in the registry;
-  - no alias types but JSON (`:158-164`).
+  - no alias types but JSON (`:158-164`) -- and a json column is not a JSON in the lake all the same (owner,
+    2026-12-21, PR 2b): a VARIANT where the target holds one, DuckLake among them (Parquet prunes rowgroups by a
+    VARIANT's statistics), a VARCHAR -- its text -- only for a target that holds none; the target profile's choice, not
+    the source's `json_as` (which says how the backup is read) and no option of the call, recorded at the first step
+    (`config` json_type). The text becomes a VARIANT as DuckDB's JSON -> VARIANT cast reads it, as the reader's
+    `json_as 'variant'` does (a source attached so is kept as it is): a document DuckDB cannot read, a lone surrogate's
+    escape SQL Server keeps, is NULL. As a JSON it was written into Parquet and left the file unreadable.
 
   The source ATTACH's `datetime2_7_as`, `geometry_as` and `json_as` options decide the rest, as for any
   reader of the backup. Task 7 measured two more limits
@@ -1158,9 +1164,10 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      `page_window`, `xml_window`, `columnstore_window`, `undo_keys`), `keys`, `lob_changes`, `bulk_logged`,
      `boot_change`, `columnstore_more` / `_rebuild`, `vector`, `xml`, `sparse`, `clr_types`, `datetime2`; `variant` but
      for D6's truncated digit.
-   - Found, open: the `json` fixture holds a value DuckDB's JSON type refuses (a lone surrogate, `{"\uD800":…}`). DuckLake
-     writes it into Parquet as JSON and cannot read the file back ("Malformed JSON … no low surrogate"), so the table
-     is unreadable. D6 keeps JSON a JSON column; the owner's call whether it is VARCHAR in the lake instead.
+   - Found, decided (owner, 2026-12-21): the `json` fixture holds a value DuckDB's JSON type refuses (a lone surrogate,
+     `{"\uD800":…}`). DuckLake wrote it into Parquet as JSON and could not read the file back ("Malformed JSON … no low
+     surrogate"): the table unreadable. A json column is a VARIANT in DuckLake, that document NULL as the reader's
+     `json_as 'variant'` has it, and a VARCHAR only for a target holding no VARIANT (D6).
    - Found, 090's (reported): the `chain` history without its differentials does not read version 14 (c12's log, the
      BULK_LOGGED window, over the full and its logs): a page an earlier log of the path formatted, on the catalog's
      system-table walk. `ducklake_apply.test`'s steps over that history stop at version 13 until the fix.

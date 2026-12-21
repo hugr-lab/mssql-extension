@@ -109,16 +109,18 @@ struct TableScope {
 };
 
 //! D6: the lake's type for a reader's type -- a fixed-size array (a vector column) a LIST, a GEOMETRY with a CRS a
-//! plain GEOMETRY (its CRS returned in `crs`); every other type as it is.
+//! plain GEOMETRY (its CRS returned in `crs`), a JSON a VARCHAR (a json column's is the call's json_type:
+//! ReadSourceTables); every other type as it is.
 std::string LakeTypeOf(const std::string &duckdb_type, std::string &crs);
 
 //! The expression that puts a source column into its lake form: a cast where the type changes, and a VARIANT's
 //! values retagged where DuckLake refuses their tag (D6). `qualifier`: the relation the column is read from.
 std::string LakeValueExpression(const SourceColumn &column, const std::string &qualifier);
 
-//! The source's tables at version `version` in `scope`, each with its columns and D4's key; read under recovery.
+//! The source's tables at version `version` in `scope`, each with its columns and D4's key; read under recovery. A
+//! json column (SQL Server 2025's type) is a VARIANT in the lake under `json_variant`, else a VARCHAR.
 std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::string &source, int64_t version,
-										  const TableScope &scope);
+										  const TableScope &scope, bool json_variant);
 
 //! The registry's `tables` rows (live and dropped), with their `columns`.
 std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const std::string &lake);
