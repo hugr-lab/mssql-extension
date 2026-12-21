@@ -396,3 +396,24 @@ query TTT
 SELECT t.schema_name, c.lake_type, c.note LIKE '%more than 1000 distinct keys%' FROM moved.__mssql_backup.columns c JOIN moved.__mssql_backup.tables t USING (object_id) WHERE c.sql_type = 'json';
 ----
 dbo	VARCHAR	true
+
+# A plan of two steps carries the first one's decision, reason and all: its second step is the one planned once the first
+# was applied (roborev 3127: the column probed again, and the registry's rows written again)
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity_plan.ducklake' AS plan (DATA_PATH '{TEST_DIR}/identity_plan/');
+
+statement ok
+CREATE TABLE planned AS SELECT row_number() OVER () AS n, replace(statement, 'plan.', '') AS statement FROM mssql_backup_apply_plan('js', 'plan', tables := ['dbo.j_page']) WHERE step = 2;
+
+query I
+SELECT count(*) FROM mssql_backup_apply('js', 'plan', tables := ['dbo.j_page'], until := getvariable('j1'));
+----
+1
+
+statement ok
+CREATE TABLE after_first AS SELECT row_number() OVER () AS n, replace(statement, 'plan.', '') AS statement FROM mssql_backup_apply_plan('js', 'plan', tables := ['dbo.j_page']) WHERE step = 1;
+
+query III
+SELECT (SELECT count(*) FROM planned) > 0, (SELECT count(*) FROM planned) = (SELECT count(*) FROM after_first), (SELECT list(left(statement, 60) ORDER BY n) FROM planned) = (SELECT list(left(statement, 60) ORDER BY n) FROM after_first);
+----
+true	true	true

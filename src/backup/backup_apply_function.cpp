@@ -801,7 +801,7 @@ RegisteredTable RegisteredFrom(const SourceTable &table) {
 	r.lake_table = table.table_name;
 	r.key = table.key;
 	for (const auto &c : table.columns) {
-		r.columns.push_back({c.column_id, c.duckdb_name, c.duckdb_type, c.lake_type});
+		r.columns.push_back({c.column_id, c.duckdb_name, c.duckdb_type, c.lake_type, c.note});
 	}
 	r.described = DescribedAt(table);
 	r.sorting = table.sorting;
