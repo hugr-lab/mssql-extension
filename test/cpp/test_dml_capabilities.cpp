@@ -96,6 +96,19 @@ int main() {
 	CHECK(!unknown.utf8_collations, "unread properties send no string range");
 	CHECK(!syn.utf8_collations && !dw.utf8_collations, "Synapse sends no string range");
 
+	// Graph tables' internal columns (review of #848): left out where sys.columns has graph_type, never asked of a
+	// server that has none (the column does not exist before 2017: 207) or whose version is not known.
+	CHECK(DmlCapabilities::Resolve(DmlPlatform::SqlServer, 3, 14).graph_tables && s22.graph_tables,
+		  "SQL Server 2017 and later have graph tables");
+	CHECK(!DmlCapabilities::Resolve(DmlPlatform::SqlServer, 3, 13).graph_tables, "SQL Server 2016 has none");
+	CHECK(DmlCapabilities::Resolve(DmlPlatform::SqlServer, 5, 12).graph_tables &&
+			  DmlCapabilities::Resolve(DmlPlatform::SqlServer, 8, 12).graph_tables,
+		  "Azure SQL DB and Managed Instance have them");
+	CHECK(fabric_db.graph_tables, "a SQL database in Fabric has them");
+	CHECK(!fabric.graph_tables && !alias11.graph_tables, "Fabric's Warehouse has none");
+	CHECK(!syn.graph_tables && !dw.graph_tables, "Synapse has none");
+	CHECK(!unknown.graph_tables, "unread properties ask for no graph_type");
+
 	if (g_failures) {
 		std::cerr << g_failures << " failure(s)" << std::endl;
 		return 1;

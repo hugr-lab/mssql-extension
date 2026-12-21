@@ -212,7 +212,8 @@ inline RowIdKeyRejection Unusable(const RowIdKeyCandidate &c) {
 			r.reason = "its key column '" + col.name +
 					   "' is not among the table's columns as read (a graph table's internal column, which no query "
 					   "may name), so no rowid of it can be read";
-			r.unmatchable = true;
+			// Not `unmatchable`: no linked issue lifts it, and a key of the table's own columns is the way out (the
+			// general wording's advice, with its mssql_invalidate_cache hint; review of #848).
 			r.fault = RowIdKeyFault::NotRead;
 			r.column = static_cast<int32_t>(i);
 			return r;

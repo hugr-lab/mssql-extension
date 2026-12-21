@@ -55,6 +55,12 @@ own columns. The internal columns behind them (`graph_id_…`, `from_obj_id_…`
 has no `rowid` — its one unique index is on the internal `graph_id_…` — so an `UPDATE` / `DELETE` of it goes
 whole to the server or through its keyless path.
 
+The internal columns are told apart by the server's version, read at `ATTACH`. When that read failed, the
+version is read on the first connection the pool opens after it, or when an `UPDATE` / `DELETE` / `MERGE` is
+planned on the catalog. Until then a graph table's internal columns are listed, and reading it fails with the
+server's error 13908: the pool hands the `ATTACH`'s connection out again while it stays open. Once the version
+is read, `mssql_invalidate_cache(...)` loads the table's columns again.
+
 ### The default schema is `dbo`
 
 After `USE <catalog>`, unqualified names resolve against `dbo`:
