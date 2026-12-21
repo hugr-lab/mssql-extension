@@ -150,6 +150,7 @@ const CodeName CONTEXT_NAMES[] = {
 	{0x1c, "LCX_UNLINKED_REORG_PAGE"},	 // met on 2017 - 2025 (chain_c05: DBCC SHRINKFILE's LOP_INSYSXACT records)
 	{0x1d, "LCX_BULK_OPERATION_PAGE"},	 // met on 2017, 2022, 2025 (tail_window: rollback_grown)
 	{0x1f, "LCX_ENCRYPT_UNALLOC_PAGE"},	 // spec 101 part 5: TDE's encryption scan (fn_dump_dblog names it, 2025)
+	{0x28, "LCX_LEDGER_TRANSACTIONS"},	 // met on 2022, 2025 (table_kinds: a ledger database's LOP_XACT_CKPT)
 };
 
 //! `code`'s name among `names`, or `prefix` and the code in hex (LOP_0x9B) for one not met.
