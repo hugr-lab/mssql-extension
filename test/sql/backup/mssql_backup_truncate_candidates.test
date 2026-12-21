@@ -1,0 +1,115 @@
+# name: test/sql/backup/mssql_backup_truncate_candidates.test
+# description: Issue #826 (with spec 090 C3's speed-ups): the logs between two states are read for their TRUNCATEs only when a rowset could hide one -- a rowset gone in the step, or one kept whose first page (and first IAM page) the step laid out again, as a reload taking back the page a TRUNCATE freed does; a step with none reads no log
+# group: [mssql]
+
+require mssql
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+CALL enable_logging(level := 'debug', storage := 'memory');
+
+# moves (test/backup/gen/moves.sql): t_trunc TRUNCATEd and loaded again with its freed page taken back -- the units as
+# they were, the TRUNCATE told by the logs only. Its table_changes reads them, and lists its rows with their cause.
+statement ok
+ATTACH 'test/data/backup/moves/moves_*.[bt][ar][kn]' AS mv (TYPE mssql_backup, history true, recovery true);
+
+query TTI
+SELECT change_type, _mssql_cause, count(*) FROM mssql_backup_table_changes('mv', 'dbo', 't_trunc', start_version := 1, end_version := 2)
+GROUP BY ALL ORDER BY ALL;
+----
+delete	truncate	10
+insert	NULL	10
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_changes: the TRUNCATEs between the states read from % (for dbo.t_trunc)';
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup_%: no rowset could hide a TRUNCATE%';
+----
+0
+
+# Between the full and the differential (versions 1 and 3) no step's records are read: the newer recovered state's copy
+# of the first page tells it was laid out again (its LSN past the older state's W). And with the copies compared as they
+# are (recovery := false), the logs are always read: a TRUNCATE in the newer backup's own tail can hide from its copy.
+query TTI
+SELECT change_type, _mssql_cause, count(*) FROM mssql_backup_table_changes('mv', 'dbo', 't_trunc', start_version := 1, end_version := 3)
+GROUP BY ALL ORDER BY ALL;
+----
+delete	truncate	10
+insert	NULL	10
+
+query TTI
+SELECT change_type, _mssql_cause, count(*) FROM mssql_backup_table_changes('mv', 'dbo', 't_trunc', start_version := 1, end_version := 3, recovery := false)
+GROUP BY ALL ORDER BY ALL;
+----
+delete	truncate	10
+insert	NULL	10
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_changes: the TRUNCATEs between the states read from % (for dbo.t_trunc)';
+----
+3
+
+# Its truncate as schema_changes and changed_tables report it, from the logs read for the step.
+query I
+SELECT count(*) FROM mssql_backup_changed_tables('mv', start_version := 1, end_version := 2) WHERE name = 't_trunc' AND list_contains(schema_events, 'table_truncated');
+----
+1
+
+query I
+SELECT count(*) FROM mssql_backup_schema_changes('mv', start_version := 1, end_version := 2) WHERE name = 't_trunc' AND change_type = 'table_truncated';
+----
+1
+
+# chain (test/backup/gen/chain.sql): a step whose tables only had rows written in place, none laid out again, no rowset
+# gone -- no log read, for the step (changed_tables, schema_changes) and for a table of it with row changes.
+statement ok
+ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS ch (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+CREATE TABLE before_step AS SELECT count(*) AS n FROM duckdb_logs WHERE message LIKE 'mssql_backup_% the TRUNCATEs between the states read from%';
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_changed_tables('ch', start_version := 15, end_version := 16) WHERE row_changes;
+----
+true
+
+query I
+SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version := 15, end_version := 16);
+----
+0
+
+query II
+SELECT count(*) FILTER (WHERE message LIKE 'mssql_backup_% the TRUNCATEs between the states read from%') - (SELECT n FROM before_step),
+	count(*) FILTER (WHERE message LIKE 'mssql_backup_changed_tables: no rowset could hide a TRUNCATE%') > 0
+FROM duckdb_logs;
+----
+0	true
+
+query I
+SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 2, end_version := 3);
+----
+93
+
+query II
+SELECT count(*) FILTER (WHERE message LIKE 'mssql_backup_table_changes: the TRUNCATEs between the states read from%'),
+	count(*) FILTER (WHERE message LIKE 'mssql_backup_table_changes: no rowset could hide a TRUNCATE%') > 0
+FROM duckdb_logs;
+----
+3	true
+
+# A REBUILD leaves a rowset gone (h_rebuild, between versions 6 and 7): whether a TRUNCATE emptied it before, only the
+# logs say -- read.
+query I
+SELECT count(*) > 0 FROM mssql_backup_changed_tables('ch', start_version := 6, end_version := 7) WHERE name = 'h_rebuild';
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup_changed_tables: the TRUNCATEs between the states read from % (for dbo.h_rebuild)';
+----
+1

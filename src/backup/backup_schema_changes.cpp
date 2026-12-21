@@ -703,6 +703,47 @@ std::vector<SchemaChange> CompareCatalogs(const CatalogModel &old_model, const C
 	return out;
 }
 
+bool AsksLoggedTruncates(const CatalogTable &old_table, const CatalogTable &new_table,
+						 const std::function<bool(const PagePointer &, bool allocation)> &maybe_written) {
+	std::set<uint64_t> new_rowsets;
+	for (const auto &p : new_table.partitions) {
+		new_rowsets.insert(p.rowset_id);
+	}
+	std::map<uint64_t, const SysAllocUnit *> old_units;
+	for (const auto &u : old_table.units) {
+		old_units[u.unit.auid] = &u.unit;
+	}
+	for (const auto &p : old_table.partitions) {
+		if (!new_rowsets.count(p.rowset_id)) {
+			return true;  // gone: whether a TRUNCATE emptied it first, only the logs say
+		}
+		if (Truncated(old_table, new_table, p.rowset_id)) {
+			continue;  // the units say so
+		}
+		for (const auto &u : new_table.units) {
+			if (u.unit.owner_id != p.rowset_id) {
+				continue;
+			}
+			auto o = old_units.find(u.unit.auid);
+			if (o == old_units.end() || o->second->first_page.IsNull()) {
+				continue;  // a unit the older state lacks, or one with no page there: none of its rows to lose
+			}
+			if (u.unit.first_page.IsNull()) {
+				return true;
+			}
+			// A TRUNCATE frees the IAM chain too (with nothing reloaded its first IAM page goes, Truncated): a reload
+			// that took the first page back allocated anew, so its first IAM page is another or was written in the
+			// step.
+			if (o->second->first_page == u.unit.first_page && maybe_written(u.unit.first_page, false) &&
+				(!(o->second->first_iam == u.unit.first_iam) || u.unit.first_iam.IsNull() ||
+				 maybe_written(u.unit.first_iam, true))) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 WholeRowsets WholeRowsetsOf(const CatalogTable &old_table, const CatalogTable &new_table, const CatalogModel &old_whole,
 							const CatalogModel &new_whole, const LoggedTruncates *logged) {
 	const auto events =

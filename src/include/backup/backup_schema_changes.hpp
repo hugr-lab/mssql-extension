@@ -119,6 +119,16 @@ struct WholeRowsets {
 WholeRowsets WholeRowsetsOf(const CatalogTable &old_table, const CatalogTable &new_table, const CatalogModel &old_whole,
 							const CatalogModel &new_whole, const LoggedTruncates *logged = nullptr);
 
+//! #826 (with spec 090 C3's speed-ups): whether only the logs between the two states can tell a TRUNCATE of a table
+//! both hold -- the rowsets ComparePartitions asks LoggedTruncates::Emptied of: a partition's rowset gone in the step
+//! (rebuilt, merged, or switched out: a TRUNCATE before it went empties it), or one kept that Truncated does not
+//! decide whose unit keeps its first page while the step may have written that page and its first IAM page is another
+//! or may have been written too (`maybe_written`, `allocation` for the IAM page): a reload that took back the first
+//! page a TRUNCATE freed formats it again, and allocates a new IAM chain -- the one TRUNCATE the units do not show. A
+//! unit whose first page went (none in the newer state) asks too. None of these: the logs are not read for the table.
+bool AsksLoggedTruncates(const CatalogTable &old_table, const CatalogTable &new_table,
+						 const std::function<bool(const PagePointer &, bool allocation)> &maybe_written);
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb

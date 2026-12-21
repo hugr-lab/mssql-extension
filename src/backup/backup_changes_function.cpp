@@ -285,8 +285,17 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 				wants = attached->objects;
 			}
 		}
-		// Spec 089 PR 1c (review of #823): the TRUNCATEs the logs between the states hold.
-		const auto truncates = ReadLoggedTruncates(context, states, FUNCTION);
+		// Spec 089 PR 1c (review of #823): the TRUNCATEs the logs between the states hold -- read only when a rowset
+		// could hide one (#826).
+		std::shared_ptr<const LoggedTruncates> truncates;
+		if (!states.same && !states.history_break) {
+			const PageStore &new_store = new_stage ? *new_stage->store : *new_catalog->pages->store;
+			std::string asking;
+			truncates = StepNeedsLoggedTruncates(states, states.written.get(), old_stage.get(), new_stage.get(),
+												 new_store, *old_model, new_catalog->Model(), asking)
+							? ReadLoggedTruncates(context, states, FUNCTION, asking)
+							: NoLoggedTruncates(context, FUNCTION);
+		}
 		for (const auto &c : CompareCatalogs(
 				 *old_model, new_catalog->Model(), history_break, definition, states.old_whole.get(),
 				 states.new_whole.get(), history_break ? nullptr : &old_indexes, history_break ? nullptr : &new_indexes,
@@ -708,7 +717,7 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 }
 
 std::shared_ptr<const LoggedTruncates> ReadLoggedTruncates(ClientContext &context, const TwoStates &states,
-														   const char *function) {
+														   const char *function, const std::string &asking) {
 	if (states.same || states.history_break || !states.old_catalog || !states.new_catalog) {
 		return nullptr;
 	}
@@ -724,8 +733,8 @@ std::shared_ptr<const LoggedTruncates> ReadLoggedTruncates(ClientContext &contex
 			held.push_back(std::move(found));
 		}
 	}
-	DUCKDB_LOG_DEBUG(context, "%s: the TRUNCATEs between the states read from %llu backups' logs", function,
-					 (unsigned long long)held.size());
+	DUCKDB_LOG_DEBUG(context, "%s: the TRUNCATEs between the states read from %llu backups' logs%s", function,
+					 (unsigned long long)held.size(), asking.empty() ? "" : (" (for " + asking + ")").c_str());
 	return std::make_shared<LoggedTruncates>(
 		LoggedTruncates::Merge(logs, states.old_catalog->opened.backup->Headers().Set().last_lsn,
 							   states.new_catalog->opened.backup->Headers().Set().last_lsn));
@@ -824,12 +833,15 @@ void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &water
 					// (LOP_CLEAR_GAM_BITS) writes no page of a unit.
 					bulk = true;
 				}
+				const uint64_t key = (static_cast<uint64_t>(r.file) << 32) | r.page;
+				if (r.op == log_op::FORMAT_PAGE && written->formatted.insert(key).second) {
+					bytes += 48;  // #826 (d): laid out in the step, an IAM page too
+				}
 				// A write of a page of the unit it names -- its rows, an index's pages, a bulk operation's page --,
 				// not an allocation map's that names it, nor a system transaction's marker.
 				if (WritesNoPageOfItsUnit(r.context) || r.op == 0x16) {
 					return;
 				}
-				const uint64_t key = (static_cast<uint64_t>(r.file) << 32) | r.page;
 				if (written->pages.insert(key).second) {
 					bytes += 48;
 				}
@@ -885,6 +897,71 @@ void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &water
 					 (unsigned long long)chosen.size(), (unsigned long long)written->pages.size(),
 					 (unsigned long long)written->by_unit.size());
 	states.written = std::move(written);
+}
+
+std::shared_ptr<const LoggedTruncates> NoLoggedTruncates(ClientContext &context, const char *function) {
+	DUCKDB_LOG_DEBUG(context, "%s: no rowset could hide a TRUNCATE between the states: their logs are not read",
+					 function);
+	return nullptr;
+}
+
+bool TableNeedsLoggedTruncates(const TwoStates &states, const WrittenPages *written, const RecoveredBackup *old_stage,
+							   const RecoveredBackup *new_stage, const PageStore &new_store, const CatalogTable &old_t,
+							   const CatalogTable &new_t, int64_t &page_reads_left) {
+	// The copies compared as they are: a TRUNCATE in the newer backup's own tail, after its data pass copied the page
+	// it took back, leaves that copy below the older state's W -- only the logs tell it. Under recovery with a catalog
+	// not exact, a unit's row may be the copy's.
+	if (!old_stage || !new_stage || !StorageRowsExact(*old_stage) || !StorageRowsExact(*new_stage)) {
+		return true;
+	}
+	return AsksLoggedTruncates(old_t, new_t, [&](const PagePointer &first, bool) {
+		// With the step's records known: whether a FORMAT_PAGE laid the page out in it (a write in place does not).
+		if (written) {
+			return written->formatted.count((static_cast<uint64_t>(first.file) << 32) | first.page) > 0;
+		}
+		// Else the newer recovered state's page: its LSN below the older state's W holds what the older state does (a
+		// page laid out after its copy is Pending there). A read each, serial: past the call's budget the logs are
+		// read instead, cached per backup.
+		if (page_reads_left <= 0) {
+			return true;
+		}
+		page_reads_left--;
+		try {
+			BindFiles bound(states.new_catalog->Binding());
+			Page page;
+			if (new_store.Fetch(first.file, first.page, page) != PageState::Present) {
+				return true;
+			}
+			return states.old_watermark <= page.header.lsn;
+		} catch (FileChangedError &) {
+			throw;	// a file changed under the statement: no answer from it
+		} catch (FormatError &) {
+			return true;
+		}
+	});
+}
+
+bool StepNeedsLoggedTruncates(const TwoStates &states, const WrittenPages *written, const RecoveredBackup *old_stage,
+							  const RecoveredBackup *new_stage, const PageStore &new_store,
+							  const CatalogModel &old_model, const CatalogModel &new_model, std::string &asking) {
+	std::unordered_map<int32_t, const CatalogTable *> old_tables;
+	for (const auto *tables : {&old_model.tables, &old_model.indexed_views}) {
+		for (const auto &t : *tables) {
+			old_tables[t.object_id] = &t;
+		}
+	}
+	int64_t page_reads_left = MAX_TRUNCATE_PAGE_READS;
+	for (const auto *tables : {&new_model.tables, &new_model.indexed_views}) {
+		for (const auto &t : *tables) {
+			auto o = old_tables.find(t.object_id);
+			if (o != old_tables.end() && TableNeedsLoggedTruncates(states, written, old_stage, new_stage, new_store,
+																   *o->second, t, page_reads_left)) {
+				asking = t.schema_name + "." + t.name;
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 bool StorageRowsExact(const RecoveredBackup &stage) {

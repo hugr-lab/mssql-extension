@@ -467,7 +467,16 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 				data.states.old_whole ? *data.states.old_whole : data.states.old_catalog->Model();
 			const CatalogModel &new_whole =
 				data.states.new_whole ? *data.states.new_whole : data.states.new_catalog->Model();
-			const auto truncates = ReadLoggedTruncates(context, data.states, data.function);
+			// Read only when a rowset of the table could hide one (#826).
+			int64_t page_reads_left = MAX_TRUNCATE_PAGE_READS;
+			const PageStore &new_store =
+				data.new_stage ? *data.new_stage->store : *data.states.new_catalog->pages->store;
+			const auto truncates = TableNeedsLoggedTruncates(data.states, data.states.written.get(),
+															 data.old_stage.get(), data.new_stage.get(), new_store,
+															 *data.old_table, *data.new_table, page_reads_left)
+									   ? ReadLoggedTruncates(context, data.states, data.function,
+															 data.new_table->schema_name + "." + data.new_table->name)
+									   : NoLoggedTruncates(context, data.function);
 			whole = WholeRowsetsOf(*data.old_table, *data.new_table, old_whole, new_whole, truncates.get());
 		}
 		state->memory = make_uniq<CollectMemory>(BufferManager::GetBufferManager(context), data.function);
