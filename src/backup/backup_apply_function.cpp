@@ -815,6 +815,9 @@ RegisteredTable RegisteredFrom(const SourceTable &table) {
 //! one is gone, and the layout with it -- replayed, it would fail this step and every later one. `text` is left as it
 //! was given unless a column was renamed.
 bool LayoutAtQ(const RegisteredTable &registered, const SourceTable &table, bool sorting, std::string &text) {
+	if (text.find_first_not_of(" \t\r\n") == std::string::npos) {
+		return true;  // given empty: no sort, no partitions, whatever the columns
+	}
 	bool there = true;
 	bool renamed = false;
 	std::function<void(ParsedExpression &)> follow = [&](ParsedExpression &expr) {
@@ -824,6 +827,9 @@ bool LayoutAtQ(const RegisteredTable &registered, const SourceTable &table, bool
 		}
 		auto &names = expr.Cast<ColumnRefExpression>().ColumnNamesMutable();
 		const auto name = names.back().GetIdentifierName();
+		if (table.key.empty() && StringUtil::CIEquals(name, "_mssql_rid")) {
+			return;	 // a keyless table's own column in the lake (CreateAndLoadSql), none of the source's
+		}
 		const SourceColumn *now = nullptr;
 		for (const auto &was : registered.columns) {
 			if (StringUtil::CIEquals(was.duckdb_name, name)) {

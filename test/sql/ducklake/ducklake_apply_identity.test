@@ -312,3 +312,45 @@ query TTT
 SELECT status, sorting, layout_reason FROM back.__mssql_backup.tables WHERE table_name = 'x';
 ----
 live	v DESC	sorting given
+
+# A layout given empty -- no sort, no partitions -- stays so when the table is made again
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity_none.ducklake' AS bare (DATA_PATH '{TEST_DIR}/identity_none/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('ks', 'bare', tables := ['dbo.c_rename'], until := getvariable('k1'), sorting := MAP {'dbo.c_rename': ''}, partitioning := MAP {'dbo.c_rename': ''});
+----
+1
+
+query I
+SELECT count(*) FROM mssql_backup_apply('ks', 'bare', tables := ['dbo.c_rename']);
+----
+1
+
+query III
+SELECT sorting, partitioning, layout_reason FROM bare.__mssql_backup.tables;
+----
+NULL	NULL	sorting given; partitioning given
+
+# A keyless table's own column in the lake, _mssql_rid, is no column of the source's and is there as long as the table is
+# keyless: a sort by it stays (the table made again by the registry's column id changed by hand)
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity_rid.ducklake' AS byrid (DATA_PATH '{TEST_DIR}/identity_rid/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('ks', 'byrid', tables := ['dbo.f_nullable'], until := getvariable('k1'), sorting := MAP {'dbo.f_nullable': '_mssql_rid DESC'});
+----
+1
+
+statement ok
+UPDATE byrid.__mssql_backup.columns SET column_id = 99 WHERE name = 'v';
+
+query I
+SELECT count(*) FROM mssql_backup_apply('ks', 'byrid', tables := ['dbo.f_nullable'], foreign_writes := 'ignore');
+----
+1
+
+query TTI
+SELECT sorting, layout_reason, (SELECT max(column_id) FROM byrid.__mssql_backup.columns) FROM byrid.__mssql_backup.tables;
+----
+_mssql_rid DESC	sorting given	2
