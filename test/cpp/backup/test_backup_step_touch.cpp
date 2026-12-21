@@ -74,16 +74,14 @@ static CatalogTable Columnstore() {
 	return t;
 }
 
-//! Steps whose written pages are known, those of `units` written.
-static TwoStates Step(std::initializer_list<uint64_t> units) {
-	TwoStates states;
+//! A step's written pages, those of `units` written.
+static std::shared_ptr<WrittenPages> Step(std::initializer_list<uint64_t> units) {
 	auto written = std::make_shared<WrittenPages>();
 	for (uint64_t u : units) {
 		written->by_unit[u].push_back(PagePointer{static_cast<uint32_t>(u), 1});
 		written->pages.insert((uint64_t(1) << 32) | u);
 	}
-	states.written = written;
-	return states;
+	return written;
 }
 
 int main() {
@@ -91,48 +89,47 @@ int main() {
 	RecoveredBackup exact_old, exact_new;
 
 	std::cout << "the step known, nothing of the table written or changed" << std::endl;
-	StepTouch touch = TouchOf(Step({999}), &exact_old, &exact_new, table, table);
+	StepTouch touch = TouchOf(Step({999}).get(), &exact_old, &exact_new, table, table);
 	Check(touch.known && touch.catalogs_exact && touch.Untouched(), "untouched");
 
 	std::cout << "the step not known (two data versions, a bulk-logged step)" << std::endl;
-	TwoStates unknown;
-	touch = TouchOf(unknown, &exact_old, &exact_new, table, table);
+	touch = TouchOf(nullptr, &exact_old, &exact_new, table, table);
 	Check(!touch.known && !touch.Untouched(), "not untouched");
 
 	std::cout << "not recovered" << std::endl;
-	touch = TouchOf(Step({}), nullptr, nullptr, table, table);
+	touch = TouchOf(Step({}).get(), nullptr, nullptr, table, table);
 	Check(!touch.catalogs_exact && !touch.Untouched(), "not untouched");
 
 	std::cout << "a write to one of the table's rowsets alone" << std::endl;
-	touch = TouchOf(Step({200}), &exact_old, &exact_new, table, table);
+	touch = TouchOf(Step({200}).get(), &exact_old, &exact_new, table, table);
 	Check(touch.written_units.size() == 1 && touch.written_units[0] == 200 && !touch.described_otherwise &&
 			  touch.changed_units.empty() && !touch.Untouched(),
 		  "its delete bitmap (a DELETE of compressed rows, no rowgroup row changed): touched, by that unit");
-	touch = TouchOf(Step({300}), &exact_old, &exact_new, table, table);
+	touch = TouchOf(Step({300}).get(), &exact_old, &exact_new, table, table);
 	Check(touch.written_units == std::vector<uint64_t>{300} && !touch.described_otherwise && !touch.Untouched(),
 		  "its delta store (rows into an OPEN rowgroup): touched, by that unit");
-	touch = TouchOf(Step({400}), &exact_old, &exact_new, table, table);
+	touch = TouchOf(Step({400}).get(), &exact_old, &exact_new, table, table);
 	Check(touch.written_units == std::vector<uint64_t>{400} && !touch.Untouched(), "its nonclustered index: touched");
-	touch = TouchOf(Step({100}), &exact_old, &exact_new, table, table);
+	touch = TouchOf(Step({100}).get(), &exact_old, &exact_new, table, table);
 	Check(touch.written_units == std::vector<uint64_t>{100} && !touch.Untouched(), "its segments' unit: touched");
 
 	std::cout << "a unit's row changed, or one state's alone" << std::endl;
 	CatalogTable truncated = table;
 	truncated.units[0].unit.first_iam = PagePointer();	// a TRUNCATE with no reload: its IAM chain freed
-	touch = TouchOf(Step({}), &exact_old, &exact_new, table, truncated);
+	touch = TouchOf(Step({}).get(), &exact_old, &exact_new, table, truncated);
 	Check(touch.changed_units == std::vector<uint64_t>{100} && touch.written_units.empty() && !touch.Untouched(),
 		  "the IAM chain freed (no page written): changed");
 	CatalogTable rooted = table;
 	rooted.units[3].unit.root_page.page = 77;
-	touch = TouchOf(Step({}), &exact_old, &exact_new, table, rooted);
+	touch = TouchOf(Step({}).get(), &exact_old, &exact_new, table, rooted);
 	Check(touch.changed_units == std::vector<uint64_t>{400} && !touch.Untouched(), "another root: changed");
 	CatalogTable replaced = table;
 	replaced.units[0].unit.auid = 101;	// a deferred drop's new unit, a REBUILD
-	touch = TouchOf(Step({}), &exact_old, &exact_new, table, replaced);
+	touch = TouchOf(Step({}).get(), &exact_old, &exact_new, table, replaced);
 	Check(touch.changed_units.size() == 2 && !touch.Untouched(), "a unit replaced: the new one and the gone one");
 	CatalogTable dropped_index = table;
 	dropped_index.units.pop_back();
-	touch = TouchOf(Step({400}), &exact_old, &exact_new, table, dropped_index);
+	touch = TouchOf(Step({400}).get(), &exact_old, &exact_new, table, dropped_index);
 	Check(touch.changed_units == std::vector<uint64_t>{400} && touch.written_units == std::vector<uint64_t>{400} &&
 			  !touch.Untouched(),
 		  "a unit the newer state lacks, written before it went: changed and written");
@@ -140,33 +137,33 @@ int main() {
 	std::cout << "described otherwise" << std::endl;
 	CatalogTable moved = table;
 	moved.partitions[0].rowgroups[1].state = 2;	 // the delta store CLOSED
-	touch = TouchOf(Step({}), &exact_old, &exact_new, table, moved);
+	touch = TouchOf(Step({}).get(), &exact_old, &exact_new, table, moved);
 	Check(touch.described_otherwise && !touch.Untouched(), "a rowgroup's state");
 	CatalogTable bitmap = table;
 	bitmap.partitions[0].delete_bitmap = 21;
-	touch = TouchOf(Step({}), &exact_old, &exact_new, table, bitmap);
+	touch = TouchOf(Step({}).get(), &exact_old, &exact_new, table, bitmap);
 	Check(touch.described_otherwise && !touch.Untouched(), "another delete bitmap");
 	CatalogTable widened = table;
 	widened.columns[0].system_type_id = 127;
 	widened.columns[0].user_type_id = 127;
 	widened.columns[0].max_length = 8;
-	touch = TouchOf(Step({}), &exact_old, &exact_new, table, widened);
+	touch = TouchOf(Step({}).get(), &exact_old, &exact_new, table, widened);
 	Check(touch.described_otherwise && !touch.Untouched(), "a column's type");
 
 	std::cout << "a catalog pass 1 did not make exact" << std::endl;
 	RecoveredBackup given_up;
 	given_up.unrecoverable[7] = "sysallocunits' records of no layout";
-	touch = TouchOf(Step({}), &exact_old, &given_up, table, table);
+	touch = TouchOf(Step({}).get(), &exact_old, &given_up, table, table);
 	Check(!touch.catalogs_exact && !touch.Untouched(),
 		  "a catalog unit unrecoverable in one state: its unit rows the copy's, trusted for nothing");
 	RecoveredBackup defining;
 	defining.rows.reset(new RecoveryPlan());
 	defining.rows->defining[7] = DefiningUnit();
-	touch = TouchOf(Step({}), &defining, &exact_new, table, table);
+	touch = TouchOf(Step({}).get(), &defining, &exact_new, table, table);
 	Check(!touch.catalogs_exact && !touch.Untouched(), "a defining unit kept back: trusted for nothing");
 	RecoveredBackup planned;
 	planned.rows.reset(new RecoveryPlan());
-	touch = TouchOf(Step({}), &planned, &exact_new, table, table);
+	touch = TouchOf(Step({}).get(), &planned, &exact_new, table, table);
 	Check(touch.catalogs_exact && touch.Untouched(), "a plan with no defining unit left: exact");
 
 	std::cout << (failures ? "FAILED: " : "PASSED") << (failures ? std::to_string(failures) : std::string())

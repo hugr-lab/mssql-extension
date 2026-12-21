@@ -1571,14 +1571,16 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 
 		PagePointer at = boot.first_sys_indexes;
 		Page page;
+		const bool tolerant = store.Recovered() || store.LogVersionCopy();
 		while (!at.IsNull()) {
 			if (!chain.insert(std::make_pair(at.file, at.page)).second) {
 				throw FormatError("backup: the leaf chain of sysallocunits loops at page " + at.ToString());
 			}
-			if (store.Recovered() && chain.size() > 1) {
+			if (tolerant && chain.size() > 1) {
 				// Spec 090 over recovered pages: recovery redoes the rows, not the pages' links, so the chain past its
 				// first page may name a leaf the tail freed or gave away (review of #738): it ends there, and the rows
-				// are read by the IAM below.
+				// are read by the IAM below. So in a log version's copies, whose allocation a log backup of its path
+				// may carry newer than them (LogVersionCopy; review of #852): a leaf freed along the path.
 				try {
 					if (!store.Read(at.file, at.page, page) ||
 						page.header.type != static_cast<uint8_t>(PageType::Data) || page.header.level != 0 ||
@@ -1655,19 +1657,22 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 	{
 		std::set<std::pair<uint16_t, uint32_t>> by_iam;
 		std::vector<Page> iam_pages;
+		// Over recovered pages, or a log version's copies (LogVersionCopy: a leaf laid out or freed along its path).
+		const bool by_iam_rows = store.Recovered() || store.LogVersionCopy();
+		const std::string which = store.Recovered() ? "recovered " : "";
 		ForEachDataPage(store, *self, "sysallocunits", [&](const Page &page) {
 			by_iam.insert(std::make_pair(page.header.page_id.file, page.header.page_id.page));
-			if (store.Recovered()) {
+			if (by_iam_rows) {
 				iam_pages.push_back(page);
 			}
 		});
-		if (store.Recovered() && by_iam != chain) {
+		if (by_iam_rows && by_iam != chain) {
 			// Spec 090 PR 2, over recovered pages: the leaf chain is not redone (recovery redoes the rows, not the
 			// pages' links) -- a split in the tail laid out a leaf it does not reach, or it names one the tail freed
 			// (review of #738) --, so the rows are read by the IAM, as a recovered table's are; the boot page's first
 			// page among them.
 			if (!by_iam.count(std::make_pair(boot.first_sys_indexes.file, boot.first_sys_indexes.page))) {
-				throw FormatError("backup: the recovered IAM chain of sysallocunits does not list its first page " +
+				throw FormatError("backup: the " + which + "IAM chain of sysallocunits does not list its first page " +
 								  boot.first_sys_indexes.ToString());
 			}
 			out.allocation_units.clear();
@@ -1683,7 +1688,7 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 								  std::to_string(self_au));
 			}
 			if (!(self->first_page == boot.first_sys_indexes)) {
-				throw FormatError("backup: sysallocunits' own recovered row names " + self->first_page.ToString() +
+				throw FormatError("backup: sysallocunits' own " + which + "row names " + self->first_page.ToString() +
 								  " as its first page, the boot page " + boot.first_sys_indexes.ToString());
 			}
 		} else if (by_iam != chain) {

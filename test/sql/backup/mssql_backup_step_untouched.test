@@ -103,3 +103,78 @@ query I
 SELECT count(*) - (SELECT n FROM said) FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_%: dbo.quiet untouched by the step%';
 ----
 0
+
+# Spec 090 C3's speed-ups, PR 2: the step's pages are read at init, not at bind -- an EXPLAIN reads no log --, and once
+# a pair: kept in the instance's cache, a second call over the same pair reads its log backups no more.
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+EXPLAIN SELECT * FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 14, end_version := 16);
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup: the step''s pages%';
+----
+0
+
+statement ok
+SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 14, end_version := 16);
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup: the step''s pages from % log backups: % units';
+----
+1
+
+statement ok
+SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'h', start_version := 14, end_version := 16);
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup: the step''s pages from % log backups: % units (kept)';
+----
+1
+
+# The same pass reads the step's log backups' TRUNCATEs: a cold call over a pair whose table the step touched (cci, its
+# delta store's rows and a REORGANIZE at c07) reads c07's log once -- for its pages and its TRUNCATEs --, so the
+# listing's own read of the TRUNCATEs (when #826's rule asks for one) finds them kept and never reads c07's again.
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'cci', start_version := 10, end_version := 11);
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup: the TRUNCATEs of %chain_c07_log.trn read with the step''s pages';
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup: the TRUNCATEs of %chain_c07_log.trn read';
+----
+0
+
+
+# mssql_backup_cache = false: nothing kept, every call reads the step's logs anew.
+statement ok
+SET mssql_backup_cache = false;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 5, end_version := 7);
+
+statement ok
+SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'h', start_version := 5, end_version := 7);
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup: the step''s pages from % (kept)';
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup: the step''s pages from % log backups: % units';
+----
+2
+
+statement ok
+RESET mssql_backup_cache;

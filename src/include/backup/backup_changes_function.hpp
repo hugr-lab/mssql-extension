@@ -142,10 +142,14 @@ struct TwoStates {
 	Lsn new_last;
 };
 
-//! Spec 090 C3: `states.written` -- the pages the records of the log backups covering [watermark, the newer state's
-//! LastLSN) write, by unit -- when `states.by_logs` and the history's log backups cover that range with no hole; left
-//! unset otherwise (every page of the newer state then compared past the watermark, as between two fulls before).
-//! `watermark`: the older state's W (RecoveredBackup::watermark).
+//! Spec 090 C3: the pages the records of the log backups covering [watermark, the newer state's LastLSN) write, by
+//! unit -- when `states.by_logs` and the history's log backups cover that range with no hole; null otherwise (every
+//! page of the newer state then compared past the watermark, as between two fulls before). `watermark`: the older
+//! state's W (RecoveredBackup::watermark). C3's speed-ups (PR 2): kept in the instance's object cache by the step
+//! (CachedStepWritten), so a call per table of one pair reads the step's logs once; and the same pass reads each log's
+//! TRUNCATEs into ReadLoggedTruncates' cache. Read at a function's init, not its bind (a DESCRIBE reads no log).
+std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const TwoStates &states, const Lsn &watermark);
+//! `states.written` = StepWritten, when not set yet.
 void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &watermark);
 
 //! Spec 090 C3 speed-ups: whether `stage`'s final catalog says how its tables are stored as RESTORE does -- pass 1
@@ -153,8 +157,9 @@ void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &water
 //! RecoveredBackup::unrecoverable, none left in its RecoveryPlan::defining): else such a row is the copy's.
 bool StorageRowsExact(const RecoveredBackup &stage);
 //! Spec 090 C3 speed-ups: StepTouch of the table `old_t` is in the older state and `new_t` in the newer (one object);
-//! `old_stage` / `new_stage` the states' recoveries (null: not recovered, nothing untouched).
-StepTouch TouchOf(const TwoStates &states, const RecoveredBackup *old_stage, const RecoveredBackup *new_stage,
+//! `written` the step's written pages (StepWritten; null: not known), `old_stage` / `new_stage` the states' recoveries
+//! (null: not recovered, nothing untouched).
+StepTouch TouchOf(const WrittenPages *written, const RecoveredBackup *old_stage, const RecoveredBackup *new_stage,
 				  const CatalogTable &old_t, const CatalogTable &new_t);
 
 //! `open_same`: when the bounds are one state, open it (table_changes names its columns by it);

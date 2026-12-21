@@ -17,6 +17,7 @@
 #include "backup/backup_opened.hpp"
 #include "backup/backup_schema_changes.hpp"
 #include "backup/backup_snapshots_function.hpp"
+#include "connection/mssql_settings.hpp"
 #include "mssql_function_docs.hpp"
 
 #include "duckdb/common/error_data.hpp"
@@ -452,6 +453,7 @@ shared_ptr<CachedTruncates> TruncatesOf(ClientContext &context, const std::vecto
 				memory.Hold(LOG_CURSOR_BYTES + scanner.Bytes());
 			}
 		}
+		DUCKDB_LOG_DEBUG(context, "mssql_backup: the TRUNCATEs of %s read", BackupSetName(paths.front(), position));
 		auto found = make_shared_ptr<CachedTruncates>(scanner.Finish());
 		if (!key.empty()) {
 			cache.Put(key, found);
@@ -761,9 +763,32 @@ static bool WritesNoPageOfItsUnit(uint8_t context) {
 	}
 }
 
-void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &watermark) {
-	if (!states.by_logs || states.written) {
-		return;
+//! Spec 090 C3's speed-ups (PR 2): the pages a step wrote (WrittenPages), or why they are not known, kept in the
+//! instance's object cache by the step -- its log backups' sets, the older state's W, the newer state's LastLSN, the
+//! layout they are opened under: the files of a set do not change under one key (a replaced file is another set,
+//! another history). Weighed by its lists (the cache reserves them with DuckDB's pool; the build's own reservation is
+//! let go once kept). Not kept: what a missing key, the storage or memory_limit refused (the next call may read it).
+class CachedStepWritten : public ObjectCacheEntry {
+public:
+	CachedStepWritten(std::shared_ptr<const WrittenPages> written_p, std::string unknown_p, uint64_t bytes_p)
+		: written(std::move(written_p)), unknown(std::move(unknown_p)), bytes(bytes_p) {}
+	static string ObjectType() {
+		return "mssql_backup_step_written";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx(bytes + unknown.size() + 64);
+	}
+	std::shared_ptr<const WrittenPages> written;
+	std::string unknown;  // why the step's pages are not known; empty: known
+	uint64_t bytes;
+};
+
+std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const TwoStates &states, const Lsn &watermark) {
+	if (!states.by_logs) {
+		return nullptr;
 	}
 	auto less = [](const Lsn &a, const Lsn &b) { return !(b <= a); };
 	// The log backups covering [W, the newer state's LastLSN), each starting where the ones before it reached; a hole
@@ -787,7 +812,7 @@ void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &water
 		DUCKDB_LOG_DEBUG(context,
 						 "mssql_backup: the step's pages not read from its log backups: none of them starts at LSN %s",
 						 reached.ToDecimal().c_str());
-		return;
+		return nullptr;
 	}
 	for (const TwoStates::StepLog *l : chosen) {
 		if (l->bulk) {
@@ -797,45 +822,125 @@ void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &water
 							 "mssql_backup: the step's pages not read from its log backups: \"%s\" holds a minimally "
 							 "logged operation (HasBulkLoggedData)",
 							 l->paths.front().c_str());
-			return;
+			return nullptr;
 		}
 	}
-	// Held by the bind data a prepared statement keeps: the instance's pool, not the connection's.
+	// The layout the logs are opened under (the call's, else the setting's: StrictLayoutOf), as OpenBackup takes it.
+	BackupAt layout;
+	layout.strict_layout = states.logged_layout;
+	std::string key = std::string("mssql_backup_step_written|") + (StrictLayoutOf(context, layout) ? "1" : "0") + "|" +
+					  watermark.ToDecimal() + "|" + states.new_last.ToDecimal();
+	for (const TwoStates::StepLog *l : chosen) {
+		key += "|" + l->set_guid.ToString() + "@" + std::to_string(l->position);
+		for (const auto &path : l->paths) {
+			key += "\t" + path;
+		}
+	}
+	// mssql_backup_cache = false: every call reads anew (as every other cached entry of the reader).
+	const bool keeping = MSSQLSettingBool(context, "mssql_backup_cache");
+	auto &cache = ObjectCache::GetObjectCache(context);
+	auto unknown = [&](const std::string &why, bool keep) -> std::shared_ptr<const WrittenPages> {
+		DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages not read from its log backups: %s", why.c_str());
+		if (keep && keeping) {
+			cache.Put(key, make_shared_ptr<CachedStepWritten>(nullptr, why, 0));
+		}
+		return nullptr;
+	};
+	auto open_log = [&](const TwoStates::StepLog &l) {
+		BackupAt at;
+		at.strict_layout = states.logged_layout;  // the states' layout: an attached backup's, else the call's
+		at.position = l.position;
+		at.position_given = true;
+		return OpenBackup(context, l.paths, std::vector<std::string>(), at);
+	};
+	auto hit = keeping ? cache.Get<CachedStepWritten>(key) : nullptr;
+	if (hit) {
+		if (!hit->written) {
+			// A step known not to be read from its logs: no page of it kept, nothing to open (review of #855).
+			DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages not read from its log backups: %s (kept)",
+							 hit->unknown.c_str());
+			return nullptr;
+		}
+		// 087 D4: what was kept is served to a statement whose session holds every key its logs need -- each opened as
+		// a miss opens it (RequireKeysHeld: an encrypted backup's certificate) and its log's DEK asked (a TDE log) --,
+		// never past a DROP SECRET or to another session. Under the miss's policy (review of #855): a log gone or out
+		// of reach since, one that does not read, a key missing -- the step's pages unknown, every page compared, as a
+		// first call would have found; a file changed under the statement and an interrupt go on.
+		try {
+			for (const TwoStates::StepLog *l : chosen) {
+				open_log(*l).backup->RequireLogKey(context);
+			}
+		} catch (FileChangedError &) {
+			throw;
+		} catch (FormatError &e) {
+			return unknown(e.what(), false);
+		} catch (MissingBackupKey &e) {
+			return unknown(e.what(), false);
+		} catch (InterruptException &) {
+			throw;
+		} catch (std::exception &e) {
+			ErrorData data(e);
+			const auto type = data.Type();
+			if (type == ExceptionType::INTERRUPT || context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			if (type != ExceptionType::IO && type != ExceptionType::HTTP && type != ExceptionType::OUT_OF_MEMORY) {
+				throw;
+			}
+			return unknown(data.RawMessage(), false);
+		}
+		DUCKDB_LOG_DEBUG(context,
+						 "mssql_backup: the step's pages from %llu log backups: %llu pages of %llu units (kept)",
+						 (unsigned long long)chosen.size(), (unsigned long long)hit->written->pages.size(),
+						 (unsigned long long)hit->written->by_unit.size());
+		return hit->written;
+	}
+	// Built under a reservation of its own; kept, it is the cache's to weigh.
 	auto written = std::make_shared<WrittenPages>();
-	written->memory.reset(new ReservedBytes(BufferManager::GetBufferManager(*context.db),
+	written->memory.reset(new ReservedBytes(BufferManager::GetBufferManager(context),
 											"the pages a step between two versions wrote (spec 090 C3)"));
 	std::unordered_map<uint64_t, std::unordered_set<uint64_t>> unit_pages;	// by_unit's, each page once per unit
 	uint64_t bytes = 0;
 	bool bulk = false;
 	try {
 		for (const TwoStates::StepLog *l : chosen) {
-			BackupAt at;
-			at.strict_layout = states.logged_layout;  // the states' layout: an attached backup's, else the call's
-			at.position = l->position;
-			at.position_given = true;
-			OpenedForStatement opened = OpenBackup(context, l->paths, std::vector<std::string>(), at);
+			OpenedForStatement opened = open_log(*l);
 			if (opened.backup->Headers().Set().backup_set_guid.bytes != l->set_guid.bytes) {
 				// Not the backup the history read (a file replaced since): the step's pages unknown.
-				DUCKDB_LOG_DEBUG(context,
-								 "mssql_backup: the step's pages not read from its log backups: \"%s\" is not the "
-								 "backup set the history read",
-								 l->paths.front().c_str());
-				return;
+				return unknown("\"" + l->paths.front() + "\" is not the backup set the history read", false);
 			}
+			// Spec 090 C3's speed-ups (c): the same pass reads the log's TRUNCATEs (TruncatesOf's, kept as it keeps
+			// them), so the change functions' ReadLoggedTruncates does not read the log again.
+			const std::string truncates_key =
+				opened.cache_key.empty() ? std::string() : "mssql_backup_truncates|" + opened.cache_key;
+			std::unique_ptr<TruncateScanner> scanner;
+			if (!truncates_key.empty() && !cache.Get<CachedTruncates>(truncates_key)) {
+				const auto &set = opened.backup->Headers().Set();
+				scanner.reset(new TruncateScanner(set.first_lsn, set.last_lsn));
+			}
+			ReservedBytes scanning(BufferManager::GetBufferManager(context),
+								   "the TRUNCATEs of a log between the states, read with the step's pages");
+			uint64_t read = 0;
 			BindFiles bound(opened.binding);
 			opened.backup->TailRecordsOf(context)([&](const LogRecord &r) {
+				if (scanner) {
+					scanner->Add(r);
+					if ((++read & 4095) == 0) {
+						scanning.Hold(scanner->Bytes());
+					}
+				}
 				if (!r.has_page || less(r.lsn, watermark) || !less(r.lsn, states.new_last)) {
 					return;
+				}
+				const uint64_t key = (static_cast<uint64_t>(r.file) << 32) | r.page;
+				if (r.op == log_op::FORMAT_PAGE && written->formatted.insert(key).second) {
+					bytes += 48;  // an IAM page's too: before the allocation maps' records are left out
 				}
 				if (r.context == 0x19 && r.op == 0x07) {
 					// LOP_SET_BITS in LCX_ML_MAP: a minimally logged operation marks its extents in the bulk-changed
 					// map (a log backup's HasBulkLoggedData, above, says it too); a log backup clearing the map
 					// (LOP_CLEAR_GAM_BITS) writes no page of a unit.
 					bulk = true;
-				}
-				const uint64_t key = (static_cast<uint64_t>(r.file) << 32) | r.page;
-				if (r.op == log_op::FORMAT_PAGE && written->formatted.insert(key).second) {
-					bytes += 48;  // #826 (d): laid out in the step, an IAM page too
 				}
 				// A write of a page of the unit it names -- its rows, an index's pages, a bulk operation's page --,
 				// not an allocation map's that names it, nor a system transaction's marker.
@@ -853,12 +958,13 @@ void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &water
 					written->memory->Hold(bytes);
 				}
 			});
+			if (scanner) {
+				DUCKDB_LOG_DEBUG(context, "mssql_backup: the TRUNCATEs of %s read with the step's pages",
+								 BackupSetName(l->paths.front(), l->position));
+				cache.Put(truncates_key, make_shared_ptr<CachedTruncates>(scanner->Finish()));
+			}
 			if (bulk) {
-				DUCKDB_LOG_DEBUG(context,
-								 "mssql_backup: the step's pages not read from its log backups: \"%s\" holds a "
-								 "minimally logged operation",
-								 l->paths.front().c_str());
-				return;
+				return unknown("\"" + l->paths.front() + "\" holds a minimally logged operation", true);
 			}
 		}
 		written->memory->Hold(bytes);  // inside the try: an OutOfMemoryException here falls back too
@@ -866,14 +972,12 @@ void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &water
 		throw;	// a file changed under the statement: no answer from it
 	} catch (FormatError &e) {
 		// A log backup on neither version's path that does not read: the step's pages unknown, every page compared.
-		DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages not read from its log backups: %s", e.what());
-		return;
+		return unknown(e.what(), true);
 	} catch (MissingBackupKey &e) {
 		// An encrypted one with no key (a copy-only log backup under another certificate, say) -- one ending before
 		// the older state's LastLSN: one past it refuses the call anyway, its TRUNCATEs read by ReadLoggedTruncates
-		// (TruncatesOf).
-		DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages not read from its log backups: %s", e.what());
-		return;
+		// (TruncatesOf). Not kept: a secret may be added.
+		return unknown(e.what(), false);
 	} catch (InterruptException &) {
 		throw;
 	} catch (std::exception &e) {
@@ -888,15 +992,22 @@ void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &water
 			throw;
 		}
 		// One gone or out of reach since the history was listed (a local file, or s3:// / https://), or more pages
-		// than memory_limit leaves room for (review of C3): the versions themselves may read, every page compared.
-		DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages not read from its log backups: %s",
-						 data.RawMessage().c_str());
-		return;
+		// than memory_limit leaves room for (review of C3): the versions themselves may read, every page compared. Not
+		// kept: the next call may read it.
+		return unknown(data.RawMessage(), false);
 	}
 	DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages from %llu log backups: %llu pages of %llu units",
 					 (unsigned long long)chosen.size(), (unsigned long long)written->pages.size(),
 					 (unsigned long long)written->by_unit.size());
-	states.written = std::move(written);
+	std::shared_ptr<const WrittenPages> kept;
+	if (keeping) {
+		written->memory.reset();  // the cache weighs it now
+		kept = std::move(written);
+		cache.Put(key, make_shared_ptr<CachedStepWritten>(kept, std::string(), bytes));
+	} else {
+		kept = std::move(written);	// held by the call, under its own reservation
+	}
+	return kept;
 }
 
 std::shared_ptr<const LoggedTruncates> NoLoggedTruncates(ClientContext &context, const char *function) {
@@ -968,16 +1079,23 @@ bool StorageRowsExact(const RecoveredBackup &stage) {
 	return stage.unrecoverable.empty() && (!stage.rows || stage.rows->defining.empty());
 }
 
-StepTouch TouchOf(const TwoStates &states, const RecoveredBackup *old_stage, const RecoveredBackup *new_stage,
+void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &watermark) {
+	if (!states.written) {
+		states.written = StepWritten(context, states, watermark);
+	}
+}
+
+StepTouch TouchOf(const WrittenPages *written_pages, const RecoveredBackup *old_stage, const RecoveredBackup *new_stage,
 				  const CatalogTable &old_t, const CatalogTable &new_t) {
 	StepTouch touch;
-	touch.known = static_cast<bool>(states.written);
+	touch.known = written_pages != nullptr;
 	touch.catalogs_exact = old_stage && new_stage && StorageRowsExact(*old_stage) && StorageRowsExact(*new_stage);
 	std::unordered_map<uint64_t, const SysAllocUnit *> old_units;
 	for (const auto &u : old_t.units) {
 		old_units[u.unit.auid] = &u.unit;
 	}
-	auto written = [&](uint64_t auid) { return states.written && states.written->by_unit.count(auid) > 0; };
+	auto written = [&](uint64_t auid) { return written_pages && written_pages->by_unit.count(auid) > 0; };
+
 	std::unordered_set<uint64_t> seen;
 	for (const auto &u : new_t.units) {
 		const uint64_t auid = u.unit.auid;

@@ -1187,6 +1187,11 @@ log backups (R§8 phase 4 stays out).
       then, not at the copy. `mssql_backup_chain_log_path.test`: c12's to c14's versions open, the latest the default,
       and their tables read both ways as the same points along the differentials' path (all 15 log points' 185
       tables compared while fixing, 0 differences).
+      The freed direction too (oluies, review of #852, roborev 3099): sysallocunits' leaf chain in a log version's
+      copies may name a leaf freed along the path, its allocation newer -- it ends there and the rows are read by the
+      IAM, as over recovered pages (the walk's `tolerant` branch, `by_iam` against the chain), where the open was
+      refused by name ("the leaf chain of sysallocunits points to page ..."). Reasoned from the code; no fixture holds
+      the case yet.
     - RESTORE ... WITH RECOVERY at every point (STOPAT points with C5): every version's tables equal to it, on
       2017-2025 (acceptance 9).
   - **C3, P -> Q over redo** (4 d), after 089's PR 1a, since it touches the change listing. Within one base, the
@@ -1282,6 +1287,24 @@ log backups (R§8 phase 4 stays out).
       `cci_bm`'s delete bitmap alone and `cci_ds`'s delta store alone written, touched; no short-circuit across a
       bulk-logged step. `test_backup_step_touch.cpp` says why on built catalogs and stages (each rowset's unit, a unit's
       row, a rowgroup, a catalog pass 1 gave up).
+    - *PR 2 as built:* `StepWritten` (FindStepWritten's body, which stays as a wrapper setting `states.written`): the
+      step's written pages kept in the instance's object cache (`CachedStepWritten`) by the step -- its log backups'
+      sets (GUID, position, files), the older state's W, the newer state's LastLSN, the layout -- weighed by their
+      lists (the build's own reservation let go once kept: the cache reserves its entries with DuckDB's pool); a
+      step known not to be read from its logs kept too (a minimally logged operation met in a log, a log that does not
+      read), never what a missing key, the storage or memory_limit refused. The same pass over each chosen log feeds a
+      TruncateScanner and keeps its TRUNCATEs where ReadLoggedTruncates looks first (TruncatesOf's cache), so no step
+      log is read twice; it also fills `WrittenPages::formatted` (the pages a FORMAT_PAGE in the range laid out, an
+      IAM page's among them), for #826's candidates rule (089's PR). The key's layout is the one the logs open under
+      (StrictLayoutOf), a hit is served only to a statement whose session holds every key the chosen logs need (each
+      opened as a miss opens it, its log's DEK asked: 087 D4), and `mssql_backup_cache = false` keeps nothing (review).
+      table_changes / _insertions / _deletions read it at init, not at bind (a DESCRIBE or EXPLAIN reads no log for
+      the step's pages; a log version's catalog is still recovered at bind), and hand it to TouchOf (`const
+      WrittenPages *` now) and the ChangeCollector. The big chain, one process, 105 calls: EXPLAIN 24.1 s to 0.1 s, its 4.7 GB of logs to
+      none; table_changes 94.5 s to 71.2 s (median 347 ms to 1 ms), its logs 8.2 GB to 3.5 GB -- what is left is the
+      log versions' own recoveries (PR 4's). `mssql_backup_step_untouched.test`: an EXPLAIN reads no step page, the
+      second call over a pair says "(kept)", a cold call over a touched table reads the step's log once (its TRUNCATEs
+      "read with the step's pages", never by the listing's own read), and nothing is kept with the cache off.
   - **C5, a point in time** (2-3 d): D12's item. Its PR records the change of `AT (TIMESTAMP)`'s meaning in
     CLAUDE_FUNCTIONS.md and the CHANGELOG.
   - **C6, a backup folder as a catalog** (3-4 d), after C2b: D12's last item. The TTL setting and ATTACH option,

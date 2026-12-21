@@ -1413,9 +1413,10 @@ struct CollectWork {
 class ChangeCollector::Impl {
 public:
 	Impl(ClientContext &context, const TableChangesBindData &data, const ChangeSide &now, const ChangeSide *before,
-		 const WholeRowsets &whole, CollectMemory &memory, bool sha256)
+		 const WholeRowsets &whole, CollectMemory &memory, bool sha256, std::shared_ptr<const WrittenPages> written)
 		: context_(context),
 		  data_(data),
+		  written_(std::move(written)),
 		  now_(now),
 		  before_(before),
 		  memory_(memory),
@@ -1864,11 +1865,11 @@ private:
 	//! transaction undone there, committed by the newer state: its pages the full's copies, which no differential
 	//! holds).
 	bool MayHaveChanged(const PagePointer &p, bool data_page = false) const {
-		if (data_.states.written) {
+		if (written_) {
 			// Spec 090 C3: the pages the step's log backups write past the older state's W, a page either recovery
 			// rewrote or allocated that the other did not (a bulk load undone in one), and a page new to the table.
 			const uint64_t key = RecoveredPages::Key(p.file, p.page);
-			return data_.states.written->pages.count(key) || RecoveryHolds(now_.data, key) ||
+			return written_->pages.count(key) || RecoveryHolds(now_.data, key) ||
 				   (before_ && RecoveryHolds(before_->data, key)) || AllocationRecovered(now_.data, key) ||
 				   (before_ && AllocationRecovered(before_->data, key)) ||
 				   (data_page && before_ && old_owners_.Find(p.file, p.page) < 0);
@@ -2450,6 +2451,7 @@ private:
 
 	ClientContext &context_;
 	const TableChangesBindData &data_;
+	std::shared_ptr<const WrittenPages> written_;  // spec 090 C3: the step's written pages, when known
 	const ChangeSide &now_;
 	const ChangeSide *before_;
 	CollectMemory &memory_;
@@ -2506,8 +2508,8 @@ private:
 
 ChangeCollector::ChangeCollector(ClientContext &context, const TableChangesBindData &data, const ChangeSide &now,
 								 const ChangeSide *before, const WholeRowsets &whole, CollectMemory &memory,
-								 bool sha256)
-	: impl_(new Impl(context, data, now, before, whole, memory, sha256)) {}
+								 bool sha256, std::shared_ptr<const WrittenPages> written)
+	: impl_(new Impl(context, data, now, before, whole, memory, sha256, std::move(written))) {}
 ChangeCollector::~ChangeCollector() = default;
 
 size_t ChangeCollector::Units() const {

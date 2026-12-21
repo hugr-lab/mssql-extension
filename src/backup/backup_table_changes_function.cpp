@@ -242,7 +242,7 @@ void RecoverStates(ClientContext &context, TableChangesBindData &data) {
 	data.old_stage = RecoverCatalog(context, *states.old_catalog, data.function);
 	states.old_whole = data.old_stage->model;
 	states.old_watermark = data.old_stage->watermark;
-	FindStepWritten(context, states, states.old_watermark);	 // spec 090 C3: a step with a log version, or across fulls
+	// Spec 090 C3: the step's written pages are read at init (StepWritten), not here: a DESCRIBE reads no log for them.
 }
 
 //! The two states opened, and the table found in each.
@@ -429,8 +429,14 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 		BindFiles bound_new(data.states.new_catalog->Binding());
 		BindFiles bound_old(data.states.old_catalog->Binding());
 		const bool old_read = data.old_table && !data.all_inserts;
-		if (data.recovery && old_read && data.states.written &&
-			TouchOf(data.states, data.old_stage.get(), data.new_stage.get(), *data.old_table, *data.new_table)
+		// Spec 090 C3: the pages the step wrote, a step with a log version or across fulls -- once a pair (the
+		// instance's cache), its logs' TRUNCATEs read in the same pass.
+		std::shared_ptr<const WrittenPages> written;
+		if (data.recovery) {
+			written = StepWritten(context, data.states, data.states.old_watermark);
+		}
+		if (data.recovery && old_read && written &&
+			TouchOf(written.get(), data.old_stage.get(), data.new_stage.get(), *data.old_table, *data.new_table)
 				.Untouched()) {
 			// Spec 090 C3 speed-ups: the step wrote no page of the table and the catalogs, RESTORE's, show nothing of
 			// it changed, so RESTORE's two states hold its rows alike -- recovered in neither (its recovery in a log
@@ -471,18 +477,18 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 			int64_t page_reads_left = MAX_TRUNCATE_PAGE_READS;
 			const PageStore &new_store =
 				data.new_stage ? *data.new_stage->store : *data.states.new_catalog->pages->store;
-			const auto truncates = TableNeedsLoggedTruncates(data.states, data.states.written.get(),
-															 data.old_stage.get(), data.new_stage.get(), new_store,
-															 *data.old_table, *data.new_table, page_reads_left)
-									   ? ReadLoggedTruncates(context, data.states, data.function,
-															 data.new_table->schema_name + "." + data.new_table->name)
-									   : NoLoggedTruncates(context, data.function);
+			const auto truncates =
+				TableNeedsLoggedTruncates(data.states, written.get(), data.old_stage.get(), data.new_stage.get(),
+										  new_store, *data.old_table, *data.new_table, page_reads_left)
+					? ReadLoggedTruncates(context, data.states, data.function,
+										  data.new_table->schema_name + "." + data.new_table->name)
+					: NoLoggedTruncates(context, data.function);
 			whole = WholeRowsetsOf(*data.old_table, *data.new_table, old_whole, new_whole, truncates.get());
 		}
 		state->memory = make_uniq<CollectMemory>(BufferManager::GetBufferManager(context), data.function);
 		const bool sha256 = StringUtil::CIEquals(MSSQLSettingString(context, "mssql_backup_change_hash"), "sha256");
 		state->collector = make_uniq<ChangeCollector>(context, data, *state->new_side, state->old_side.get(), whole,
-													  *state->memory, sha256);
+													  *state->memory, sha256, written);
 	} catch (FormatError &e) {
 		ThrowChangesError(context, data, e, state.get());
 	}
