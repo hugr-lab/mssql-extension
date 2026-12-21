@@ -357,6 +357,10 @@ public:
 	//! Spec 089 PR 1d: a clustered columnstore's compressed changes (the jobs a compressed item's `partition` names);
 	//! none for a rowstore.
 	const CompressedChanges *Compressed() const;
+	//! The chunk allowance of each side's stager (the newer state's, the older's; sized over the columns it stages;
+	//! 0: a vector of its widest rows fits): its compressed rowgroups' readers cut a chunk by their encoding-5 values
+	//! at half of it, as the scan's (review of spec 089 PR 1d). Before any task runs.
+	void LimitReaders(uint64_t new_allowance, uint64_t old_allowance);
 
 private:
 	class Impl;

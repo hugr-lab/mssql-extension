@@ -1586,6 +1586,11 @@ public:
 		return compressed_.get();
 	}
 
+	void LimitReaders(uint64_t new_allowance, uint64_t old_allowance) {
+		reader_allowance_[0] = new_allowance;
+		reader_allowance_[1] = old_allowance;
+	}
+
 	//! The changes of one unit's pages into `task` (its items, its rows left unpaired).
 	void CollectUnit(CollectTask &task, size_t unit) {
 		if (sha256_) {
@@ -2378,7 +2383,14 @@ private:
 		held.Hold(columnstore::RowgroupReader::OpenBytes(ip, g, hbcolids));
 		columnstore::RowgroupReader reader(side.data.Store(), *side.data.catalog->tables, table, ip, g, columns,
 										   data_.forms, nullptr, columnstore::BlobPageFetch(),
-										   columnstore::BlobReadRunner(), LobLeavesAhead(), &primaries_);
+										   columnstore::BlobReadRunner(), LobLeavesAhead(),
+										   &primaries_[job.old_side ? 1 : 0]);
+		const uint64_t allowance = reader_allowance_[job.old_side ? 1 : 0];
+		if (allowance != 0) {
+			// The scan's rule, at the allowance its side's stager is sized to (over the columns it stages; review of
+			// spec 089 PR 1d).
+			reader.LimitBytes(std::max<uint64_t>(1, allowance / 2));
+		}
 		DataChunk chunk, picked;
 		chunk.Initialize(Allocator::Get(context_), reader.Types());
 		picked.Initialize(Allocator::Get(context_), reader.Types());
@@ -2481,7 +2493,10 @@ private:
 	std::unique_ptr<LoneRows> lone_;
 	std::unique_ptr<CompressedChanges> compressed_;	 // a columnstore's (spec 089 PR 1d)
 	std::unique_ptr<ColumnstoreDigests> digests_;	 // a columnstore's, when its rows are paired (spec 089 PR 1d)
-	columnstore::PrimaryDictionaries primaries_;	 // a columnstore's shared primary dictionaries, its jobs' readers
+	//! A columnstore's shared primary dictionaries, its jobs' readers', a cache a state (the newer's, the older's): a
+	//! primary is decoded as its state's table reads the column (review of spec 089 PR 1d).
+	columnstore::PrimaryDictionaries primaries_[2];
+	uint64_t reader_allowance_[2] = {0, 0};	 // each side's chunk allowance (LimitReaders), the newer's first
 	bool rid_moves_ = false;
 	std::unique_ptr<LoneRows> by_rid_;	// under rid_moves: the rows no value paired, by _mssql_rid
 	std::unique_ptr<PlacedChanges> placed_;
@@ -2500,6 +2515,9 @@ size_t ChangeCollector::Units() const {
 }
 const CompressedChanges *ChangeCollector::Compressed() const {
 	return impl_->Compressed();
+}
+void ChangeCollector::LimitReaders(uint64_t new_allowance, uint64_t old_allowance) {
+	impl_->LimitReaders(new_allowance, old_allowance);
 }
 std::shared_ptr<CollectTask> ChangeCollector::NewTask() const {
 	return std::make_shared<CollectTask>();

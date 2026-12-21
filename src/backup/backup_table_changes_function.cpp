@@ -85,9 +85,10 @@ struct TableChangesState : public GlobalTableFunctionState {
 	std::atomic<size_t> next_unit{0};
 	idx_t max_threads = 1;
 	TypeWarnings type_warnings;	 // spec 093 T8
-	//! Spec 089 PR 1d: a columnstore's primary dictionaries its rowgroups' readers share (the scan's), and what they
-	//! could not read, each said once (D5, as the scan's SayRowgroupNotes).
-	columnstore::PrimaryDictionaries primaries;
+	//! Spec 089 PR 1d: a columnstore's primary dictionaries its rowgroups' readers share (the scan's), a cache a state
+	//! (the newer's, the older's: a primary is decoded as its state's table reads the column -- review of 1d), and
+	//! what they could not read, each said once (D5, as the scan's SayRowgroupNotes).
+	columnstore::PrimaryDictionaries primaries[2];
 	std::mutex noted_lock;
 	std::set<std::string> noted;
 	//! D17, as the scan's: a chunk's staging reserved for the call that stages it, by side (the newer, the
@@ -492,6 +493,7 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 	if (data.old_table && !data.all_inserts) {
 		size_side(1, *data.old_table, data.old_staged, 2);
 	}
+	state->collector->LimitReaders(state->chunk_allowance[0], state->chunk_allowance[1]);
 	BufferManager *manager = &buffers;
 	state->gate = make_uniq<ReservationGate>(
 		budget,
@@ -918,9 +920,16 @@ void StageCompressed(ClientContext &context, const TableChangesBindData &data, T
 		}
 		const uint64_t open = columnstore::RowgroupReader::OpenBytes(ip, g, hbcolids);
 		held.Acquire(chunk_bytes + open, chunk_bytes + open);
-		stream.reader.reset(new columnstore::RowgroupReader(
-			side.data.Store(), *side.data.catalog->tables, table, ip, g, column_ids, data.forms, nullptr,
-			columnstore::BlobPageFetch(), columnstore::BlobReadRunner(), LobLeavesAhead(), &global.primaries));
+		stream.reader.reset(new columnstore::RowgroupReader(side.data.Store(), *side.data.catalog->tables, table, ip, g,
+															column_ids, data.forms, nullptr,
+															columnstore::BlobPageFetch(), columnstore::BlobReadRunner(),
+															LobLeavesAhead(), &global.primaries[old_side ? 1 : 0]));
+		// The scan's rule (review of spec 089 PR 1d): where a vector of the side's widest rows passes its chunk's
+		// reservation, its encoding-5 values cut a chunk at half the allowance.
+		const uint64_t allowance = global.chunk_allowance[old_side ? 1 : 0];
+		if (allowance != 0) {
+			stream.reader->LimitBytes(std::max<uint64_t>(1, allowance / 2));
+		}
 		stream.chunk.Destroy();
 		stream.chunk.Initialize(Allocator::Get(context), stream.reader->Types());
 		stream.list.reset(new CompressedChanges::ListCursor(changes, job));
