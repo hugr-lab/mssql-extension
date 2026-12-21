@@ -945,6 +945,33 @@ int main() {
 		std::filesystem::remove_all(dir);
 	}
 
+	// Spec 090 C3's speed-ups, PR 2 (review of #855): a step's pages kept for a pair are served only where every log of
+	// the step still opens -- one removed since (retention, a request that failed) gives the first call's answer, every
+	// page compared, never the open's error.
+	{
+		const auto dir = std::filesystem::temp_directory_path() /
+						 ("mssql_backup_step_kept_" + std::to_string(reinterpret_cast<uintptr_t>(&context)));
+		std::filesystem::remove_all(dir);
+		std::filesystem::create_directories(dir);
+		for (const char *f : {"cf_full1.bak", "cf_log1.trn", "cf_log2.trn", "cf_full2.bak"}) {
+			std::filesystem::copy_file(DIR + "chain_fulls/" + f, dir / f);
+		}
+		auto attach = con.Query("ATTACH '" + InLiteral((dir / "cf_*").string()) +
+								"' AS kept (TYPE mssql_backup, history true, recovery true)");
+		Check(!attach->HasError(), "the history attached" + (attach->HasError() ? ": " + attach->GetError() : ""));
+		const std::string between =
+			"SELECT count(*) FROM mssql_backup_table_changes('kept', 'dbo', 'k', start_version := 1, end_version := 4)";
+		const int64_t first = ScalarInt(con, between);
+		std::filesystem::remove(dir / "cf_log1.trn");  // a log of the step, neither version's
+		const int64_t again = ScalarInt(con, between);
+		Check(first > 0 && again == first,
+			  "a step kept, one of its logs removed since: the same rows, the step's pages "
+			  "unknown (" +
+				  std::to_string(first) + ", then " + std::to_string(again) + ")");
+		con.Query("DETACH kept");
+		std::filesystem::remove_all(dir);
+	}
+
 	if (failures) {
 		std::cout << failures << " check(s) failed" << std::endl;
 		return 1;

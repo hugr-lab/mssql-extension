@@ -855,20 +855,39 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 	};
 	auto hit = keeping ? cache.Get<CachedStepWritten>(key) : nullptr;
 	if (hit) {
+		if (!hit->written) {
+			// A step known not to be read from its logs: no page of it kept, nothing to open (review of #855).
+			DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages not read from its log backups: %s (kept)",
+							 hit->unknown.c_str());
+			return nullptr;
+		}
 		// 087 D4: what was kept is served to a statement whose session holds every key its logs need -- each opened as
 		// a miss opens it (RequireKeysHeld: an encrypted backup's certificate) and its log's DEK asked (a TDE log) --,
-		// never past a DROP SECRET or to another session.
+		// never past a DROP SECRET or to another session. Under the miss's policy (review of #855): a log gone or out
+		// of reach since, one that does not read, a key missing -- the step's pages unknown, every page compared, as a
+		// first call would have found; a file changed under the statement and an interrupt go on.
 		try {
 			for (const TwoStates::StepLog *l : chosen) {
 				open_log(*l).backup->RequireLogKey(context);
 			}
+		} catch (FileChangedError &) {
+			throw;
+		} catch (FormatError &e) {
+			return unknown(e.what(), false);
 		} catch (MissingBackupKey &e) {
 			return unknown(e.what(), false);
-		}
-		if (!hit->written) {
-			DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages not read from its log backups: %s (kept)",
-							 hit->unknown.c_str());
-			return nullptr;
+		} catch (InterruptException &) {
+			throw;
+		} catch (std::exception &e) {
+			ErrorData data(e);
+			const auto type = data.Type();
+			if (type == ExceptionType::INTERRUPT || context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			if (type != ExceptionType::IO && type != ExceptionType::HTTP && type != ExceptionType::OUT_OF_MEMORY) {
+				throw;
+			}
+			return unknown(data.RawMessage(), false);
 		}
 		DUCKDB_LOG_DEBUG(context,
 						 "mssql_backup: the step's pages from %llu log backups: %llu pages of %llu units (kept)",
