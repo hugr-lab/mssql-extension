@@ -166,6 +166,21 @@ struct MSSQLColumnInfo {
 	//! are not the values DuckDB orders (`ab` + TAB is stored `ab\t ` and sorts
 	//! before `ab  `). Not `varchar(max)`: a sort on an unbounded key.
 	bool OrdersLikeDuckDBAsBytes() const;
+	//! A char / varchar / nchar / nvarchar, not read through a cast, of a known collation unless it is UTF-8: the
+	//! server can write its UTF-8 bytes (Utf8BytesSql). Past a UTF-8 one that takes UTF-8 collations (SQL Server
+	//! 2019+, DmlCapabilities::utf8_collations) and a conversion per row.
+	bool WritesUtf8Bytes() const;
+	//! WritesUtf8Bytes for a bounded one: its UTF-8 bytes order as DuckDB orders strings, an ORDER BY key (#515).
+	bool OrdersLikeDuckDBAsUtf8Bytes() const;
+	//! The value DuckDB reads from the column, as its UTF-8 bytes (varbinary): a char(n) / nchar(n) trimmed, as it is
+	//! read; a UTF-8 varchar / char as it is; any other through nvarchar and a UTF-8 collation -- a code page converts
+	//! as the server reads it to DuckDB (spec 091's tables), a lone surrogate to U+FFFD as the reader decodes it.
+	//! Sized from the column (n characters are at most 3n UTF-8 bytes), (max) only past 8000 bytes: through (max) the
+	//! server spent 3 s of CPU on 2M rows of a varchar(20), sized 0.95 s (2025, spec 094 X6). Varbinary pads the
+	//! shorter value with zero bytes, so values that differ only in trailing NULs compare equal.
+	string Utf8BytesSql(const string &column_sql) const;
+	//! The most bytes of Utf8BytesSql's value (of a UTF-8 varchar's own bytes too); past every bound for a MAX column.
+	idx_t Utf8BytesLength() const;
 	//! A fixed-length string, `char(n)` / `nchar(n)`: stored blank-padded to its length and read trimmed, so what the
 	//! server matches against it (LIKE) is the padded value, not the one DuckDB reads (#653).
 	bool IsBlankPadded() const;

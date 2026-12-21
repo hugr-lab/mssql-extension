@@ -528,11 +528,16 @@ SELECT count(*) FROM (SELECT id, lag(c) OVER (ORDER BY id) FROM rw_cast.dbo.rw_t
 statement ok
 DETACH rw_cast;
 
-# A code-page varchar key (the collation's order).
+# A code-page varchar key: not the collation's order, its UTF-8 bytes, DuckDB's (#515).
 query II
 EXPLAIN SELECT id, row_number() OVER (ORDER BY c, id) FROM rw_on.dbo.rw_t ORDER BY id LIMIT 100;
 ----
-physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+physical_plan	<REGEX>:.*ROW_NUMBER\(\) OVER \(ORDER BY .*CAST\(CAST\(CAST\(\[c\] AS nvarchar\(20\)\) COLLATE Latin1_General_100_[A-Z0-9_]*_UTF8 AS varchar\([0-9]+\)\) AS varbinary\([0-9]+\)\) ASC, DATALENGTH\(\[c\]\) ASC, \[id\] ASC\).*
+
+query I
+SELECT count(*) FROM (SELECT id, row_number() OVER (ORDER BY c, id) FROM rw_on.dbo.rw_t EXCEPT ALL SELECT id, row_number() OVER (ORDER BY c, id) FROM rw_off.dbo.rw_t);
+----
+0
 
 # No ORDER BY (4112 there).
 query II

@@ -177,6 +177,27 @@ static void ExpectSortedInDuckDB(const std::string &sql, const std::string &expe
 	}
 }
 
+//! #515: ExpectSortedInDuckDB on a server with UTF-8 collations (SQLWriterOptions::utf8_collations), where a string
+//! key the server orders otherwise goes by its UTF-8 bytes under a LIMIT or nested.
+static void ExpectUtf8Order(const std::string &sql, const std::string &expected, const std::string &keys) {
+	SQLWriterOptions options;
+	options.sort_in_duckdb = true;
+	options.utf8_collations = true;
+	WrittenQuery out;
+	std::string why;
+	const bool wrote = WriteWith(options, sql, out, why);
+	std::string sorted;
+	for (auto &key : out.sorted_in_duckdb) {
+		sorted += (sorted.empty() ? "" : ", ") + std::to_string(key.position) +
+				  (key.type == OrderType::DESCENDING ? " DESC" : " ASC");
+	}
+	if (expected.empty() ? wrote : !wrote || out.statement != expected || sorted != keys) {
+		std::cerr << "FAIL under utf8_collations: " << sql << "\n  expected: " << expected << " / " << keys
+				  << "\n  actual:   " << (wrote ? out.statement + " / " + sorted : "refused: " + why) << "\n";
+		failures++;
+	}
+}
+
 static void ExpectGain(const std::string &sql, bool expected) {
 	auto parser = Parser::GetBuiltinParser();
 	parser.ParseQuery(sql);
@@ -553,6 +574,43 @@ int main() {
 	// No key that is not a result column: an expression, a column not read.
 	ExpectSortedInDuckDB("SELECT id, name FROM t ORDER BY name || 'x' LIMIT 3", "", "");
 	ExpectSortedInDuckDB("SELECT id FROM t ORDER BY name LIMIT 3", "", "");
+	// #515, with UTF-8 collations: under a LIMIT a string key goes by its UTF-8 bytes, DuckDB's order, the server
+	// cutting; with none the statement's own ORDER BY stays DuckDB's (no conversion for rows that come here anyway).
+	ExpectUtf8Order("SELECT id, name FROM t ORDER BY name LIMIT 3",
+					"SELECT TOP (3) [id], [name] FROM [dbo].[t] ORDER BY CASE WHEN [t].[name] IS NULL THEN 1 ELSE 0 "
+					"END, CAST(CAST(CAST([t].[name] AS nvarchar(100)) COLLATE Latin1_General_100_BIN2_UTF8 AS "
+					"varchar(300)) AS varbinary(300)) ASC, DATALENGTH([t].[name]) ASC",
+					"");
+	ExpectUtf8Order("SELECT id, name FROM t ORDER BY name", "SELECT [id], [name] FROM [dbo].[t]", "2 ASC");
+	// Under DISTINCT the key must be a result column as written (145): not the bytes, DuckDB sorts.
+	ExpectUtf8Order("SELECT DISTINCT name FROM t ORDER BY name LIMIT 3", "SELECT DISTINCT [name] FROM [dbo].[t]",
+					"1 ASC");
+	// No LIMIT, but a key that is no result column: DuckDB cannot sort above the vehicle, the server can, by the bytes.
+	ExpectUtf8Order("SELECT id FROM t ORDER BY name",
+					"SELECT [id] FROM [dbo].[t] ORDER BY CASE WHEN [t].[name] IS NULL THEN 1 ELSE 0 END, "
+					"CAST(CAST(CAST([t].[name] AS "
+					"nvarchar(100)) COLLATE Latin1_General_100_BIN2_UTF8 AS varchar(300)) AS varbinary(300)) ASC, "
+					"DATALENGTH([t].[name]) ASC",
+					"");
+	// A key that is no result column, which DuckDB could not sort above the vehicle: the server's, by the bytes.
+	ExpectUtf8Order("SELECT id FROM t ORDER BY name LIMIT 3",
+					"SELECT TOP (3) [id] FROM [dbo].[t] ORDER BY CASE WHEN [t].[name] IS NULL THEN 1 ELSE 0 END, "
+					"CAST(CAST(CAST([t].[name] AS nvarchar(100)) COLLATE Latin1_General_100_BIN2_UTF8 AS varchar(300)) "
+					"AS varbinary(300)) ASC, DATALENGTH([t].[name]) ASC",
+					"");
+	// A code-page varchar through nvarchar; DESC puts NULLs last on both sides, the tie broken DESC.
+	ExpectUtf8Order(
+		"SELECT legacy FROM t ORDER BY legacy DESC LIMIT 2",
+		"SELECT TOP (2) [legacy] FROM [dbo].[t] ORDER BY CAST(CAST(CAST([t].[legacy] AS nvarchar(30)) COLLATE "
+		"Latin1_General_100_BIN2_UTF8 AS varchar(90)) AS varbinary(90)) DESC, DATALENGTH([t].[legacy]) DESC",
+		"");
+	// Nested, with no LIMIT: nothing sorts between it and the statement, so the server orders it.
+	ExpectUtf8Order(
+		"SELECT count(*) FROM (SELECT name FROM t ORDER BY name) s",
+		"SELECT COUNT_BIG(*) AS [count_star()] FROM (SELECT [name] FROM [dbo].[t] ORDER BY CASE WHEN [t].[name] IS "
+		"NULL THEN 1 ELSE 0 END, CAST(CAST(CAST([t].[name] AS nvarchar(100)) COLLATE Latin1_General_100_BIN2_UTF8 AS "
+		"varchar(300)) AS varbinary(300)) ASC, DATALENGTH([t].[name]) ASC OFFSET 0 ROWS) AS [r1]",
+		"");
 	// A nested node's is not: nothing sorts between it and the statement around it.
 	ExpectSortedInDuckDB("SELECT d.id FROM (SELECT id, name FROM t ORDER BY name LIMIT 3) d", "", "");
 	// Review of #760: a key whose value the server computes otherwise (a division's NULL where DuckDB has inf, a

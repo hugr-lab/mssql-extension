@@ -1,0 +1,1518 @@
+# name: test/sql/pushdown/order_utf8_bytes.test
+# description: #515 -- a char / nvarchar / nchar / code-page varchar key ordered by the server by its UTF-8 bytes, DuckDB's order, under a LIMIT
+# group: [pushdown]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN - the run's database (scripts/ci/test_db.sh); SQL Server 2019+ (UTF-8 collations)
+#
+# DuckDB orders strings by their UTF-8 bytes, the server by its collation. A key the server orders otherwise used
+# to be sorted in DuckDB, and under a LIMIT the LIMIT stayed there too: every row crossed the wire. Now, where that
+# sends more to the server -- under a LIMIT / OFFSET, in a nested ORDER BY, a window's, an aggregate's -- the key is
+# the value DuckDB reads as its UTF-8 bytes (MSSQLColumnInfo::Utf8BytesSql): a char(n) / nchar(n) trimmed, through
+# nvarchar, COLLATE a UTF-8 collation, varchar(3n), varbinary(3n); varbinary compares no collation, and the length
+# breaks a trailing NUL's tie. A statement's own ORDER BY with no LIMIT stays DuckDB's to sort.
+#
+# The UTF-8 collation is Latin1_General_100_BIN2_UTF8, but for a column of Latin1_General_100_BIN2, its twin: a value
+# COLLATEd from a collation to its own _UTF8 twin converts in the twin's code page (measured on 2025 over all 5540
+# collations: that pair and Latin1_General_100_CI_AS_SC / ..._CI_AS_SC_UTF8 alone gave 1252's bytes), so it takes
+# Latin1_General_100_CI_AS_SC_UTF8.
+#
+# Every column holds the same strings: cases, a trailing space, TAB and NUL, letters of 1252 and Cyrillic, CJK, a
+# fullwidth letter, a surrogate pair and a lone surrogate, a combining accent, '' and NULL (a code page keeps what it
+# holds, ? for the rest -- DuckDB reads the same). Each order is checked against DuckDB's own (ou_off, the catalog
+# scan with nothing pushed), through a statement sent whole (ou_on) and the catalog scan's mssql_order_pushdown
+# (ou_scan), ascending and descending.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+SET memory_limit = '16GB';
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS ou_off (TYPE mssql, remote_pushdown false);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS ou_on (TYPE mssql, remote_pushdown true);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS ou_scan (TYPE mssql, remote_pushdown false, order_pushdown true);
+
+statement ok
+SELECT mssql_exec('ou_off', 'DROP TABLE IF EXISTS dbo.OU; CREATE TABLE dbo.OU (id int PRIMARY KEY,
+  n_bin nvarchar(12) COLLATE Latin1_General_100_BIN2 NULL,
+  n_sc nvarchar(12) COLLATE Latin1_General_100_CI_AS_SC NULL,
+  n_sql nvarchar(12) COLLATE SQL_Latin1_General_CP1_CI_AS NULL,
+  nc nchar(12) COLLATE Latin1_General_100_CI_AS NULL,
+  v_sql varchar(12) COLLATE SQL_Latin1_General_CP1_CI_AS NULL,
+  v_bin varchar(12) COLLATE Latin1_General_100_BIN2 NULL,
+  v_cyr varchar(12) COLLATE Cyrillic_General_CI_AS NULL,
+  v_jp varchar(12) COLLATE Japanese_CI_AS NULL,
+  c_sql char(12) COLLATE SQL_Latin1_General_CP1_CI_AS NULL,
+  c_u8 char(12) COLLATE Latin1_General_100_BIN2_UTF8 NULL)');
+
+statement ok
+SELECT mssql_exec('ou_off', 'INSERT INTO dbo.OU SELECT id, v, v, v, v, v, v, v, v, v, v FROM (VALUES
+  (1, N''a''), (2, N''A''), (3, N''Z''), (4, N''b''), (5, N''ab''), (6, N''ab ''), (7, N''ab'' + NCHAR(9)), (8, N''ab'' + NCHAR(0)),
+  (9, NCHAR(0xE9)), (10, NCHAR(0x160)), (11, NCHAR(0x20AC)), (12, NCHAR(0x416)), (13, NCHAR(0x44F)), (14, NCHAR(0x65E5) + NCHAR(0x672C)),
+  (15, NCHAR(0xFF41)), (16, NCHAR(0xD83D) + NCHAR(0xDE00)), (17, N''''), (18, NULL), (19, N''a'' + NCHAR(0xD800)), (20, N''E'' + NCHAR(0x301))) t(id, v)');
+
+# =============================================================================
+# The forms sent
+# =============================================================================
+
+# Latin1_General_100_BIN2: its twin's twin, CI_AS_SC_UTF8
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY n_bin, id LIMIT 20;
+----
+physical_plan	<REGEX>:.*ORDER BY CASE WHEN \[OU\]\.\[n_bin\] IS NULL THEN 1 ELSE 0 END, CAST\(CAST\(CAST\(\[OU\]\.\[n_bin\] AS nvarchar\(12\)\) COLLATE Latin1_General_100_CI_AS_SC_UTF8 AS varchar\(36\)\) AS varbinary\(36\)\) ASC, DATALENGTH\(\[OU\]\.\[n_bin\]\) ASC.*
+
+# a code page through nvarchar, BIN2_UTF8
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY v_jp, id LIMIT 20;
+----
+physical_plan	<REGEX>:.*CAST\(CAST\(CAST\(\[OU\]\.\[v_jp\] AS nvarchar\(12\)\) COLLATE Latin1_General_100_BIN2_UTF8 AS varchar\(36\)\) AS varbinary\(36\)\) ASC.*
+
+# a char(n) trimmed, its tie broken by the trimmed length
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY c_sql DESC, id LIMIT 20;
+----
+physical_plan	<REGEX>:.*CAST\(CAST\(CAST\(RTRIM\(\[OU\]\.\[c_sql\]\) AS nvarchar\(12\)\) COLLATE Latin1_General_100_BIN2_UTF8 AS varchar\(36\)\) AS varbinary\(36\)\) DESC, DATALENGTH\(RTRIM\(\[OU\]\.\[c_sql\]\)\) DESC.*
+
+# a UTF-8 char(n): trimmed, as its bytes
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY c_u8, id LIMIT 20;
+----
+physical_plan	<REGEX>:.*CAST\(RTRIM\(\[OU\]\.\[c_u8\]\) AS varbinary\(12\)\) ASC.*
+
+# with no LIMIT the statement's own ORDER BY over result columns is DuckDB's: no conversion on the server
+query II
+EXPLAIN SELECT id, n_sql FROM ou_on.dbo.OU ORDER BY n_sql, id;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+# the catalog scan's mssql_order_pushdown: under its LIMIT, the same form, no Top N left in DuckDB
+query II
+EXPLAIN SELECT id FROM ou_scan.dbo.OU ORDER BY v_cyr, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N).*
+
+# =============================================================================
+# The orders, each DuckDB's
+# =============================================================================
+
+# n_bin
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY n_bin, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N|ORDER_BY|Order By).*
+
+query II
+EXPLAIN SELECT id FROM ou_scan.dbo.OU ORDER BY n_bin DESC, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N).*
+
+query T
+SELECT list(id ORDER BY n_bin, id) FROM ou_off.dbo.OU;
+----
+[17, 2, 20, 3, 1, 5, 8, 7, 6, 19, 4, 9, 10, 12, 13, 11, 14, 15, 16, 18]
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY n_bin, id LIMIT 20;
+----
+17
+2
+20
+3
+1
+5
+8
+7
+6
+19
+4
+9
+10
+12
+13
+11
+14
+15
+16
+18
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY n_bin DESC, id LIMIT 20;
+----
+16
+15
+14
+11
+13
+12
+10
+9
+4
+19
+6
+7
+8
+5
+1
+3
+20
+2
+17
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY n_bin, id LIMIT 20;
+----
+17
+2
+20
+3
+1
+5
+8
+7
+6
+19
+4
+9
+10
+12
+13
+11
+14
+15
+16
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY n_bin DESC, id LIMIT 20;
+----
+16
+15
+14
+11
+13
+12
+10
+9
+4
+19
+6
+7
+8
+5
+1
+3
+20
+2
+17
+18
+
+# n_sc
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY n_sc, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N|ORDER_BY|Order By).*
+
+query II
+EXPLAIN SELECT id FROM ou_scan.dbo.OU ORDER BY n_sc DESC, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N).*
+
+query T
+SELECT list(id ORDER BY n_sc, id) FROM ou_off.dbo.OU;
+----
+[17, 2, 20, 3, 1, 5, 8, 7, 6, 19, 4, 9, 10, 12, 13, 11, 14, 15, 16, 18]
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY n_sc, id LIMIT 20;
+----
+17
+2
+20
+3
+1
+5
+8
+7
+6
+19
+4
+9
+10
+12
+13
+11
+14
+15
+16
+18
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY n_sc DESC, id LIMIT 20;
+----
+16
+15
+14
+11
+13
+12
+10
+9
+4
+19
+6
+7
+8
+5
+1
+3
+20
+2
+17
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY n_sc, id LIMIT 20;
+----
+17
+2
+20
+3
+1
+5
+8
+7
+6
+19
+4
+9
+10
+12
+13
+11
+14
+15
+16
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY n_sc DESC, id LIMIT 20;
+----
+16
+15
+14
+11
+13
+12
+10
+9
+4
+19
+6
+7
+8
+5
+1
+3
+20
+2
+17
+18
+
+# n_sql
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY n_sql, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N|ORDER_BY|Order By).*
+
+query II
+EXPLAIN SELECT id FROM ou_scan.dbo.OU ORDER BY n_sql DESC, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N).*
+
+query T
+SELECT list(id ORDER BY n_sql, id) FROM ou_off.dbo.OU;
+----
+[17, 2, 20, 3, 1, 5, 8, 7, 6, 19, 4, 9, 10, 12, 13, 11, 14, 15, 16, 18]
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY n_sql, id LIMIT 20;
+----
+17
+2
+20
+3
+1
+5
+8
+7
+6
+19
+4
+9
+10
+12
+13
+11
+14
+15
+16
+18
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY n_sql DESC, id LIMIT 20;
+----
+16
+15
+14
+11
+13
+12
+10
+9
+4
+19
+6
+7
+8
+5
+1
+3
+20
+2
+17
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY n_sql, id LIMIT 20;
+----
+17
+2
+20
+3
+1
+5
+8
+7
+6
+19
+4
+9
+10
+12
+13
+11
+14
+15
+16
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY n_sql DESC, id LIMIT 20;
+----
+16
+15
+14
+11
+13
+12
+10
+9
+4
+19
+6
+7
+8
+5
+1
+3
+20
+2
+17
+18
+
+# nc
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY nc, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N|ORDER_BY|Order By).*
+
+query II
+EXPLAIN SELECT id FROM ou_scan.dbo.OU ORDER BY nc DESC, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N).*
+
+query T
+SELECT list(id ORDER BY nc, id) FROM ou_off.dbo.OU;
+----
+[17, 2, 20, 3, 1, 5, 6, 8, 7, 19, 4, 9, 10, 12, 13, 11, 14, 15, 16, 18]
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY nc, id LIMIT 20;
+----
+17
+2
+20
+3
+1
+5
+6
+8
+7
+19
+4
+9
+10
+12
+13
+11
+14
+15
+16
+18
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY nc DESC, id LIMIT 20;
+----
+16
+15
+14
+11
+13
+12
+10
+9
+4
+19
+7
+8
+5
+6
+1
+3
+20
+2
+17
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY nc, id LIMIT 20;
+----
+17
+2
+20
+3
+1
+5
+6
+8
+7
+19
+4
+9
+10
+12
+13
+11
+14
+15
+16
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY nc DESC, id LIMIT 20;
+----
+16
+15
+14
+11
+13
+12
+10
+9
+4
+19
+7
+8
+5
+6
+1
+3
+20
+2
+17
+18
+
+# v_sql
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY v_sql, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N|ORDER_BY|Order By).*
+
+query II
+EXPLAIN SELECT id FROM ou_scan.dbo.OU ORDER BY v_sql DESC, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N).*
+
+query T
+SELECT list(id ORDER BY v_sql, id) FROM ou_off.dbo.OU;
+----
+[17, 12, 13, 14, 16, 2, 20, 3, 1, 15, 19, 5, 8, 7, 6, 4, 9, 10, 11, 18]
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY v_sql, id LIMIT 20;
+----
+17
+12
+13
+14
+16
+2
+20
+3
+1
+15
+19
+5
+8
+7
+6
+4
+9
+10
+11
+18
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY v_sql DESC, id LIMIT 20;
+----
+11
+10
+9
+4
+6
+7
+8
+5
+19
+1
+15
+3
+20
+2
+14
+16
+12
+13
+17
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY v_sql, id LIMIT 20;
+----
+17
+12
+13
+14
+16
+2
+20
+3
+1
+15
+19
+5
+8
+7
+6
+4
+9
+10
+11
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY v_sql DESC, id LIMIT 20;
+----
+11
+10
+9
+4
+6
+7
+8
+5
+19
+1
+15
+3
+20
+2
+14
+16
+12
+13
+17
+18
+
+# v_bin
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY v_bin, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N|ORDER_BY|Order By).*
+
+query II
+EXPLAIN SELECT id FROM ou_scan.dbo.OU ORDER BY v_bin DESC, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N).*
+
+query T
+SELECT list(id ORDER BY v_bin, id) FROM ou_off.dbo.OU;
+----
+[17, 12, 13, 14, 16, 2, 20, 3, 1, 15, 19, 5, 8, 7, 6, 4, 9, 10, 11, 18]
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY v_bin, id LIMIT 20;
+----
+17
+12
+13
+14
+16
+2
+20
+3
+1
+15
+19
+5
+8
+7
+6
+4
+9
+10
+11
+18
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY v_bin DESC, id LIMIT 20;
+----
+11
+10
+9
+4
+6
+7
+8
+5
+19
+1
+15
+3
+20
+2
+14
+16
+12
+13
+17
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY v_bin, id LIMIT 20;
+----
+17
+12
+13
+14
+16
+2
+20
+3
+1
+15
+19
+5
+8
+7
+6
+4
+9
+10
+11
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY v_bin DESC, id LIMIT 20;
+----
+11
+10
+9
+4
+6
+7
+8
+5
+19
+1
+15
+3
+20
+2
+14
+16
+12
+13
+17
+18
+
+# v_cyr
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY v_cyr, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N|ORDER_BY|Order By).*
+
+query II
+EXPLAIN SELECT id FROM ou_scan.dbo.OU ORDER BY v_cyr DESC, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N).*
+
+query T
+SELECT list(id ORDER BY v_cyr, id) FROM ou_off.dbo.OU;
+----
+[17, 14, 16, 2, 20, 10, 3, 1, 15, 19, 5, 8, 7, 6, 4, 9, 12, 13, 11, 18]
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY v_cyr, id LIMIT 20;
+----
+17
+14
+16
+2
+20
+10
+3
+1
+15
+19
+5
+8
+7
+6
+4
+9
+12
+13
+11
+18
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY v_cyr DESC, id LIMIT 20;
+----
+11
+13
+12
+9
+4
+6
+7
+8
+5
+19
+1
+15
+3
+10
+20
+2
+14
+16
+17
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY v_cyr, id LIMIT 20;
+----
+17
+14
+16
+2
+20
+10
+3
+1
+15
+19
+5
+8
+7
+6
+4
+9
+12
+13
+11
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY v_cyr DESC, id LIMIT 20;
+----
+11
+13
+12
+9
+4
+6
+7
+8
+5
+19
+1
+15
+3
+10
+20
+2
+14
+16
+17
+18
+
+# v_jp
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY v_jp, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N|ORDER_BY|Order By).*
+
+query II
+EXPLAIN SELECT id FROM ou_scan.dbo.OU ORDER BY v_jp DESC, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N).*
+
+query T
+SELECT list(id ORDER BY v_jp, id) FROM ou_off.dbo.OU;
+----
+[17, 10, 11, 16, 2, 20, 3, 1, 19, 5, 8, 7, 6, 4, 9, 12, 13, 14, 15, 18]
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY v_jp, id LIMIT 20;
+----
+17
+10
+11
+16
+2
+20
+3
+1
+19
+5
+8
+7
+6
+4
+9
+12
+13
+14
+15
+18
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY v_jp DESC, id LIMIT 20;
+----
+15
+14
+13
+12
+9
+4
+6
+7
+8
+5
+19
+1
+3
+20
+2
+16
+10
+11
+17
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY v_jp, id LIMIT 20;
+----
+17
+10
+11
+16
+2
+20
+3
+1
+19
+5
+8
+7
+6
+4
+9
+12
+13
+14
+15
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY v_jp DESC, id LIMIT 20;
+----
+15
+14
+13
+12
+9
+4
+6
+7
+8
+5
+19
+1
+3
+20
+2
+16
+10
+11
+17
+18
+
+# c_sql
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY c_sql, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N|ORDER_BY|Order By).*
+
+query II
+EXPLAIN SELECT id FROM ou_scan.dbo.OU ORDER BY c_sql DESC, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N).*
+
+query T
+SELECT list(id ORDER BY c_sql, id) FROM ou_off.dbo.OU;
+----
+[17, 12, 13, 14, 16, 2, 20, 3, 1, 15, 19, 5, 6, 8, 7, 4, 9, 10, 11, 18]
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY c_sql, id LIMIT 20;
+----
+17
+12
+13
+14
+16
+2
+20
+3
+1
+15
+19
+5
+6
+8
+7
+4
+9
+10
+11
+18
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY c_sql DESC, id LIMIT 20;
+----
+11
+10
+9
+4
+7
+8
+5
+6
+19
+1
+15
+3
+20
+2
+14
+16
+12
+13
+17
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY c_sql, id LIMIT 20;
+----
+17
+12
+13
+14
+16
+2
+20
+3
+1
+15
+19
+5
+6
+8
+7
+4
+9
+10
+11
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY c_sql DESC, id LIMIT 20;
+----
+11
+10
+9
+4
+7
+8
+5
+6
+19
+1
+15
+3
+20
+2
+14
+16
+12
+13
+17
+18
+
+# c_u8
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU ORDER BY c_u8, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N|ORDER_BY|Order By).*
+
+query II
+EXPLAIN SELECT id FROM ou_scan.dbo.OU ORDER BY c_u8 DESC, id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*(TOP_N|Top N).*
+
+query T
+SELECT list(id ORDER BY c_u8, id) FROM ou_off.dbo.OU;
+----
+[17, 2, 20, 3, 1, 5, 6, 8, 7, 19, 4, 9, 10, 12, 13, 11, 14, 15, 16, 18]
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY c_u8, id LIMIT 20;
+----
+17
+2
+20
+3
+1
+5
+6
+8
+7
+19
+4
+9
+10
+12
+13
+11
+14
+15
+16
+18
+
+query I
+SELECT id FROM ou_on.dbo.OU ORDER BY c_u8 DESC, id LIMIT 20;
+----
+16
+15
+14
+11
+13
+12
+10
+9
+4
+19
+7
+8
+5
+6
+1
+3
+20
+2
+17
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY c_u8, id LIMIT 20;
+----
+17
+2
+20
+3
+1
+5
+6
+8
+7
+19
+4
+9
+10
+12
+13
+11
+14
+15
+16
+18
+
+query I
+SELECT id FROM ou_scan.dbo.OU ORDER BY c_u8 DESC, id LIMIT 20;
+----
+16
+15
+14
+11
+13
+12
+10
+9
+4
+19
+7
+8
+5
+6
+1
+3
+20
+2
+17
+18
+
+# a key that is no result column, with no LIMIT: DuckDB cannot sort above the vehicle, so the server does, by the bytes
+query II
+EXPLAIN SELECT id FROM ou_on.dbo.OU GROUP BY id, n_sql ORDER BY n_sql, id;
+----
+physical_plan	<REGEX>:.*ORDER BY .*\[n_sql\].*varbinary.*
+
+query I
+SELECT id FROM ou_on.dbo.OU GROUP BY id, n_sql ORDER BY n_sql, id;
+----
+17
+2
+20
+3
+1
+5
+8
+7
+6
+19
+4
+9
+10
+12
+13
+11
+14
+15
+16
+18
+
+# GROUP BY a char(n) ordered by it: the trimmed key over the grouped column. Under a BIN2 UTF-8 collation the server
+# groups as DuckDB does ('ab' and 'ab ' one value, stored padded alike), so the rows are DuckDB's
+query II
+EXPLAIN SELECT c_u8, count(*) AS n FROM ou_on.dbo.OU GROUP BY c_u8 ORDER BY c_u8 LIMIT 20;
+----
+physical_plan	<REGEX>:.*GROUP BY \[c_u8\] ORDER BY .*CAST\(RTRIM\(\[OU\]\.\[c_u8\]\) AS varbinary\(12\)\).*
+
+query I
+SELECT (SELECT list((c_u8, n)) FROM (SELECT c_u8, count(*) AS n FROM ou_on.dbo.OU GROUP BY c_u8 ORDER BY c_u8 LIMIT 20)) IS NOT DISTINCT FROM (SELECT list((c_u8, n) ORDER BY c_u8 NULLS LAST) FROM (SELECT c_u8, count(*) AS n FROM ou_off.dbo.OU GROUP BY c_u8));
+----
+true
+
+# under a case-insensitive one the server groups by its collation (D4); the statement is the server's all the same
+statement ok
+SELECT c_sql, count(*) FROM ou_on.dbo.OU GROUP BY c_sql ORDER BY c_sql LIMIT 5;
+
+# a nested ORDER BY with no LIMIT is the server's too, by the bytes: the window's order
+query I
+SELECT count(*) FROM (SELECT id, row_number() OVER (ORDER BY v_cyr, id) FROM ou_on.dbo.OU EXCEPT ALL SELECT id, row_number() OVER (ORDER BY v_cyr, id) FROM ou_off.dbo.OU);
+----
+0
+
+# =============================================================================
+# A RANGE frame's ORDER BY list is at most 900 bytes (review of #847)
+# =============================================================================
+
+# The server refuses a longer one (8729), or a varbinary(max) in it (8728): the bytes of the key, 4 for the length that
+# breaks its tie, 4 for the CASE placing NULLs, every key summed. Such a window is DuckDB's: an aggregate, FIRST_VALUE
+# or LAST_VALUE over a RANGE frame, the default one included. ROWS frames, the whole partition and the functions that
+# take no frame have no such bound and stay the server's.
+statement ok
+SELECT mssql_exec('ou_off', 'DROP TABLE IF EXISTS dbo.OW; CREATE TABLE dbo.OW (id int PRIMARY KEY, x int NOT NULL,
+  n150 nvarchar(150) COLLATE Latin1_General_100_CI_AS NOT NULL,
+  n298 nvarchar(298) COLLATE Latin1_General_100_CI_AS NULL,
+  n299 nvarchar(299) COLLATE Latin1_General_100_CI_AS NOT NULL,
+  n400 nvarchar(400) COLLATE Latin1_General_100_CI_AS NOT NULL,
+  n4000 nvarchar(4000) COLLATE Latin1_General_100_CI_AS NOT NULL,
+  u896 varchar(896) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL,
+  u897 varchar(897) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL)');
+
+statement ok
+SELECT mssql_exec('ou_off', 'INSERT INTO dbo.OW SELECT id, id * 10, v, NULLIF(v, N''Z''), v, v, v, v, v FROM (VALUES
+  (1, N''b''), (2, N''a''), (3, N''B''), (4, NCHAR(0xE9)), (5, N''a''), (6, N''Z''), (7, N''ab''), (8, NCHAR(0xD83D) + NCHAR(0xDE00)), (9, NCHAR(0xFF41))) t(id, v)');
+
+statement ok
+SELECT mssql_invalidate_cache('ou_on');
+
+statement ok
+SELECT mssql_invalidate_cache('ou_off');
+
+# Past the bound: DuckDB computes the window (nothing converted is sent), where the server failed the statement. The
+# LIMIT makes each statement one worth sending whole
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n400) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n400) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n400) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n400 DESC) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n400 DESC) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n400 DESC) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, avg(x) OVER (PARTITION BY x ORDER BY n400) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, avg(x) OVER (PARTITION BY x ORDER BY n400) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, avg(x) OVER (PARTITION BY x ORDER BY n400) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, first_value(x) OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, first_value(x) OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, first_value(x) OVER (ORDER BY n400, id) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, last_value(x) OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, last_value(x) OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, last_value(x) OVER (ORDER BY n400, id) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n400 RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n400 RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n400 RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# varbinary(max)
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n4000) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n4000) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n4000) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# 897 bytes and the length's 4: 901
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY n299) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, count(*) OVER (ORDER BY n299) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, count(*) OVER (ORDER BY n299) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# a UTF-8 varchar's own bytes alike: 901
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY u897) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY u897) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY u897) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# 894, the length's 4 and the CASE's 4: 902
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n298) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n298) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n298) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# every key counts
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n150, n299) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n150, n299) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n150, n299) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# At the bound or without one: the server's
+# no CASE: 898
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n298 NULLS FIRST) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n298 NULLS FIRST) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n298 NULLS FIRST) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# 900
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY u896) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY u896) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY u896) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n150) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n150) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n150) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n400, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n400, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n400, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n400 RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n400 RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n400 RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, row_number() OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, row_number() OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, row_number() OVER (ORDER BY n400, id) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, rank() OVER (ORDER BY n4000) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, rank() OVER (ORDER BY n4000) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, rank() OVER (ORDER BY n4000) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, lag(x) OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, lag(x) OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, lag(x) OVER (ORDER BY n400, id) AS w FROM ou_off.dbo.OW));
+----
+0
+
+statement ok
+SELECT mssql_exec('ou_off', 'DROP TABLE dbo.OW');
+
+statement ok
+SELECT mssql_exec('ou_off', 'DROP TABLE dbo.OU');
+
+statement ok
+DETACH ou_scan;
+
+statement ok
+DETACH ou_on;
+
+statement ok
+DETACH ou_off;

@@ -306,6 +306,17 @@ static bool ResolveOrderExpression(const Expression &expr, const LogicalGet &get
 	return false;
 }
 
+//! DmlCapabilities::utf8_collations of the scan's catalog (#515): a string key other than a UTF-8 varchar is ordered
+//! by its UTF-8 bytes only where the server has UTF-8 collations.
+static bool ScanHasUtf8Collations(const MSSQLCatalogScanBindData &bind_data) {
+	if (!bind_data.table_entry) {
+		return false;
+	}
+	// const_cast: GetCatalogType is not const; nothing here changes the catalog (MSSQLCatalogScanCardinality's way).
+	auto &catalog = const_cast<TableCatalogEntry &>(*bind_data.table_entry).ParentCatalog();
+	return catalog.GetCatalogType() == "mssql" && catalog.Cast<MSSQLCatalog>().GetDmlCapabilities().utf8_collations;
+}
+
 //------------------------------------------------------------------------------
 // Core: Process ORDER BY nodes and build pushdown clause
 //------------------------------------------------------------------------------
@@ -315,6 +326,8 @@ static idx_t ProcessOrderByNodes(const vector<BoundOrderByNode> &orders, const L
 	string order_clause;
 	idx_t pushed_count = 0;
 	vector<string> pushed_fragments;
+	// Under a LIMIT, where N rows cross the wire instead of the table, a string key may cost the server a conversion.
+	const bool converts = limited && ScanHasUtf8Collations(bind_data);
 
 	for (idx_t i = 0; i < orders.size(); i++) {
 		auto &order = orders[i];
@@ -352,7 +365,8 @@ static idx_t ProcessOrderByNodes(const vector<BoundOrderByNode> &orders, const L
 		}
 		const auto &column = bind_data.mssql_columns[table_col_idx];
 		// #556: a truncated-read key only as the last of the order.
-		if (!mssql::OrderKeyFragment(column, fragment, is_column, limited, i + 1 == orders.size(), fragment)) {
+		if (!mssql::OrderKeyFragment(column, fragment, is_column, limited, converts, i + 1 == orders.size(),
+									 fragment)) {
 			MSSQL_OPT_DEBUG(1, "  ORDER BY[%llu]: %s does not order like DuckDB on the server", (unsigned long long)i,
 							source_column.c_str());
 			break;	// Stop at first non-pushable column (prefix only)
@@ -370,6 +384,8 @@ static idx_t ProcessOrderByNodes(const vector<BoundOrderByNode> &orders, const L
 							source_column.c_str());
 			break;
 		}
+		// A key ordered by its bytes: a trailing NUL's tie broken by the length, as the writer breaks it.
+		term += mssql::BytesTieBreak(fragment, pushed_fragments.back(), column, order.type == OrderType::DESCENDING);
 		if (!order_clause.empty()) {
 			order_clause += ", ";
 		}

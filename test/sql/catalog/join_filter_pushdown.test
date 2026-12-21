@@ -29,7 +29,7 @@ SELECT current_setting('mssql_join_filter_pushdown');
 true
 
 statement ok
-SELECT mssql_exec('jfp', 'IF OBJECT_ID(''dbo.jfp_k'') IS NOT NULL DROP TABLE dbo.jfp_k; IF OBJECT_ID(''dbo.jfp_str'') IS NOT NULL DROP TABLE dbo.jfp_str; IF OBJECT_ID(''dbo.jfp_nv'') IS NOT NULL DROP TABLE dbo.jfp_nv; IF OBJECT_ID(''dbo.jfp_ch'') IS NOT NULL DROP TABLE dbo.jfp_ch; IF OBJECT_ID(''dbo.jfp_cp'') IS NOT NULL DROP TABLE dbo.jfp_cp; IF OBJECT_ID(''dbo.jfp_bin'') IS NOT NULL DROP TABLE dbo.jfp_bin; IF OBJECT_ID(''dbo.jfp_uid'') IS NOT NULL DROP TABLE dbo.jfp_uid; IF OBJECT_ID(''dbo.jfp_dt'') IS NOT NULL DROP TABLE dbo.jfp_dt; IF OBJECT_ID(''dbo.jfp_u8'') IS NOT NULL DROP TABLE dbo.jfp_u8; IF OBJECT_ID(''dbo.jfp_mx'') IS NOT NULL DROP TABLE dbo.jfp_mx; IF OBJECT_ID(''dbo.jfp_many'') IS NOT NULL DROP TABLE dbo.jfp_many; IF OBJECT_ID(''dbo.jfp_f'') IS NOT NULL DROP TABLE dbo.jfp_f;');
+SELECT mssql_exec('jfp', 'IF OBJECT_ID(''dbo.jfp_k'') IS NOT NULL DROP TABLE dbo.jfp_k; IF OBJECT_ID(''dbo.jfp_str'') IS NOT NULL DROP TABLE dbo.jfp_str; IF OBJECT_ID(''dbo.jfp_nv'') IS NOT NULL DROP TABLE dbo.jfp_nv; IF OBJECT_ID(''dbo.jfp_ch'') IS NOT NULL DROP TABLE dbo.jfp_ch; IF OBJECT_ID(''dbo.jfp_cp'') IS NOT NULL DROP TABLE dbo.jfp_cp; IF OBJECT_ID(''dbo.jfp_bin'') IS NOT NULL DROP TABLE dbo.jfp_bin; IF OBJECT_ID(''dbo.jfp_uid'') IS NOT NULL DROP TABLE dbo.jfp_uid; IF OBJECT_ID(''dbo.jfp_dt'') IS NOT NULL DROP TABLE dbo.jfp_dt; IF OBJECT_ID(''dbo.jfp_u8'') IS NOT NULL DROP TABLE dbo.jfp_u8; IF OBJECT_ID(''dbo.jfp_mx'') IS NOT NULL DROP TABLE dbo.jfp_mx; IF OBJECT_ID(''dbo.jfp_many'') IS NOT NULL DROP TABLE dbo.jfp_many; IF OBJECT_ID(''dbo.jfp_f'') IS NOT NULL DROP TABLE dbo.jfp_f; IF OBJECT_ID(''dbo.jfp_tw'') IS NOT NULL DROP TABLE dbo.jfp_tw; IF OBJECT_ID(''dbo.jfp_twv'') IS NOT NULL DROP TABLE dbo.jfp_twv;');
 
 statement ok
 SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_k (id int PRIMARY KEY, k int NOT NULL, k2 int NOT NULL); INSERT INTO dbo.jfp_k SELECT TOP (2000) n, n, n % 7 FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n FROM sys.all_objects a CROSS JOIN sys.all_objects b) q;');
@@ -68,6 +68,12 @@ SELECT mssql_exec('jfp', 'IF CAST(SERVERPROPERTY(''ProductMajorVersion'') AS int
 statement ok
 SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_mx (id int PRIMARY KEY, s nvarchar(max) COLLATE Latin1_General_100_CI_AS NOT NULL); INSERT INTO dbo.jfp_mx SELECT id, s FROM dbo.jfp_nv;');
 
+# Under Latin1_General_100_BIN2 -- the one collation whose value COLLATEd to Latin1_General_100_BIN2_UTF8 converts in
+# its code page, 1252, not UTF-8 (measured on 2025 over every collation): an nvarchar of jfp_nv's strings, and a
+# code-page varchar of letters 1252 orders otherwise than UTF-8 (Š 0x8A < é 0xE9; C5 A0 > C3 A9 as UTF-8).
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_tw (id int PRIMARY KEY, s nvarchar(10) COLLATE Latin1_General_100_BIN2 NOT NULL); INSERT INTO dbo.jfp_tw SELECT id, s FROM dbo.jfp_nv; CREATE TABLE dbo.jfp_twv (id int PRIMARY KEY, s varchar(10) COLLATE Latin1_General_100_BIN2 NOT NULL); INSERT INTO dbo.jfp_twv VALUES (1,''a''),(2,N''é''),(3,N''Š''),(4,N''ê''),(5,''z''),(6,N''€'');');
+
 statement ok
 SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_many (id int PRIMARY KEY, s varchar(10) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL); INSERT INTO dbo.jfp_many SELECT n, CASE WHEN n % 10 = 0 THEN ''K'' ELSE ''k'' END + RIGHT(''000'' + CAST(n AS varchar(10)), 3) FROM (SELECT TOP (200) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) - 1 AS n FROM sys.all_objects) q;');
 
@@ -91,6 +97,12 @@ CREATE TABLE jfp_u8_local AS SELECT * FROM jfp.dbo.jfp_u8;
 
 statement ok
 CREATE TABLE jfp_mx_local AS SELECT * FROM jfp.dbo.jfp_mx;
+
+statement ok
+CREATE TABLE jfp_tw_local AS SELECT * FROM jfp.dbo.jfp_tw;
+
+statement ok
+CREATE TABLE jfp_twv_local AS SELECT * FROM jfp.dbo.jfp_twv;
 
 statement ok
 CREATE TABLE jfp_many_local AS SELECT * FROM jfp.dbo.jfp_many;
@@ -356,6 +368,22 @@ SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_u8 p JOIN b_s b ON p.s > b.s;
 ----
 [5, 7, 8, 9]
 
+# Latin1_General_100_BIN2's columns convert through CI_AS_SC_UTF8: in 1252 the emoji was ?? and the fullwidth a an a,
+# below 'b', and Š below é -- rows the join matches, dropped by the range.
+query IIII
+SELECT
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_tw p JOIN b_s b ON p.s > b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_tw_local p JOIN b_s b ON p.s > b.s),
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_tw p JOIN b_s b ON p.s <= b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_tw_local p JOIN b_s b ON p.s <= b.s),
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_twv p JOIN (SELECT 'é' AS s) b ON p.s > b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_twv_local p JOIN (SELECT 'é' AS s) b ON p.s > b.s),
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_twv p JOIN (SELECT 'é' AS s) b ON p.s <= b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_twv_local p JOIN (SELECT 'é' AS s) b ON p.s <= b.s);
+----
+true	true	true	true
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_twv p JOIN (SELECT 'é' AS s) b ON p.s > b.s;
+----
+[3, 4, 6]
+
 # 60 string keys: no IN list, the keys' min / max as UTF-8 bytes. 'K010' and the like are not keys.
 query II
 SELECT count(*), sum(p.id) FROM jfp.dbo.jfp_many p JOIN (SELECT 'k' || lpad(i::VARCHAR, 3, '0') AS s FROM range(60) t(i)) b ON p.s = b.s;
@@ -547,7 +575,7 @@ statement ok
 RESET mssql_join_filter_pushdown;
 
 statement ok
-SELECT mssql_exec('jfp', 'DROP TABLE dbo.jfp_k; DROP TABLE dbo.jfp_str; DROP TABLE dbo.jfp_nv; DROP TABLE dbo.jfp_ch; DROP TABLE dbo.jfp_cp; DROP TABLE dbo.jfp_bin; DROP TABLE dbo.jfp_uid; DROP TABLE dbo.jfp_dt; DROP TABLE dbo.jfp_u8; DROP TABLE dbo.jfp_mx; DROP TABLE dbo.jfp_many; DROP TABLE dbo.jfp_f;');
+SELECT mssql_exec('jfp', 'DROP TABLE dbo.jfp_k; DROP TABLE dbo.jfp_str; DROP TABLE dbo.jfp_nv; DROP TABLE dbo.jfp_ch; DROP TABLE dbo.jfp_cp; DROP TABLE dbo.jfp_bin; DROP TABLE dbo.jfp_uid; DROP TABLE dbo.jfp_dt; DROP TABLE dbo.jfp_u8; DROP TABLE dbo.jfp_mx; DROP TABLE dbo.jfp_many; DROP TABLE dbo.jfp_f; DROP TABLE dbo.jfp_tw; DROP TABLE dbo.jfp_twv;');
 
 statement ok
 DETACH jfp;

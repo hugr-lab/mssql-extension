@@ -195,6 +195,10 @@ struct SQLWriterOptions {
 	//! The platform has OFFSET / FETCH: not Synapse's dedicated pools. Without it an OFFSET is not pushed, nor an
 	//! ORDER BY with no LIMIT in a nested node, which T-SQL takes only as `… OFFSET 0 ROWS` (1033).
 	bool offset_fetch = true;
+	//! DmlCapabilities::utf8_collations (SQL Server 2019+, Azure SQL, Fabric): a char / nvarchar / nchar / code-page
+	//! varchar key is ordered by its UTF-8 bytes (#515, MSSQLColumnInfo::Utf8BytesSql) where that sends more to the
+	//! server -- under a LIMIT / OFFSET or in a nested order, not a statement's own ORDER BY DuckDB can sort.
+	bool utf8_collations = false;
 	//! Spec 094 P1b: a vector distance may go to the server, as a result column or an ORDER BY key of a SELECT --
 	//! mssql_vector_pushdown on, and the catalog reading a float32 vector as its bytes (MSSQLCatalog::ReadsVectorBytes,
 	//! the scan's one answer too: set by the catalog).

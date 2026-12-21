@@ -81,11 +81,6 @@ bool IsStringColumn(const MSSQLColumnInfo &col) {
 	return type == "char" || type == "varchar" || type == "nchar" || type == "nvarchar";
 }
 
-bool IsBlankPadded(const MSSQLColumnInfo &col) {
-	const auto type = StringUtil::Lower(col.sql_type_name);
-	return type == "char" || type == "nchar";
-}
-
 bool IsIntegral(const LogicalType &type) {
 	switch (type.id()) {
 	case LogicalTypeId::TINYINT:
@@ -100,14 +95,6 @@ bool IsIntegral(const LogicalType &type) {
 	default:
 		return false;
 	}
-}
-
-//! `name(k)`, or `name(max)` for a MAX column or past `bound`.
-std::string SizedOrMax(const char *name, size_t k, bool is_max, size_t bound) {
-	if (is_max || k > bound) {
-		return std::string(name) + "(max)";
-	}
-	return std::string(name) + "(" + std::to_string(k == 0 ? 1 : k) + ")";
 }
 
 hugeint_t AsHugeint(const Value &value) {
@@ -278,7 +265,8 @@ private:
 		if (constant.IsNull()) {
 			return std::string();
 		}
-		if (IsStringColumn(column_) && options_.utf8_bytes && constant.type().InternalType() == PhysicalType::VARCHAR) {
+		if (IsStringColumn(column_) && column_.WritesUtf8Bytes() && options_.utf8_bytes &&
+			constant.type().InternalType() == PhysicalType::VARCHAR) {
 			return Utf8BytesRange(type, constant);
 		}
 		if (StringUtil::CIEquals(column_.sql_type_name, "datetime2") &&
@@ -298,21 +286,7 @@ private:
 	//! 8000 bytes: through (max) types the server spent 3 s of CPU on 2M rows of a varchar(20), sized 0.95 s
 	//! (2025, spec 094 X6). The constant is declared varbinary(8000), so the text is one per column.
 	std::string Utf8BytesRange(ExpressionType type, const Value &constant) const {
-		std::string column_sql = *ctx_.filter_column;
-		if (IsBlankPadded(column_)) {
-			column_sql = "RTRIM(" + column_sql + ")";
-		}
-		const bool is_max = column_.max_length < 0;
-		const size_t length = is_max ? 0 : static_cast<size_t>(column_.max_length);
-		std::string bytes;
-		if (!column_.is_unicode && column_.is_utf8) {
-			bytes = "CAST(" + column_sql + " AS " + SizedOrMax("varbinary", length, is_max, 8000) + ")";
-		} else {
-			const size_t chars = column_.is_unicode ? length / 2 : length;
-			bytes = "CAST(CAST(CAST(" + column_sql + " AS " + SizedOrMax("nvarchar", chars, is_max, 4000) +
-					") COLLATE Latin1_General_100_BIN2_UTF8 AS " + SizedOrMax("varchar", 3 * chars, is_max, 8000) +
-					") AS " + SizedOrMax("varbinary", 3 * chars, is_max, 8000) + ")";
-		}
+		const std::string bytes = column_.Utf8BytesSql(*ctx_.filter_column);
 		static const MSSQLColumnInfo BYTES_PEER("", 0, "varbinary", 8000, 0, 0, true, "", "",
 												MSSQLDatetime2Read::Nanoseconds, tds::GeometryAs::Geometry);
 		auto constant_ctx = ctx_;

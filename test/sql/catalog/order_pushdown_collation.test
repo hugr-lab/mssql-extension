@@ -1,5 +1,5 @@
 # name: test/sql/catalog/order_pushdown_collation.test
-# description: ORDER BY is pushed only for a key the server orders the way DuckDB does; a UTF-8 varchar only under a LIMIT, as its bytes (issue #362)
+# description: ORDER BY is pushed only for a key the server orders the way DuckDB does; a string only under a LIMIT, as its UTF-8 bytes (issue #362, #515)
 # group: [catalog]
 # issue: 362
 
@@ -23,10 +23,15 @@
 #                                   key is not sargable
 #   nvarchar under _BIN2         -> UTF-16 code units: DuckDB's order through
 #                                   the BMP, not above it (a surrogate D83D
-#                                   sorts below U+FF5A): NOT pushed
+#                                   sorts below U+FF5A)
 #   varchar under a code-page _BIN2 -> the code page's bytes (€ 0x80 < Š 0x8A
-#                                   < é 0xE9): NOT pushed
-#   varchar under _CI_AS         -> linguistic: NOT pushed
+#                                   < é 0xE9)
+#   varchar under _CI_AS         -> linguistic
+#                                   Any of these three, and a char(n) /
+#                                   nchar(n) trimmed, is ordered by its UTF-8
+#                                   bytes (MSSQLColumnInfo::Utf8BytesSql, #515)
+#                                   under a LIMIT on SQL Server 2019+; without
+#                                   one, NOT pushed
 #   uniqueidentifier             -> the server compares the last six bytes
 #                                   first: NOT pushed
 #
@@ -190,10 +195,11 @@ EXPLAIN SELECT id FROM opc.dbo.opc_order ORDER BY id, v_ci;
 physical_plan	<REGEX>:.*(ORDER_BY|Order By).*
 
 #------------------------------------------------------------------------------
-# Above the BMP: why nvarchar under _BIN2 is refused. U+1F600 is the surrogate
-# pair D83D DE00 in UTF-16, which the server orders BELOW U+FF5A; its UTF-8
-# bytes F0 9F 98 80 order ABOVE U+FF5A's EF BD 9A, as DuckDB does. Pushed, this
-# returned the emoji first.
+# Above the BMP: why nvarchar under _BIN2 is not ordered as itself. U+1F600 is
+# the surrogate pair D83D DE00 in UTF-16, which the server orders BELOW U+FF5A;
+# its UTF-8 bytes F0 9F 98 80 order ABOVE U+FF5A's EF BD 9A, as DuckDB does.
+# Pushed as itself, this returned the emoji first; as its UTF-8 bytes (#515) it
+# is DuckDB's order.
 #------------------------------------------------------------------------------
 
 statement ok
@@ -210,7 +216,7 @@ SELECT mssql_exec('opc', 'INSERT INTO dbo.opc_supp VALUES (1, NCHAR(0xFF5A), 0x0
 query II
 EXPLAIN SELECT id FROM opc.dbo.opc_supp ORDER BY n_bin LIMIT 1;
 ----
-physical_plan	<REGEX>:.*(TOP_N|Top N).*
+physical_plan	<!REGEX>:.*(TOP_N|Top N).*
 
 query I
 SELECT id FROM opc.dbo.opc_supp ORDER BY n_bin LIMIT 1;
@@ -260,7 +266,7 @@ SELECT id FROM opc.dbo.opc_pad ORDER BY v LIMIT 5;
 
 # char(n) is stored blank-padded and read trimmed, so its bytes are not the
 # values DuckDB orders: `ab`+TAB is stored `ab<TAB> ` and sorts before `ab  `.
-# Not pushed. Nor varchar(max): a sort on an unbounded key.
+# Trimmed (RTRIM, #515) they are. Not varchar(max): a sort on an unbounded key.
 statement ok
 SELECT mssql_exec('opc', 'DROP TABLE IF EXISTS dbo.opc_char;
 	CREATE TABLE dbo.opc_char (id int NOT NULL PRIMARY KEY,
@@ -271,7 +277,7 @@ SELECT mssql_exec('opc', 'DROP TABLE IF EXISTS dbo.opc_char;
 query II
 EXPLAIN SELECT id FROM opc.dbo.opc_char ORDER BY c LIMIT 1;
 ----
-physical_plan	<REGEX>:.*(TOP_N|Top N).*
+physical_plan	<!REGEX>:.*(TOP_N|Top N).*
 
 query I
 SELECT id FROM opc.dbo.opc_char ORDER BY c LIMIT 1;

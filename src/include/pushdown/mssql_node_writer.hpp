@@ -780,8 +780,10 @@ private:
 	//! position. The server sorts these rows whatever the key, so a UTF-8
 	//! varchar goes by its bytes and NULL placement is emulated without the
 	//! LIMIT a statement's ORDER BY needs for either (spec 079 PR E2).
-	bool WriteSortKeys(const std::vector<OrderByNode> &orders, std::string &sql);
-	bool WriteSortKeyTerm(const OrderByNode &node, const Operand &key, bool is_last_key, std::string &term);
+	//! `bytes`: the size the server counts for the list, at most (a RANGE frame's is bounded: WriteOver).
+	bool WriteSortKeys(const std::vector<OrderByNode> &orders, std::string &sql, idx_t &bytes);
+	bool WriteSortKeyTerm(const OrderByNode &node, const Operand &key, bool is_last_key, std::string &term,
+						  idx_t &bytes);
 	bool ConstantCount(const ParsedExpression &expr, int64_t &out, const char *what = "LIMIT / OFFSET");
 
 	const SQLWriterOptions &options_;
@@ -949,6 +951,10 @@ private:
 	std::vector<OutputColumn> outputs_;
 	//! Inside WHERE / a WHEN: a division there is vetoed (see WriteDivide).
 	int predicate_depth_ = 0;
+	//! #515: the ORDER BY being written may order a char / nvarchar / nchar / code-page varchar by its UTF-8 bytes
+	//! (SQLWriterOptions::utf8_collations): false only for a vehicle's own ORDER BY with no LIMIT / OFFSET, which
+	//! DuckDB sorts as well once every row is here (WriteOrderOrLeaveIt).
+	bool own_order_converts_ = true;
 	//! Spec 080 PR 3d: the SELECT of an INSERT ... SELECT, whose values never
 	//! leave the server -- a column is written as itself, not through the read
 	//! expression a client needs (a code-page varchar's NVARCHAR cast).

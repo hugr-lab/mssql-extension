@@ -65,13 +65,31 @@ static bool DependsOnTieOrder(ExpressionType type, const std::string &frame) {
 		   type == ExpressionType::WINDOW_LAST_VALUE;
 }
 
+//! The most bytes the server takes in the ORDER BY list of a RANGE frame (8729; a varbinary(max) there is 8728).
+static constexpr idx_t MAX_RANGE_ORDER_BYTES = 900;
+
+//! Whether the server bounds the window's ORDER BY list (MAX_RANGE_ORDER_BYTES), measured on 2022: an aggregate,
+//! FIRST_VALUE or LAST_VALUE over a RANGE frame, the default one (`frame` empty) included -- not over ROWS nor the
+//! whole partition, nor the functions that take no frame.
+static bool BoundsOrderBytes(ExpressionType type, const std::string &frame) {
+	return (type == ExpressionType::WINDOW_AGGREGATE || type == ExpressionType::WINDOW_FIRST_VALUE ||
+			type == ExpressionType::WINDOW_LAST_VALUE) &&
+		   !StringUtil::StartsWith(frame, "ROWS") &&
+		   frame != "RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING";
+}
+
 bool NodeWriter::WriteOver(const WindowExpression &window, WindowOver &over) {
 	std::string partition;
 	std::string order;
 	std::string frame;
-	if (!WritePartitionBy(window, partition) || !WriteSortKeys(window.OrderBy(), order) ||
+	idx_t order_bytes;
+	if (!WritePartitionBy(window, partition) || !WriteSortKeys(window.OrderBy(), order, order_bytes) ||
 		!WriteWindowFrame(window, frame)) {
 		return false;
+	}
+	if (order_bytes > MAX_RANGE_ORDER_BYTES && BoundsOrderBytes(window.GetExpressionType(), frame)) {
+		return Veto("a window over a RANGE frame ordered by " + std::to_string(order_bytes) +
+					" bytes: the server takes " + std::to_string(MAX_RANGE_ORDER_BYTES));
 	}
 	over.ordered = !order.empty();
 	over.framed = !frame.empty();
