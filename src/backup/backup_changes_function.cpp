@@ -654,6 +654,29 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 			}
 			return states;
 		}
+		// Spec 090 C3's speed-ups (PR 3): both versions' backups -- their fulls, differentials and their paths' log
+		// backups -- opened side by side for the query, one round trip over httpfs where each version's path waited on
+		// the other's (ByteSource::OpenSideBySide; every open of them later in the query takes these). The step's logs
+		// are opened where they are chosen (FindStepWritten).
+		{
+			vector<std::string> files;	// DuckDB's vector, as OpenSideBySide takes it
+			auto add = [&](size_t backup) {
+				for (const auto &p : history->backups[backup].paths) {
+					files.push_back(p);
+				}
+			};
+			for (uint64_t number : {start, end}) {
+				const auto &v = history->versions[number - 1];
+				add(v.full);
+				if (v.IsDifferential()) {
+					add(v.diff);
+				}
+				for (size_t step : v.logs) {
+					add(step);
+				}
+			}
+			ByteSource::OpenSideBySide(context, files);
+		}
 		states.old_catalog = open(start);
 		states.new_catalog = open(end);
 		// Every backup of the history whose records reach the older state's LastLSN and begin before the newer
@@ -726,9 +749,23 @@ std::shared_ptr<const LoggedTruncates> ReadLoggedTruncates(ClientContext &contex
 	}
 	std::vector<shared_ptr<CachedTruncates>> held;
 	std::vector<const BackupTruncates *> logs;
+	auto wanted = [&](const TwoStates::LoggedSet &set) {
+		// One ending before the older log version's W holds no BEGIN of a transaction open at it (spec 090 C3).
+		return !states.logged_to_watermark || states.old_watermark <= set.last;
+	};
+	{
+		// Spec 090 C3's speed-ups (PR 3): their files opened side by side, once a query.
+		vector<std::string> files;
+		for (const auto &set : states.logged_sets) {
+			if (wanted(set)) {
+				files.insert(files.end(), set.paths.begin(), set.paths.end());
+			}
+		}
+		ByteSource::OpenSideBySide(context, files);
+	}
 	for (const auto &set : states.logged_sets) {
-		if (states.logged_to_watermark && !(states.old_watermark <= set.last)) {
-			continue;  // ends before the older log version's W: no BEGIN of a transaction open at it (spec 090 C3)
+		if (!wanted(set)) {
+			continue;
 		}
 		auto found = TruncatesOf(context, set.paths, set.position, states.logged_layout, function);
 		if (found) {
@@ -840,7 +877,14 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 	// mssql_backup_cache = false: every call reads anew (as every other cached entry of the reader).
 	const bool keeping = MSSQLSettingBool(context, "mssql_backup_cache");
 	auto &cache = ObjectCache::GetObjectCache(context);
+	vector<std::string> files;
+	for (const TwoStates::StepLog *l : chosen) {
+		files.insert(files.end(), l->paths.begin(), l->paths.end());
+	}
 	auto unknown = [&](const std::string &why, bool keep) -> std::shared_ptr<const WrittenPages> {
+		// The statement goes on without these logs: what failed to open ahead is not a later reader's failure
+		// (ReadLoggedTruncates, which asks for the logs again; review of #858).
+		ByteSource::ForgetFailures(context, files);
 		DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages not read from its log backups: %s", why.c_str());
 		if (keep && keeping) {
 			cache.Put(key, make_shared_ptr<CachedStepWritten>(nullptr, why, 0));
@@ -862,6 +906,7 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 							 hit->unknown.c_str());
 			return nullptr;
 		}
+		ByteSource::OpenSideBySide(context, files);	 // the key check opens each (PR 3)
 		// 087 D4: what was kept is served to a statement whose session holds every key its logs need -- each opened as
 		// a miss opens it (RequireKeysHeld: an encrypted backup's certificate) and its log's DEK asked (a TDE log) --,
 		// never past a DROP SECRET or to another session. Under the miss's policy (review of #855): a log gone or out
@@ -896,6 +941,9 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 						 (unsigned long long)hit->written->by_unit.size());
 		return hit->written;
 	}
+	// Spec 090 C3's speed-ups (PR 3): the chosen logs opened side by side, once a statement (most are the newer
+	// version's path's, opened already).
+	ByteSource::OpenSideBySide(context, files);
 	// Built under a reservation of its own; kept, it is the cache's to weigh.
 	auto written = std::make_shared<WrittenPages>();
 	written->memory.reset(new ReservedBytes(BufferManager::GetBufferManager(context),

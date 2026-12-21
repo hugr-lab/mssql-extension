@@ -6,6 +6,7 @@
 #include "duckdb/common/open_file_info.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
@@ -15,7 +16,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <set>
+#include <unordered_map>
 
 namespace duckdb {
 namespace mssql {
@@ -109,6 +112,157 @@ vector<std::string> ByteSource::Expand(ClientContext &context, const vector<std:
 	return expanded;
 }
 
+namespace {
+
+struct OpenedFile {
+	shared_ptr<CachingFileHandle> handle;
+	std::exception_ptr error;  // why its open failed
+};
+
+//! Spec 090 C3's speed-ups (PR 3): the remote files this statement opened, by path -- each opened once a statement,
+//! every later open of it given the same handle. Over httpfs an open is a HEAD (DuckDB's file cache validates a remote
+//! file at every open, its blocks cached or not); a local open costs nothing of the kind, and a local handle holds a
+//! descriptor, so local files are never kept (a history of thousands of them is opened a batch at a time, review of
+//! #579). Its reads are the handle's own as before (DuckDB's caching handle reads at offsets, from any thread). Of one
+//! query number (DuckDB gives each statement its own), cleared as one begins and ends: the next statement opens anew,
+//! and its checks (a file changed since it was attached, a key dropped) are asked again. A reader called outside a
+//! statement (a C++ caller of the readers) opens its files each time.
+//! A failed open of OpenSideBySide is kept until an open of its path takes it -- that open fails with it, as it would
+//! have failed, not asking again --; until then OpenSideBySide passes over the path, after it the file is asked again:
+//! a file out of reach costs the requests it cost before, not one more for every place that opens it (review of #858).
+class QueryFileHandles : public ClientContextState {
+public:
+	void QueryBegin(ClientContext &) override {
+		Clear();
+	}
+	void QueryEnd(ClientContext &) override {
+		Clear();
+	}
+	void Clear() {
+		lock_guard<mutex> guard(lock);
+		opened.clear();
+	}
+	mutex lock;
+	idx_t query = MAXIMUM_QUERY_ID;	 // the query `opened` is of
+	std::unordered_map<std::string, OpenedFile> opened;
+};
+
+//! The query running on `context`, MAXIMUM_QUERY_ID with none.
+idx_t RunningQuery(ClientContext &context) {
+	if (!context.transaction.HasActiveTransaction()) {
+		return MAXIMUM_QUERY_ID;
+	}
+	return context.transaction.GetActiveQuery();
+}
+
+//! The registry of the query running on `context`, null with none.
+QueryFileHandles *HandlesOf(ClientContext &context) {
+	const idx_t query = RunningQuery(context);
+	if (query == MAXIMUM_QUERY_ID) {
+		return nullptr;
+	}
+	auto &handles = *context.registered_state->GetOrCreate<QueryFileHandles>("mssql_backup_query_files");
+	lock_guard<mutex> guard(handles.lock);
+	if (handles.query != query) {
+		handles.opened.clear();	 // another query's
+		handles.query = query;
+	}
+	return &handles;
+}
+
+//! Kept for the query: a remote path that is no pattern.
+bool Keepable(const std::string &path) {
+	return FileSystem::IsRemoteFile(path) && !FileSystem::HasGlob(path);
+}
+
+OpenedFile OpenOne(ClientContext &context, const std::string &path) {
+	OpenedFile out;
+	try {
+		out.handle = shared_ptr<CachingFileHandle>(
+			CachingFileSystem::Get(context)
+				.OpenFile(QueryContext(context), OpenFileInfo(path), FileFlags::FILE_FLAGS_READ)
+				.release());
+	} catch (...) {
+		out.error = std::current_exception();
+	}
+	return out;
+}
+
+//! `paths` opened side by side on DuckDB's ASYNC pool, each failure caught as its own; one after another under
+//! DuckDB's threads 1 or a serial scope (max_threads := 1: IsSerialSideBySide, as the reads' side by side).
+vector<OpenedFile> OpenAll(ClientContext &context, const vector<std::string> &paths) {
+	vector<OpenedFile> results(paths.size());
+	if (paths.size() <= 1 || IsSerialSideBySide() || TaskScheduler::GetScheduler(context).NumberOfThreads() <= 1) {
+		for (size_t i = 0; i < paths.size(); i++) {
+			results[i] = OpenOne(context, paths[i]);
+		}
+		return results;
+	}
+	vector<unique_ptr<AsyncTask>> tasks;
+	auto *out = &results;
+	auto *names = &paths;
+	ClientContext *ctx = &context;
+	for (size_t i = 0; i < paths.size(); i++) {
+		tasks.push_back(
+			make_uniq<CallbackAsyncTask>([out, names, ctx, i]() { (*out)[i] = OpenOne(*ctx, (*names)[i]); }));
+	}
+	auto result = AsyncResult::FromTasks(std::move(tasks), TaskSchedulerType::ASYNC);
+	result.ExecuteTasksSynchronously(context);
+	return results;
+}
+
+}  // namespace
+
+void ByteSource::OpenSideBySide(ClientContext &context, const vector<std::string> &paths) {
+	auto *registry = HandlesOf(context);
+	if (!registry) {
+		return;	 // no query running: each open opens its file, as before
+	}
+	auto &handles = *registry;
+	vector<std::string> todo;
+	{
+		lock_guard<mutex> guard(handles.lock);
+		std::set<std::string> seen;
+		for (const auto &path : paths) {
+			if (!Keepable(path) || !seen.insert(path).second) {
+				continue;
+			}
+			// One with an entry is passed over, a failure too: it waits for the open it is of (review of #858).
+			if (!handles.opened.count(path)) {
+				todo.push_back(path);
+			}
+		}
+	}
+	if (todo.empty()) {
+		return;
+	}
+	auto results = OpenAll(context, todo);
+	lock_guard<mutex> guard(handles.lock);
+	if (handles.query != RunningQuery(context)) {
+		return;	 // the query ended meanwhile: nothing kept
+	}
+	for (size_t i = 0; i < todo.size(); i++) {
+		auto &kept = handles.opened[todo[i]];
+		if (!kept.handle) {	 // one opened meanwhile stays
+			kept = std::move(results[i]);
+		}
+	}
+}
+
+void ByteSource::ForgetFailures(ClientContext &context, const vector<std::string> &paths) {
+	auto *handles = HandlesOf(context);
+	if (!handles) {
+		return;
+	}
+	lock_guard<mutex> guard(handles->lock);
+	for (const auto &path : paths) {
+		auto it = handles->opened.find(path);
+		if (it != handles->opened.end() && !it->second.handle) {
+			handles->opened.erase(it);
+		}
+	}
+}
+
 unique_ptr<ByteSource> ByteSource::OpenFiles(ClientContext &context, const vector<std::string> &paths,
 											 const std::function<bool(const std::string &path)> *removed,
 											 vector<std::string> *gone) {
@@ -116,13 +270,59 @@ unique_ptr<ByteSource> ByteSource::OpenFiles(ClientContext &context, const vecto
 	auto source = make_uniq<ByteSource>();
 	source->cache_ = &ExternalFileCache::Get(context);
 	source->db_ = context.db.get();
-	auto caching = CachingFileSystem::Get(context);
-	for (const auto &path : expanded) {
+	// Spec 090 C3's speed-ups (PR 3): side by side -- a striped set's families, a history's batch --, a remote file's
+	// handle kept for the query taken, its kept failure taken as this open's (not asked again). A history's listing
+	// (`removed`) keeps nothing for the query: its batch is opened, read and let go, as it was (review of #579).
+	auto *handles = removed ? nullptr : HandlesOf(context);
+	vector<OpenedFile> got(expanded.size());
+	vector<size_t> todo;
+	vector<std::string> todo_paths;
+	{
+		unique_ptr<lock_guard<mutex>> guard;
+		if (handles) {
+			guard.reset(new lock_guard<mutex>(handles->lock));
+		}
+		for (size_t i = 0; i < expanded.size(); i++) {
+			if (handles && Keepable(expanded[i])) {
+				auto it = handles->opened.find(expanded[i]);
+				if (it != handles->opened.end()) {
+					got[i] = it->second;
+					if (!got[i].handle) {
+						handles->opened.erase(it);	// a failure is taken once: the next open asks again
+					}
+					continue;
+				}
+			}
+			todo.push_back(i);
+			todo_paths.push_back(expanded[i]);
+		}
+	}
+	auto results = OpenAll(context, todo_paths);
+	for (size_t k = 0; k < todo.size(); k++) {
+		got[todo[k]] = results[k];
+	}
+	if (handles) {
+		lock_guard<mutex> guard(handles->lock);
+		if (handles->query == RunningQuery(context)) {
+			for (size_t k = 0; k < todo.size(); k++) {
+				if (results[k].handle && Keepable(todo_paths[k])) {
+					auto &kept = handles->opened[todo_paths[k]];
+					if (!kept.handle) {	 // one opened meanwhile stays, a failure does not
+						kept = results[k];
+					}
+				}
+			}
+		}
+	}
+	for (size_t i = 0; i < expanded.size(); i++) {
+		const auto &path = expanded[i];
 		File file;
 		file.path = path;
 		try {
-			file.handle = shared_ptr<CachingFileHandle>(
-				caching.OpenFile(QueryContext(context), OpenFileInfo(path), FileFlags::FILE_FLAGS_READ).release());
+			if (got[i].error) {
+				std::rethrow_exception(got[i].error);
+			}
+			file.handle = got[i].handle;
 		} catch (std::exception &e) {
 			// Asked only when the open failed, and never of an interrupt: a file still there fails as it failed.
 			if (!removed || ErrorData(e).Type() == ExceptionType::INTERRUPT || !(*removed)(path)) {

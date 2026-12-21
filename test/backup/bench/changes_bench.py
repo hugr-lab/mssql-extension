@@ -32,6 +32,9 @@ parser.add_argument("--dir", required=True)
 parser.add_argument("--pairs", default="consecutive")
 parser.add_argument("--mode", choices=("warm", "cold"), default="warm")
 parser.add_argument("--memory-limit", default="16GB")
+parser.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
+                    help="a DuckDB setting for the session, before the ATTACH (repeatable): "
+                         "--set validate_external_file_cache=no_validation")
 parser.add_argument("--out", required=True)
 args = parser.parse_args()
 
@@ -55,7 +58,11 @@ if args.dir.startswith("s3://"):
               f"ENDPOINT {q('localhost:' + os.environ['LAB_PORT'])}, USE_SSL true, REGION 'us-east-1', "
               f"URL_STYLE 'path');\n")
 glob = args.dir.rstrip("/") + "/*.[bt][ar][kn]"
-preamble = (f".output /dev/null\nSET memory_limit = {q(args.memory_limit)};\n" + remote +
+for kv in args.set:
+    if "=" not in kv:
+        sys.exit(f"--set {kv}: give NAME=VALUE")
+settings = "".join(f"SET {kv.split('=', 1)[0]} = {q(kv.split('=', 1)[1])};\n" for kv in args.set)
+preamble = (f".output /dev/null\nSET memory_limit = {q(args.memory_limit)};\n" + settings + remote +
             f"ATTACH {q(glob)} AS ch (TYPE mssql_backup, history true, recovery true);\n.output\n")
 
 out, err = run(preamble + ".mode jsonlines\nSELECT max(snapshot_id) AS n FROM mssql_backup_snapshots('ch');\n")

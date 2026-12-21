@@ -1323,15 +1323,23 @@ same process keeps its own. `SET mssql_backup_cache = false` opens the backup an
 opened under both layouts ([above](#finding-blocks-in-a-compressed-backup)) is kept once for each.
 
 Opening the files again costs a request on object storage: DuckDB's `httpfs` asks for a file's size and ETag (an HTTP
-`HEAD`) whenever a statement opens it. An importer that runs a query per table pays it per table: 46 ms a table at
-20 ms each way, 15 minutes for 20,000 tables. DuckDB's own setting keeps the answer for the instance:
+`HEAD`) whenever a statement opens it -- DuckDB's file cache asks so even when it holds every block of the file, under
+its default `validate_external_file_cache = 'validate_all'`. A statement opens the remote files it needs side by
+side, each once: a version and its path's backups, both versions of a change listing and the log backups between them,
+in one round trip. (A history named by its files, not attached, is listed first, and its listing opens every file once
+more.) An importer that runs a statement per table still pays that round trip per table: `mssql_backup_table_changes` over a chain of log backups took about 0.3 s a call at 100 ms each way (1.05 s
+while the files were opened one after another), 46 ms a table at 20 ms. DuckDB's own setting takes the request away:
 
 ```sql
 SET enable_http_metadata_cache = true;
 ```
 
-With it, 1000 tables read in 0.14 s instead of 46 s. A file replaced in place is then taken for the one read
-before until the instance ends, as for any file `httpfs` reads with this setting.
+With it, the same `table_changes` call took 8 ms and sent no request, and 1000 tables read in 0.14 s instead of
+46 s. Backup files are written once, so this fits them. A file replaced in place under the same name is then taken
+for the one read before until the instance ends, as for any file `httpfs` reads with this setting: a block not read
+yet is fetched against the old ETag and fails, rather than mixing the two files. `SET validate_external_file_cache =
+'no_validation'` sends no request either, but is not the same: a block it holds is the old file's, one it fetches the
+new file's, so a file replaced in place reads as a mix of both -- wrong rows, or a page that does not read.
 
 ## Prepared statements
 
