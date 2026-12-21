@@ -6,6 +6,7 @@
 #include "codec/code_page/code_page.hpp"
 #include "codec/staging/row_stager.hpp"
 #include "codec/string_codec.hpp"
+#include "codec/xml/xml_compressed.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -763,6 +764,10 @@ void RecordStager::AppendStream(size_t column, Column &c, ColumnStaging &st, con
 	payload_bytes_ += p.output;
 }
 
+uint64_t RecordStager::Rendered(const Column &c, const uint8_t *data, uint64_t size) {
+	return c.xml ? codec::xml::UncompressedXmlSize(data, size) : size;
+}
+
 void RecordStager::AppendOffRow(Column &c, ColumnStaging &st, const PreparedValue &p) {
 	if (p.is_null) {
 		st.AppendNull();
@@ -808,7 +813,7 @@ void RecordStager::AppendOffRow(Column &c, ColumnStaging &st, const PreparedValu
 		return;
 	}
 	st.FinishVar();
-	payload_bytes_ += c.budget_weight * value.length;
+	payload_bytes_ += c.budget_weight * Rendered(c, st.buffer.data() + staged_before, value.length);
 	staged_bytes_ += value.length;
 }
 
@@ -939,7 +944,7 @@ void RecordStager::AppendValue(Column &c, ColumnStaging &st, const ValueRef &v) 
 		return;
 	case StageArm::Bytes:
 		st.AppendVar(v.data, v.size);
-		payload_bytes_ += c.budget_weight * v.size;
+		payload_bytes_ += c.budget_weight * Rendered(c, v.data, v.size);
 		staged_bytes_ += v.size;
 		return;
 	}

@@ -1,0 +1,2 @@
+xml_compression_full|xml_compression_full.bak
+xml_compression_diff|xml_compression_diff.bak

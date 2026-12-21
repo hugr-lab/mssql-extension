@@ -43,9 +43,10 @@ OVERLAYS="${OVERLAYS-diffs_over init_over_over diffs_over_xpress page_over spars
 # rewritten by gen/before_2022.py (GENERATE_SERIES, a UTF-8 collation), task 8 --, vector (spec 093 T8d) and json
 # (spec 086 PR 6) on 2025's. Not added to a QUIET='' / OVERLAYS='' (nothing compared).
 QUIET_CS="${QUIET_CS-columnstore_full columnstore_more_full columnstore_rebuild_full}"
-QUIET_GATED="${QUIET_GATED-columnstore_gated_full}"  # 2022 and 2025: the version-gated columnstore cells (task 8)
+QUIET_GATED="${QUIET_GATED-columnstore_gated_full xml_compression_full}"  # 2022 and 2025: the version-gated columnstore cells (task 8), XML_COMPRESSION
 QUIET_2025="${QUIET_2025-vector_full json_full sets_zstd_1}"
 OVERLAYS_CS="${OVERLAYS_CS-columnstore_more_over columnstore_rebuild_over}"
+OVERLAYS_GATED="${OVERLAYS_GATED-xml_compression_over}"	 # 2022 and 2025
 OVERLAYS_2025="${OVERLAYS_2025-vector_over json_over sets_zstd_over}"
 # Spec 101 part 1 on every version: files of several backup sets, each set restored WITH FILE = n (positions.txt) --
 # a later full, another database's, and every pair of one file.
@@ -57,7 +58,7 @@ OVERLAYS_SETS="${OVERLAYS_SETS-sets_plain_over sets_comp_over sets_stripe_over}"
 # version-gated cells a fixture exists for fail if they become unreadable, not pass with the rest (the review of #793).
 # WHOLE_2022 adds 2022's and 2025's, WHOLE_2025 2025's. A queue is named as such (its messages compared with its view).
 # An overlay pair's entries go by the pair's name.
-WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered vardecimal_full=dbo.vd_heap,dbo.vd_many,dbo.vd_dup,dbo.vd_key,dbo.vd_after,dbo.vd_none,dbo.vd_plain,dbo.vd_off,dbo.def_plain,dbo.def_cd table_kinds_full=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs table_kinds_over=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs}"
+WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered xml_compression_full=dbo.src,dbo.xc_heap,dbo.xc_key,dbo.xc_row,dbo.xc_page,dbo.xc_after,dbo.xc_off,dbo.xc_part vardecimal_full=dbo.vd_heap,dbo.vd_many,dbo.vd_dup,dbo.vd_key,dbo.vd_after,dbo.vd_none,dbo.vd_plain,dbo.vd_off,dbo.def_plain,dbo.def_cd table_kinds_full=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs table_kinds_over=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs}"
 WHOLE_2022="${WHOLE_2022-table_kinds_full=dbo.l_account,dbo.l_account_history,dbo.l_audit table_kinds_over=dbo.l_account,dbo.l_account_history,dbo.l_audit}"
 WHOLE_2025="${WHOLE_2025-columnstore_gated_full=dbo.cs_json,dbo.cs_vector}"
 of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
@@ -77,6 +78,7 @@ QUIET_REQUIRED=""
 [ -z "${OVERLAYS}" ] || OVERLAYS="${OVERLAYS} ${OVERLAYS_CS} ${OVERLAYS_SETS}"
 if [ "${VERSION}" = 2022 ] || [ "${VERSION}" = 2025 ]; then
 	[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_GATED}"; QUIET_REQUIRED="${QUIET_REQUIRED} ${QUIET_GATED}"; }
+	[ -z "${OVERLAYS}" ] || OVERLAYS="${OVERLAYS} ${OVERLAYS_GATED}"
 fi
 if [ "${VERSION}" = 2025 ]; then
 	[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_2025}"; QUIET_REQUIRED="${QUIET_REQUIRED} ${QUIET_2025}"; }

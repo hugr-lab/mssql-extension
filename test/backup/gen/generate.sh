@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal table_kinds in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -190,7 +190,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal table_kinds in_memory in_memory_cci}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds in_memory in_memory_cci}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -416,6 +416,10 @@ for fixture in ${FIXTURES}; do
 		# Spec 088 task 8's leftover: the version matrix's gated cells -- an ordered columnstore (2022 on), json and
 		# vector in one (2025, inside the script): an older server has none.
 		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no ordered columnstore (2022 on)"
+		continue
+	fi
+	if [ "${major}" -lt 16 ] && [ "${fixture}" = xml_compression ]; then
+		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no XML_COMPRESSION (2022 on)"
 		continue
 	fi
 	if [ "${major}" -lt 17 ] && { [ "${fixture}" = vector ] || [ "${fixture}" = json ]; }; then
@@ -738,6 +742,14 @@ for fixture in ${FIXTURES}; do
 		# Spec 088 task 8's leftover: an ordered clustered columnstore (2022 on), json and vector ones (2025); compared
 		# with its RESTORE in the oracle lane (compare_rows.sh's QUIET_GATED), not committed.
 		sets+=("columnstore_gated_full|columnstore_gated_full.bak")
+		;;
+	xml_compression)
+		# xml under XML_COMPRESSION (table_kinds PR 3), 2022 on; then xml_compression_changes.sql's changes and
+		# differential. Compared with RESTORE; 2025's committed under test/data/backup/xml_compression.
+		golden bak_xml_compression xml_compression_full
+		run_sql xml_compression_changes.sql
+		sets+=("xml_compression_full|xml_compression_full.bak" "xml_compression_diff|xml_compression_diff.bak")
+		overlays+=("xml_compression_over|xml_compression_full|xml_compression_diff")
 		;;
 	names)
 		# Names DuckDB holds otherwise (spec 085 PR 4b): a case-sensitive database, spaces, quotes.

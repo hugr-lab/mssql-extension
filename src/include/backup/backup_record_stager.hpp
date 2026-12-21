@@ -308,6 +308,9 @@ private:
 	void MeasureStaging();
 
 	void AppendValue(Column &c, codec::staging::ColumnStaging &st, const ValueRef &v);
+	//! What a staged value weighs toward Full(): its bytes, or the size a compressed xml value unwraps to, which can be
+	//! many times them (XML_COMPRESSION).
+	static uint64_t Rendered(const Column &c, const uint8_t *data, uint64_t size);
 	struct PreparedValue {
 		bool off_row = false;
 		OffRowPointer pointer;

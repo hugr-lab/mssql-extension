@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "codec/xml/binxml.hpp"
+#include "codec/xml/xml_compressed.hpp"
 
 using namespace duckdb::mssql::codec::xml;
 
@@ -19,8 +20,17 @@ static void Require(bool ok) {
 }
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-	std::vector<uint8_t> text;
+	std::vector<uint8_t> text, plain;
 	std::string why;
+	if (IsCompressedXml(data, size)) {
+		// XML_COMPRESSION's wrapper; what it holds is rendered as any value.
+		if (!UnwrapCompressedXml(data, size, plain, why)) {
+			Require(!why.empty());
+			return 0;
+		}
+		data = plain.data();
+		size = plain.size();
+	}
 	if (!RenderBinXml(data, size, text, why)) {
 		Require(!why.empty() && text.empty());
 		return 0;

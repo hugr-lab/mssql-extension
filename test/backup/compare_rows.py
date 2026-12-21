@@ -456,7 +456,19 @@ def main():
             # _mssql_lob (PR 3): built for every row -- every off-row value of it, projected or not -- and
             # present at least for each row the server holds a value of more than 8,000 bytes in (no such
             # value fits in a row).
-            readable = [c["name"] for c in columns if c["decodable"]]
+            # An xml value may be compressed into its row (XML_COMPRESSION, 2022 on), DATALENGTH its size uncompressed:
+            # it says nothing of its place there.
+            ok, wrapped = session.query("SELECT * FROM mssql_scan('srv', " + sql_string(
+                "SELECT name FROM sys.all_columns WHERE object_id = OBJECT_ID('sys.partitions') AND name = 'xml_compression'")
+                + ")")
+            xml_wrapped = bool(ok and wrapped) and any(c["system_type_id"] in (241, "241") for c in columns)
+            if xml_wrapped:
+                ok, wrapped = session.query("SELECT * FROM mssql_scan('srv', " + sql_string(
+                    "SELECT count(*) AS n FROM sys.partitions WHERE xml_compression = 1 AND index_id < 2 AND object_id = "
+                    f"OBJECT_ID(N'{(tsql_ident(schema) + '.' + tsql_ident(table)).replace(chr(39), chr(39) * 2)}')") + ")")
+                xml_wrapped = bool(ok) and int(wrapped[0]["n"]) > 0
+            readable = [c["name"] for c in columns
+                        if c["decodable"] and not (xml_wrapped and c["system_type_id"] in (241, "241"))]
             long_sql = (f"SELECT count(*) AS n FROM {tsql_ident(schema)}.{tsql_ident(table)} WHERE " +
                         " OR ".join(f"DATALENGTH({tsql_ident(c)}) > 8000" for c in readable)) if readable else None
             if t["shape"] == "columnstore":

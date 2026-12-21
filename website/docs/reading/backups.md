@@ -491,6 +491,11 @@ cannot read -- a computed column that is not persisted, or a column set (neither
 column set's sparse columns are read one by one) -- is left out of `SELECT *`; a query that names it is
 refused, with the reason (`mssql_backup_tables.columns`).
 
+A value compressed by `XML_COMPRESSION = ON` (SQL Server 2022 on) reads the same. Turning the option on or off
+rebuilds the table and rewrites the values it compresses, and `mssql_backup_table_changes` compares an `xml`
+value as it is stored: a keyed table lists those rows as updates whose values are equal, a heap lists its rows
+deleted and inserted, as any `REBUILD` of one, and `rid_moves` does not pair the ones whose `xml` was compressed.
+
 Values stored off row are read like the others: `text` / `ntext` / `image`, a `varchar(max)` /
 `nvarchar(max)` / `varbinary(max)` / `xml` value too long for its row, and a value a row past 8,060
 bytes pushed off (row-overflow), up to 2^31 − 1 bytes a value. Each is assembled from the pieces

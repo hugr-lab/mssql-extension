@@ -252,7 +252,7 @@ fi
 
 # 5b''''''. An xml value's stored MS-BINXML form as its server text (spec 086 PR 4): one source, DuckDB-free.
 if want binxml; then
-	BINXML_OBJS="$(compile_objs binxml "${REPO}/src/codec/xml/binxml.cpp")"
+	BINXML_OBJS="$(compile_objs binxml "${REPO}/src/codec/xml/binxml.cpp" "${REPO}/src/codec/xml/xml_compressed.cpp" "${REPO}/src/backup/backup_xpress.cpp" "${REPO}/src/backup/backup_bytes.cpp")"
 	build_harness fuzz_binxml fuzz_binxml.cc ${BINXML_OBJS}
 fi
 
