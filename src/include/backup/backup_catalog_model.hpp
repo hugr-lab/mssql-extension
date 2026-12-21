@@ -394,6 +394,11 @@ struct CatalogScope {
 		return !no_tables && (!by_schema || schemas.count(schema)) && (!by_table || tables.count(name)) &&
 			   (!objects || (*objects)(schema, name));
 	}
+	//! Whether every table is wanted, whatever its schema and name (views aside): a model built for it holds every
+	//! table of its catalog (CopiedModel, review of #840).
+	bool EveryTable() const {
+		return !no_tables && !by_schema && !by_table && !objects;
+	}
 	bool WantsView(const std::string &schema, const std::string &name) const {
 		return !no_views && (!by_schema || schemas.count(schema)) && (!by_view || views.count(name)) &&
 			   (!objects || (*objects)(schema, name));

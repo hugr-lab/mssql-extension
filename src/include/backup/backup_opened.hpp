@@ -839,6 +839,11 @@ struct OpenedCatalog {
 	std::shared_ptr<const CatalogModel> attached_final;
 	std::function<bool(const std::string &schema)> wants_schema;
 	std::shared_ptr<const std::function<bool(const std::string &schema, const std::string &object)>> objects;
+	//! Whether `model` leaves objects out by an attached backup's filters (its schema and table filters and
+	//! exclusions: both set, or neither), whatever the statement's scope (review of #840).
+	bool FilteredByAttach() const {
+		return objects != nullptr || static_cast<bool>(wants_schema);
+	}
 	const CatalogModel &Model() const {
 		return *model;
 	}

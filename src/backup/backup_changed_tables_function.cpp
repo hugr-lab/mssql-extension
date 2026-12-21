@@ -675,11 +675,18 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		TwoStates &states = state->states;
 		if (data.recovery) {
 			// Both states as RESTORE gives them (spec 089 D2): their final catalogs, their allocation, the older one's
-			// W. Their copies' tables and models kept first, for a table one recovery does not cover (Judge).
-			state->old_copy.Set(states.old_catalog->pages->store.get(), states.old_catalog->tables,
-								states.old_catalog->model);
-			state->new_copy.Set(states.new_catalog->pages->store.get(), states.new_catalog->tables,
-								states.new_catalog->model);
+			// W. Their copies' tables and models kept first, for a table one recovery does not cover (Judge): a model
+			// of every table, so the whole one is not built again -- the state's own (OpenTwoStates opens files
+			// unfiltered), or, for an attached backup's filtered one, the copy's whole model OpenTwoStates built
+			// (old_whole / new_whole, before RecoverCatalog; review of #840).
+			const auto keep = [](CopiedModel &copy, const OpenedCatalog &catalog,
+								 const std::shared_ptr<const CatalogModel> &whole) {
+				const bool filtered = catalog.FilteredByAttach();
+				copy.Set(catalog.pages->store.get(), catalog.tables, filtered && whole ? whole : catalog.model,
+						 !filtered || whole);
+			};
+			keep(state->old_copy, *states.old_catalog, states.old_whole);
+			keep(state->new_copy, *states.new_catalog, states.new_whole);
 			state->old_stage = RecoverCatalog(context, *states.old_catalog, FUNCTION);
 			state->new_stage = RecoverCatalog(context, *states.new_catalog, FUNCTION);
 			states.old_whole = state->old_stage->model;

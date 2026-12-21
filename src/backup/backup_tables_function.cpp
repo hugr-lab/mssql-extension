@@ -925,8 +925,10 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		if (data.recovery) {
 			// Spec 090 PR 2 (D10): the final catalog's objects -- a table created in the tail listed, one dropped not.
 			// The copy's tables and its model for the call's scope kept first, for a table one recovery does not cover
-			// (RecoveryStatus, #813).
-			state->copy.Set(state->catalog->pages->store.get(), state->catalog->tables, state->catalog->model);
+			// (RecoveryStatus, #813); an unfiltered listing's holds every table -- an attached backup's model is its
+			// ATTACH's, cut by its filters --, so the whole model is never built.
+			state->copy.Set(state->catalog->pages->store.get(), state->catalog->tables, state->catalog->model,
+							data.scope.EveryTable() && !state->catalog->FilteredByAttach());
 			state->stage = RecoverCatalog(context, *state->catalog, FunctionName(data.listing));
 		}
 		if (data.listing == Listing::Indexes) {
