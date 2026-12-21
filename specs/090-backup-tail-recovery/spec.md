@@ -1219,6 +1219,51 @@ log backups (R§8 phase 4 stays out).
       `ReadLoggedTruncates`) from a log version across the full and from `cf_diff2` alike; the step's log backups are
       opened under the strict_layout its TRUNCATEs' logs are (`TwoStates::logged_layout`). Each state against RESTORE is
       C4a's lane.
+  - **C3's speed-ups, with #826** (owner, 2026-12-21: after C4b, 089's lazy TRUNCATE read taken in, together with the
+    089 session; measured first, httpfs included). Measured with `test/backup/bench/` -- `changes_bench.py` (every
+    pair's changed_tables, schema_changes, and EXPLAIN and listing of table_changes for every table, one process or
+    one each; bytes read per file from DuckDB's FileSystem log, HTTP requests, the reader's debug lines),
+    `latency_lab.sh` (RustFS on TLS behind proxies adding 0 / 20 / 100 ms each way, no throughput cap: a link latency
+    bounds, as 097's lab), `big_chain.sh` (a 185 MB compressed full, five log backups of 98 MB, a differential in the
+    middle, steps of every kind and one of a single row) -- on `chain`, `chain_fulls`, `moves`, `bulk_logged`,
+    `chain_open_ddl`, `boot_change` and the big chain:
+    - A table the step did not touch was recovered in both states all the same: table_changes of `big` across the
+      one-row step, 1.5 s and some 850 MB read (each state's recovery redoes its version's own log for the table).
+    - The step's pages (FindStepWritten) were read again at every call, at bind: EXPLAIN read the step's log backups;
+      over every pair of `chain` (10 MB of logs) 6.7 GB of them read, one process.
+    - Within one recovery a compressed log's blocks were decoded again and again (`log3`, 20 MB, read 175 MB to recover
+      one table).
+    - Over httpfs DuckDB's external file cache holds what was read, so the bytes that crossed the link were about
+      the files' once; what the link cost was every file's HEAD, 4-14 a call one after another: at 100 ms each way a
+      call took about one second whatever it read (`chain`'s 260 table_changes 273 s; 11 ms on the link with none).
+    - A step through a BULK_LOGGED window has no known pages: every page compared (`cci_bm`, 0.55 s a call).
+    The plan, in PRs, by gain: (1) an untouched table recovered in neither state, behind one per-table interface
+    #826's candidates rule shares; (2) the step's pages once per pair -- kept in the instance's cache, read at init,
+    one pass with the TRUNCATEs; (3) a statement's files opened side by side over httpfs (one round trip; the check
+    per transaction is C6's); (4) a recovery decoding each log block once; (5) a BULK_LOGGED step's pages from the
+    extents its log backup carries (E25). Every check of the change functions (compare_feed.py over every pair,
+    RECOVERY_CHAIN, the SQL tests) answers as before.
+    - *PR 1 as built:* `StepTouch` / `TouchOf` (backup_changes_function): what the step did to one table without a
+      page of it read -- `known` (the step's written pages are: a step read from log backups, under recovery), the
+      table's units (every rowset of the object: nonclustered indexes, a columnstore's delete bitmaps and delta
+      stores) with a page written, the units whose SysAllocUnit row (type, owner, first, root, first IAM page)
+      differs or that one state lacks, whether it is described otherwise (SameDescription, its partitions'
+      rowsets, a columnstore's rowgroups and delete bitmaps), and whether both catalogs are RESTORE's (`StorageRowsExact`:
+      pass 1 made every catalog unit exact, kept no defining unit back -- else a unit's row is the copy's, and a
+      TRUNCATE with no reload, whose records are IAM, PFS and GAM ones, a HOBT_DDL of no unit and sysallocunits' own,
+      would show nowhere; review). `Untouched()`: known, catalogs exact, none written, none changed, alike -- exact as
+      RESTORE gives the two states, since the written pages are every page the records in [the older
+      state's recovered W, the newer state's LastLSN) write (a transaction open at either bound wrote inside it), and
+      a page freed or replaced shows in the catalog (a TRUNCATE whose reload takes its page back writes it).
+      table_changes / _insertions / _deletions of an untouched table return no rows at init with a DEBUG line,
+      neither state recovered, no page or TRUNCATE log read -- even a table whose own recovery is not exact, refused by
+      name otherwise: the two states are alike whatever they hold. `changed_tables` may still list it (a record of its
+      units in a log version's path, `TailUnits`): a superset, as before. #826's candidates rule, 089's next PR, is to
+      take `known`, `catalogs_exact` and the written pages. The big chain's 48 untouched calls of 105, one process: 19.8 s to 7.6 s (what is left is the step's
+      pages read at bind, PR 2's). `mssql_backup_step_untouched.test`: `quiet` untouched, recovered in neither state;
+      `cci_bm`'s delete bitmap alone and `cci_ds`'s delta store alone written, touched; no short-circuit across a
+      bulk-logged step. `test_backup_step_touch.cpp` says why on built catalogs and stages (each rowset's unit, a unit's
+      row, a rowgroup, a catalog pass 1 gave up).
   - **C5, a point in time** (2-3 d): D12's item. Its PR records the change of `AT (TIMESTAMP)`'s meaning in
     CLAUDE_FUNCTIONS.md and the CHANGELOG.
   - **C6, a backup folder as a catalog** (3-4 d), after C2b: D12's last item. The TTL setting and ATTACH option,

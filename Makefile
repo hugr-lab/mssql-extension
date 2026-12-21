@@ -755,6 +755,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/backup/test_backup_record.cpp \
     test/cpp/backup/test_backup_recovery.cpp \
     test/cpp/backup/test_backup_recovery_rule.cpp \
+    test/cpp/backup/test_backup_step_touch.cpp \
     test/cpp/backup/test_backup_page_spill.cpp \
     test/cpp/backup/test_backup_record_stager.cpp \
     test/cpp/backup/test_backup_reservation.cpp \

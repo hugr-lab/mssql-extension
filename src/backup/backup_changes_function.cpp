@@ -887,6 +887,57 @@ void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &water
 	states.written = std::move(written);
 }
 
+bool StorageRowsExact(const RecoveredBackup &stage) {
+	return stage.unrecoverable.empty() && (!stage.rows || stage.rows->defining.empty());
+}
+
+StepTouch TouchOf(const TwoStates &states, const RecoveredBackup *old_stage, const RecoveredBackup *new_stage,
+				  const CatalogTable &old_t, const CatalogTable &new_t) {
+	StepTouch touch;
+	touch.known = static_cast<bool>(states.written);
+	touch.catalogs_exact = old_stage && new_stage && StorageRowsExact(*old_stage) && StorageRowsExact(*new_stage);
+	std::unordered_map<uint64_t, const SysAllocUnit *> old_units;
+	for (const auto &u : old_t.units) {
+		old_units[u.unit.auid] = &u.unit;
+	}
+	auto written = [&](uint64_t auid) { return states.written && states.written->by_unit.count(auid) > 0; };
+	std::unordered_set<uint64_t> seen;
+	for (const auto &u : new_t.units) {
+		const uint64_t auid = u.unit.auid;
+		seen.insert(auid);
+		if (written(auid)) {
+			touch.written_units.push_back(auid);
+		}
+		auto o = old_units.find(auid);
+		if (o == old_units.end() || o->second->type != u.unit.type || o->second->owner_id != u.unit.owner_id ||
+			!(o->second->first_page == u.unit.first_page) || !(o->second->root_page == u.unit.root_page) ||
+			!(o->second->first_iam == u.unit.first_iam)) {
+			touch.changed_units.push_back(auid);
+		}
+	}
+	for (const auto &u : old_t.units) {
+		if (seen.count(u.unit.auid)) {
+			continue;
+		}
+		if (written(u.unit.auid)) {
+			touch.written_units.push_back(u.unit.auid);
+		}
+		touch.changed_units.push_back(u.unit.auid);	 // gone from the newer state
+	}
+	bool otherwise = !SameDescription(old_t, new_t) || old_t.partitions.size() != new_t.partitions.size();
+	for (size_t i = 0; !otherwise && i < new_t.partitions.size(); i++) {
+		const CatalogPartition &a = old_t.partitions[i], &b = new_t.partitions[i];
+		otherwise = a.rowset_id != b.rowset_id || a.partition_number != b.partition_number ||
+					a.delete_bitmap != b.delete_bitmap || a.rowgroups.size() != b.rowgroups.size();
+		for (size_t g = 0; !otherwise && g < b.rowgroups.size(); g++) {
+			const CatalogRowgroup &x = a.rowgroups[g], &y = b.rowgroups[g];
+			otherwise = x.id != y.id || x.state != y.state || x.delta_store != y.delta_store;
+		}
+	}
+	touch.described_otherwise = otherwise;
+	return touch;
+}
+
 void RegisterBackupChangesFunctions(ExtensionLoader &loader) {
 	TableFunctionSet set(FUNCTION);
 	const vector<LogicalType> arguments{LogicalType(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR)};
