@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -175,7 +175,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -1340,6 +1340,37 @@ for fixture in ${FIXTURES}; do
 		sets+=("cf_full1|cf_full1.bak" "cf_log1|cf_log1.trn" "cf_log2|cf_log2.trn" "cf_full2|cf_full2.bak"
 			"cf_log3|cf_log3.trn" "cf_diff2|cf_diff2.bak" "cf_log4|cf_log4.trn")
 		chains+=("chain_fulls|cf_full1,cf_log1,cf_log2,cf_full2,cf_log3,cf_diff2,cf_log4")
+		;;
+	chain_damaged)
+		# Spec 090 C4b-2: chain_damaged.sql took cdm_full and cdm_log1 and left the database offline; its data file removed
+		# here, chain_damaged_tail.sql takes the tail-log backup of the damaged database (HasIncompleteMetaData) and drops
+		# it (committed under test/data/backup/chain_damaged; run by default).
+		docker exec -u 0 "${CONTAINER}" sh -c 'rm -f /var/opt/mssql/data/bak_chain_damaged.mdf'
+		run_sql chain_damaged_tail.sql || { echo "ERROR: the chain_damaged fixture failed at its tail-log backup" >&2; exit 1; }
+		sets+=("cdm_full|cdm_full.bak" "cdm_log1|cdm_log1.trn" "cdm_tail|cdm_tail.trn")
+		chains+=("chain_damaged|cdm_full,cdm_log1,cdm_tail")
+		;;
+	chain_shapes)
+		# Spec 090 C4b (owner, 2026-12-20): a chain's shapes -- a transaction open across two log backups that TRUNCATEs
+		# after the second (C3's reach-back), a copy-only log backup, a full in the middle and a differential over it, a
+		# RESTORE of that full starting a new recovery fork, the log backup spanning the fork point, the new fork's full
+		# and log backup, a tail-log backup -- DDL on the steps (chain_shapes.sql up to csh_full1, T in the background,
+		# chain_shapes_p2.sql from csh_log1 on; committed under test/data/backup/chain_shapes; run by default). T's output
+		# goes to /tmp, shown when a step failed. csh_log7, spanning the fork point, is no version (D12): a set, not a
+		# member of the history compare_rows compares.
+		csh_failed() {	# $1 = the step
+			echo "ERROR: the chain_shapes fixture failed at $1; T's log:" >&2
+			docker exec "${CONTAINER}" cat /tmp/chain_shapes_t.log >&2 || true
+			exit 1
+		}
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/chain_shapes_t.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/chain_shapes_t.sql
+		run_sql chain_shapes_p2.sql || csh_failed "csh_log1 to csh_tail"
+		sets+=("csh_full1|csh_full1.bak" "csh_log1|csh_log1.trn" "csh_log2|csh_log2.trn" "csh_log3|csh_log3.trn"
+			"csh_copy|csh_copy.trn" "csh_log4|csh_log4.trn" "csh_full2|csh_full2.bak" "csh_log5|csh_log5.trn"
+			"csh_diff2|csh_diff2.bak" "csh_log6|csh_log6.trn" "csh_log7|csh_log7.trn" "csh_full3|csh_full3.bak"
+			"csh_log8|csh_log8.trn" "csh_tail|csh_tail.trn")
+		chains+=("chain_shapes|csh_full1,csh_log1,csh_log2,csh_log3,csh_copy,csh_log4,csh_full2,csh_log5,csh_diff2,csh_log6,csh_full3,csh_log8,csh_tail")
 		;;
 	boot_change)
 		# Spec 090 C4: log backups across ALTER DATABASE's changes of the boot page's fields. Each log backup's trailer

@@ -474,10 +474,35 @@ void ThrowPendingOrFormat(ClientContext &context, const OpenedForStatement &open
 	} catch (MissingBackupKey &t) {
 		why = std::string("; the backup's log tail is not read: ") + ErrorData(t).RawMessage();
 	}
-	if (!tail || !FormattedInTail(*tail, e.page.file, e.page.page)) {
+	bool formatted = tail && FormattedInTail(*tail, e.page.file, e.page.page);
+	size_t counted = tail ? tail->formatted.size() : 0;
+	bool path_searched = false;
+	if (tail && !formatted && opened.backup->IsLogVersion()) {
+		// Spec 090 C4b: a log version's pages are laid out anywhere along its path -- its base's tail, each log backup
+		// on it --, not in its own log alone (chain_shapes: lob's root laid out in csh_log1, its copy in csh_full1 a
+		// zero unit, read in csh_log2's version).
+		try {
+			const RecoveryInput input = opened.backup->RecoveryInputOf(context);
+			counted = 0;
+			for (const FuzzySummary *s : input.summaries) {
+				counted += s->formatted.size();
+				formatted = formatted || FormattedInTail(*s, e.page.file, e.page.page);
+			}
+			path_searched = true;
+		} catch (FileChangedError &) {
+			throw;
+		} catch (HeldKeyMovedError &) {
+			throw;
+		} catch (FormatError &) {
+			// The path's logs do not read: the page's own error stands, with what the version's log says.
+		} catch (MissingBackupKey &) {
+			// A log on the path whose key no secret holds: likewise.
+		}
+	}
+	if (!formatted) {
 		throw FormatError(std::string(e.what()) +
-						  (tail ? "; the backup's log tail formats no such page (" +
-									  std::to_string(tail->formatted.size()) + " pages formatted in it)"
+						  (tail ? "; the backup's log tail formats no such page (" + std::to_string(counted) +
+									  " pages formatted in it" + (path_searched ? " and its path" : "") + ")"
 								: why));
 	}
 	throw PendingPageError(

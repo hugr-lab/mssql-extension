@@ -309,8 +309,12 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 			set.parent_fork_id = ReadGuid(record, 184);
 			set.family_guid = ReadGuid(record, 224);
 			// HEADERONLY's Flags at +8 (its low 16 bits; measured on every committed sample that has the record):
-			// 0x01 HasBulkLoggedData, 0x10 HasBackupChecksums.
-			set.has_bulk_logged_data = (record.U32(8) & 0x01) != 0;
+			// 0x01 HasBulkLoggedData, 0x10 HasBackupChecksums, 0x80 HasIncompleteMetaData (chain_damaged), 0x100 a
+			// tail-log backup WITH NORECOVERY, 0x400 COPY_ONLY (chain_shapes); 0x20 IsDamaged as documented.
+			const uint32_t flags = record.U32(8);
+			set.has_bulk_logged_data = (flags & 0x01) != 0;
+			set.is_damaged = (flags & 0x20) != 0;
+			set.has_incomplete_metadata = (flags & 0x80) != 0;
 			const uint8_t model = record.U8(244);
 			set.recovery_model = (model & 0x08)	  ? RecoveryModel::Simple
 								 : (model & 0x04) ? RecoveryModel::BulkLogged
@@ -367,6 +371,11 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 			if (f.filegroup_id != 0 && fg.first == f.filegroup_id) {
 				f.filegroup_name = fg.second;
 			}
+		}
+		if (f.filegroup_id == 1) {
+			// The primary filegroup (data space 1) is PRIMARY, as FILELISTONLY names it, whatever the SFGI record says:
+			// a tail-log backup with incomplete metadata names it DEFAULT (spec 090 C4b-2, chain_damaged's cdm_tail).
+			f.filegroup_name = "PRIMARY";
 		}
 	}
 }

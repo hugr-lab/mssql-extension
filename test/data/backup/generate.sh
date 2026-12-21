@@ -64,6 +64,11 @@ OUT="${HERE}/xml_window" VERSION="${VERSION}" FIXTURES=xml_window "${HERE}/../..
 # One database changed point by point under FULL recovery, a log backup at every point and a differential at some,
 # transactions open across points: the change feed's chain (spec 089 PR 1a; spec 090's chain mode reads its logs).
 OUT="${HERE}/chain" VERSION="${VERSION}" FIXTURES=chain "${HERE}/../../backup/gen/generate.sh"
+# A chain's shapes: a copy-only log backup, a mid-chain full and its differential, a RESTORE starting a new recovery
+# fork, a tail-log backup, a TRUNCATE in a transaction open across two log backups (spec 090 C4b).
+OUT="${HERE}/chain_shapes" VERSION="${VERSION}" FIXTURES=chain_shapes "${HERE}/../../backup/gen/generate.sh"
+# A tail-log backup of a damaged database (its data file gone): HasIncompleteMetaData (spec 090 C4b-2).
+OUT="${HERE}/chain_damaged" VERSION="${VERSION}" FIXTURES=chain_damaged "${HERE}/../../backup/gen/generate.sh"
 # Every index form and the keys spec 089 D4 picks, a full and a differential that changes keys (spec 089 PR 1b).
 OUT="${HERE}/keys" VERSION="${VERSION}" FIXTURES=keys "${HERE}/../../backup/gen/generate.sh"
 # Rows that move between two states and rowsets a TRUNCATE empties or a SWITCH OUT takes, a full and a differential

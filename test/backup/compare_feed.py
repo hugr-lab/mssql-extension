@@ -23,7 +23,13 @@ along its path in RECOVERY_CHAIN, spec 090 C4a), so together the feed carries RE
 holds the watermark's case -- T1's updated rows of k on a page written before c03's differential's CheckpointLSN, which a
 later write of the page (ghost cleanup, say) would take away -- is said, not required: the server's timing decides it.
 chain_fulls (spec 090 C3): a log chain across two fulls, a transaction open across the second; its steps across the fulls
-read the pages they wrote from the log backups between them. Exits 1 on any failure, or when no pair was compared.
+read the pages they wrote from the log backups between them. chain_shapes (spec 090 C4b): a copy-only log backup, a full
+in the middle and its differential, a RESTORE starting a new recovery fork -- across which every table reloads, its rows
+the newer state's as inserts --, a tail-log backup, a TRUNCATE in a transaction open across two log backups; chain_damaged
+(C4b-2): a tail-log backup of a damaged database. For every pair of every fixture also the schema: the tables made,
+dropped and renamed and the columns added, dropped, renamed or retyped between the two recovered catalogs, by object and
+column id (by name across a history break), each one mssql_backup_schema_changes names, and nothing else (spec 090 C4b).
+Exits 1 on any failure, or when no pair was compared.
 """
 import argparse
 import glob
@@ -42,6 +48,8 @@ FIXTURES = (
     ("chain_fulls", "cf_full1.bak", "cf_*.[bt][ar][kn]", "k", ("false", "true"), 7),
     ("bulk_logged", "bl_full.bak", "bl_*.[bt][ar][kn]", "base", ("false", "true"), 4),
     ("moves", "moves_full.bak", "moves_*.[bt][ar][kn]", "h_rebuild", ("false", "true"), 3),
+    ("chain_shapes", "csh_full1.bak", "csh_*.[bt][ar][kn]", "k", ("false", "true"), 13),
+    ("chain_damaged", "cdm_full.bak", "cdm_*.[bt][ar][kn]", "k", ("false", "true"), 3),
 )
 
 # The moves fixture's rows deleted for a cause between its first and last versions, by table, and none in any other
@@ -108,10 +116,12 @@ class Session:
         return True, rows
 
 
-def feed_check(table, a, b, rid_moves, columns):
+def feed_check(table, a, b, rid_moves, columns, reload=False):
     """The check of one table over one pair, as test/sql/backup/mssql_backup_chain_feed.test's and
     mssql_backup_moves.test's macros, on `columns` (those both states have: a column added in the step is the schema's
-    change for the older rows; spec 089 PR 1d)."""
+    change for the older rows; spec 089 PR 1d). `reload`: the pair crosses a history break (a RESTORE between them, a
+    new recovery fork), across which every table reloads -- its listing every row of the newer state as an insert and
+    nothing deleted (mssql_backup_history_break.test) --, so the insertions alone are the newer state (spec 090 C4b)."""
     t = sql_string(table)
     cols = ", ".join('"' + c.replace('"', '""') + '"' for c in columns) + ", _mssql_rid"
     return (f"WITH p AS (SELECT {cols} FROM mssql_backup_scan('ch', 'dbo', {t}, version := {a})), "
@@ -120,14 +130,16 @@ def feed_check(table, a, b, rid_moves, columns):
             f"rid_moves := {rid_moves})), "
             f"del AS (SELECT {cols} FROM c WHERE change_type IN ('delete', 'update_preimage')), "
             f"ins AS (SELECT {cols} FROM c WHERE change_type IN ('insert', 'update_postimage')), "
-            "applied AS (SELECT * FROM p WHERE _mssql_rid NOT IN (SELECT _mssql_rid FROM del) "
-            "UNION ALL SELECT * FROM ins), "
+            + ("applied AS (SELECT * FROM ins), " if reload else
+               "applied AS (SELECT * FROM p WHERE _mssql_rid NOT IN (SELECT _mssql_rid FROM del) "
+               "UNION ALL SELECT * FROM ins), ") +
             f"post AS (SELECT {cols.replace(', _mssql_rid', ', _mssql_old_rid')} FROM c WHERE _mssql_old_rid IS NOT NULL), "
             f"pre AS (SELECT {cols} FROM c "
             "WHERE change_type = 'update_preimage' AND _mssql_rid IN (SELECT _mssql_old_rid FROM c)) "
             "SELECT (SELECT count(*) FROM del) AS deleted, (SELECT count(*) FROM ins) AS inserted, "
             "(SELECT count(*) FROM post) AS moves, "
-            "(SELECT count(*) FROM (FROM del EXCEPT ALL FROM p)) AS stray, "
+            + ("(SELECT count(*) FROM del) AS stray, " if reload else
+               "(SELECT count(*) FROM (FROM del EXCEPT ALL FROM p)) AS stray, ") +
             "(SELECT count(*) FROM (FROM applied EXCEPT ALL FROM q)) + "
             "(SELECT count(*) FROM (FROM q EXCEPT ALL FROM applied)) AS differ, "
             "(SELECT count(*) FROM (FROM post EXCEPT ALL FROM pre)) + (SELECT count(*) FROM (FROM pre EXCEPT ALL FROM post)) "
@@ -136,14 +148,110 @@ def feed_check(table, a, b, rid_moves, columns):
             "(SELECT count(*) FROM c WHERE _mssql_cause IS NOT NULL AND change_type <> 'delete') AS bad_causes")
 
 
+def schema_statements(a, b):
+    """Spec 090 C4b (owner, 2026-12-20: schema changes between any two versions): each state's user tables and their
+    columns, by object and column id, and mssql_backup_schema_changes' table events between them."""
+    def tables(v):
+        return (f"SELECT object_id AS o, schema_name AS s, table_name AS n, shape AS sh, "
+                f"[u.rowset_id FOR u IN allocation_units] AS rs FROM mssql_backup_tables('ch', version := {v}) "
+                "WHERE type = 'U' AND NOT is_ms_shipped")
+
+    def columns(v):
+        return (f"SELECT t.object_id AS o, c.column_id AS i, c.column_name AS n, c.sql_type AS ty FROM "
+                f"mssql_backup_columns('ch', version := {v}) c JOIN mssql_backup_tables('ch', version := {v}) t "
+                "USING (schema_name, table_name) WHERE t.type = 'U' AND NOT t.is_ms_shipped")
+    events = (f"SELECT change_type AS e, object_id AS o, old_object_id AS oo, column_id AS i, schema_name AS s, "
+              f"name AS n, old_schema_name AS os, old_name AS onm FROM "
+              f"mssql_backup_schema_changes('ch', start_version := {a}, end_version := {b}) "
+              "WHERE object_type = 'table' AND NOT is_ms_shipped")
+    return [tables(a), tables(b), columns(a), columns(b), events]
+
+
+def schema_check_across_break(ta, tb, events):
+    """Across a history break tables match by name, as the listings match them, and every table of both states
+    reloads (mssql_backup_history_break.test): each name of both states a table_reload, each of the newer alone made or
+    reloaded, each of the older alone dropped; no column event. The same (missing, spurious) as schema_check."""
+    older = {(r["s"], r["n"]) for r in ta}
+    newer = {(r["s"], r["n"]) for r in tb}
+    named = {}
+    for r in events:
+        name = (r["s"], r["n"]) if r["n"] is not None else (r["os"], r["onm"])
+        named.setdefault(name, set()).add(r["e"])
+    missing, spurious = [], []
+    for name in sorted(older | newer):
+        got = named.get(name, set())
+        want = ({"table_reload"} if name in older and name in newer else
+                {"table_reload", "table_created"} if name in newer else {"table_dropped"})
+        if not got & want:
+            missing.append((name, sorted(want)))
+        if got - want - {"table_truncated", "table_key_changed", "partition_switched_out"}:
+            spurious.append((name, sorted(got - want)))
+    spurious += [(name, sorted(got)) for name, got in named.items() if name not in older | newer]
+    return missing, sorted(spurious, key=str)
+
+
+def schema_check(ta, tb, ca, cb, events):
+    """The differences of the two recovered catalogs no event names (missing), and the events no difference makes
+    (spurious): a table made, dropped or renamed, a column added, dropped, renamed or of another type -- by object and
+    column id. A table_reload (a new object under one name, a clustered columnstore REBUILT, a partition switched in)
+    stands for its table's whole change -- the importer reads it again --, and is itself spurious with none of those
+    causes in the catalogs. Nullability is not listed by
+    mssql_backup_columns, so not checked; the other events (a TRUNCATE, a key, a partition) make no catalog difference
+    here."""
+    older = {r["o"]: (r["s"], r["n"]) for r in ta}
+    newer = {r["o"]: (r["s"], r["n"]) for r in tb}
+    # A reload has a cause the catalogs show (review of C4b: a spurious one passed): its name another object in the older
+    # state (made again), a clustered columnstore in either state (its REBUILD, or one made or unmade: spec 088
+    # acceptance 8), or a rowset of the newer table another table's in the older state (a partition switched in).
+    shape_a = {r["o"]: r["sh"] for r in ta}
+    shape_b = {r["o"]: r["sh"] for r in tb}
+    owner_a = {rs: r["o"] for r in ta for rs in (r["rs"] or [])}
+    by_name_a = {(r["s"], r["n"]): r["o"] for r in ta}
+    reloaded = set()
+    unexplained = []
+    for r in events:
+        if r["e"] != "table_reload":
+            continue
+        reloaded.update(x for x in (r["o"], r["oo"]) if x is not None)
+        o = r["o"]
+        made_again = o in newer and by_name_a.get(newer[o], o) != o
+        columnstore = "columnstore" in (shape_a.get(o), shape_b.get(o)) or shape_a.get(o, shape_b.get(o)) != shape_b.get(o)
+        switched_in = any(owner_a.get(rs, o) != o for t in tb if t["o"] == o for rs in (t["rs"] or []))
+        if not (made_again or columnstore or switched_in):
+            unexplained.append(("table_reload", o, None))
+    expected = {("table_created", o, None) for o in newer.keys() - older.keys()}
+    expected |= {("table_dropped", o, None) for o in older.keys() - newer.keys()}
+    expected |= {("table_renamed", o, None) for o in older.keys() & newer.keys() if older[o] != newer[o]}
+    col_a = {(r["o"], r["i"]): (r["n"], r["ty"]) for r in ca}
+    col_b = {(r["o"], r["i"]): (r["n"], r["ty"]) for r in cb}
+    both = older.keys() & newer.keys()
+    expected |= {("column_added", o, i) for o, i in col_b.keys() - col_a.keys() if o in both}
+    expected |= {("column_dropped", o, i) for o, i in col_a.keys() - col_b.keys() if o in both}
+    for k in col_a.keys() & col_b.keys():
+        if col_a[k][0] != col_b[k][0]:
+            expected.add(("column_renamed",) + k)
+        if col_a[k][1] != col_b[k][1]:
+            expected.add(("column_type_changed",) + k)
+    named = set()
+    for r in events:
+        if r["e"] in ("table_created", "table_dropped", "table_renamed"):
+            named.add((r["e"], r["o"], None))
+        elif r["e"] in ("column_added", "column_dropped", "column_renamed", "column_type_changed"):
+            named.add((r["e"], r["o"], r["i"]))
+    missing = sorted((x for x in expected - named if x[1] not in reloaded), key=str)
+    spurious = sorted(list(named - expected) + unexplained, key=str)
+    return missing, spurious
+
+
 def check_fixture(binary, directory, prefix, files, anchor, modes, fewest, failures):
     """The fixture's pairs into `failures`; the number compared."""
     session = Session(binary, directory, files)
     # Every version, its log versions too (spec 090 C3).
-    ok, versions = session.query("SELECT snapshot_id AS v FROM ch.snapshots() ORDER BY 1")
+    ok, versions = session.query("SELECT snapshot_id AS v, history_break AS hb FROM ch.snapshots() ORDER BY 1")
     if not ok:
         failures.append(f"{prefix}: the versions: {versions}")
         return 0
+    breaks = {int(r["v"]) for r in versions if r["hb"]}  # a version past a RESTORE of its database (a new fork)
     versions = [int(r["v"]) for r in versions]
     if len(versions) < fewest:
         failures.append(f"{prefix}: {len(versions)} versions, fewer than its {fewest}")
@@ -183,7 +291,10 @@ def check_fixture(binary, directory, prefix, files, anchor, modes, fewest, failu
                 else:
                     failures.append(f"{prefix} {a}-{b} {t}: its columns: none shared")
             checks = [(t, rid_moves) for t in tables if t in columns for rid_moves in modes]
-            ok, results = session.query_many([listing] + [feed_check(t, a, b, m, columns[t]) for t, m in checks])
+            broken = any(a < v <= b for v in breaks)  # every table reloads across it (spec 090 C4b)
+            schema = schema_statements(a, b)
+            ok, results = session.query_many([listing] + [feed_check(t, a, b, m, columns[t], broken)
+                                                          for t, m in checks] + schema)
             if not ok:
                 # A failure of its own whatever the checks alone give (one process holding the states between them).
                 failures.append(f"{prefix} {a}-{b}: the pair's checks in one process: "
@@ -192,6 +303,23 @@ def check_fixture(binary, directory, prefix, files, anchor, modes, fewest, failu
                 ok, listed = session.query(listing)
             else:
                 listed = results[0]
+            # The schema's changes between the two states (spec 090 C4b).
+            if results is not None:
+                ok_schema, schema_rows = True, results[len(checks) + 1:]
+            else:
+                ok_schema, schema_rows = session.query_many(schema)
+            if not ok_schema:
+                failures.append(f"{prefix} {a}-{b}: the schema's changes: "
+                                f"{schema_rows.splitlines()[0] if schema_rows else 'failed'}")
+            else:
+                missing, spurious = (schema_check_across_break(schema_rows[0], schema_rows[1], schema_rows[4]) if broken
+                                     else schema_check(*schema_rows))
+                if missing or spurious:
+                    failures.append(f"{prefix} {a}-{b}: mssql_backup_schema_changes leaves out {missing} and names "
+                                    f"{spurious}, which the catalogs do not differ by")
+                else:
+                    print(f"  ok   {prefix} {a}-{b}: schema, {len(schema_rows[4])} events"
+                          + (" (across a history break)" if broken else ""))
             if not ok:
                 failures.append(f"{prefix} {a}-{b}: changed_tables: {listed.splitlines()[0] if listed else 'failed'}")
                 continue
@@ -202,7 +330,7 @@ def check_fixture(binary, directory, prefix, files, anchor, modes, fewest, failu
                 if results is not None:
                     ok, r = True, results[i + 1]
                 else:
-                    ok, r = session.query(feed_check(t, a, b, rid_moves, columns[t]))
+                    ok, r = session.query(feed_check(t, a, b, rid_moves, columns[t], broken))
                 if not ok:
                     failures.append(f"{what}: {r.splitlines()[0] if r else 'failed'}")
                     continue
