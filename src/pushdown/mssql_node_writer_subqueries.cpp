@@ -132,6 +132,7 @@ bool NodeWriter::WriteOuterColumn(const ColumnRefExpression &ref, Operand &out, 
 		}
 		const auto &column = outer->columns_[index];
 		out.sql = outer->ColumnSql(index);
+		ReadAsTimestampNs(column, out);
 		out.type = column.duckdb_type;
 		out.kind = KindOf(column);
 		out.column = &column;
@@ -233,6 +234,7 @@ bool NodeWriter::WriteScalarSubquery(const SubqueryExpression &subquery, Operand
 	WrittenQuery inner_out;
 	NodeWriter inner(*this, inner_out, Correlated());
 	inner.in_expression_ = true;
+	inner.result_computed_with_ = true;
 	if (!WriteSubqueryNode(subquery, inner, 1)) {
 		return false;
 	}

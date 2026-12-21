@@ -144,7 +144,7 @@ bool MSSQLPushdownExpression(ClientContext &context, const LogicalGet &get, Expr
 	ExpressionEncodeContext ctx = BuildEncodeContext(context, get, bind_data, column_ids);
 	// Predicate position — the same coercion (bare bit -> `= 1`) the runtime
 	// filter build applies, so the dry-run accepts exactly what will encode.
-	auto result = FilterEncoder::EncodeSearchCondition(expr, ctx);
+	auto result = FilterEncoder::EncodeScanCondition(expr, ctx, context);
 	const bool accepted = result.supported && !result.sql.empty();
 	MSSQL_SCAN_DEBUG_LOG(1, "PushdownExpression: type=%d class=%d -> %s", (int)expr.GetExpressionType(),
 						 (int)expr.GetExpressionClass(), accepted ? "PUSHED" : "kept above scan");
@@ -353,7 +353,7 @@ void ComplexFilterPushdown(ClientContext &context, LogicalGet &get, FunctionData
 		}
 
 		// Try to encode this expression (predicate position — bare bit -> `= 1`)
-		auto result = FilterEncoder::EncodeSearchCondition(*filter, ctx);
+		auto result = FilterEncoder::EncodeScanCondition(*filter, ctx, context);
 
 		if (result.supported && !result.sql.empty() && result.superset) {
 			MSSQL_SCAN_DEBUG_LOG(1, "  filter[%llu]: superset -> %s (kept for DuckDB)", (unsigned long long)i,

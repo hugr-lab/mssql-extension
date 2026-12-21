@@ -449,7 +449,18 @@ int main() {
 	ExpectVeto("SELECT id FROM t WHERE day = 'infinity' LIMIT 1");
 	// Beyond numerics, bit and date, a column is copied only from one declared
 	// alike: the server converts between declarations its own way.
-	ExpectDml("UPDATE t SET ts = ts", "UPDATE [r1] SET [ts] = [r1].[ts] FROM [dbo].[t] AS [r1]");
+	// (#806: ts is a datetime2(7) read as TIMESTAMP_NS, so its value is the read's, NULL past 1677-2262, as the
+	// shipped path's UPDATE stores it)
+	ExpectDml("UPDATE t SET ts = ts",
+			  "UPDATE [r1] SET [ts] = CASE WHEN ([r1].[ts] IS NOT NULL AND [r1].[ts] >= "
+			  "CAST('1677-09-21T00:12:43.1452242' AS "
+			  "datetime2(7)) AND [r1].[ts] <= CAST('2262-04-11T23:47:16.8547758' AS datetime2(7))) THEN [r1].[ts] END "
+			  "FROM [dbo].[t] AS [r1]");
+	// IS [NOT] NULL tests the read's range on the column, sargable
+	ExpectDml(
+		"DELETE FROM t WHERE ts IS NULL",
+		"DELETE [r1] FROM [dbo].[t] AS [r1] WHERE ([r1].[ts] IS NULL OR [r1].[ts] < CAST('1677-09-21T00:12:43.1452242' "
+		"AS datetime2(7)) OR [r1].[ts] > CAST('2262-04-11T23:47:16.8547758' AS datetime2(7)))");
 	ExpectDmlVeto("UPDATE t SET ts = CASE WHEN id = 1 THEN ts ELSE ts END");
 	ExpectDmlVeto("UPDATE t SET legacy = code");
 	// DuckDB's binder refuses these; the server's error must not replace it.

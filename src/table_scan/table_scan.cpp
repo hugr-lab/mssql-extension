@@ -482,7 +482,7 @@ static string BuildWhereClause(ClientContext &context, const TableFunctionInitIn
 
 		auto encode_result = FilterEncoder::Encode(filters, column_ids, bind_data.all_column_names, bind_data.all_types,
 												   &bind_data.mssql_columns, parameterize ? &params : nullptr,
-												   LoadErrorOnDivisionByZero(context));
+												   LoadErrorOnDivisionByZero(context), &context);
 
 		if (!encode_result.where_clause.empty()) {
 			where_conditions.push_back(encode_result.where_clause);

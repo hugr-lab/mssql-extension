@@ -471,6 +471,8 @@ std::vector<std::string> FilterEncoder::EncodeJoinFilters(const TableFilterSet &
 		ctx.division_by_zero_errors = division_by_zero_errors;
 		ctx.filter_column = &escaped;
 		ctx.filter_column_info = &info;
+		// #806: a superset needs no range test -- the join matches no row a datetime2(7) reads as NULL.
+		ctx.timestamp_ns_as_stored = true;
 		auto &filter = entry.Filter().Cast<ExpressionFilter>();
 		JoinFilterRenderer renderer(ctx, info, column_types[column], options);
 		auto sql = renderer.Render(*filter.expr);

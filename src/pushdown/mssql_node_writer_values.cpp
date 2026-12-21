@@ -270,6 +270,7 @@ bool NodeWriter::WriteTableColumn(idx_t index, Operand &out) {
 	}
 	const auto &column = columns_[index];
 	out.sql = ColumnSql(index);
+	ReadAsTimestampNs(column, out);
 	out.type = column.duckdb_type;
 	out.kind = KindOf(column);
 	out.column = &column;
@@ -281,6 +282,15 @@ bool NodeWriter::WriteTableColumn(idx_t index, Operand &out) {
 	out.division = divergent_of_[index];
 	out.approximate = divergent_of_[index];
 	return true;
+}
+
+void ReadAsTimestampNs(const MSSQLColumnInfo &column, Operand &out) {
+	if (!column.ReadsTimestampNsRange()) {
+		return;
+	}
+	// NULL past 1677-2262 here, so on the server too wherever it is computed with, tested or counted.
+	out.stored_sql = out.sql;
+	out.sql = MSSQLColumnInfo::TimestampNsReadValue(out.sql);
 }
 
 bool NodeWriter::WriteColumnRef(const ColumnRefExpression &ref, Operand &out) {
@@ -1622,6 +1632,11 @@ bool NodeWriter::WriteNot(const OperatorExpression &op, std::string &sql) {
 	return true;
 }
 
+//! A datetime2(7)'s read value (Operand::stored_sql) itself, not a value computed over it.
+static bool IsTimestampNsRead(const Operand &operand) {
+	return !operand.stored_sql.empty() && operand.sql == MSSQLColumnInfo::TimestampNsReadValue(operand.stored_sql);
+}
+
 bool NodeWriter::WriteIsNull(const OperatorExpression &op, std::string &sql) {
 	Operand value;
 	if (!WriteValue(*op.GetChildren()[0], value)) {
@@ -1630,9 +1645,17 @@ bool NodeWriter::WriteIsNull(const OperatorExpression &op, std::string &sql) {
 	if (value.constant) {
 		return Veto("IS NULL of a constant");
 	}
+	const bool not_null = op.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL;
+	if (IsTimestampNsRead(value)) {
+		// #806: NULL here past 1677-2262 -- the column's tests, sargable, rather than its read value's; TRUE or
+		// FALSE, as IS NULL is, so under a NOT too.
+		sql = not_null ? MSSQLColumnInfo::TimestampNsReadTest(value.stored_sql)
+					   : MSSQLColumnInfo::TimestampNsNullTest(value.stored_sql);
+		return true;
+	}
 	// A geometry's IS NULL is the server's (owner, 2026-11-20): true NULLs only, a curve read as
 	// GEOMETRY being NULL here (spec 093 T5).
-	sql = ExpressionVocabulary::IsNull(value.sql, op.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL);
+	sql = ExpressionVocabulary::IsNull(value.sql, not_null);
 	return true;
 }
 

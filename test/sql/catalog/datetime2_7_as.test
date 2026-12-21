@@ -438,15 +438,20 @@ RESET mssql_dml_pushdown;
 statement ok
 UPDATE dt27u.dbo.Dt27Key SET v = v + 10 WHERE v = 2;
 
-# under the default too: the server compares the stored values, so the right row changes
+# under the default too, pushed whole: the server finds the rows itself, the one no read can key included. Its WHERE
+# answers as DuckDB reads d7 (#806): 9999-12-31 is NULL here, so `d7 IS NOT NULL` takes no row and `d7 IS NULL`
+# both
 statement ok
 UPDATE dt27n.dbo.Dt27Null SET v = v + 100 WHERE v = 1 AND d7 IS NOT NULL;
+
+statement ok
+UPDATE dt27n.dbo.Dt27Null SET v = v + 10 WHERE v = 1 AND d7 IS NULL;
 
 query II
 SELECT d7, v FROM mssql_scan('dt27n', 'SELECT CONVERT(varchar(27), d7, 121) AS d7, v FROM dbo.Dt27Null') ORDER BY 1 NULLS FIRST;
 ----
-NULL	1
-9999-12-31 23:59:59.9999999	101
+NULL	11
+9999-12-31 23:59:59.9999999	11
 
 query I
 SELECT list(v ORDER BY v) FROM dt27n.dbo.Dt27Key;

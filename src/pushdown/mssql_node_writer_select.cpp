@@ -40,7 +40,13 @@ void NodeWriter::WriteColumnRead(idx_t index, const std::string &output, const s
 								 OutputColumn &entry) {
 	const auto &column = columns_[index];
 	const auto &relation = relations_[relation_of_[index]];
-	if (already_read_[index]) {
+	if ((raw_columns_ || result_computed_with_) && column.ReadsTimestampNsRange()) {
+		// #806: stored (an INSERT ... SELECT's copy) or computed with (a scalar subquery's result) as DuckDB reads it,
+		// NULL past 1677-2262 -- no read of the result says so here.
+		list += MSSQLColumnInfo::TimestampNsReadValue(ColumnSql(index)) + " AS " + QuoteIdentifier(output);
+		// A scalar subquery's result is still the column it is compared and copied as (SubqueryOperand).
+		entry.plain_read = result_computed_with_;
+	} else if (already_read_[index]) {
 		// A derived table's column: its node read it already.
 		list += ColumnSql(index) + " AS " + QuoteIdentifier(output);
 		entry.plain_read = true;

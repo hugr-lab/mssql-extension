@@ -82,6 +82,11 @@ public:
 	//! and neither can the expression holding it.
 	virtual bool Resolve(const BoundColumnRefExpression &expr, std::string &sql,
 						 const MSSQLColumnInfo *&column) const = 0;
+	//! #806: the reference is a value DuckDB wrote (a staged MERGE's `#src`), never one its read gives as NULL, so it
+	//! is written as itself whatever `column` says.
+	virtual bool IsStagedValue(const BoundColumnRefExpression &expr) const {
+		return false;
+	}
 };
 
 /**
@@ -168,6 +173,11 @@ struct ExpressionEncodeContext {
 	//! Spec 094 P2: mssql_spatial_pushdown, read by the caller; a spatial predicate is not pushed without it.
 	//! Inherited by children.
 	bool spatial_pushdown = false;
+	//! #806: a datetime2(7) read as TIMESTAMP_NS (MSSQLColumnInfo::ReadsTimestampNsRange) is written as itself, not
+	//! as the value the read gives (TimestampNsReadValue, NULL past 1677-2262): set by a caller that tests the read's
+	//! range around the whole condition (FilterEncoder::EncodeScanCondition), or that takes a superset (a join's
+	//! filters, which the join checks again against the NULL read). Inherited by children.
+	bool timestamp_ns_as_stored = false;
 
 	ExpressionEncodeContext(const std::vector<column_t> &col_ids, const std::vector<std::string> &col_names,
 							const std::vector<LogicalType> &col_types)
@@ -202,6 +212,7 @@ struct ExpressionEncodeContext {
 		ctx.widening_casts = widening_casts;
 		ctx.vector_pushdown = vector_pushdown;
 		ctx.spatial_pushdown = spatial_pushdown;
+		ctx.timestamp_ns_as_stored = timestamp_ns_as_stored;
 		return ctx;
 	}
 
@@ -252,11 +263,20 @@ public:
 	//! was added to the planner's dry run and missed here, so the execution-time
 	//! encode kept pushing a `%` the dry run would refuse. A new call site has
 	//! to answer the question rather than inherit a silent `true`.
+	//! `context`, the query's (null where there is none): DuckDB's answer to whether a filter keeps a NULL row,
+	//! which a datetime2(7) read as TIMESTAMP_NS needs to be filtered by its stored value (#806); without it such a
+	//! filter is written over the value the read gives, which no index serves.
 	static FilterEncoderResult Encode(const TableFilterSet *filters, const std::vector<column_t> &column_ids,
 									  const std::vector<std::string> &column_names,
 									  const std::vector<LogicalType> &column_types,
 									  const std::vector<MSSQLColumnInfo> *mssql_columns, mssql::SqlParamSet *params,
-									  bool division_by_zero_errors);
+									  bool division_by_zero_errors, ClientContext *context);
+
+	//! A filter the scan's planner callback pushes (ComplexFilterPushdown), a condition of the WHERE: as
+	//! EncodeSearchCondition, but a condition on one datetime2(7) read as TIMESTAMP_NS is written over its stored
+	//! value with the read's range tested around it, as DuckDB answers on a NULL row (#806). `context` is the query's.
+	static ExpressionEncodeResult EncodeScanCondition(const Expression &condition, const ExpressionEncodeContext &ctx,
+													  ClientContext &context);
 
 	/**
 	 * A constant in the text: its literal, or -- with ctx.params set -- a @pN

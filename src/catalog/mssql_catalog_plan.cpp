@@ -389,7 +389,7 @@ static string KeylessPlanRefusal(ClientContext &context, PhysicalOperator &plan,
 		auto encoded = mssql::FilterEncoder::Encode(scan.table_filters.get(), column_ids, bind_data.all_column_names,
 													bind_data.all_types, &bind_data.mssql_columns,
 													LoadScanParameterizeFilters(context) ? &params : nullptr,
-													LoadErrorOnDivisionByZero(context));
+													LoadErrorOnDivisionByZero(context), &context);
 		if (encoded.needs_duckdb_filter || !encoded.unhandled.empty()) {
 			return "part of its WHERE runs on the client, where it can compare differently from the server";
 		}
