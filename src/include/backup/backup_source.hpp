@@ -125,6 +125,14 @@ public:
 									   vector<std::string> &gone);
 	//! `paths` expanded as Open expands them, opening nothing.
 	static vector<std::string> Expand(ClientContext &context, const vector<std::string> &paths);
+	//! Spec 090 C3's speed-ups (PR 3): the remote ones of `paths` opened for this statement, side by side on DuckDB's
+	//! ASYNC pool (one after another under DuckDB's threads 1 or a serial scope), each kept for the statement's later
+	//! opens of it (Open takes it, its size and version tag the statement's); a path opened already is not opened
+	//! again, a failed open is kept until an open of the path takes it as its own failure and is asked again by the
+	//! next OpenSideBySide, a pattern is passed over. Over httpfs an open is a HEAD, a round trip: a version opens its
+	//! path's backups, the change functions two versions and a step's logs. A local file is opened where it is read, as
+	//! before (no request, and its handle a descriptor). Outside a statement, nothing.
+	static void OpenSideBySide(ClientContext &context, const vector<std::string> &paths);
 
 	size_t FileCount() const {
 		return files_.size();

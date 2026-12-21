@@ -1305,6 +1305,31 @@ log backups (R§8 phase 4 stays out).
       log versions' own recoveries (PR 4's). `mssql_backup_step_untouched.test`: an EXPLAIN reads no step page, the
       second call over a pair says "(kept)", a cold call over a touched table reads the step's log once (its TRUNCATEs
       "read with the step's pages", never by the listing's own read), and nothing is kept with the cache off.
+    - *PR 3 as built (owner: DuckDB's async calls; "one file, but ranges" -- what httpfs' cache does looked at first):*
+      the HEADs are DuckDB's: under `validate_external_file_cache = 'validate_all'` (the pin's default) a CachingFileHandle
+      opens the underlying file -- httpfs' HEAD -- at every construction, its blocks cached or not; a ranged GET's
+      Content-Range is not taken for it. So `ByteSource::OpenSideBySide`: the remote paths a statement needs opened once
+      a statement (a ClientContextState keyed by the running query number, `transaction.GetActiveQuery()` -- DuckDB
+      numbers each statement --, cleared at its begin and end; outside one nothing is kept), side by side on DuckDB's
+      ASYNC pool (CallbackAsyncTask, AsyncResult::FromTasks ... ExecuteTasksSynchronously; one after another under a
+      serial scope, max_threads := 1), every later open of a path in the statement taking its CachingFileHandle (reads
+      at offsets, FILE_FLAGS_PARALLEL_ACCESS, as the scan's threads read one file). Not a local file (no request to
+      save; its handle a descriptor) nor a history's listing, whose batches are opened side by side and let go (review:
+      holding a folder of thousands of files ran past the descriptor limit, #579's batches undone), nor a pattern. A
+      failed open is kept until an open of the path takes it as its own failure, then asked again by the next
+      OpenSideBySide (second review: kept by nobody, a file out of reach was asked for two or three times at every
+      place that opened it, the error later by as much; kept for the statement, a fallback's file could not be asked
+      again). Called by OpenHeld for a held version's whole base chain, OpenBackupFiles for a log version named by its
+      files, OpenTwoStates for both versions' paths, StepWritten for the chosen logs (before a kept step's key check opens
+      them) and ReadLoggedTruncates for its sets. Measured over `chain` at 100 ms each way, every consecutive pair:
+      table_changes 1051 to 298 ms a call, changed_tables 1083 to 345 ms, schema_changes 1036 to 232 ms, EXPLAIN 869 to
+      284 ms, the same requests (4-5 a call: each file's check stays one a statement). `enable_http_metadata_cache = true`
+      takes the rest (no request, table_changes 8 ms); documented, with what a file replaced in place then does, and
+      why `validate_external_file_cache = 'no_validation'`, as fast, is not the same (a replaced file read as a mix of
+      both, review). Turning the check off for chosen backups -- a call's parameter and an ATTACH option passing
+      DuckDB's per-file override, not the session's setting -- is PR 3b (owner; 089's applier takes the ATTACH's).
+      `compare_remote.sh` (every function over s3:// and https:// against the local files): 3073 comparisons, 0
+      differences.
   - **C5, a point in time** (2-3 d): D12's item. Its PR records the change of `AT (TIMESTAMP)`'s meaning in
     CLAUDE_FUNCTIONS.md and the CHANGELOG.
   - **C6, a backup folder as a catalog** (3-4 d), after C2b: D12's last item. The TTL setting and ATTACH option,

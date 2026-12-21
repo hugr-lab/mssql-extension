@@ -2613,11 +2613,22 @@ void CheckDifferentialBase(const OpenedHeaders &full, const OpenedHeaders &diff)
 //! `backup`'s files opened for this statement, each checked to be as when `backup` was opened (an
 //! attached backup's, named `name`), its base's too for a differential.
 static OpenedForStatement OpenHeld(ClientContext &context, const shared_ptr<OpenedBackup> &backup,
-								   const std::string &cache_key, const std::string &name) {
+								   const std::string &cache_key, const std::string &name, bool bases_opened = false) {
 	const OpenedHeaders &headers = backup->Headers();
 	vector<std::string> paths;
 	for (const auto &key : headers.files) {
 		paths.push_back(key.path);
+	}
+	if (!bases_opened && backup->Base()) {
+		// Spec 090 C3's speed-ups (PR 3): every file down to its base -- a log version's path, a differential's full
+		// -- opened side by side, one round trip over httpfs where each level's waited on the one above.
+		vector<std::string> all = paths;
+		for (auto base = backup->Base(); base; base = base->Base()) {
+			for (const auto &key : base->Headers().files) {
+				all.push_back(key.path);
+			}
+		}
+		ByteSource::OpenSideBySide(context, all);
 	}
 	OpenedForStatement opened;
 	try {
@@ -2645,7 +2656,7 @@ static OpenedForStatement OpenHeld(ClientContext &context, const shared_ptr<Open
 	opened.cache_key = BackupCacheOn(context) ? cache_key : std::string();
 	opened.binding = BindingFor(headers, *opened.files);
 	if (backup->Base()) {
-		opened.base.reset(new OpenedForStatement(OpenHeld(context, backup->Base(), std::string(), name)));
+		opened.base.reset(new OpenedForStatement(OpenHeld(context, backup->Base(), std::string(), name, true)));
 		opened.binding.also = &opened.base->binding;
 	}
 	return opened;
@@ -3212,7 +3223,14 @@ static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vec
 										  const std::vector<std::string> &diff, bool strict_layout, uint32_t position,
 										  uint32_t diff_position, const LogSteps &logs) {
 	if (!logs.empty()) {
-		// Spec 090 C2a: a log version, its log backups each over the version before it.
+		// Spec 090 C2a: a log version, its log backups each over the version before it. Its files opened side by side
+		// first (spec 090 C3's speed-ups, PR 3), each a request over httpfs.
+		vector<std::string> all(paths.begin(), paths.end());
+		all.insert(all.end(), diff.begin(), diff.end());
+		for (const auto &log : logs) {
+			all.insert(all.end(), log.paths.begin(), log.paths.end());
+		}
+		ByteSource::OpenSideBySide(context, all);
 		OpenedForStatement opened = OpenBackupFiles(context, paths, diff, strict_layout, position, diff_position);
 		for (const auto &log : logs) {
 			opened = OpenLogOver(context, std::move(opened), log);

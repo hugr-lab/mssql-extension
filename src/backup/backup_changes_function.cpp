@@ -654,6 +654,29 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 			}
 			return states;
 		}
+		// Spec 090 C3's speed-ups (PR 3): both versions' backups -- their fulls, differentials and their paths' log
+		// backups -- opened side by side for the query, one round trip over httpfs where each version's path waited on
+		// the other's (ByteSource::OpenSideBySide; every open of them later in the query takes these). The step's logs
+		// are opened where they are chosen (FindStepWritten).
+		{
+			vector<std::string> files;	// DuckDB's vector, as OpenSideBySide takes it
+			auto add = [&](size_t backup) {
+				for (const auto &p : history->backups[backup].paths) {
+					files.push_back(p);
+				}
+			};
+			for (uint64_t number : {start, end}) {
+				const auto &v = history->versions[number - 1];
+				add(v.full);
+				if (v.IsDifferential()) {
+					add(v.diff);
+				}
+				for (size_t step : v.logs) {
+					add(step);
+				}
+			}
+			ByteSource::OpenSideBySide(context, files);
+		}
 		states.old_catalog = open(start);
 		states.new_catalog = open(end);
 		// Every backup of the history whose records reach the older state's LastLSN and begin before the newer
@@ -726,9 +749,23 @@ std::shared_ptr<const LoggedTruncates> ReadLoggedTruncates(ClientContext &contex
 	}
 	std::vector<shared_ptr<CachedTruncates>> held;
 	std::vector<const BackupTruncates *> logs;
+	auto wanted = [&](const TwoStates::LoggedSet &set) {
+		// One ending before the older log version's W holds no BEGIN of a transaction open at it (spec 090 C3).
+		return !states.logged_to_watermark || states.old_watermark <= set.last;
+	};
+	{
+		// Spec 090 C3's speed-ups (PR 3): their files opened side by side, once a query.
+		vector<std::string> files;
+		for (const auto &set : states.logged_sets) {
+			if (wanted(set)) {
+				files.insert(files.end(), set.paths.begin(), set.paths.end());
+			}
+		}
+		ByteSource::OpenSideBySide(context, files);
+	}
 	for (const auto &set : states.logged_sets) {
-		if (states.logged_to_watermark && !(states.old_watermark <= set.last)) {
-			continue;  // ends before the older log version's W: no BEGIN of a transaction open at it (spec 090 C3)
+		if (!wanted(set)) {
+			continue;
 		}
 		auto found = TruncatesOf(context, set.paths, set.position, states.logged_layout, function);
 		if (found) {
@@ -854,6 +891,15 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 		at.position_given = true;
 		return OpenBackup(context, l.paths, std::vector<std::string>(), at);
 	};
+	// Spec 090 C3's speed-ups (PR 3): the chosen logs opened side by side, once a statement (most are the newer
+	// version's path's, opened already) -- before a kept step's key check opens them too.
+	{
+		vector<std::string> files;
+		for (const TwoStates::StepLog *l : chosen) {
+			files.insert(files.end(), l->paths.begin(), l->paths.end());
+		}
+		ByteSource::OpenSideBySide(context, files);
+	}
 	auto hit = keeping ? cache.Get<CachedStepWritten>(key) : nullptr;
 	if (hit) {
 		if (!hit->written) {
