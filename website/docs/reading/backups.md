@@ -1328,18 +1328,35 @@ its default `validate_external_file_cache = 'validate_all'`. A statement opens t
 side, each once: a version and its path's backups, both versions of a change listing and the log backups between them,
 in one round trip. (A history named by its files, not attached, is listed first, and its listing opens every file once
 more.) An importer that runs a statement per table still pays that round trip per table: `mssql_backup_table_changes` over a chain of log backups took about 0.3 s a call at 100 ms each way (1.05 s
-while the files were opened one after another), 46 ms a table at 20 ms. DuckDB's own setting takes the request away:
+while the files were opened one after another), 46 ms a table at 20 ms.
+
+For backups written once, the check can be turned off for them alone, with DuckDB's own per-file option -- the one
+its readers take per file, `read_parquet([{'filename': …, 'validate_external_file_cache': false}])`:
 
 ```sql
-SET enable_http_metadata_cache = true;
+-- one call
+SELECT * FROM mssql_backup_table_changes('s3://bucket/db/*.[bt][ar][kn]', 'dbo', 'orders',
+    start_version := 3, end_version := 4, validate_external_file_cache := false);
+
+-- every statement that reads an attached backup (its versions, its tables, the functions called by its name)
+ATTACH 's3://bucket/db/*.[bt][ar][kn]' AS src
+    (TYPE mssql_backup, history true, validate_external_file_cache false);
 ```
 
-With it, the same `table_changes` call took 8 ms and sent no request, and 1000 tables read in 0.14 s instead of
-46 s. Backup files are written once, so this fits them. A file replaced in place under the same name is then taken
-for the one read before until the instance ends, as for any file `httpfs` reads with this setting: a block not read
-yet is fetched against the old ETag and fails, rather than mixing the two files. `SET validate_external_file_cache =
-'no_validation'` sends no request either, but is not the same: a block it holds is the old file's, one it fetches the
-new file's, so a file replaced in place reads as a mix of both -- wrong rows, or a page that does not read.
+A file whose blocks DuckDB's file cache holds is then read with no request at all: over that chain, attached with the
+option, `table_changes` took 1 ms a call (median) and sent no request -- 260 calls in 2 s instead of 77 s. A call by
+an attached name follows its ATTACH's option unless it names its own (`validate_external_file_cache := true` checks
+the files whatever the ATTACH said); `mssql_backup_refresh` and `mssql_backup_apply` follow the ATTACH's, and an
+attached history's versions are listed as its ATTACH or refresh read them, whatever `mssql_backup_snapshots` is
+given. Every function that reads backups takes it, `mssql_backup_snapshots` over files too.
+
+Turn it off only for files that are never replaced: a file replaced in place under the same name is then read, until
+DuckDB's cache lets its blocks go, as a mix of both -- the blocks the cache holds are the old file's, the ones it
+fetches the new file's: wrong rows, or a page that does not read. A refresh does not see such a file changed either.
+A file deleted (a retention policy) fails where a block of it the cache does not hold is read, with the storage's
+error, not where it is opened. The session's settings do the same for every file
+`httpfs` reads: `SET enable_http_metadata_cache = true` (with it, a file replaced in place fails against the old ETag
+rather than mixing) and `SET validate_external_file_cache = 'no_validation'` (the mix).
 
 ## Prepared statements
 

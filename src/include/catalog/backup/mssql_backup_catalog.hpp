@@ -130,6 +130,13 @@ public:
 	bool LayoutGiven() const {
 		return layout_given_;
 	}
+	//! Spec 090 C3's speed-ups, PR 3b: its ATTACH's validate_external_file_cache (-1 none, else 0 / 1).
+	void SetValidateCache(int8_t validate) {
+		validate_cache_ = validate;
+	}
+	int8_t ValidateCache() const {
+		return validate_cache_;
+	}
 	//! Spec 093 T8 / T8c: the `geometry_as` and `datetime2_7_as` ATTACH options (the latter with the setting
 	//! folded in at ATTACH), how its tables' geometry / geography and datetime2(7) columns are read; "" =
 	//! the default. Checked at ATTACH (TypeFormsOf), given to the constructor: its first state's tables are
@@ -207,6 +214,7 @@ private:
 	bool recovery_ = false;
 	bool strict_layout_ = false;
 	bool layout_given_ = false;
+	int8_t validate_cache_ = -1;
 	mssql::backup::TypeFormOptions form_options_;
 	//! The version snapshot_version / snapshot_time chose at ATTACH, by its backups; empty: the latest.
 	std::string pinned_;

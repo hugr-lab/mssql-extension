@@ -111,6 +111,25 @@ private:
 //! not outlive the ClientContext that opened it. What outlives a statement (spec 085 D9's
 //! opened-file cache, OpenedBackup) keeps the parsed state, not the source: each statement opens its
 //! own (StatementFiles) and its reads go through it (BoundFile, backup_files.hpp).
+//! Spec 090 C3's speed-ups, PR 3b: how the files opened on this thread are validated -- DuckDB's per-file option
+//! `validate_external_file_cache` (OpenFileInfo's extended_info), over the session's setting: -1 not given (the
+//! setting), 0 not validated (a file whose blocks DuckDB's file cache holds is read with no request -- over httpfs no
+//! HEAD --, its size and version tag the cached ones), 1 validated (VALIDATE_ALL). Set by the call's
+//! `validate_external_file_cache :=`, else the ATTACH's option of the backup it names, around what opens its files: a
+//! scope of -1 keeps the one around it. Read where files are opened (ByteSource::Open, OpenSideBySide), on the
+//! caller's thread, and handed to the opens it runs side by side.
+class FileValidationScope {
+public:
+	explicit FileValidationScope(int8_t validate);
+	~FileValidationScope();
+	FileValidationScope(const FileValidationScope &) = delete;
+	FileValidationScope &operator=(const FileValidationScope &) = delete;
+
+private:
+	int8_t previous_;
+};
+int8_t CurrentFileValidation();
+
 class ByteSource {
 public:
 	//! The files of `paths`, each a path or a glob (expanded in sorted order; a glob that matches

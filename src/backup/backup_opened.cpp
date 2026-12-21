@@ -2662,8 +2662,11 @@ static OpenedForStatement OpenHeld(ClientContext &context, const shared_ptr<Open
 	return opened;
 }
 
-//! The attached backup's files opened for this statement, each checked to be as its ATTACH opened it.
-static OpenedForStatement OpenAttached(ClientContext &context, const AttachedBackup &attached) {
+//! The attached backup's files opened for this statement, each checked to be as its ATTACH opened it -- validated as
+//! the call says (PR 3b), else as its ATTACH said.
+static OpenedForStatement OpenAttached(ClientContext &context, const AttachedBackup &attached,
+									   int8_t call_validate = -1) {
+	FileValidationScope validation(call_validate >= 0 ? call_validate : attached.validate_cache);
 	OpenedForStatement opened = OpenHeld(context, attached.backup, attached.cache_key, attached.name);
 	opened.sweep = attached.sweep ? 1 : 0;	// its ATTACH's, not the setting now
 	return opened;
@@ -2809,6 +2812,10 @@ BackupAt BackupAtOf(const named_argument_map_t &named, const char *function) {
 	if (strict != named.end() && !strict->second.IsNull()) {
 		at.strict_layout = BooleanValue::Get(strict->second) ? 1 : 0;
 	}
+	auto validate = named.find("validate_external_file_cache");
+	if (validate != named.end() && !validate->second.IsNull()) {
+		at.validate_cache = BooleanValue::Get(validate->second) ? 1 : 0;
+	}
 	for (const auto &kv : named) {
 		if ((kv.first == "position" || kv.first == "diff_position") && !kv.second.IsNull()) {
 			// Spec 101 D1 / D3: which backup set of the files (NULL: the first, the default).
@@ -2842,6 +2849,9 @@ void AddVersionParameters(TableFunction &function) {
 
 void AddLayoutParameter(TableFunction &function) {
 	function.GetSignature().AddKeywordOnly("strict_layout", LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
+	// Spec 090 C3's speed-ups, PR 3b: DuckDB's per-file validate_external_file_cache for the files the call opens.
+	function.GetSignature().AddKeywordOnly("validate_external_file_cache", LogicalType::BOOLEAN,
+										   Value(LogicalType::BOOLEAN));
 	// Spec 101 D1: which backup set of the files, beside how they are read.
 	function.GetSignature().AddKeywordOnly("position", LogicalType::INTEGER, Value(LogicalType::INTEGER));
 }
@@ -2947,6 +2957,7 @@ static void RequireSetPositions(const std::vector<std::string> &diff, const Back
 
 OpenedForStatement OpenBackup(ClientContext &context, const std::vector<std::string> &paths_p,
 							  const std::vector<std::string> &diff_p, const BackupAt &at) {
+	FileValidationScope validation(at.validate_cache);	// PR 3b: the call's, over an outer one
 	std::vector<std::string> paths = paths_p;
 	std::vector<std::string> diff = diff_p;
 	RequireSetPositions(diff, at, nullptr);
@@ -2959,7 +2970,7 @@ OpenedForStatement OpenBackup(ClientContext &context, const std::vector<std::str
 			}
 			RequireSetPositions(diff, at, attached.get());
 			RequireAttachedLayout(context, *attached, paths.front(), at);
-			return OpenAttached(context, *attached);
+			return OpenAttached(context, *attached, at.validate_cache);
 		}
 	}
 	if (at.IsSet()) {
@@ -3296,9 +3307,10 @@ static void TakeStages(ClientContext &context, OpenedCatalog &catalog) {
 	catalog.unit_pages = &opened.backup->UnitPages();
 }
 
-std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const AttachedBackup &attached) {
+std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const AttachedBackup &attached,
+												   int8_t call_validate) {
 	std::unique_ptr<OpenedCatalog> catalog(new OpenedCatalog());
-	catalog->opened = OpenAttached(context, attached);
+	catalog->opened = OpenAttached(context, attached, call_validate);
 	TakeStages(context, *catalog);
 	// The copy's model, as the copy's tables TakeStages gave; RecoverCatalog turns to the final one.
 	catalog->model = attached.copied_model ? attached.copied_model : attached.model;
@@ -3345,6 +3357,7 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 												 bool with_model, const CatalogScope &scope,
 												 const std::vector<std::string> &diff_p, const BackupAt &at,
 												 const LogSteps &logs_p) {
+	FileValidationScope validation(at.validate_cache);	// PR 3b: the call's, over an outer one
 	std::vector<std::string> paths = paths_p;
 	std::vector<std::string> diff = diff_p;
 	RequireSetPositions(diff, at, nullptr);
@@ -3357,7 +3370,7 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 			}
 			RequireSetPositions(diff, at, attached.get());
 			RequireAttachedLayout(context, *attached, paths.front(), at);
-			return OpenAttachedCatalog(context, *attached);
+			return OpenAttachedCatalog(context, *attached, at.validate_cache);
 		}
 	}
 	std::unique_ptr<OpenedCatalog> catalog(new OpenedCatalog());
@@ -3397,7 +3410,10 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
 	const std::vector<std::string> &diff, bool strict_layout, bool layout_given, bool recovery, bool sweep,
-	uint32_t position, uint32_t diff_position, const LogSteps &logs) {
+	uint32_t position, uint32_t diff_position, const LogSteps &logs, int8_t validate_cache) {
+	// PR 3b: the ATTACH's -- unless the call that opens this version named its own (review: a version first read by a
+	// call is opened as the call says; the version keeps the ATTACH's for every later statement).
+	FileValidationScope validation(CurrentFileValidation() >= 0 ? int8_t(-1) : validate_cache);
 	if (!logs.empty() && !recovery) {
 		// Spec 090 C2a (owner, 2026-12-18): a log version's state is its path's recovered; never its base's copy.
 		throw FormatError("a log version is read under recovery only (ATTACH ... recovery true)");
@@ -3406,6 +3422,7 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	attached->name = name;
 	attached->layout_given = layout_given;
 	attached->sweep = sweep;
+	attached->validate_cache = validate_cache;
 	attached->wants_schema = std::move(wants_schema);
 	OpenedForStatement opened = OpenBackupFiles(context, paths, diff, strict_layout, position, diff_position, logs);
 	BindFiles bound(opened.binding);

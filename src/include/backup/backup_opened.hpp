@@ -682,6 +682,9 @@ struct AttachedBackup {
 	//! Spec 097 task 6: its ATTACH's sweep, else the setting mssql_backup_sweep at the ATTACH: the backup's searched
 	//! passes read whole when it is opened (the ATTACH's, a version's of a history).
 	bool sweep = false;
+	//! Spec 090 C3's speed-ups, PR 3b: its ATTACH's validate_external_file_cache (-1 none, else 0 / 1), how its files
+	//! are opened by every statement that reads it -- unless the call names its own.
+	int8_t validate_cache = -1;
 
 	bool WantsSchema(const std::string &schema) const {
 		return !wants_schema || wants_schema(schema);
@@ -726,6 +729,9 @@ struct BackupAt {
 	//! Whether the call named them: a file of several sets read with none named WARNs once (the review of #815).
 	bool position_given = false;
 	bool diff_position_given = false;
+	//! Spec 090 C3's speed-ups, PR 3b: the call's `validate_external_file_cache :=` (-1 not given, else 0 / 1): how its
+	//! files are opened (FileValidationScope); unset on an attached name, its ATTACH's option.
+	int8_t validate_cache = -1;
 	bool IsSet() const {
 		return !unit.empty();
 	}
@@ -734,7 +740,7 @@ struct BackupAt {
 	bool Same(const BackupAt &other) const {
 		return unit == other.unit && (!IsSet() || value == other.value) && key == other.key &&
 			   strict_layout == other.strict_layout && recovery == other.recovery && position == other.position &&
-			   diff_position == other.diff_position;
+			   diff_position == other.diff_position && validate_cache == other.validate_cache;
 	}
 };
 
@@ -778,6 +784,9 @@ bool AttachedRecovery(ClientContext &context, const std::string &name);
 //! walk) and `given` (its ATTACH named strict_layout; else it took the setting at the ATTACH) -- and true; false when
 //! it is none. Asks the catalog alone, by the name the call wrote: no version is opened. [the catalog layer]
 bool AttachedLayout(ClientContext &context, const std::string &name, bool &strict, bool &given);
+//! Spec 090 C3's speed-ups, PR 3b: the validate_external_file_cache of the backup attached as `name` (-1 none, or no
+//! such backup). [the catalog layer]
+int8_t AttachedValidateCache(ClientContext &context, const std::string &name);
 //! The key a version of an attached backup's history is pinned by (BackupAt::key): its backups and their
 //! files. A caller that resolved numbers in one `history` (the catalog's versions it read) opens them by
 //! these keys, so a refresh between two opens cannot renumber one of them (review of #580's merge).
@@ -800,7 +809,7 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
 	const std::vector<std::string> &diff = std::vector<std::string>(), bool strict_layout = false,
 	bool layout_given = false, bool recovery = false, bool sweep = false, uint32_t position = 1,
-	uint32_t diff_position = 1, const LogSteps &logs = LogSteps());
+	uint32_t diff_position = 1, const LogSteps &logs = LogSteps(), int8_t validate_cache = -1);
 //! Spec 097 task 6: the setting mssql_backup_sweep.
 bool SweepSetting(ClientContext &context);
 
@@ -863,7 +872,10 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 												 const std::vector<std::string> &diff = std::vector<std::string>(),
 												 const BackupAt &at = BackupAt(), const LogSteps &logs = LogSteps());
 //! The catalog of `attached` for one statement: its files opened again and checked, its model.
-std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const AttachedBackup &attached);
+//! Spec 090 C3's speed-ups, PR 3b: its files validated as `call_validate` says (a call's validate_external_file_cache
+//! :=), else as its ATTACH said.
+std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const AttachedBackup &attached,
+												   int8_t call_validate = -1);
 //! Spec 097 D2: an attached backup -- `name` as the call names it -- whose layout is `strict` (`given`: its ATTACH
 //! named strict_layout, else it took the setting then), read by a call `at`: a call's strict_layout := asking for the
 //! other layout is refused by name; with none asked, a backup whose ATTACH took the setting's false is refused by name

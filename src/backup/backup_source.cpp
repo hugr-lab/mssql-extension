@@ -112,6 +112,22 @@ vector<std::string> ByteSource::Expand(ClientContext &context, const vector<std:
 	return expanded;
 }
 
+static thread_local int8_t file_validation = -1;
+
+FileValidationScope::FileValidationScope(int8_t validate) : previous_(file_validation) {
+	if (validate >= 0) {
+		file_validation = validate;
+	}
+}
+
+FileValidationScope::~FileValidationScope() {
+	file_validation = previous_;
+}
+
+int8_t CurrentFileValidation() {
+	return file_validation;
+}
+
 namespace {
 
 struct OpenedFile {
@@ -175,13 +191,25 @@ bool Keepable(const std::string &path) {
 	return FileSystem::IsRemoteFile(path) && !FileSystem::HasGlob(path);
 }
 
-OpenedFile OpenOne(ClientContext &context, const std::string &path) {
+//! A kept handle's key: its path and how it was validated (PR 3b) -- a statement that opens one file both ways (two
+//! catalogs of it) keeps each open as it asked.
+std::string KeyOf(const std::string &path, int8_t validate) {
+	return validate < 0 ? path : path + (validate ? "\n1" : "\n0");
+}
+
+OpenedFile OpenOne(ClientContext &context, const std::string &path, int8_t validate) {
 	OpenedFile out;
 	try {
-		out.handle = shared_ptr<CachingFileHandle>(
-			CachingFileSystem::Get(context)
-				.OpenFile(QueryContext(context), OpenFileInfo(path), FileFlags::FILE_FLAGS_READ)
-				.release());
+		OpenFileInfo info(path);
+		if (validate >= 0) {
+			// PR 3b: DuckDB's per-file override of validate_external_file_cache (ExternalFileCacheUtil).
+			info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+			info.extended_info->options["validate_external_file_cache"] = Value::BOOLEAN(validate == 1);
+		}
+		out.handle =
+			shared_ptr<CachingFileHandle>(CachingFileSystem::Get(context)
+											  .OpenFile(QueryContext(context), info, FileFlags::FILE_FLAGS_READ)
+											  .release());
 	} catch (...) {
 		out.error = std::current_exception();
 	}
@@ -190,11 +218,11 @@ OpenedFile OpenOne(ClientContext &context, const std::string &path) {
 
 //! `paths` opened side by side on DuckDB's ASYNC pool, each failure caught as its own; one after another under
 //! DuckDB's threads 1 or a serial scope (max_threads := 1: IsSerialSideBySide, as the reads' side by side).
-vector<OpenedFile> OpenAll(ClientContext &context, const vector<std::string> &paths) {
+vector<OpenedFile> OpenAll(ClientContext &context, const vector<std::string> &paths, int8_t validate) {
 	vector<OpenedFile> results(paths.size());
 	if (paths.size() <= 1 || IsSerialSideBySide() || TaskScheduler::GetScheduler(context).NumberOfThreads() <= 1) {
 		for (size_t i = 0; i < paths.size(); i++) {
-			results[i] = OpenOne(context, paths[i]);
+			results[i] = OpenOne(context, paths[i], validate);
 		}
 		return results;
 	}
@@ -203,8 +231,9 @@ vector<OpenedFile> OpenAll(ClientContext &context, const vector<std::string> &pa
 	auto *names = &paths;
 	ClientContext *ctx = &context;
 	for (size_t i = 0; i < paths.size(); i++) {
-		tasks.push_back(
-			make_uniq<CallbackAsyncTask>([out, names, ctx, i]() { (*out)[i] = OpenOne(*ctx, (*names)[i]); }));
+		// The caller's validation, not the pool thread's scope.
+		tasks.push_back(make_uniq<CallbackAsyncTask>(
+			[out, names, ctx, i, validate]() { (*out)[i] = OpenOne(*ctx, (*names)[i], validate); }));
 	}
 	auto result = AsyncResult::FromTasks(std::move(tasks), TaskSchedulerType::ASYNC);
 	result.ExecuteTasksSynchronously(context);
@@ -219,6 +248,7 @@ void ByteSource::OpenSideBySide(ClientContext &context, const vector<std::string
 		return;	 // no query running: each open opens its file, as before
 	}
 	auto &handles = *registry;
+	const int8_t validate = CurrentFileValidation();
 	vector<std::string> todo;
 	{
 		lock_guard<mutex> guard(handles.lock);
@@ -228,7 +258,7 @@ void ByteSource::OpenSideBySide(ClientContext &context, const vector<std::string
 				continue;
 			}
 			// One with an entry is passed over, a failure too: it waits for the open it is of (review of #858).
-			if (!handles.opened.count(path)) {
+			if (!handles.opened.count(KeyOf(path, validate))) {
 				todo.push_back(path);
 			}
 		}
@@ -236,13 +266,13 @@ void ByteSource::OpenSideBySide(ClientContext &context, const vector<std::string
 	if (todo.empty()) {
 		return;
 	}
-	auto results = OpenAll(context, todo);
+	auto results = OpenAll(context, todo, validate);
 	lock_guard<mutex> guard(handles.lock);
 	if (handles.query != RunningQuery(context)) {
 		return;	 // the query ended meanwhile: nothing kept
 	}
 	for (size_t i = 0; i < todo.size(); i++) {
-		auto &kept = handles.opened[todo[i]];
+		auto &kept = handles.opened[KeyOf(todo[i], validate)];
 		if (!kept.handle) {	 // one opened meanwhile stays
 			kept = std::move(results[i]);
 		}
@@ -256,7 +286,7 @@ void ByteSource::ForgetFailures(ClientContext &context, const vector<std::string
 	}
 	lock_guard<mutex> guard(handles->lock);
 	for (const auto &path : paths) {
-		auto it = handles->opened.find(path);
+		auto it = handles->opened.find(KeyOf(path, CurrentFileValidation()));
 		if (it != handles->opened.end() && !it->second.handle) {
 			handles->opened.erase(it);
 		}
@@ -274,6 +304,7 @@ unique_ptr<ByteSource> ByteSource::OpenFiles(ClientContext &context, const vecto
 	// handle kept for the query taken, its kept failure taken as this open's (not asked again). A history's listing
 	// (`removed`) keeps nothing for the query: its batch is opened, read and let go, as it was (review of #579).
 	auto *handles = removed ? nullptr : HandlesOf(context);
+	const int8_t validate = CurrentFileValidation();
 	vector<OpenedFile> got(expanded.size());
 	vector<size_t> todo;
 	vector<std::string> todo_paths;
@@ -284,7 +315,7 @@ unique_ptr<ByteSource> ByteSource::OpenFiles(ClientContext &context, const vecto
 		}
 		for (size_t i = 0; i < expanded.size(); i++) {
 			if (handles && Keepable(expanded[i])) {
-				auto it = handles->opened.find(expanded[i]);
+				auto it = handles->opened.find(KeyOf(expanded[i], validate));
 				if (it != handles->opened.end()) {
 					got[i] = it->second;
 					if (!got[i].handle) {
@@ -297,7 +328,7 @@ unique_ptr<ByteSource> ByteSource::OpenFiles(ClientContext &context, const vecto
 			todo_paths.push_back(expanded[i]);
 		}
 	}
-	auto results = OpenAll(context, todo_paths);
+	auto results = OpenAll(context, todo_paths, validate);
 	for (size_t k = 0; k < todo.size(); k++) {
 		got[todo[k]] = results[k];
 	}
@@ -306,7 +337,7 @@ unique_ptr<ByteSource> ByteSource::OpenFiles(ClientContext &context, const vecto
 		if (handles->query == RunningQuery(context)) {
 			for (size_t k = 0; k < todo.size(); k++) {
 				if (results[k].handle && Keepable(todo_paths[k])) {
-					auto &kept = handles->opened[todo_paths[k]];
+					auto &kept = handles->opened[KeyOf(todo_paths[k], validate)];
 					if (!kept.handle) {	 // one opened meanwhile stays, a failure does not
 						kept = results[k];
 					}

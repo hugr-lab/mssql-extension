@@ -184,7 +184,7 @@ void BindTable(ClientContext &context, ScanBindData &data, vector<Identifier> *n
 	}
 	try {
 		data.catalog = std::shared_ptr<OpenedCatalog>(
-			data.attached ? OpenAttachedCatalog(context, *data.attached).release()
+			data.attached ? OpenAttachedCatalog(context, *data.attached, data.at.validate_cache).release()
 						  : OpenBackupCatalog(context, std::vector<std::string>(data.paths.begin(), data.paths.end()),
 											  true, TableScope(data.schema, data.table),
 											  std::vector<std::string>(data.diff.begin(), data.diff.end()), data.at)
@@ -406,6 +406,8 @@ void Serialize(Serializer &serializer, const optional_ptr<FunctionData> bind_dat
 	// call that named one (review of the rebase onto C2a).
 	serializer.WritePropertyWithDefault<bool>(122, "position_given", data.at.position_given, false);
 	serializer.WritePropertyWithDefault<bool>(123, "diff_position_given", data.at.diff_position_given, false);
+	serializer.WritePropertyWithDefault<int8_t>(124, "validate_external_file_cache", data.at.validate_cache,
+												int8_t(-1));
 }
 
 unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunction &) {
@@ -435,6 +437,8 @@ unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunct
 	data->at.position_given = deserializer.ReadPropertyWithExplicitDefault<bool>(122, "position_given", false);
 	data->at.diff_position_given =
 		deserializer.ReadPropertyWithExplicitDefault<bool>(123, "diff_position_given", false);
+	data->at.validate_cache =
+		deserializer.ReadPropertyWithExplicitDefault<int8_t>(124, "validate_external_file_cache", int8_t(-1));
 	{
 		SerialSideBySide serial(data->max_threads == 1);  // as BindScan opens it (the review of #725)
 		BindTable(deserializer.Get<ClientContext &>(), *data, nullptr);

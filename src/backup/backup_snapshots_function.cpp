@@ -120,6 +120,9 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 	uint64_t default_version = 0;
 	std::shared_ptr<const BackupHistory> history;
 	try {
+		// PR 3b: the call's validate_external_file_cache := -- an attached history's versions were listed at its
+		// ATTACH or refresh, under its option.
+		FileValidationScope validation(BackupAtOf(input.named_parameters, FUNCTION).validate_cache);
 		history = HistoryOf(context, paths, default_version);
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", FUNCTION, e.what());
@@ -283,7 +286,11 @@ void RegisterBackupSnapshotsFunction(ExtensionLoader &loader) {
 	TableFunctionSet set(FUNCTION);
 	const vector<LogicalType> arguments{LogicalType(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR)};
 	for (const auto &argument : arguments) {
-		set.AddFunction(TableFunction(FUNCTION, {argument}, Execute, Bind, Init));
+		TableFunction function(FUNCTION, {argument}, Execute, Bind, Init);
+		// Spec 090 C3's speed-ups, PR 3b: DuckDB's per-file validate_external_file_cache for the files it lists.
+		function.GetSignature().AddKeywordOnly("validate_external_file_cache", LogicalType::BOOLEAN,
+											   Value(LogicalType::BOOLEAN));
+		set.AddFunction(std::move(function));
 	}
 	mssql::RegisterDocumentedFunction(
 		loader, std::move(set),

@@ -48,6 +48,7 @@ struct ChangedTablesBindData : public TableFunctionData {
 	vector<std::string> paths, diff;
 	Value start, end;
 	int8_t strict_layout = -1;				   // spec 097 D2
+	int8_t validate_cache = -1;				   // spec 090 C3 PR 3b: validate_external_file_cache :=
 	uint32_t position = 1, diff_position = 1;  // spec 101 D1 / D3
 	bool position_given = false, diff_position_given = false;
 	bool recovery = false;	// the call's recovery :=, else an attached name's ATTACH option
@@ -64,6 +65,7 @@ struct ChangedTablesBindData : public TableFunctionData {
 		copy->start = start;
 		copy->end = end;
 		copy->strict_layout = strict_layout;
+		copy->validate_cache = validate_cache;
 		copy->position = position;
 		copy->diff_position = diff_position;
 		copy->position_given = position_given;
@@ -77,9 +79,9 @@ struct ChangedTablesBindData : public TableFunctionData {
 			return a.IsNull() == b.IsNull() && (a.IsNull() || (a.type() == b.type() && a == b));
 		};
 		return paths == other.paths && diff == other.diff && same(start, other.start) && same(end, other.end) &&
-			   strict_layout == other.strict_layout && position == other.position &&
-			   diff_position == other.diff_position && recovery == other.recovery && has_keys == other.has_keys &&
-			   keys == other.keys;
+			   strict_layout == other.strict_layout && validate_cache == other.validate_cache &&
+			   position == other.position && diff_position == other.diff_position && recovery == other.recovery &&
+			   has_keys == other.has_keys && keys == other.keys;
 	}
 	//! Every EXECUTE binds again: the files, and a history's versions, are read at init.
 	bool SupportStatementCache() const override {
@@ -187,6 +189,7 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 	data->diff = DiffPathsOf(input.named_parameters, FUNCTION);
 	const auto call = BackupAtOf(input.named_parameters, FUNCTION);
 	data->strict_layout = call.strict_layout;
+	data->validate_cache = call.validate_cache;
 	data->position = call.position;
 	data->diff_position = call.diff_position;
 	data->position_given = call.position_given;
@@ -670,9 +673,10 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	state->recovery = data.recovery;
 	const std::vector<std::string> paths(data.paths.begin(), data.paths.end());
 	try {
-		state->states = OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()),
-									  data.start, data.end, FUNCTION, false, data.recovery, data.strict_layout,
-									  data.position, data.diff_position, data.position_given, data.diff_position_given);
+		state->states =
+			OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()), data.start,
+						  data.end, FUNCTION, false, data.recovery, data.strict_layout, data.position,
+						  data.diff_position, data.position_given, data.diff_position_given, data.validate_cache);
 		if (state->states.same) {
 			state->finished = true;	 // one state: no change
 			return std::move(state);

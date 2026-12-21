@@ -441,6 +441,7 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 				(data->paths.size() == 1 && FindAttachedBackup(context, data->paths.front(), data->at))) {
 				throw;
 			}
+			FileValidationScope validation(data->at.validate_cache);  // PR 3b (review): as OpenBackup opened them
 			const auto clear = ReadClearHeaders(context, data->paths);
 			const auto missing = MissingKeys(context, clear);
 			if (missing.empty()) {

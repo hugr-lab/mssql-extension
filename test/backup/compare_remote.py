@@ -230,6 +230,53 @@ def statements(local):
     return out, problems
 
 
+def validation_checks():
+    """Spec 090 C3's speed-ups, PR 3b: validate_external_file_cache -- the call's and the ATTACH's -- reaches DuckDB's
+    file cache. (label, setup, s3 only, check, heads only): `setup` reads once with the cache filled, turns DuckDB's
+    log on and reads again; the HTTP requests of that second read (its files' HEADs only, where a glob's listing and
+    the HEAD of its pattern are requests of their own) are counted and `check` says whether the count is right. A file not validated whose blocks the cache
+    holds is read with no request; validated, it is asked for (a HEAD)."""
+    full = sql_string("{P}/full.bak")
+    log_on = "CALL enable_logging(level := 'trace', storage := 'memory');"
+    info = f"SELECT count(*) FROM mssql_backup_info({full}"
+    tables = f"SELECT count(*) FROM mssql_backup_tables({full}"
+    attach = "ATTACH '{P}/*.bak' AS h (TYPE mssql_backup, history true@OPTION);"
+    version = "SELECT count(*) FROM h.dbo.items AT (VERSION => 1);"
+    none, some = (lambda n: n == 0, "none"), (lambda n: n > 0, "some")
+    over = f"{full}, 'dbo', 'items', diff := {sql_string('{P}/diff.bak')}"
+    changes = f"SELECT count(*) FROM mssql_backup_table_changes({over}"
+    schema = f"SELECT count(*) FROM mssql_backup_schema_changes({full}, diff := {sql_string('{P}/diff.bak')}"
+    glob = sql_string("{P}/*.bak")
+    snapshots = f"SELECT count(*) FROM mssql_backup_snapshots({glob}"
+    # A version no statement of `h` opened yet, read through `h2` first (its blocks cached): the call's value opens it
+    # (the catalog's Opener, at the call's bind), not the ATTACH's.
+    twice = (attach.replace("@OPTION", "") + " " + attach.replace(" AS h ", " AS h2 ").replace("@OPTION", "") +
+             " SELECT count(*) FROM h2.dbo.items AT (VERSION => 1);")
+    return [
+        ("info := false", f"{info}); {log_on} {info}, validate_external_file_cache := false);", False, none),
+        ("info := true", f"{info}); {log_on} {info}, validate_external_file_cache := true);", False, some),
+        ("tables := false", f"{tables}); {log_on} {tables}, validate_external_file_cache := false);", False, none),
+        ("ATTACH false", attach.replace("@OPTION", ", validate_external_file_cache false") + f" {version} {log_on} "
+         f"{version}", True, none),
+        ("ATTACH false, the call's := true",
+         attach.replace("@OPTION", ", validate_external_file_cache false") + f" {version} {log_on} "
+         "SELECT count(*) FROM mssql_backup_scan('h', 'dbo', 'items', version := 1, "
+         "validate_external_file_cache := true);", True, some),
+        ("ATTACH, no option", attach.replace("@OPTION", "") + f" {version} {log_on} {version}", True, some),
+        ("a version first opened by a call := false", f"{twice} {log_on} SELECT count(*) FROM mssql_backup_scan("
+         "'h', 'dbo', 'items', version := 1, validate_external_file_cache := false);", True, none),
+        ("table_changes := false", f"{changes}); {log_on} {changes}, validate_external_file_cache := false);", False,
+         none),
+        ("table_changes := true", f"{changes}); {log_on} {changes}, validate_external_file_cache := true);", False,
+         some),
+        ("schema_changes := false", f"{schema}); {log_on} {schema}, validate_external_file_cache := false);", False,
+         none),
+        ("snapshots := false, HEADs", f"{snapshots}); {log_on} {snapshots}, validate_external_file_cache := false);",
+         True, none, True),
+        ("snapshots, HEADs", f"{snapshots}); {log_on} {snapshots});", True, some, True),
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--duckdb", default="build/release/duckdb")
@@ -269,6 +316,23 @@ def main():
             elif relocated(db.warnings, remote, local) != expected_warnings:
                 differences.append(f"{label}: {remote}: warnings {db.warnings} where local gives "
                                    f"{expected_warnings}")
+    requests = "SELECT count(*) AS n FROM duckdb_logs WHERE type = 'HTTP'"
+    for entry in validation_checks():
+        label, setup, s3_only, (check, expected) = entry[:4]
+        heads = len(entry) > 4 and entry[4]
+        # A glob's own requests (its listing, and the HEAD that asks whether a file has the pattern's name) are not
+        # its files' checks.
+        counted = requests + (" AND message LIKE '%''type'': HEAD%' AND NOT contains(message, '%2A')" if heads else "")
+        kinds["validate"] = kinds.get("validate", 0) + 1
+        for remote in ARGS.remote:
+            if s3_only and not remote.startswith("s3://"):
+                continue
+            remote = remote.rstrip("/")
+            got = db.query(counted, at(setup, remote))
+            compared += 1
+            n = got[0]["n"] if isinstance(got, list) and got else None
+            if n is None or not check(n):
+                differences.append(f"validate {label}: {remote}: {got} requests where {expected} are expected")
     for d in differences:
         print("DIFFERENCE " + d)
     print("compare_remote: statements by kind: " + ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())))
