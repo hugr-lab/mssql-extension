@@ -128,8 +128,8 @@ struct OpenedFile {
 //! and its checks (a file changed since it was attached, a key dropped) are asked again. A reader called outside a
 //! statement (a C++ caller of the readers) opens its files each time.
 //! A failed open of OpenSideBySide is kept until an open of its path takes it -- that open fails with it, as it would
-//! have failed, not asking again -- and OpenSideBySide asks again for it: a file out of reach costs the requests it
-//! cost before, not one more for every place that opens it.
+//! have failed, not asking again --; until then OpenSideBySide passes over the path, after it the file is asked again:
+//! a file out of reach costs the requests it cost before, not one more for every place that opens it (review of #858).
 class QueryFileHandles : public ClientContextState {
 public:
 	void QueryBegin(ClientContext &) override {
@@ -227,9 +227,9 @@ void ByteSource::OpenSideBySide(ClientContext &context, const vector<std::string
 			if (!Keepable(path) || !seen.insert(path).second) {
 				continue;
 			}
-			auto it = handles.opened.find(path);
-			if (it == handles.opened.end() || !it->second.handle) {
-				todo.push_back(path);  // not opened, or its open failed: asked (again)
+			// One with an entry is passed over, a failure too: it waits for the open it is of (review of #858).
+			if (!handles.opened.count(path)) {
+				todo.push_back(path);
 			}
 		}
 	}
@@ -245,6 +245,20 @@ void ByteSource::OpenSideBySide(ClientContext &context, const vector<std::string
 		auto &kept = handles.opened[todo[i]];
 		if (!kept.handle) {	 // one opened meanwhile stays
 			kept = std::move(results[i]);
+		}
+	}
+}
+
+void ByteSource::ForgetFailures(ClientContext &context, const vector<std::string> &paths) {
+	auto *handles = HandlesOf(context);
+	if (!handles) {
+		return;
+	}
+	lock_guard<mutex> guard(handles->lock);
+	for (const auto &path : paths) {
+		auto it = handles->opened.find(path);
+		if (it != handles->opened.end() && !it->second.handle) {
+			handles->opened.erase(it);
 		}
 	}
 }
@@ -292,7 +306,10 @@ unique_ptr<ByteSource> ByteSource::OpenFiles(ClientContext &context, const vecto
 		if (handles->query == RunningQuery(context)) {
 			for (size_t k = 0; k < todo.size(); k++) {
 				if (results[k].handle && Keepable(todo_paths[k])) {
-					handles->opened.emplace(todo_paths[k], results[k]);	 // one opened meanwhile stays
+					auto &kept = handles->opened[todo_paths[k]];
+					if (!kept.handle) {	 // one opened meanwhile stays, a failure does not
+						kept = results[k];
+					}
 				}
 			}
 		}

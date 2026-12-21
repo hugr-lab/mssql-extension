@@ -877,7 +877,14 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 	// mssql_backup_cache = false: every call reads anew (as every other cached entry of the reader).
 	const bool keeping = MSSQLSettingBool(context, "mssql_backup_cache");
 	auto &cache = ObjectCache::GetObjectCache(context);
+	vector<std::string> files;
+	for (const TwoStates::StepLog *l : chosen) {
+		files.insert(files.end(), l->paths.begin(), l->paths.end());
+	}
 	auto unknown = [&](const std::string &why, bool keep) -> std::shared_ptr<const WrittenPages> {
+		// The statement goes on without these logs: what failed to open ahead is not a later reader's failure
+		// (ReadLoggedTruncates, which asks for the logs again; review of #858).
+		ByteSource::ForgetFailures(context, files);
 		DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages not read from its log backups: %s", why.c_str());
 		if (keep && keeping) {
 			cache.Put(key, make_shared_ptr<CachedStepWritten>(nullptr, why, 0));
@@ -891,15 +898,6 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 		at.position_given = true;
 		return OpenBackup(context, l.paths, std::vector<std::string>(), at);
 	};
-	// Spec 090 C3's speed-ups (PR 3): the chosen logs opened side by side, once a statement (most are the newer
-	// version's path's, opened already) -- before a kept step's key check opens them too.
-	{
-		vector<std::string> files;
-		for (const TwoStates::StepLog *l : chosen) {
-			files.insert(files.end(), l->paths.begin(), l->paths.end());
-		}
-		ByteSource::OpenSideBySide(context, files);
-	}
 	auto hit = keeping ? cache.Get<CachedStepWritten>(key) : nullptr;
 	if (hit) {
 		if (!hit->written) {
@@ -908,6 +906,7 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 							 hit->unknown.c_str());
 			return nullptr;
 		}
+		ByteSource::OpenSideBySide(context, files);	 // the key check opens each (PR 3)
 		// 087 D4: what was kept is served to a statement whose session holds every key its logs need -- each opened as
 		// a miss opens it (RequireKeysHeld: an encrypted backup's certificate) and its log's DEK asked (a TDE log) --,
 		// never past a DROP SECRET or to another session. Under the miss's policy (review of #855): a log gone or out
@@ -942,6 +941,9 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 						 (unsigned long long)hit->written->by_unit.size());
 		return hit->written;
 	}
+	// Spec 090 C3's speed-ups (PR 3): the chosen logs opened side by side, once a statement (most are the newer
+	// version's path's, opened already).
+	ByteSource::OpenSideBySide(context, files);
 	// Built under a reservation of its own; kept, it is the cache's to weigh.
 	auto written = std::make_shared<WrittenPages>();
 	written->memory.reset(new ReservedBytes(BufferManager::GetBufferManager(context),

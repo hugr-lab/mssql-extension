@@ -20,7 +20,10 @@
 // - a file read in order (spec 097 task 5, a log tail) is read ahead in two waves: each piece fetched once, side by
 //   side, never more than two waves past the reads, nothing left running when it goes early; not where nothing keeps
 //   the reads, under max_threads 1 or DuckDB's threads 1, nor for a local file; a log backup's records and
-//   transactions read remotely as the local file's.
+//   transactions read remotely as the local file's;
+// - a remote file is opened once a statement (spec 090 C3's speed-ups, PR 3): every later open takes the kept handle,
+//   the next statement opens anew; a failed open is asked once, given to the first open of its path, then asked again;
+//   nothing kept of a local file, a pattern, a history's listing or outside a statement.
 
 #include <unistd.h>
 #include <algorithm>
@@ -29,7 +32,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -49,6 +54,8 @@
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "mssql_extension.hpp"
 
 using namespace duckdb;
@@ -81,7 +88,25 @@ struct RemoteState {
 	std::atomic<int> most{0};
 	std::mutex lock;
 	optional<timestamp_t> valid_until;
+	std::map<std::string, int> opens;	// asked by path, a failed one too
+	std::set<std::string> unreachable;	// their opens fail
 
+	int Opens(const std::string &path) {
+		std::lock_guard<std::mutex> guard(lock);
+		return opens[path];
+	}
+	void Reach(const std::string &path, bool reachable) {
+		std::lock_guard<std::mutex> guard(lock);
+		if (reachable) {
+			unreachable.erase(path);
+		} else {
+			unreachable.insert(path);
+		}
+	}
+	void ForgetOpens() {
+		std::lock_guard<std::mutex> guard(lock);
+		opens.clear();
+	}
 	void Reset() {
 		reads = 0;
 		most = 0;
@@ -114,6 +139,13 @@ public:
 	}
 	unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags,
 									optional_ptr<FileOpener> opener = nullptr) override {
+		{
+			std::lock_guard<std::mutex> guard(state_.lock);
+			state_.opens[path]++;
+			if (state_.unreachable.count(path)) {
+				throw IOException("fake remote: out of reach");
+			}
+		}
 		auto local = local_.OpenFile(Local(path), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_PARALLEL_ACCESS);
 		return make_uniq<FakeHandle>(*this, path, flags, std::move(local));
 	}
@@ -292,6 +324,19 @@ int64_t ScalarInt(Connection &con, const std::string &sql) {
 	auto chunk = result->Fetch();
 	return chunk && chunk->size() == 1 ? chunk->GetValue(0, 0).GetValue<int64_t>() : -1;
 }
+
+//! What `in_statement()`'s bind runs: C++ inside a statement, where the opened files are kept.
+std::function<void(ClientContext &)> in_statement;
+
+unique_ptr<FunctionData> InStatementBind(ClientContext &context, TableFunctionBindInput &, vector<LogicalType> &types,
+										 vector<Identifier> &names) {
+	types.push_back(LogicalType::BIGINT);
+	names.emplace_back("n");
+	in_statement(context);
+	return nullptr;
+}
+
+void InStatementExecute(ClientContext &, TableFunctionInput &, DataChunk &) {}
 
 }  // namespace
 
@@ -1261,6 +1306,89 @@ int main() {
 		Check(same && after * 4 < alone, "the walk then reads them from DuckDB's cache: " + std::to_string(after) +
 											 " reads, " + std::to_string(alone) + " with nothing read ahead");
 		Run(con, "RESET external_file_cache_remote_max_block_size");
+	}
+
+	// Spec 090 C3's speed-ups, PR 3 (review of #858): the files opened once a statement.
+	{
+		TableFunction function("in_statement", {}, InStatementExecute, InStatementBind);
+		CreateTableFunctionInfo info(function);
+		context.RegisterFunction(info);
+		auto statement = [&](std::function<void(ClientContext &)> body) {
+			in_statement = std::move(body);
+			Run(con, "SELECT * FROM in_statement()");
+		};
+		auto fails = [](ClientContext &c, const std::string &path) {
+			try {
+				ByteSource::Open(c, {path});
+				return false;
+			} catch (IOException &) {
+				return true;
+			}
+		};
+		const std::string other = TAGGED + DIR + "diff.bak";
+		state.ForgetOpens();
+		statement([&](ClientContext &c) {
+			ByteSource::OpenSideBySide(c, {remote, other, remote});
+			ByteSource::OpenSideBySide(c, {remote});
+			auto one = ByteSource::Open(c, {remote, other});
+			auto two = ByteSource::Open(c, {remote});
+			Check(one->FileSize(0) == two->FileSize(0) && one->FileSize(0) > 0, "two sources of one kept handle");
+		});
+		Check(state.Opens(remote) == 1 && state.Opens(other) == 1, "a remote file is opened once a statement");
+		statement([&](ClientContext &c) { ByteSource::Open(c, {remote}); });
+		Check(state.Opens(remote) == 2, "the next statement opens it again");
+
+		state.ForgetOpens();
+		state.Reach(remote, false);
+		statement([&](ClientContext &c) {
+			ByteSource::OpenSideBySide(c, {remote, other});
+			ByteSource::OpenSideBySide(c, {remote, other});
+			Check(state.Opens(remote) == 1, "a file out of reach is asked once, however often it is opened ahead");
+			Check(fails(c, remote) && state.Opens(remote) == 1, "the first open of it fails with that failure");
+			Check(!fails(c, other), "the file beside it opens");
+			state.Reach(remote, true);
+			Check(!fails(c, remote) && state.Opens(remote) == 2, "the failure given once, the file is asked again");
+		});
+
+		// StepWritten's fallback: two files out of reach, the first's failure met, the statement goes on without them.
+		state.ForgetOpens();
+		state.Reach(remote, false);
+		state.Reach(other, false);
+		statement([&](ClientContext &c) {
+			ByteSource::OpenSideBySide(c, {remote, other});
+			Check(fails(c, remote), "the first file's failure met");
+			ByteSource::ForgetFailures(c, {remote, other});
+			state.Reach(remote, true);
+			state.Reach(other, true);
+			ByteSource::OpenSideBySide(c, {remote, other});
+			Check(!fails(c, remote) && !fails(c, other) && state.Opens(other) == 2,
+				  "the failures forgotten, both files are asked again and open");
+		});
+
+		state.ForgetOpens();
+		statement([&](ClientContext &c) {
+			ByteSource::OpenSideBySide(c, {TAGGED + DIR + "*.bak", local});
+			Check(state.Opens(TAGGED + DIR + "*.bak") == 0, "a pattern is not opened as a name");
+			vector<std::string> gone;
+			const std::function<bool(const std::string &)> removed = [](const std::string &) { return false; };
+			ByteSource::Open(c, {remote}, removed, gone);
+			ByteSource::Open(c, {remote}, removed, gone);
+			Check(state.Opens(remote) == 2, "a history's listing keeps nothing");
+		});
+		state.ForgetOpens();
+		ByteSource::OpenSideBySide(context, {remote});
+		Check(state.Opens(remote) == 0, "outside a statement nothing is opened ahead");
+		ByteSource::Open(context, {remote});
+		ByteSource::Open(context, {remote});
+		Check(state.Opens(remote) == 2, "outside a statement each open opens its file");
+
+		// The change functions' own path: the full is both states', opened once.
+		state.ForgetOpens();
+		const std::string changes = "SELECT count(*) FROM mssql_backup_table_changes('" + remote +
+									"', 'dbo', 'items', diff := '" + other + "')";
+		Check(ScalarInt(con, changes) > 0 && state.Opens(remote) == 1 && state.Opens(other) == 1,
+			  "table_changes opens its full and its differential once each (" + std::to_string(state.Opens(remote)) +
+				  ", " + std::to_string(state.Opens(other)) + ")");
 	}
 
 	if (failures) {

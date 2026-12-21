@@ -1316,12 +1316,13 @@ log backups (R§8 phase 4 stays out).
       at offsets, FILE_FLAGS_PARALLEL_ACCESS, as the scan's threads read one file). Not a local file (no request to
       save; its handle a descriptor) nor a history's listing, whose batches are opened side by side and let go (review:
       holding a folder of thousands of files ran past the descriptor limit, #579's batches undone), nor a pattern. A
-      failed open is kept until an open of the path takes it as its own failure, then asked again by the next
-      OpenSideBySide (second review: kept by nobody, a file out of reach was asked for two or three times at every
-      place that opened it, the error later by as much; kept for the statement, a fallback's file could not be asked
-      again). Called by OpenHeld for a held version's whole base chain, OpenBackupFiles for a log version named by its
-      files, OpenTwoStates for both versions' paths, StepWritten for the chosen logs (before a kept step's key check opens
-      them) and ReadLoggedTruncates for its sets. Measured over `chain` at 100 ms each way, every consecutive pair:
+      failed open is kept until an open of the path takes it as its own failure, the path passed over by OpenSideBySide
+      until then and asked again after; a caller that goes on without the files it opened ahead (StepWritten's "pages
+      unknown") forgets their failures first (ForgetFailures), or a later reader would fail with one of them (second
+      review, and #858's: kept by nobody, a file out of reach was asked for two or three times at every place that opened
+      it, the error later by as much). Called by OpenHeld for a held version's whole base chain, OpenBackupFiles for a log version named by its
+      files, OpenTwoStates for both versions' paths, StepWritten for the chosen logs (a kept step's key check
+      too; none for a step kept as unknown) and ReadLoggedTruncates for its sets. Measured over `chain` at 100 ms each way, every consecutive pair:
       table_changes 1051 to 298 ms a call, changed_tables 1083 to 345 ms, schema_changes 1036 to 232 ms, EXPLAIN 869 to
       284 ms, the same requests (4-5 a call: each file's check stays one a statement). `enable_http_metadata_cache = true`
       takes the rest (no request, table_changes 8 ms); documented, with what a file replaced in place then does, and

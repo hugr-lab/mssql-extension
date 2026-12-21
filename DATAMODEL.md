@@ -2213,7 +2213,10 @@ flowchart LR
   bootstrap tables -- is an `OpenedBackup` in the DuckDB instance's `ObjectCache`, keyed by every
   file's path, size and version tag, evictable by its memory; the next call on the same files takes
   it, and builds only its own catalog model. It holds no file: the handles of a `ByteSource` keep the
-  ClientContext that opened them, so every call opens its own (`StatementFiles`) and the long-lived
+  ClientContext that opened them, so every statement opens its own (`StatementFiles`; a remote file once a statement
+  (a history's listing aside, which keeps nothing),
+  the files it needs side by side on DuckDB's ASYNC pool, its handle kept in a `ClientContextState` until the statement
+  ends and shared by the statement's sources: `ByteSource::OpenSideBySide`, spec 090 C3) and the long-lived
   objects read a family file through a `BoundFile`, which reads through the statement files bound
   to the reading thread (`BindFiles` in each bind / init / execute that reads). The shared state was
   already safe across threads (the chain's spans, the searches' samples, the GAM bits and PFS pages
