@@ -79,7 +79,8 @@
 # 089 PR 1c: moves_full, moves_log -- the step's TRUNCATEs read from the log --, moves_diff, paired as moves_over; 2025's
 # committed under test/data/backup/moves); table_kinds.sql, kinds of table no other fixture holds -- ledger tables (2022 on)
 # with a history, change tracking's and a Service Broker queue's internal tables holding rows, change data capture's
-# tables (table_kinds_full; 2025's committed under test/data/backup/table_kinds); in_memory.sql, a database with a memory-optimized filegroup beside
+# tables (table_kinds_full), then table_kinds_changes.sql's change-tracked rows set to themselves and a differential
+# (table_kinds_diff, paired as table_kinds_over; 2025's committed under test/data/backup/table_kinds); in_memory.sql, a database with a memory-optimized filegroup beside
 # disk-based tables, then in_memory_changes.sql's changes, a log backup and a differential (spec 101 part 2:
 # in_memory_full plain, in_memory_xpress compressed, in_memory_log, in_memory_diff paired as in_memory_over; every
 # version; 2025's committed under test/data/backup/in_memory); in_memory_cci.sql, a memory-optimized table with a
@@ -799,11 +800,15 @@ for fixture in ${FIXTURES}; do
 		;;
 	table_kinds)
 		# Kinds of table no other fixture holds (owner, 2026-12-21; PR 1a): ledger tables (2022 on), the internal tables of
-		# change tracking and a Service Broker queue holding messages, change data capture's tables; one quiet full,
+		# change tracking and a Service Broker queue holding messages, change data capture's tables; a quiet full,
 		# compressed. Run by default; its rows compared with RESTORE (compare_rows.sh's QUIET, cdc's tables too), its
-		# other tables read whole (compare_catalog.py); 2025's committed under test/data/backup/table_kinds.
+		# other tables read whole (compare_catalog.py); 2025's committed under test/data/backup/table_kinds. Then
+		# table_kinds_changes.sql's change-tracked rows set to themselves beside a real change, and a differential
+		# (table_kinds_over; #850's review).
 		golden bak_table_kinds table_kinds_full
-		sets+=("table_kinds_full|table_kinds_full.bak")
+		run_sql table_kinds_changes.sql
+		sets+=("table_kinds_full|table_kinds_full.bak" "table_kinds_diff|table_kinds_diff.bak")
+		overlays+=("table_kinds_over|table_kinds_full|table_kinds_diff")
 		;;
 	keys)
 		# Every index form and the keys spec 089 D4 picks (PR 1b), compressed; then keys_changes.sql's key changes and

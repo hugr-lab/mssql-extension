@@ -1099,6 +1099,7 @@ RowsetLayout BootstrapTables::LayoutOf(int32_t object_id, const SysRowset &base)
 			// A column the engine adds to a table's rows and to no syscolpars (rscolid 0x08000000 and up): change
 			// tracking's 8-byte one (measured on 2017-2025: 0x08000002, a bigint after the table's own) -- unnamed too.
 			if (named == column_index_.end() && (base.owner_type == 3 || r.rscolid >= INTERNAL_RSCOLID)) {
+				layout.engine_columns = layout.engine_columns || r.rscolid >= INTERNAL_RSCOLID;
 				layout.columns.push_back(std::move(c));
 				continue;
 			}

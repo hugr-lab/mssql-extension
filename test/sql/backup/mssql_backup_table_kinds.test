@@ -145,6 +145,26 @@ SELECT list(msg ORDER BY id) FROM mssql_backup_scan('test/data/backup/table_kind
 ----
 [opened, credited, closed]
 
+# A differential over the full (table_kinds_changes.sql; #850's review): change tracking rewrites its column on every
+# UPDATE, so rows set to themselves differ in their records' bytes; compared by their values, only ct_item's id 2 changed
+query TIT
+SELECT change_type, id, s FROM mssql_backup_table_changes('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'ct_item', diff := 'test/data/backup/table_kinds/table_kinds_diff.bak') ORDER BY change_type;
+----
+update_postimage	2	y
+update_preimage	2	b
+
+query III
+SELECT (SELECT count(*) FROM mssql_backup_table_changes('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'ct_before', diff := 'test/data/backup/table_kinds/table_kinds_diff.bak')), (SELECT count(*) FROM mssql_backup_table_changes('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'ct_row', diff := 'test/data/backup/table_kinds/table_kinds_diff.bak')), (SELECT count(*) FROM mssql_backup_table_changes('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'ct_page', diff := 'test/data/backup/table_kinds/table_kinds_diff.bak'));
+----
+0	0	0
+
+query ITT
+SELECT * FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'ct_item', diff := 'test/data/backup/table_kinds/table_kinds_diff.bak') ORDER BY id;
+----
+1	11	a
+2	21	y
+4	40	x
+
 # The same through an attached backup
 statement ok
 ATTACH 'test/data/backup/table_kinds/table_kinds_full.bak' AS tk (TYPE mssql_backup);
