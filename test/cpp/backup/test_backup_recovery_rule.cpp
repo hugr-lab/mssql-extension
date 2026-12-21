@@ -1,6 +1,7 @@
 // Spec 090's verdict on a table under recovery, the listings' rule (issue #813): JudgeRecovery -- CoverageOf, then,
 // for a table one recovery does not cover with nothing unrecoverable yet, unrecoverable in a log version (its pages as
-// copied are its base's), else JudgeAsCopied against the copy's model, built only then (CopiedModel); a table the final
+// copied are its base's), else JudgeAsCopied against the copy's model, built only then and only past a model of some
+// tables searched first (CopiedModel; an unfiltered listing's holds every table, review of #840); a table the final
 // catalog lists no base unit of is unrecoverable (CoverageOf). The rule mssql_backup_tables' fuzzy_status and the
 // ATTACH (RecoveryStatus) and mssql_backup_changed_tables' status apply, the scan's BindCoverage taking the same steps.
 // Over built stages and descriptions; xml_window's committed backup (a primary XML index REBUILT in its tail) is the
@@ -222,6 +223,85 @@ static void TestCopiedModelOnce() {
 	Check(given.Get()->tables.size() == 1, "a model given is the model");
 }
 
+static void TestSearchedFirst() {
+	std::cout << "CopiedModel: the statement's model searched first, the whole one built only past it" << std::endl;
+	// An unfiltered listing's model holds every table (review of #840): a table not in it is no table of the copy, and
+	// the whole model is not built again to say so. No copy is known here, so a build would fail.
+	CopiedModel every;
+	every.Set(nullptr, nullptr, CopyOf({Table(5, 50)}), true);
+	bool built = false;
+	const CatalogTable *found = nullptr, *missing = nullptr;
+	try {
+		found = every.Find(5);
+		missing = every.Find(7);
+	} catch (FormatError &) {
+		built = true;
+	}
+	Check(!built, "a model of every table: the whole model is not built");
+	Check(found && found->object_id == 5 && !missing, "found in it, or none of the copy's");
+	RecoveryCoverage coverage;
+	coverage.not_recovered = "restore mode does not recover an internal table";
+	JudgeAsCopied(coverage, every.Find(7), Table(7, 300));
+	Check(Has(coverage.unrecoverable, "it was made in the backup's log tail"),
+		  "made in the tail: " + coverage.unrecoverable);
+
+	// A filtered listing's model holds some tables: a table not in it is looked for in the whole model.
+	CopiedModel some;
+	some.Set(nullptr, nullptr, CopyOf({Table(5, 50)}), false);
+	Check(some.Find(5) != nullptr, "found in the model searched first, nothing built");
+	built = false;
+	try {
+		some.Find(7);
+	} catch (FormatError &) {
+		built = true;
+	}
+	Check(built, "not in a filtered model: the whole model is asked for");
+	// With no model searched first, every_table means nothing.
+	CopiedModel none;
+	none.Set(nullptr, nullptr, nullptr, true);
+	built = false;
+	try {
+		none.Find(5);
+	} catch (FormatError &) {
+		built = true;
+	}
+	Check(built, "no model searched first: the whole model is asked for");
+}
+
+static void TestEveryTableScope() {
+	std::cout << "CatalogScope::EveryTable" << std::endl;
+	CatalogScope scope;
+	Check(scope.EveryTable(), "no scope: every table");
+	scope.no_views = true;
+	Check(scope.EveryTable(), "views left out: still every table (mssql_backup_tables' scope)");
+	CatalogScope by_schema = scope;
+	by_schema.by_schema = true;
+	by_schema.schemas = {"dbo"};
+	Check(!by_schema.EveryTable(), "by schema: not every table");
+	CatalogScope by_table = scope;
+	by_table.by_table = true;
+	by_table.tables = {"t"};
+	Check(!by_table.EveryTable(), "by table: not every table");
+	CatalogScope no_tables;
+	no_tables.no_tables = true;
+	Check(!no_tables.EveryTable(), "no tables (mssql_backup_views'): not every table");
+	CatalogScope filtered;
+	filtered.objects = std::make_shared<const std::function<bool(const std::string &, const std::string &)>>(
+		[](const std::string &, const std::string &) { return true; });
+	Check(!filtered.EveryTable(), "an ATTACH's filters: not every table");
+
+	// An attached backup's model is its ATTACH's, cut by its filters whatever the statement's scope: the listings
+	// claim every table only when it has none.
+	OpenedCatalog files;
+	Check(!files.FilteredByAttach(), "files, or an ATTACH with no filters: not filtered");
+	OpenedCatalog attached;
+	attached.wants_schema = [](const std::string &schema) { return schema == "dbo"; };
+	Check(attached.FilteredByAttach(), "an ATTACH's schema filter: filtered");
+	OpenedCatalog by_name;
+	by_name.objects = filtered.objects;
+	Check(by_name.FilteredByAttach(), "an ATTACH's table filter: filtered");
+}
+
 int main() {
 	TestCovered();
 	TestUnrecoverableFirst();
@@ -230,6 +310,8 @@ int main() {
 	TestNoUnits();
 	TestLogVersion();
 	TestCopiedModelOnce();
+	TestSearchedFirst();
+	TestEveryTableScope();
 	std::cout << (failures ? "FAILED: " : "PASSED") << (failures ? std::to_string(failures) : std::string())
 			  << std::endl;
 	return failures ? 1 : 0;

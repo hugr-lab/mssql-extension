@@ -101,7 +101,9 @@ const CatalogTable *FindByObject(const CatalogModel &model, int32_t id);
 //! tail is found so) -- first in the copy's model the statement built already (`searched_first`: for its scope, or
 //! an ATTACH's, filtered by name), then in its whole model, built from the copy's bootstrap tables (the catalog's
 //! before RecoverCatalog turns them to the final ones) through its pages the first time a table is not found there
-//! (as the scan's BindCoverage searches), or given built (an ATTACH's). Built once, under its lock: not
+//! (as the scan's BindCoverage searches), or given built (an ATTACH's). Not built when the model searched first holds
+//! every table of the copy (`every_table`: its scope wants them all, CatalogScope::EveryTable -- an unfiltered
+//! listing's; review of #840): a table not in it the copy does not have. Built once, under its lock: not
 //! std::call_once, whose flag a throwing callable can leave stuck on some targets (backup_pass_search.cpp's
 //! PrimeTail; review of #811). Read through the statement's files bound to the thread.
 class CopiedModel {
@@ -110,12 +112,14 @@ public:
 	explicit CopiedModel(std::shared_ptr<const CatalogModel> whole) : built_(true), model_(std::move(whole)) {}
 	CopiedModel(const CopiedModel &) = delete;
 	CopiedModel &operator=(const CopiedModel &) = delete;
-	//! The copy's store and tables, and the model searched first (may be null), before the first Find.
+	//! The copy's store and tables, and the model searched first (may be null; `every_table`: it holds every table of
+	//! the copy), before the first Find.
 	void Set(const PageStore *store, const BootstrapTables *tables,
-			 std::shared_ptr<const CatalogModel> searched_first = nullptr) {
+			 std::shared_ptr<const CatalogModel> searched_first = nullptr, bool every_table = false) {
 		store_ = store;
 		tables_ = tables;
 		searched_first_ = std::move(searched_first);
+		every_table_ = searched_first_ && every_table;
 	}
 	//! The copy's table of object `id`, null when the copy has none (made in the tail).
 	const CatalogTable *Find(int32_t id);
@@ -127,6 +131,7 @@ private:
 	const PageStore *store_ = nullptr;
 	const BootstrapTables *tables_ = nullptr;
 	std::shared_ptr<const CatalogModel> searched_first_;
+	bool every_table_ = false;
 	std::mutex lock_;
 	bool built_ = false;
 	std::shared_ptr<const CatalogModel> model_;

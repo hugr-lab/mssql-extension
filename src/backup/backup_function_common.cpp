@@ -273,7 +273,9 @@ std::shared_ptr<const CatalogModel> CopiedModel::Get() {
 const CatalogTable *CopiedModel::Find(int32_t id) {
 	if (searched_first_) {
 		const CatalogTable *found = FindByObject(*searched_first_, id);
-		if (found) {
+		if (found || every_table_) {
+			// Not found in a model of every table: the copy has no table of that id (an indexed view of it, which
+			// the listing's model may leave out, dropped in the tail and the id taken again: a table made there).
 			return found;
 		}
 	}
