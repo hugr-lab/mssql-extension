@@ -146,7 +146,7 @@ UNION ALL SELECT count(*) FROM mssql_backup_schema_changes('ch', start_version :
 true
 
 query T
-SELECT list(DISTINCT regexp_extract(message, '\(for (.*)\)', 1) ORDER BY 1) FROM duckdb_logs
+SELECT list_sort(list(DISTINCT regexp_extract(message, '\(for (.*)\)', 1))) FROM duckdb_logs
 WHERE message LIKE 'mssql_backup_schema_changes: the TRUNCATEs between the states read from%' AND timestamp > (SELECT t FROM before_schema);
 ----
 [dbo.h_load, dbo.h_rebuild]
