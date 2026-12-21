@@ -184,7 +184,7 @@ std::string LakeTypeOf(const std::string &duckdb_type, std::string &crs) {
 	if (duckdb_type == "JSON") {
 		// Never JSON (DuckDB's JSON is a type over VARCHAR): a value DuckDB's parser refuses (a lone surrogate's
 		// escape, which SQL Server keeps) is written into Parquet as JSON and makes the whole table unreadable there. A
-		// json column's lake type is the call's json_type (ReadSourceTables).
+		// json column's lake type is the lake's json_type (ReadSourceTables).
 		return "VARCHAR";
 	}
 	if (StringUtil::StartsWith(duckdb_type, "GEOMETRY(")) {
@@ -246,24 +246,23 @@ std::string LakeValueExpression(const SourceColumn &column, const std::string &q
 	}
 	if (column.sql_type == "json" && column.lake_type == "VARIANT") {
 		// The text as DuckDB's JSON -> VARIANT cast reads it, as the reader's json_as 'variant' does: a document DuckDB
-		// cannot read (a lone surrogate's escape) is NULL. But a document holding an integer of 9 * 10^18 or more is
-		// kept as its text, a VARCHAR in the VARIANT, exactly: the cast reads one in [2^63, 2^64) as a UINT64, which
-		// DuckLake refuses in Parquet (it fails the write), and one past 2^64 as a DOUBLE (review of #851). The test
-		// is on the text: such digits inside a string keep the document as text too.
+		// cannot read (a lone surrogate's escape) is NULL. Its integers of 2^63 or more, at any depth, are
+		// DECIMAL(20,0): DuckLake refuses the write of a UINT64 there (review of #851). A document of more than
+		// MAX_VARIANT_KEYS distinct keys, wherever nested, is kept as its text, a VARCHAR in the VARIANT (a column of
+		// many such is a VARCHAR, decided at its table's creation: DistinctJsonKeysSql); a shorter text cannot hold
+		// that many.
 		const auto text = JsonText(column, value);
 		const auto parsed =
-			column.duckdb_type == "VARIANT" ? value : "TRY_CAST(TRY_CAST(" + text + " AS JSON) AS VARIANT)";
-		// So is a document of more than MAX_VARIANT_KEYS distinct keys, wherever nested (a column of many such is
-		// a VARCHAR, decided at its table's creation: DistinctJsonKeysSql); a shorter text cannot hold that many.
-		return "CASE WHEN regexp_matches(" + text +
-			   ", '(^|[^0-9.eE+\\-])(9[0-9]{18}|[1-9][0-9]{19,})([^0-9.eE]|$)') OR " + "(length(" + text + ") > " +
-			   std::to_string(4 * MAX_VARIANT_KEYS) + " AND len(list_distinct(" + JsonKeys(text) + ")) > " +
-			   std::to_string(MAX_VARIANT_KEYS) + ") THEN CAST(" + text + " AS VARIANT) ELSE " + parsed + " END";
+			std::string(LAKE_VARIANT) + "(" +
+			(column.duckdb_type == "VARIANT" ? value : "TRY_CAST(TRY_CAST(" + text + " AS JSON) AS VARIANT)") + ")";
+		return "CASE WHEN length(" + text + ") > " + std::to_string(4 * MAX_VARIANT_KEYS) + " AND len(list_distinct(" +
+			   JsonKeys(text) + ")) > " + std::to_string(MAX_VARIANT_KEYS) + " THEN CAST(" + text +
+			   " AS VARIANT) ELSE " + parsed + " END";
 	}
 	if (column.duckdb_type == "VARIANT") {
 		// D6: DuckLake refuses a write holding one of these tags. A sql_variant's datetime2(0-3) is a TIMESTAMP,
 		// exactly; its time(7) and datetimeoffset(7) lose the 100 ns digit, truncated as the columns of those types
-		// are read (a cast would round it: through the value's text); a JSON integer past 2^63 is a DECIMAL(20,0).
+		// are read (a cast would round it: through the value's text).
 		auto truncated = [&](const char *ns_type, const char *type) {
 			return std::string("CAST(CAST(regexp_replace(CAST(CAST(") + value + " AS " + ns_type +
 				   ") AS VARCHAR), '(\\.[0-9]{6})[0-9]+', '\\1') AS " + type + ") AS VARIANT)";
@@ -271,9 +270,8 @@ std::string LakeValueExpression(const SourceColumn &column, const std::string &q
 		return "CASE variant_typeof(" + value + ") WHEN 'TIMESTAMP_SEC' THEN CAST(CAST(" + value +
 			   " AS TIMESTAMP) AS VARIANT) WHEN 'TIMESTAMP_MILIS' THEN CAST(CAST(" + value +
 			   " AS TIMESTAMP) AS VARIANT) WHEN 'TIME_NANOS' THEN " + truncated("TIME_NS", "TIME") +
-			   " WHEN 'TIMESTAMP_NANOS_TZ' THEN " + truncated("TIMESTAMPTZ_NS", "TIMESTAMPTZ") +
-			   " WHEN 'UINT64' THEN CASE WHEN CAST(" + value + " AS UBIGINT) >= 9223372036854775808 THEN CAST(CAST(" +
-			   value + " AS DECIMAL(20,0)) AS VARIANT) ELSE " + value + " END ELSE " + value + " END";
+			   " WHEN 'TIMESTAMP_NANOS_TZ' THEN " + truncated("TIMESTAMPTZ_NS", "TIMESTAMPTZ") + " ELSE " + value +
+			   " END";
 	}
 	if (column.lake_type != column.duckdb_type) {
 		return "CAST(" + value + " AS " + column.lake_type + ")";
@@ -330,7 +328,7 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 			}
 			c.lake_type = LakeTypeOf(c.duckdb_type, c.crs);
 			if (c.sql_type == "json") {
-				c.lake_type = json_variant ? "VARIANT" : "VARCHAR";	 // the call's json_type, whatever json_as read
+				c.lake_type = json_variant ? "VARIANT" : "VARCHAR";	 // the lake's json_type, whatever json_as read
 			}
 			t.columns.push_back(std::move(c));
 		}

@@ -306,9 +306,9 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
     distinct key in the file -- 1000 keys 357 MB, a 10,000-key object past 4 GB, 1000 rows of 10 keys each their own 3.7
     GB, the row group's size no help. So (owner, 2026-12-21), with VARIANT the default: a json column whose documents hold
     more than 1000 distinct keys when its table is made (`ProbeJsonColumns`, one pass over the column at its load) is a
-    VARCHAR, the reason in `columns.note`, and stays one (`KeepJsonDecisions`); a document holding an integer of 9 *
-    10^18 or more, or of more than 1000 distinct keys, is kept as its text inside a VARIANT column; a write that still
-    runs out of memory names `json_type := 'varchar'`. A step writes its changes only, so a column of keys that are data
+    VARCHAR, the reason in `columns.note`, and stays one (`KeepJsonDecisions`); a document of more than 1000 distinct
+    keys is kept as its text inside a VARIANT column, and an integer of 2^63 or more is a `DECIMAL(20,0)`, exact
+    (`mssql_backup_lake_variant`, oluies); a write that still runs out of memory names `json_type := 'varchar'`. A step writes its changes only, so a column of keys that are data
     (ids, dates) grows its keys a step at a time. A sql_variant column's values are retagged in Parquet as D6 says.
 
   The source ATTACH's `datetime2_7_as`, `geometry_as` and `json_as` options decide the rest, as for any
@@ -1157,8 +1157,9 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      other and its old row replaced. `lake_identity` holds both (`ducklake_apply_identity.test`).
    - D6 as built: a fixed-size array a LIST; `GEOMETRY('…')` a `GEOMETRY`, the CRS in `columns.crs`; a sql_variant's
      `TIMESTAMP_SEC` / `TIMESTAMP_MILIS` a `TIMESTAMP`, `TIME_NANOS` / `TIMESTAMP_NANOS_TZ` truncated to microseconds
-     through the value's text (DuckDB's cast rounds, and the reader truncates the columns of those types), a `UINT64` past
-     2^63 a `DECIMAL(20,0)` -- at the top level only: a nested one under `json_as := 'variant'` is not retagged yet. A
+     through the value's text (DuckDB's cast rounds, and the reader truncates the columns of those types), a json
+     document's integers of 2^63 or more, at any depth, `DECIMAL(20,0)` by `mssql_backup_lake_variant`, whichever
+     `json_as` the source was attached with (review of #851: DuckLake refused the write, and every later call). A
      column the scan does not read (a column set) is left out of the lake and recorded with no `lake_type`.
    - D12 as built: the sort is the clustered rowstore key when every key column's SQL type orders in DuckDB as on disk
      (integers, decimals, money, floats, dates and times; no string, binary or uniqueidentifier); the call's `sorting` /
@@ -1178,8 +1179,8 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      lake name a lagging table still holds is skipped, named, until that table moves (its CREATE failed every call).
      Tested by the registry's states made by hand (the remake told by the lake table's DuckLake id), and chain_shapes'
      rename. The layout's reason is composed of its parts (`sorting given`, the proposed sort, `partitioning given`), so
-     a later remake keeps what any call gave -- while every column it names is still the table's (a second review of
-     #851: a kept `id DESC` of keys' c_rename, whose id became rid, stopped every later call): else the proposed layout;
+     a later remake keeps what any call gave. A layout an earlier call gave follows its columns by their ids (a rename) and
+     is let go when one is gone, `layout_reason` saying so (replayed as it was, it failed the step and every later one);
      a table loaded again after `dropped` keeps it too. A json_type given to a lake holding the newest version is
      refused (it takes effect at a version applied); one given after a call that loaded tables ahead and failed makes
      them again at the step. Left to 2c's D5 renames: a rename or a remake onto a lake name a lagging

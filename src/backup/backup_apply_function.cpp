@@ -27,10 +27,14 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -806,100 +810,98 @@ RegisteredTable RegisteredFrom(const SourceTable &table) {
 	return r;
 }
 
-//! Whether every column a layout's text names (DuckLake's `SET SORTED BY` / `SET PARTITIONED BY`: columns, quoted or
-//! not, sort words, transforms called by name) is one of the table's at Q: a layout kept from an earlier call that
-//! names a column since renamed or dropped would stop every later remake (review of #851).
-bool LayoutColumnsExist(const std::string &text, const SourceTable &table) {
-	static const std::set<std::string> words = {"asc", "desc", "nulls", "first", "last"};
-	std::set<std::string> columns;
-	for (const auto &c : table.columns) {
-		columns.insert(StringUtil::Lower(c.duckdb_name));
-	}
-	bool skip_collation = false;
-	for (size_t i = 0; i < text.size();) {
-		const char ch = text[i];
-		std::string name;
-		if (ch == '"') {
-			size_t j = i + 1;
-			while (j < text.size()) {
-				if (text[j] == '"' && j + 1 < text.size() && text[j + 1] == '"') {
-					name += '"';
-					j += 2;
-				} else if (text[j] == '"') {
-					break;
-				} else {
-					name += text[j++];
+//! A layout given by an earlier call, for the table as it is at Q (review of #851): the text names columns, and a table
+//! is made again when they changed. Each is followed by its column id (a rename), else taken by its name; false when
+//! one is gone, and the layout with it -- replayed, it would fail this step and every later one. `text` is left as it
+//! was given unless a column was renamed.
+bool LayoutAtQ(const RegisteredTable &registered, const SourceTable &table, bool sorting, std::string &text) {
+	bool there = true;
+	bool renamed = false;
+	std::function<void(ParsedExpression &)> follow = [&](ParsedExpression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			ParsedExpressionIterator::EnumerateChildren(expr, follow);
+			return;
+		}
+		auto &names = expr.Cast<ColumnRefExpression>().ColumnNamesMutable();
+		const auto name = names.back().GetIdentifierName();
+		const SourceColumn *now = nullptr;
+		for (const auto &was : registered.columns) {
+			if (StringUtil::CIEquals(was.duckdb_name, name)) {
+				for (const auto &c : table.columns) {
+					now = c.column_id == was.column_id ? &c : now;
 				}
 			}
-			i = j + 1;
-		} else if (isalpha(static_cast<unsigned char>(ch)) || ch == '_' || static_cast<unsigned char>(ch) >= 0x80) {
-			size_t j = i;
-			while (j < text.size() && (isalnum(static_cast<unsigned char>(text[j])) || text[j] == '_' ||
-									   static_cast<unsigned char>(text[j]) >= 0x80)) {
-				j++;
-			}
-			name = text.substr(i, j - i);
-			i = j;
-			size_t k = i;
-			while (k < text.size() && isspace(static_cast<unsigned char>(text[k]))) {
-				k++;
-			}
-			if (k < text.size() && text[k] == '(') {
-				continue;  // a transform (year, bucket, ...), not a column
-			}
-			if (StringUtil::Lower(name) == "collate") {
-				skip_collation = true;	// COLLATE's name is none of the table's columns
-				continue;
-			}
-			if (words.count(StringUtil::Lower(name))) {
-				continue;
-			}
-		} else {
-			i++;
-			continue;
 		}
-		if (skip_collation) {
-			skip_collation = false;	 // quoted or not
-			continue;
+		for (const auto &c : table.columns) {
+			now = !now && StringUtil::CIEquals(c.duckdb_name, name) ? &c : now;
 		}
-		if (!columns.count(StringUtil::Lower(name))) {
-			return false;
+		if (!now) {
+			there = false;
+		} else if (!StringUtil::CIEquals(now->duckdb_name, name)) {
+			names.back() = Identifier(now->duckdb_name);
+			renamed = true;
+		}
+	};
+	std::string followed;
+	auto add = [&](const std::string &item) { followed += (followed.empty() ? "" : ", ") + item; };
+	auto parser = Parser::GetBuiltinParser();
+	if (sorting) {
+		for (auto &order : parser.ParseOrderList(text)) {
+			follow(*order.expression);
+			add(order.ToString());
+		}
+	} else {
+		for (auto &expr : parser.ParseExpressionList(text)) {
+			follow(*expr);
+			add(expr->ToString());
 		}
 	}
-	return true;
+	if (there && renamed) {
+		text = followed;
+	}
+	return there;
 }
 
 //! D12's layout of a table made, or made again: the call's `sorting` / `partitioning` for it, else what a call gave it
-//! before (`registered`'s) while every column it names is still the table's, else the proposal (ReadSourceTables: the
-//! clustered key's sort). Its reason composed of these parts, so a later remake reads what was given whatever the calls
-//! in between gave. A layout this call gives is used as given (DuckLake refuses one naming no column of the table).
+//! before (`registered`'s) while its columns are there (LayoutAtQ), else the proposal (ReadSourceTables: the clustered
+//! key's sort). Its reason composed of these parts, so a later remake reads what was given whatever the calls in
+//! between gave.
 void SettleLayout(const ApplyBindData &bind, const RegisteredTable *registered, SourceTable &table) {
 	const auto name = StringUtil::Lower(QualifiedName(table.schema_name, table.table_name));
 	bool sort_given = false;
 	bool partitioning_given = false;
+	std::string lost;
 	auto sorting = bind.sorting.find(name);
 	if (sorting != bind.sorting.end()) {
 		table.sorting = sorting->second;
 		sort_given = true;
-	} else if (registered && registered->layout_reason.find("sorting given") != std::string::npos &&
-			   LayoutColumnsExist(registered->sorting, table)) {
-		table.sorting = registered->sorting;
-		sort_given = true;
+	} else if (registered && registered->layout_reason.find("sorting given") != std::string::npos) {
+		auto text = registered->sorting;
+		if (LayoutAtQ(*registered, table, true, text)) {
+			table.sorting = text;
+			sort_given = true;
+		} else {
+			lost += "; the sort given before (" + registered->sorting + ") names a column no longer there";
+		}
 	}
 	auto partitioning = bind.partitioning.find(name);
 	if (partitioning != bind.partitioning.end()) {
 		table.partitioning = partitioning->second;
 		partitioning_given = true;
-	} else if (registered && registered->layout_reason.find("partitioning given") != std::string::npos &&
-			   LayoutColumnsExist(registered->partitioning, table)) {
-		table.partitioning = registered->partitioning;
-		partitioning_given = true;
+	} else if (registered && registered->layout_reason.find("partitioning given") != std::string::npos) {
+		auto text = registered->partitioning;
+		if (LayoutAtQ(*registered, table, false, text)) {
+			table.partitioning = text;
+			partitioning_given = true;
+		} else {
+			lost += "; the partitions given before (" + registered->partitioning + ") name a column no longer there";
+		}
 	}
 	std::string reason = sort_given ? "sorting given" : table.sorting.empty() ? "" : PROPOSED_SORT;
 	if (partitioning_given) {
 		reason += std::string(reason.empty() ? "" : "; ") + "partitioning given";
 	}
-	table.layout_reason = reason;
+	table.layout_reason = reason.empty() && !lost.empty() ? lost.substr(2) : reason + lost;
 }
 
 std::vector<std::string> TableLoadStatements(const ApplyBindData &bind, int64_t version, const SourceTable &table,
@@ -1837,6 +1839,7 @@ void AddApplyParameters(TableFunction &function, bool apply) {
 }  // namespace
 
 void RegisterBackupApplyFunctions(ExtensionLoader &loader) {
+	RegisterBackupLakeVariantFunction(loader);
 	{
 		TableFunctionSet set(APPLY);
 		TableFunction f(APPLY, {LogicalType::VARCHAR, LogicalType::VARCHAR}, ApplyExecute, ApplyBind, ApplyInit);

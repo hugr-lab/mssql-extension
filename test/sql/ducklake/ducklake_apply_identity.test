@@ -1,10 +1,10 @@
 # name: test/sql/ducklake/ducklake_apply_identity.test
-# description: Review of #851: a column dropped and added again under its name and type is another column, its table made again; a table dropped at the source and back under its object id after a RESTORE is loaded again and followed. Every snapshot equals the source's version
+# description: Review of #851: a column dropped and added again under its name and type is another column, its table made again; a table dropped at the source and back under its object id after a RESTORE is loaded again and followed; json integers DuckLake refuses kept exact; a given layout following its columns. Every snapshot equals the source's version
 # group: [ducklake]
 #
 # test/data/backup/lake_identity (test/backup/gen/lake_identity.sql): version 1 the full; 2 a log backup after x was
 # dropped and t.v / d.v dropped and added again (NULL, DEFAULT 99: metadata only, no row change to list); 3 a full after
-# version 1's was restored over the database (x back, t.v and d.v as they were); 4 a differential after rows of x changed.
+# version 1's was restored over the database (x back, t.v and d.v as they were); 4 a differential after rows of x and a document of j changed.
 
 require ducklake
 
@@ -13,6 +13,8 @@ require parquet
 require mssql
 
 require icu
+
+require json
 
 statement ok
 SET memory_limit = '8GB';
@@ -56,10 +58,10 @@ FROM mssql_backup_apply_plan('src', 'lake') GROUP BY 1 ORDER BY 1;
 query II
 SELECT tables_changed, tables_skipped FROM mssql_backup_apply('src', 'lake') ORDER BY snapshot_id;
 ----
-4	[]
+5	[]
 3	[]
-4	[]
-1	[]
+5	[]
+2	[]
 
 statement ok
 CREATE TABLE applied AS SELECT v.snapshot_id AS version, s.snapshot_id AS sid FROM lake.__mssql_backup.imports i
@@ -78,7 +80,7 @@ statement ok
 SET VARIABLE cmp = (SELECT string_agg(format('SELECT (SELECT count(*) FROM (SELECT id{} FROM lake.dbo.{} AT (VERSION => {}) EXCEPT ALL SELECT id{} FROM src.dbo.{} AT (VERSION => {}))) + (SELECT count(*) FROM (SELECT id{} FROM src.dbo.{} AT (VERSION => {}) EXCEPT ALL SELECT id{} FROM lake.dbo.{} AT (VERSION => {}))) AS differ',
     c, t, getvariable('sid'), c, t, {n}, c, t, {n}, c, t, getvariable('sid')), ' UNION ALL ')
   FROM (SELECT table_name AS t, CASE WHEN len(columns) = 2 THEN ', v' ELSE '' END AS c
-        FROM mssql_backup_tables('src', version := {n}, recovery := true) WHERE type = 'U' AND NOT is_ms_shipped));
+        FROM mssql_backup_tables('src', version := {n}, recovery := true) WHERE type = 'U' AND NOT is_ms_shipped AND table_name <> 'j'));
 
 query I
 SELECT sum(differ) FROM query(getvariable('cmp'));
@@ -117,11 +119,30 @@ SELECT list((id, v) ORDER BY id) FROM lake.dbo.x;
 ----
 [(1, 1), (2, 20), (3, 3)]
 
+# j: json documents with integers of 2^63 and more, at several depths, kept exact -- DuckLake refuses them as DuckDB
+# tags them (a UINT64), which failed every call (review of #851)
+query IT
+SELECT id, doc::JSON FROM lake.dbo.j AT (VERSION => getvariable('second')) ORDER BY id;
+----
+1	{"a":1,"b":[true,null,"x"]}
+2	{"id":18446744073709551615,"in":{"deep":[0,9223372036854775808,-5]}}
+3	[9223372036854775807]
+4	NULL
+
+query IT
+SELECT id, doc::JSON FROM lake.dbo.j ORDER BY id;
+----
+1	{"id":9223372036854775809}
+2	{"id":18446744073709551615,"in":{"deep":[0,9223372036854775808,-5]}}
+3	[9223372036854775807]
+4	NULL
+
 # One registry row a table, live, its columns once
 query III
 SELECT t.table_name, t.status, (SELECT count(*) FROM lake.__mssql_backup.columns c WHERE c.object_id = t.object_id) FROM lake.__mssql_backup.tables t ORDER BY 1;
 ----
 d	live	2
+j	live	2
 keep	live	1
 t	live	2
 x	live	2
@@ -171,3 +192,123 @@ query I
 SELECT list((id, v) ORDER BY id) FROM atomic.dbo.x;
 ----
 [(1, 1), (2, 20), (3, 3)]
+
+# The source attached with json_as 'variant': the same
+statement ok
+ATTACH 'test/data/backup/lake_identity/li_*.[bt][ar][kn]' AS srcv (TYPE mssql_backup, history true, recovery true, json_as 'variant');
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity_variant.ducklake' AS lakev (DATA_PATH '{TEST_DIR}/identity_variant/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('srcv', 'lakev');
+----
+4
+
+query I
+SELECT (SELECT list(doc::JSON::VARCHAR ORDER BY id) FROM lakev.dbo.j) = (SELECT list(doc::JSON::VARCHAR ORDER BY id) FROM lake.dbo.j);
+----
+true
+
+# Written to Parquet too, not inlined
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity_parquet.ducklake' AS lakep (DATA_PATH '{TEST_DIR}/identity_parquet/', DATA_INLINING_ROW_LIMIT 0);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lakep');
+----
+4
+
+query I
+SELECT (SELECT list(doc::JSON::VARCHAR ORDER BY id) FROM lakep.dbo.j) = (SELECT list(doc::JSON::VARCHAR ORDER BY id) FROM lake.dbo.j);
+----
+true
+
+# =============================================================================
+# A layout a call gave, on a table made again because its columns changed (review of #851)
+# =============================================================================
+
+# keys: dbo.c_rename's id is rid at version 2. The given sort and partitions follow it by its column id: replayed as
+# given they named no column of the table, and every later call failed
+statement ok
+ATTACH 'test/data/backup/keys/keys_*.bak' AS ks (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+SET VARIABLE k1 = (SELECT snapshot_time FROM mssql_backup_snapshots('ks') WHERE snapshot_id = 1);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity_layout.ducklake' AS lay (DATA_PATH '{TEST_DIR}/identity_layout/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('ks', 'lay', tables := ['dbo.c_rename'], until := getvariable('k1'), sorting := MAP {'dbo.c_rename': 'v ASC, id DESC NULLS LAST'}, partitioning := MAP {'dbo.c_rename': 'bucket(4, id)'});
+----
+1
+
+query I
+SELECT count(*) FROM mssql_backup_apply('ks', 'lay', tables := ['dbo.c_rename']);
+----
+1
+
+query III
+SELECT sorting, partitioning, layout_reason FROM lay.__mssql_backup.tables;
+----
+v ASC, rid DESC NULLS LAST	bucket(4, rid)	sorting given; partitioning given
+
+query I
+SELECT (SELECT list((rid, v) ORDER BY rid) FROM lay.dbo.c_rename) = (SELECT list((rid, v) ORDER BY rid) FROM ks.dbo.c_rename);
+----
+true
+
+# A given layout naming a column that is gone (the registry's row made so by hand): the proposed sort, no partitions, and
+# the registry says why; the step goes through
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity_gone.ducklake' AS gone (DATA_PATH '{TEST_DIR}/identity_gone/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('ks', 'gone', tables := ['dbo.c_rename'], until := getvariable('k1'), sorting := MAP {'dbo.c_rename': 'v DESC'}, partitioning := MAP {'dbo.c_rename': 'v'});
+----
+1
+
+statement ok
+UPDATE gone.__mssql_backup.tables SET sorting = 'was_here DESC', partitioning = 'year(was_here)';
+
+query I
+SELECT count(*) FROM mssql_backup_apply('ks', 'gone', tables := ['dbo.c_rename'], foreign_writes := 'ignore');
+----
+1
+
+query III
+SELECT sorting, partitioning, layout_reason FROM gone.__mssql_backup.tables;
+----
+rid ASC	NULL	sorted by the clustered key (spec 089 D12); the sort given before (was_here DESC) names a column no longer there; the partitions given before (year(was_here)) name a column no longer there
+
+# One this call gives is not guessed at: a column that is not there is refused
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity_wrong.ducklake' AS wrong (DATA_PATH '{TEST_DIR}/identity_wrong/');
+
+statement error
+SELECT count(*) FROM mssql_backup_apply('ks', 'wrong', tables := ['dbo.c_rename'], sorting := MAP {'dbo.c_rename': 'was_here DESC'});
+----
+was_here
+
+# x, dropped at version 2 and back at 3, keeps the sort a call gave it
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity_back.ducklake' AS back (DATA_PATH '{TEST_DIR}/identity_back/');
+
+statement ok
+SET VARIABLE upto = (SELECT snapshot_time FROM mssql_backup_snapshots('src') WHERE snapshot_id = 1);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'back', until := getvariable('upto'), sorting := MAP {'dbo.x': 'v DESC'});
+----
+1
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'back');
+----
+3
+
+query TTT
+SELECT status, sorting, layout_reason FROM back.__mssql_backup.tables WHERE table_name = 'x';
+----
+live	v DESC	sorting given

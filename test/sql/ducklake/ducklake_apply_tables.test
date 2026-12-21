@@ -569,8 +569,8 @@ DETACH lvar;
 # every distinct key of a VARIANT into a column of its own, so a json column whose documents hold more than 1000
 # distinct keys when its table is made is a VARCHAR, its text, with the reason in the registry (j_corpus, j_row, j_page:
 # documents of 1000 to 70,000 keys); the others are VARIANTs, their text read as DuckDB's JSON -> VARIANT cast reads it
-# (that document NULL), as the source attached with json_as 'variant' reads it -- a document holding an integer of
-# 9 * 10^18 or more (a UINT64 past 2^63, which DuckLake refuses in Parquet) kept as its text.
+# (that document NULL), as the source attached with json_as 'variant' reads it -- an integer of 2^63 or more a
+# DECIMAL(20,0) (mssql_backup_lake_variant: a UINT64 past 2^63, which DuckLake refuses in Parquet).
 statement ok
 ATTACH 'test/data/backup/json/*.bak' AS js (TYPE mssql_backup, history true, recovery true);
 
@@ -747,8 +747,8 @@ SELECT count(*) FROM query(getvariable('cmp')) WHERE lake_only <> 0 OR src_only 
 
 endloop
 
-# A layout a call gave that names a column the source renamed since (keys: c_rename's id became rid): the remake takes
-# the proposed one instead of failing every later call (review of #851); a layout the current call gives is as given.
+# A layout a call gave that names a column the source renamed since (keys: c_rename's id became rid): the remake follows
+# it by column id instead of failing every later call (review of #851; a column gone: ducklake_apply_identity.test).
 statement ok
 ATTACH 'test/data/backup/keys/*.bak' AS kl (TYPE mssql_backup, history true, recovery true);
 
@@ -772,9 +772,10 @@ SELECT count(*) FROM mssql_backup_apply('kl', 'lkl');
 query TTT
 SELECT sorting, partitioning, layout_reason FROM lkl.__mssql_backup.tables WHERE table_name = 'c_rename';
 ----
-rid ASC	NULL	sorted by the clustered key (spec 089 D12)
+rid DESC	bucket(4, rid)	sorting given; partitioning given
 
-query I
-SELECT count(*) FROM (SELECT * FROM lkl.dbo.c_rename EXCEPT ALL SELECT * FROM kl.dbo.c_rename);
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM lkl.dbo.c_rename EXCEPT ALL SELECT * FROM kl.dbo.c_rename)),
+       (SELECT count(*) FROM (SELECT * FROM kl.dbo.c_rename EXCEPT ALL SELECT * FROM lkl.dbo.c_rename));
 ----
-0
+0	0

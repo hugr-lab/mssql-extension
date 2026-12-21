@@ -2,10 +2,11 @@
 -- under its name and type (another column_id, both ALTERs metadata only: no row change to list), and a table dropped,
 -- then back under its object id after a RESTORE of an earlier full. For local development only, compressed; committed
 -- under test/data/backup/lake_identity, read by test/sql/ducklake/ducklake_apply_identity.test.
---   li_full1  t(id, v int NULL), d(id, v int NOT NULL), x (2 rows), keep (1 row)
+--   li_full1  t(id, v int NULL), d(id, v int NOT NULL), x (2 rows), keep (1 row), j (json documents with integers of
+--             2^63 and more: SQL Server 2025's type, so this script is 2025's)
 --   li_log1   x dropped; t.v dropped and added again (NULL), d.v dropped and added again (DEFAULT 99)
 --   li_full2  li_full1 restored over the database (a new recovery fork: t, d and x as they were), a row added to keep
---   li_diff2  rows of x updated and inserted (a differential: the fork's first log backup spans the fork point, not read)
+--   li_diff2  rows of x updated and inserted, a document of j changed (a differential: the fork's first log backup spans the fork point, not read)
 -- A pause before each backup: versions are numbered by HEADERONLY's finish dates, to the second.
 SET NOCOUNT ON;
 SET QUOTED_IDENTIFIER ON;
@@ -26,6 +27,10 @@ INSERT INTO dbo.t VALUES (1, 10), (2, 20), (3, 30);
 INSERT INTO dbo.d VALUES (1, 10), (2, 20);
 INSERT INTO dbo.x VALUES (1, 1), (2, 2);
 INSERT INTO dbo.keep VALUES (1);
+-- json documents holding integers DuckLake refuses as DuckDB tags them (a UINT64 of 2^63 or more), at several depths
+CREATE TABLE dbo.j (id int NOT NULL CONSTRAINT pk_j PRIMARY KEY, doc json NULL);
+INSERT INTO dbo.j VALUES (1, N'{"a":1,"b":[true,null,"x"]}'), (2, N'{"id":18446744073709551615,"in":{"deep":[0,9223372036854775808,-5]}}'),
+	(3, N'[9223372036854775807]'), (4, NULL);
 GO
 CHECKPOINT;
 GO
@@ -56,6 +61,7 @@ BACKUP DATABASE bak_lake_identity TO DISK = '$(DIR)/li_full2.bak' WITH FORMAT, I
 GO
 UPDATE dbo.x SET v = 20 WHERE id = 2;
 INSERT INTO dbo.x VALUES (3, 3);
+UPDATE dbo.j SET doc = N'{"id":9223372036854775809}' WHERE id = 1;
 GO
 CHECKPOINT;
 GO
