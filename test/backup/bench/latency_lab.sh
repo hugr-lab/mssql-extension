@@ -38,8 +38,11 @@ if docker container inspect "${CONTAINER}" >/dev/null 2>&1; then
 	exit 1
 fi
 unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
+# The lab's directory private (no other user reads the key through it); its certs/ one the container mounts, which a
+# container user other than its owner (a Linux host) must enter: 755 under the private parent (review of #849).
 (umask 077 && mkdir -p "${LAB}/certs")
 chmod 700 "${LAB}"
+chmod 755 "${LAB}/certs"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost \
 	-addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
 	-keyout "${LAB}/certs/rustfs_key.pem" -out "${LAB}/certs/rustfs_cert.pem" 2>/dev/null
@@ -54,10 +57,19 @@ id="$(RUSTFS_ACCESS_KEY="${access_key}" RUSTFS_SECRET_KEY="${secret_key}" docker
 	-e RUSTFS_ADDRESS=0.0.0.0:9000 -v "${LAB}/certs:/tls:ro" --entrypoint rustfs "${IMAGE}" server /data)"
 echo "${id}" >"${LAB}/container.id"
 docker start "${id}" >/dev/null
+up() { [ "$(curl -s -o /dev/null -w '%{http_code}' --cacert "${CERT}" "https://localhost:${PORT}/")" != 000 ]; }
 for _ in $(seq 1 60); do
-	[ "$(curl -s -o /dev/null -w '%{http_code}' --cacert "${CERT}" "https://localhost:${PORT}/")" != 000 ] && break
+	up && break
 	sleep 1
 done
+if ! up; then
+	log="$(docker logs "${id}" 2>&1 | tail -20)"
+	log="${log//"${secret_key}"/***}"
+	log="${log//"${access_key}"/***}"
+	echo "ERROR: the S3 server did not start; its log (run 'latency_lab.sh down' to clean up):" >&2
+	printf '%s\n' "${log}" >&2
+	exit 1
+fi
 printf '[default]\ns3 =\n  preferred_transfer_client = classic\n' >"${LAB}/aws_config"
 s3() {
 	AWS_CONFIG_FILE="${LAB}/aws_config" AWS_SHARED_CREDENTIALS_FILE=/dev/null \
