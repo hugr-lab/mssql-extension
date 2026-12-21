@@ -1170,7 +1170,7 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      `json_as 'variant'` has it, and a VARCHAR only for a target holding no VARIANT (D6).
    - Found, 090's (reported): the `chain` history without its differentials does not read version 14 (c12's log, the
      BULK_LOGGED window, over the full and its logs): a page an earlier log of the path formatted, on the catalog's
-     system-table walk. `ducklake_apply.test`'s steps over that history stop at version 13 until the fix.
+     system-table walk. Fixed by #852 (spec 090 C2a); `ducklake_apply.test` steps over every version of that history.
 9. DDL planner: events → DDL by mode (D5), the DuckLake profile's types (D6), the layout proposal (D12),
    the registry's columns and views — 6 d
 10. Rows: the change set classified by key, equal updates dropped, TRUNCATE / SWITCH OUT first (by

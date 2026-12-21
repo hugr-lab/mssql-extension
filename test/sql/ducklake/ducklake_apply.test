@@ -316,11 +316,6 @@ DETACH src;
 statement ok
 ATTACH 'test/data/backup/chain/chain_c*_[fl]*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
 
-# Up to version 13 (c11's log) in this history: the catalog of c12's log, the BULK_LOGGED window, over the full and its
-# logs is not read yet (spec 090 chain mode; with the differentials it is).
-statement ok
-SET VARIABLE n13 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 13);
-
 query I
 SELECT count(*) FROM mssql_backup_snapshots('src') WHERE backup_set_guid = getvariable('v5');
 ----
@@ -329,10 +324,10 @@ SELECT count(*) FROM mssql_backup_snapshots('src') WHERE backup_set_guid = getva
 # Each version past v5's LastLSN, the first by key; the log backups before v5 not applied again, nor c03's, taken
 # right after the differential with nothing between them (one LastLSN, one state).
 query IT
-SELECT transition, count(*) FROM mssql_backup_apply('src', 'lost', until := getvariable('n13')) GROUP BY ALL ORDER BY 1;
+SELECT transition, count(*) FROM mssql_backup_apply('src', 'lost') GROUP BY ALL ORDER BY 1;
 ----
 lost_base	1
-step	7
+step	10
 
 query T
 SELECT applied_from = getvariable('v5') FROM lost.__mssql_backup.imports WHERE transition = 'lost_base';
@@ -484,33 +479,32 @@ CREATE TABLE applied (applier INTEGER, version BIGINT);
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/apply_three.ducklake' AS three (DATA_PATH '{TEST_DIR}/apply_three/');
 
-# (A variable is the session's: each connection of the loop names version 13 by its backup set.)
 concurrentloop i 0 3
 
 statement ok
-INSERT INTO applied SELECT {i}, version FROM mssql_backup_apply('src', 'three', tables := ['none.none'], until := '15afefab-0a11-498b-b8e4-6235dc2705ac');
+INSERT INTO applied SELECT {i}, version FROM mssql_backup_apply('src', 'three', tables := ['none.none']);
 
 endloop
 
 query II
 SELECT count(*), count(DISTINCT version) FROM applied;
 ----
-13	13
+16	16
 
 query III
 SELECT count(*), count(DISTINCT backup_set_guid), bool_and(role = 'snapshot') FROM three.__mssql_backup.imports;
 ----
-13	13	true
+16	16	true
 
 query I
 SELECT commits FROM three.__mssql_backup.config WHERE key = 'head';
 ----
-13
+16
 
 query I
 SELECT count(*) FROM ducklake_snapshots('three') WHERE author = 'mssql_backup_apply';
 ----
-13
+16
 
 # Another database's backups refused with nothing to apply too: history_break's, all finished before the head (no
 # step), are not read as a lake up to date. The same database with nothing new is no step and no error.
@@ -530,7 +524,7 @@ SELECT * FROM mssql_backup_apply_plan('hb', 'three');
 the lake's registry follows the backups of database
 
 query I
-SELECT count(*) FROM mssql_backup_apply_plan('src', 'three', until := getvariable('n13'));
+SELECT count(*) FROM mssql_backup_apply_plan('src', 'three');
 ----
 0
 
@@ -578,11 +572,11 @@ SELECT version, transition FROM mssql_backup_apply('hb', 'lck', tables := ['none
 2	history_break
 
 query I
-SELECT count(*) FROM mssql_backup_apply('src', 'three', until := getvariable('n13'));
+SELECT count(*) FROM mssql_backup_apply('src', 'three');
 ----
 0
 
 query I
-SELECT count(*) FROM mssql_backup_apply_plan('src', 'three', until := getvariable('n13'));
+SELECT count(*) FROM mssql_backup_apply_plan('src', 'three');
 ----
 0
