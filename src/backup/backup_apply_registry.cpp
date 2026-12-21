@@ -134,7 +134,9 @@ const std::vector<RegistryColumns> &RegistryLayout() {
 		  {"duckdb_type", "VARCHAR"},
 		  {"lake_type", "VARCHAR"},
 		  // a geography's or geometry's CRS, which the lake's GEOMETRY does not keep (D6)
-		  {"crs", "VARCHAR"}}}};
+		  {"crs", "VARCHAR"},
+		  // why the lake type is not the profile's: a json column kept as text (D6)
+		  {"note", "VARCHAR"}}}};
 	return layout;
 }
 

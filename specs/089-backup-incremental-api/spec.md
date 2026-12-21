@@ -292,12 +292,24 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   - strings without a collation (DuckLake refuses collated VARCHAR, `:181-184`), the collation and code
     page kept in the registry;
   - no alias types but JSON (`:158-164`) -- and a json column is not a JSON in the lake all the same (owner,
-    2026-12-21, PR 2b): a VARIANT where the target holds one, DuckLake among them (Parquet prunes rowgroups by a
-    VARIANT's statistics), a VARCHAR -- its text -- only for a target that holds none; the target profile's choice, not
-    the source's `json_as` (which says how the backup is read) and no option of the call, recorded at the first step
-    (`config` json_type). The text becomes a VARIANT as DuckDB's JSON -> VARIANT cast reads it, as the reader's
+    2026-12-21, PR 2b): a VARIANT by default where the target holds one, DuckLake among them (Parquet prunes rowgroups
+    by a VARIANT's statistics), a VARCHAR -- its text -- with `json_type := 'varchar'`, and for a target that holds
+    none. Not the source's `json_as` (which says how the backup is read); recorded in `config` (json_type), kept by a
+    call that does not give it, and a call that gives another makes the tables with json columns again (their lake
+    columns' types differ). The text becomes a VARIANT as DuckDB's JSON -> VARIANT cast reads it, as the reader's
     `json_as 'variant'` does (a source attached so is kept as it is): a document DuckDB cannot read, a lone surrogate's
-    escape SQL Server keeps, is NULL. As a JSON it was written into Parquet and left the file unreadable.
+    escape SQL Server keeps, is NULL. As a JSON it was written into Parquet and left the file unreadable. Measured in
+    Parquet (review of #851, not inlined): DuckLake refuses a UINT64 of 2^63 or more (the cast's for a JSON integer in
+    [2^63, 2^64)); and DuckDB 2.0.1's Parquet writer shreds every distinct key of a VARIANT into a column of its own
+    (`analyze_variant.cpp`: every object field of the analysed rows a STRUCT field, a TODO on choosing which; its
+    `variant_minimum_shredding_size` is the storage's, not Parquet's, and DuckLake offers no switch), some 0.3 MB a
+    distinct key in the file -- 1000 keys 357 MB, a 10,000-key object past 4 GB, 1000 rows of 10 keys each their own 3.7
+    GB, the row group's size no help. So (owner, 2026-12-21), with VARIANT the default: a json column whose documents hold
+    more than 1000 distinct keys when its table is made (`ProbeJsonColumns`, one pass over the column at its load) is a
+    VARCHAR, the reason in `columns.note`, and stays one (`KeepJsonDecisions`); a document holding an integer of 9 *
+    10^18 or more, or of more than 1000 distinct keys, is kept as its text inside a VARIANT column; a write that still
+    runs out of memory names `json_type := 'varchar'`. A step writes its changes only, so a column of keys that are data
+    (ids, dates) grows its keys a step at a time. A sql_variant column's values are retagged in Parquet as D6 says.
 
   The source ATTACH's `datetime2_7_as`, `geometry_as` and `json_as` options decide the rest, as for any
   reader of the backup. Task 7 measured two more limits
@@ -1166,7 +1178,11 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      lake name a lagging table still holds is skipped, named, until that table moves (its CREATE failed every call).
      Tested by the registry's states made by hand (the remake told by the lake table's DuckLake id), and chain_shapes'
      rename. The layout's reason is composed of its parts (`sorting given`, the proposed sort, `partitioning given`), so
-     a later remake keeps what any call gave. Left to 2c's D5 renames: a rename or a remake onto a lake name a lagging
+     a later remake keeps what any call gave -- while every column it names is still the table's (a second review of
+     #851: a kept `id DESC` of keys' c_rename, whose id became rid, stopped every later call): else the proposed layout;
+     a table loaded again after `dropped` keeps it too. A json_type given to a lake holding the newest version is
+     refused (it takes effect at a version applied); one given after a call that loaded tables ahead and failed makes
+     them again at the step. Left to 2c's D5 renames: a rename or a remake onto a lake name a lagging
      table still holds fails the step (a fresh review's finding; it takes an unrecoverable table and a rename into its
      old name in one step).
    - Review of PR 2b (a fresh agent's): a renamed key column left the registry's key under its old name (every later

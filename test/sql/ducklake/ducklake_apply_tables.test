@@ -290,7 +290,7 @@ statement ok
 SET VARIABLE v9 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 9);
 
 query I
-SELECT count(*) FROM mssql_backup_apply('src', 'rv', tables := ['dbo.k'], sorting := MAP {'dbo.k': 'v DESC'}, until := getvariable('v3'));
+SELECT count(*) FROM mssql_backup_apply('src', 'rv', tables := ['dbo.k'], sorting := MAP {'dbo.k': 'v DESC'}, partitioning := MAP {'dbo.k': 'bucket(2, id)'}, until := getvariable('v3'));
 ----
 3
 
@@ -306,10 +306,10 @@ SELECT version, tables_changed FROM mssql_backup_apply('src', 'rv', foreign_writ
 4	1
 5	1
 
-query TT
-SELECT sorting, layout_reason FROM rv.__mssql_backup.tables WHERE table_name = 'k';
+query TTT
+SELECT sorting, partitioning, layout_reason FROM rv.__mssql_backup.tables WHERE table_name = 'k';
 ----
-v DESC	sorting given
+v DESC	bucket(2, id)	sorting given; partitioning given
 
 # Made again: another lake table (its DuckLake id), not the registry's rows rewritten alone.
 query IIII
@@ -344,12 +344,12 @@ SELECT count(*) FROM mssql_backup_apply('src', 'rv', foreign_writes := 'ignore',
 ----
 2
 
-query TIII
+query TIIITT
 SELECT status, (SELECT count(*) FROM rv.__mssql_backup.tables), (SELECT count(*) FROM (SELECT * FROM rv.dbo.k EXCEPT ALL SELECT * FROM src.dbo.k AT (VERSION => 9))),
-       (SELECT count(*) FROM (SELECT * FROM src.dbo.k AT (VERSION => 9) EXCEPT ALL SELECT * FROM rv.dbo.k))
+       (SELECT count(*) FROM (SELECT * FROM src.dbo.k AT (VERSION => 9) EXCEPT ALL SELECT * FROM rv.dbo.k)), sorting, partitioning
 FROM rv.__mssql_backup.tables WHERE table_name = 'k';
 ----
-live	1	0	0
+live	1	0	0	v DESC	bucket(2, id)
 
 statement ok
 DETACH rv;
@@ -540,6 +540,10 @@ ATTACH 'test/data/backup/variant/*.bak' AS var (TYPE mssql_backup, history true,
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/tables_variant.ducklake' AS lvar (DATA_PATH '{TEST_DIR}/tables_variant/');
 
+# Into Parquet, where DuckLake refuses the tags D6 retags.
+statement ok
+CALL lvar.set_option('data_inlining_row_limit', 0);
+
 query I
 SELECT count(*) FROM mssql_backup_apply('var', 'lvar');
 ----
@@ -559,10 +563,14 @@ true	0
 statement ok
 DETACH lvar;
 
-# json (SQL Server 2025): a VARIANT in the lake, the DuckLake profile's (owner, 2026-12-21: Parquet prunes rowgroups by
-# a VARIANT's statistics; a VARCHAR only for a target that holds no VARIANT), never a JSON -- a value DuckDB's JSON
-# refuses (a lone surrogate's escape) left the Parquet file unreadable. The text read as DuckDB's JSON -> VARIANT cast
-# reads it, so the lake equals the source attached with json_as 'variant', that document NULL in both.
+# json (SQL Server 2025): a VARIANT in the lake by default, the DuckLake profile's (owner, 2026-12-21: Parquet prunes
+# rowgroups by a VARIANT's statistics), never a JSON -- a value DuckDB's JSON refuses (a lone surrogate's escape) left
+# the Parquet file unreadable. Written into Parquet, not inlined (review of #851): DuckDB 2.0.1's Parquet writer shreds
+# every distinct key of a VARIANT into a column of its own, so a json column whose documents hold more than 1000
+# distinct keys when its table is made is a VARCHAR, its text, with the reason in the registry (j_corpus, j_row, j_page:
+# documents of 1000 to 70,000 keys); the others are VARIANTs, their text read as DuckDB's JSON -> VARIANT cast reads it
+# (that document NULL), as the source attached with json_as 'variant' reads it -- a document holding an integer of
+# 9 * 10^18 or more (a UINT64 past 2^63, which DuckLake refuses in Parquet) kept as its text.
 statement ok
 ATTACH 'test/data/backup/json/*.bak' AS js (TYPE mssql_backup, history true, recovery true);
 
@@ -572,53 +580,136 @@ ATTACH 'test/data/backup/json/*.bak' AS jv (TYPE mssql_backup, history true, rec
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/tables_json.ducklake' AS ljs (DATA_PATH '{TEST_DIR}/tables_json/');
 
+statement ok
+CALL ljs.set_option('data_inlining_row_limit', 0);
+
+statement error
+SELECT * FROM mssql_backup_apply('js', 'ljs', json_type := 'json');
+----
+json_type is 'variant' or 'varchar'
+
 query I
 SELECT count(*) FROM mssql_backup_apply('js', 'ljs');
 ----
 2
 
-query TT
-SELECT DISTINCT duckdb_type, lake_type FROM ljs.__mssql_backup.columns WHERE sql_type = 'json';
+query TTTT
+SELECT t.table_name, c.name, c.lake_type, c.note LIKE '%more than 1000 distinct keys%'
+FROM ljs.__mssql_backup.columns c JOIN ljs.__mssql_backup.tables t USING (object_id) WHERE c.sql_type = 'json' ORDER BY 1, 2;
 ----
-JSON	VARIANT
+j_added	jd	VARIANT	NULL
+j_added	jn	VARIANT	NULL
+j_corpus	j	VARCHAR	true
+j_mod	j	VARIANT	NULL
+j_page	j	VARCHAR	true
+j_row	j	VARCHAR	true
+j_rows	j	VARIANT	NULL
 
 query T
 SELECT value FROM ljs.__mssql_backup.config WHERE key = 'json_type';
 ----
 variant
 
-query III
-SELECT (SELECT count(*) FROM (SELECT * FROM ljs.dbo.j_corpus EXCEPT ALL SELECT * FROM jv.dbo.j_corpus)),
-       (SELECT count(*) FROM (SELECT * FROM jv.dbo.j_corpus EXCEPT ALL SELECT * FROM ljs.dbo.j_corpus)),
-       (SELECT count(*) FROM js.dbo.j_corpus WHERE j::VARCHAR LIKE '%\uD800%') > 0;
+# The text column: every document exactly, the lone surrogate's too.
+query II
+SELECT (SELECT count(*) FROM (SELECT id, j FROM ljs.dbo.j_corpus EXCEPT ALL SELECT id, j::VARCHAR FROM js.dbo.j_corpus)),
+       (SELECT count(*) FROM (SELECT id, j::VARCHAR FROM js.dbo.j_corpus EXCEPT ALL SELECT id, j FROM ljs.dbo.j_corpus));
 ----
-0	0	true
+0	0
+
+# The VARIANT columns: as the source read with json_as 'variant' gives them.
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM ljs.dbo.j_rows EXCEPT ALL SELECT * FROM jv.dbo.j_rows)),
+       (SELECT count(*) FROM (SELECT * FROM jv.dbo.j_rows EXCEPT ALL SELECT * FROM ljs.dbo.j_rows));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM ljs.dbo.j_mod EXCEPT ALL SELECT * FROM jv.dbo.j_mod)),
+       (SELECT count(*) FROM (SELECT * FROM jv.dbo.j_mod EXCEPT ALL SELECT * FROM ljs.dbo.j_mod));
+----
+0	0
 
 statement ok
 DETACH ljs;
 
-# The source attached with json_as 'variant': its VARIANT kept.
+# The source attached with json_as 'variant': the same columns VARIANTs, kept as read, and the same ones text.
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/tables_json_variant.ducklake' AS ljv (DATA_PATH '{TEST_DIR}/tables_json_variant/');
+
+statement ok
+CALL ljv.set_option('data_inlining_row_limit', 0);
 
 query I
 SELECT count(*) FROM mssql_backup_apply('jv', 'ljv');
 ----
 2
 
-query TT
-SELECT DISTINCT duckdb_type, lake_type FROM ljv.__mssql_backup.columns WHERE sql_type = 'json';
+query TTT
+SELECT DISTINCT c.duckdb_type, c.lake_type, c.note IS NOT NULL FROM ljv.__mssql_backup.columns c WHERE c.sql_type = 'json' ORDER BY ALL;
 ----
-VARIANT	VARIANT
+VARIANT	VARCHAR	true
+VARIANT	VARIANT	false
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM ljv.dbo.j_corpus EXCEPT ALL SELECT * FROM jv.dbo.j_corpus)),
-       (SELECT count(*) FROM (SELECT * FROM jv.dbo.j_corpus EXCEPT ALL SELECT * FROM ljv.dbo.j_corpus));
+SELECT (SELECT count(*) FROM (SELECT * FROM ljv.dbo.j_rows EXCEPT ALL SELECT * FROM jv.dbo.j_rows)),
+       (SELECT count(*) FROM (SELECT * FROM jv.dbo.j_rows EXCEPT ALL SELECT * FROM ljv.dbo.j_rows));
 ----
 0	0
 
 statement ok
 DETACH ljv;
+
+# json_type := 'varchar': every json column its text; a later call giving 'variant' makes the tables whose json columns
+# turn VARIANTs again (another lake table) and leaves those that stay text (probed first), and is recorded. A call
+# giving another json_type with nothing to apply is refused.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_json_text.ducklake' AS ljt (DATA_PATH '{TEST_DIR}/tables_json_text/');
+
+statement ok
+CALL ljt.set_option('data_inlining_row_limit', 0);
+
+statement ok
+SET VARIABLE j1 = (SELECT backup_set_guid FROM mssql_backup_snapshots('js') WHERE snapshot_id = 1);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('js', 'ljt', json_type := 'varchar', until := getvariable('j1'));
+----
+1
+
+query TTI
+SELECT DISTINCT c.lake_type, (SELECT value FROM ljt.__mssql_backup.config WHERE key = 'json_type'),
+       (SELECT count(*) FROM (SELECT id, j::VARCHAR FROM js.dbo.j_corpus AT (VERSION => 1) EXCEPT ALL SELECT id, j FROM ljt.dbo.j_corpus))
+FROM ljt.__mssql_backup.columns c WHERE sql_type = 'json';
+----
+VARCHAR	varchar	0
+
+statement ok
+SET VARIABLE rows_id = (SELECT table_id FROM ducklake_table_info('ljt') WHERE table_name = 'j_rows');
+
+statement ok
+SET VARIABLE corpus_id = (SELECT table_id FROM ducklake_table_info('ljt') WHERE table_name = 'j_corpus');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('js', 'ljt', json_type := 'variant');
+----
+1
+
+query TTTT
+SELECT (SELECT value FROM ljt.__mssql_backup.config WHERE key = 'json_type'),
+       (SELECT lake_type FROM ljt.__mssql_backup.columns c JOIN ljt.__mssql_backup.tables t USING (object_id) WHERE t.table_name = 'j_rows' AND c.name = 'j'),
+       (SELECT table_id FROM ducklake_table_info('ljt') WHERE table_name = 'j_rows') <> getvariable('rows_id'),
+       (SELECT table_id FROM ducklake_table_info('ljt') WHERE table_name = 'j_corpus') = getvariable('corpus_id');
+----
+variant	VARIANT	true	true
+
+statement error
+SELECT * FROM mssql_backup_apply('js', 'ljt', json_type := 'varchar');
+----
+takes effect at a version applied
+
+statement ok
+DETACH ljt;
 
 # TRUNCATEs, a SWITCH OUT, partitions, REBUILDs (moves): each version equals the source.
 statement ok
@@ -655,3 +746,35 @@ SELECT count(*) FROM query(getvariable('cmp')) WHERE lake_only <> 0 OR src_only 
 0
 
 endloop
+
+# A layout a call gave that names a column the source renamed since (keys: c_rename's id became rid): the remake takes
+# the proposed one instead of failing every later call (review of #851); a layout the current call gives is as given.
+statement ok
+ATTACH 'test/data/backup/keys/*.bak' AS kl (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_layout.ducklake' AS lkl (DATA_PATH '{TEST_DIR}/tables_layout/');
+
+statement ok
+SET VARIABLE kl1 = (SELECT backup_set_guid FROM mssql_backup_snapshots('kl') WHERE snapshot_id = 1);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('kl', 'lkl', tables := ['dbo.c_rename'], until := getvariable('kl1'),
+       sorting := MAP {'dbo.c_rename': 'id DESC'}, partitioning := MAP {'dbo.c_rename': 'bucket(4, id)'});
+----
+1
+
+query I
+SELECT count(*) FROM mssql_backup_apply('kl', 'lkl');
+----
+1
+
+query TTT
+SELECT sorting, partitioning, layout_reason FROM lkl.__mssql_backup.tables WHERE table_name = 'c_rename';
+----
+rid ASC	NULL	sorted by the clustered key (spec 089 D12)
+
+query I
+SELECT count(*) FROM (SELECT * FROM lkl.dbo.c_rename EXCEPT ALL SELECT * FROM kl.dbo.c_rename);
+----
+0

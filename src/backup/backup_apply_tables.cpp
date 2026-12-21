@@ -215,17 +215,50 @@ std::string LakeTypeOf(const std::string &duckdb_type, std::string &crs) {
 	return out;
 }
 
+namespace {
+
+//! A json column's document text: as read, or a VARIANT's (the source attached with json_as 'variant') as JSON.
+std::string JsonText(const SourceColumn &column, const std::string &value) {
+	return column.duckdb_type == "VARIANT" ? "CAST(CAST(" + value + " AS JSON) AS VARCHAR)"
+										   : "CAST(" + value + " AS VARCHAR)";
+}
+
+//! The keys of a JSON text's objects, wherever nested: each `"key"` followed by a colon (an escaped quote or backslash
+//! inside one kept in it).
+std::string JsonKeys(const std::string &text) {
+	return "regexp_extract_all(" + text + ", '\"((?:[^\"\\\\]|\\\\.)*)\"\\s*:', 1)";
+}
+
+}  // namespace
+
+std::string DistinctJsonKeysSql(const std::string &source, int64_t version, const SourceTable &table,
+								const SourceColumn &column) {
+	const auto text = JsonText(column, Column("s", column.duckdb_name));
+	return "SELECT count(*) FROM (SELECT DISTINCT k FROM (SELECT unnest(" + JsonKeys(text) + ") AS k FROM " +
+		   SourceTableName(source, table) + " AS s AT (VERSION => " + std::to_string(version) + ")) LIMIT " +
+		   std::to_string(MAX_VARIANT_KEYS + 1) + ")";
+}
+
 std::string LakeValueExpression(const SourceColumn &column, const std::string &qualifier) {
 	const auto value = Column(qualifier, column.duckdb_name);
 	if (column.sql_type == "json" && column.lake_type == "VARCHAR") {
-		// The document's text: as read, or a VARIANT's (the source attached with json_as 'variant') as JSON.
-		return column.duckdb_type == "VARIANT" ? "CAST(CAST(" + value + " AS JSON) AS VARCHAR)"
-											   : "CAST(" + value + " AS VARCHAR)";
+		return JsonText(column, value);	 // the document's text
 	}
-	if (column.sql_type == "json" && column.lake_type == "VARIANT" && column.duckdb_type != "VARIANT") {
+	if (column.sql_type == "json" && column.lake_type == "VARIANT") {
 		// The text as DuckDB's JSON -> VARIANT cast reads it, as the reader's json_as 'variant' does: a document DuckDB
-		// cannot read (a lone surrogate's escape) is NULL.
-		return "TRY_CAST(TRY_CAST(CAST(" + value + " AS VARCHAR) AS JSON) AS VARIANT)";
+		// cannot read (a lone surrogate's escape) is NULL. But a document holding an integer of 9 * 10^18 or more is
+		// kept as its text, a VARCHAR in the VARIANT, exactly: the cast reads one in [2^63, 2^64) as a UINT64, which
+		// DuckLake refuses in Parquet (it fails the write), and one past 2^64 as a DOUBLE (review of #851). The test
+		// is on the text: such digits inside a string keep the document as text too.
+		const auto text = JsonText(column, value);
+		const auto parsed =
+			column.duckdb_type == "VARIANT" ? value : "TRY_CAST(TRY_CAST(" + text + " AS JSON) AS VARIANT)";
+		// So is a document of more than MAX_VARIANT_KEYS distinct keys, wherever nested (a column of many such is
+		// a VARCHAR, decided at its table's creation: DistinctJsonKeysSql); a shorter text cannot hold that many.
+		return "CASE WHEN regexp_matches(" + text +
+			   ", '(^|[^0-9.eE+\\-])(9[0-9]{18}|[1-9][0-9]{19,})([^0-9.eE]|$)') OR " + "(length(" + text + ") > " +
+			   std::to_string(4 * MAX_VARIANT_KEYS) + " AND len(list_distinct(" + JsonKeys(text) + ")) > " +
+			   std::to_string(MAX_VARIANT_KEYS) + ") THEN CAST(" + text + " AS VARIANT) ELSE " + parsed + " END";
 	}
 	if (column.duckdb_type == "VARIANT") {
 		// D6: DuckLake refuses a write holding one of these tags. A sql_variant's datetime2(0-3) is a TIMESTAMP,
@@ -265,9 +298,13 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 		t.object_id = Int(row[0]);
 		t.schema_name = Text(row[1]);
 		t.table_name = Text(row[2]);
-		if (Text(row[3]) == "unrecoverable" || !Bool(row[4])) {
+		if (Text(row[3]) == "unrecoverable") {
 			t.unrecoverable = true;
 			t.reason = row[5].IsNull() ? Text(row[3]) : Text(row[5]);
+		} else if (!Bool(row[4])) {
+			// A table the scan does not read at all (a memory-optimized one, spec 101 part 2): skipped, named, whatever
+			// the unrecoverable policy -- no later version recovers it.
+			t.unreadable = row[5].IsNull() ? std::string("the scan does not read it") : Text(row[5]);
 		}
 		for (const auto &child : ListValue::GetChildren(row[6])) {
 			const auto &f = StructValue::GetChildren(child);
@@ -381,8 +418,8 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const s
 		tables.push_back(std::move(t));
 	}
 	const auto columns = session.Query(
-		"SELECT object_id, column_id, duckdb_name, duckdb_type, lake_type IS NOT NULL, sql_type, max_length, "
-		"\"precision\", scale, \"collation\", code_page, is_nullable, is_identity, is_computed, crs FROM " +
+		"SELECT object_id, column_id, duckdb_name, duckdb_type, lake_type, sql_type, max_length, "
+		"\"precision\", scale, \"collation\", code_page, is_nullable, is_identity, is_computed, crs, note FROM " +
 		RegistryTable(lake, "columns") + " ORDER BY object_id, column_id");
 	for (const auto &row : columns) {
 		auto found = by_id.find(Int(row[0]));
@@ -404,8 +441,8 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const s
 		c.is_identity = Bool(row[12]);
 		c.is_computed = Bool(row[13]);
 		c.crs = Text(row[14]);
-		if (Bool(row[4])) {
-			t.columns.push_back({c.column_id, c.duckdb_name, c.duckdb_type});
+		if (!row[4].IsNull()) {
+			t.columns.push_back({c.column_id, c.duckdb_name, c.duckdb_type, Text(row[4]), Text(row[15])});
 		}
 		t.described.push_back(ColumnDescription(c));
 	}
@@ -602,7 +639,7 @@ std::vector<std::string> RegisterTableSql(const std::string &lake, const SourceT
 		std::string insert = "INSERT INTO " + RegistryTable(lake, "columns") +
 							 " (object_id, column_id, name, duckdb_name, sql_type, max_length, \"precision\", scale, "
 							 "\"collation\", code_page, is_nullable, is_identity, is_computed, duckdb_type, lake_type, "
-							 "crs) VALUES ";
+							 "crs, note) VALUES ";
 		for (size_t i = 0; i < all.size(); i++) {
 			const auto &c = *all[i];
 			insert += std::string(i ? ", " : "") + "(" + id + ", " + std::to_string(c.column_id) + ", " + Str(c.name) +
@@ -611,7 +648,7 @@ std::vector<std::string> RegisterTableSql(const std::string &lake, const SourceT
 					  ", " + (c.code_page ? std::to_string(c.code_page) : std::string("NULL")) + ", " +
 					  (c.is_nullable ? "true" : "false") + ", " + (c.is_identity ? "true" : "false") + ", " +
 					  (c.is_computed ? "true" : "false") + ", " + Str(c.duckdb_type) + ", " + nullable(c.lake_type) +
-					  ", " + nullable(c.crs) + ")";
+					  ", " + nullable(c.crs) + ", " + nullable(c.note) + ")";
 		}
 		sql.push_back(insert);
 	}

@@ -42,6 +42,8 @@ struct SourceColumn {
 	std::string lake_type;
 	//! A geography's or geometry's CRS, which DuckLake does not keep (D6): recorded in the registry.
 	std::string crs;
+	//! Why the lake type is not the profile's (a json column kept as text), recorded in the registry; empty: it is.
+	std::string note;
 };
 
 //! A column of a table's key (D4), as mssql_backup_indexes' `key_columns` and the registry give it.
@@ -94,6 +96,10 @@ struct RegisteredTable {
 		int32_t column_id = 0;
 		std::string duckdb_name;
 		std::string duckdb_type;
+		//! The lake's (D6): a json column's follows the call's json_type, a change of which makes the table again.
+		std::string lake_type;
+		//! Why it is not the profile's (SourceColumn::note): such a json column stays text.
+		std::string note;
 	};
 	std::vector<Column> columns;
 	//! Every column's SQL Server description as the registry keeps it (ColumnDescription), a column the lake leaves out
@@ -178,6 +184,15 @@ std::string RowCountsSql(const SourceTable &table, const RegisteredTable &regist
 
 //! D12's proposed sort, as a table's layout reason names it.
 constexpr const char *PROPOSED_SORT = "sorted by the clustered key (spec 089 D12)";
+
+//! A json column's documents hold more than this many distinct keys at its table's creation: the column is a VARCHAR in
+//! the lake, not a VARIANT (DuckDB 2.0.1's Parquet writer shreds every distinct key of a VARIANT into a column of its
+//! own, some 0.3 MB each).
+constexpr int64_t MAX_VARIANT_KEYS = 1000;
+
+//! The query that counts, up to MAX_VARIANT_KEYS + 1, the distinct keys of a json column's documents at `version`.
+std::string DistinctJsonKeysSql(const std::string &source, int64_t version, const SourceTable &table,
+								const SourceColumn &column);
 
 //! A column's SQL Server description, as `columns` records it: what a change of it at the source tells.
 std::string ColumnDescription(const SourceColumn &column);

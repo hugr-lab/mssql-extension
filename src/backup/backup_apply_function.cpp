@@ -29,6 +29,7 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <map>
 #include <set>
@@ -404,9 +405,11 @@ struct ApplyBindData : public TableFunctionData {
 	//! text.
 	std::map<std::string, std::string> sorting;
 	std::map<std::string, std::string> partitioning;
-	//! A json column's lake type, the target profile's (D6, D9): a VARIANT where the target holds one -- DuckLake does
-	//! --, else a VARCHAR (its text). Recorded at the first step in `config` (json_type), which a lake keeps.
+	//! `json_type`: a json column's lake type, 'variant' (the DuckLake profile's: Parquet prunes rowgroups by its
+	//! statistics) or 'varchar' (its text; a target holding no VARIANT has only it). Recorded in `config` (json_type):
+	//! a later call that does not give it keeps it, one that gives another makes the tables with json columns again.
 	std::string json_type = "variant";
+	bool json_type_given = false;
 
 	bool SupportStatementCache() const override {
 		return false;
@@ -576,6 +579,15 @@ unique_ptr<FunctionData> BindApply(ClientContext &context, TableFunctionBindInpu
 											kv.second.ToString());
 			}
 			data->strict_unrecoverable = policy == "strict";
+		} else if (name == "json_type") {
+			if (!kv.second.IsNull()) {
+				data->json_type = StringUtil::Lower(kv.second.ToString());
+				if (data->json_type != "variant" && data->json_type != "varchar") {
+					throw InvalidInputException("%s: json_type is 'variant' or 'varchar', not '%s'", function,
+												kv.second.ToString());
+				}
+				data->json_type_given = true;
+			}
 		} else if (name == "sorting" || name == "partitioning") {
 			auto &layout = name == "sorting" ? data->sorting : data->partitioning;
 			if (!kv.second.IsNull()) {
@@ -750,7 +762,8 @@ bool ShapeChanged(const RegisteredTable &registered, const SourceTable &table) {
 	for (size_t i = 0; i < table.columns.size(); i++) {
 		if (registered.columns[i].column_id != table.columns[i].column_id ||
 			registered.columns[i].duckdb_name != table.columns[i].duckdb_name ||
-			registered.columns[i].duckdb_type != table.columns[i].duckdb_type) {
+			registered.columns[i].duckdb_type != table.columns[i].duckdb_type ||
+			registered.columns[i].lake_type != table.columns[i].lake_type) {
 			return true;
 		}
 	}
@@ -784,7 +797,7 @@ RegisteredTable RegisteredFrom(const SourceTable &table) {
 	r.lake_table = table.table_name;
 	r.key = table.key;
 	for (const auto &c : table.columns) {
-		r.columns.push_back({c.column_id, c.duckdb_name, c.duckdb_type});
+		r.columns.push_back({c.column_id, c.duckdb_name, c.duckdb_type, c.lake_type});
 	}
 	r.described = DescribedAt(table);
 	r.sorting = table.sorting;
@@ -793,9 +806,73 @@ RegisteredTable RegisteredFrom(const SourceTable &table) {
 	return r;
 }
 
+//! Whether every column a layout's text names (DuckLake's `SET SORTED BY` / `SET PARTITIONED BY`: columns, quoted or
+//! not, sort words, transforms called by name) is one of the table's at Q: a layout kept from an earlier call that
+//! names a column since renamed or dropped would stop every later remake (review of #851).
+bool LayoutColumnsExist(const std::string &text, const SourceTable &table) {
+	static const std::set<std::string> words = {"asc", "desc", "nulls", "first", "last"};
+	std::set<std::string> columns;
+	for (const auto &c : table.columns) {
+		columns.insert(StringUtil::Lower(c.duckdb_name));
+	}
+	bool skip_collation = false;
+	for (size_t i = 0; i < text.size();) {
+		const char ch = text[i];
+		std::string name;
+		if (ch == '"') {
+			size_t j = i + 1;
+			while (j < text.size()) {
+				if (text[j] == '"' && j + 1 < text.size() && text[j + 1] == '"') {
+					name += '"';
+					j += 2;
+				} else if (text[j] == '"') {
+					break;
+				} else {
+					name += text[j++];
+				}
+			}
+			i = j + 1;
+		} else if (isalpha(static_cast<unsigned char>(ch)) || ch == '_' || static_cast<unsigned char>(ch) >= 0x80) {
+			size_t j = i;
+			while (j < text.size() && (isalnum(static_cast<unsigned char>(text[j])) || text[j] == '_' ||
+									   static_cast<unsigned char>(text[j]) >= 0x80)) {
+				j++;
+			}
+			name = text.substr(i, j - i);
+			i = j;
+			size_t k = i;
+			while (k < text.size() && isspace(static_cast<unsigned char>(text[k]))) {
+				k++;
+			}
+			if (k < text.size() && text[k] == '(') {
+				continue;  // a transform (year, bucket, ...), not a column
+			}
+			if (StringUtil::Lower(name) == "collate") {
+				skip_collation = true;	// COLLATE's name is none of the table's columns
+				continue;
+			}
+			if (words.count(StringUtil::Lower(name))) {
+				continue;
+			}
+		} else {
+			i++;
+			continue;
+		}
+		if (skip_collation) {
+			skip_collation = false;	 // quoted or not
+			continue;
+		}
+		if (!columns.count(StringUtil::Lower(name))) {
+			return false;
+		}
+	}
+	return true;
+}
+
 //! D12's layout of a table made, or made again: the call's `sorting` / `partitioning` for it, else what a call gave it
-//! before (`registered`'s), else the proposal (ReadSourceTables: the clustered key's sort). Its reason composed of
-//! these parts, so a later remake reads what was given whatever the calls in between gave.
+//! before (`registered`'s) while every column it names is still the table's, else the proposal (ReadSourceTables: the
+//! clustered key's sort). Its reason composed of these parts, so a later remake reads what was given whatever the calls
+//! in between gave. A layout this call gives is used as given (DuckLake refuses one naming no column of the table).
 void SettleLayout(const ApplyBindData &bind, const RegisteredTable *registered, SourceTable &table) {
 	const auto name = StringUtil::Lower(QualifiedName(table.schema_name, table.table_name));
 	bool sort_given = false;
@@ -804,7 +881,8 @@ void SettleLayout(const ApplyBindData &bind, const RegisteredTable *registered, 
 	if (sorting != bind.sorting.end()) {
 		table.sorting = sorting->second;
 		sort_given = true;
-	} else if (registered && registered->layout_reason.find("sorting given") != std::string::npos) {
+	} else if (registered && registered->layout_reason.find("sorting given") != std::string::npos &&
+			   LayoutColumnsExist(registered->sorting, table)) {
 		table.sorting = registered->sorting;
 		sort_given = true;
 	}
@@ -812,7 +890,8 @@ void SettleLayout(const ApplyBindData &bind, const RegisteredTable *registered, 
 	if (partitioning != bind.partitioning.end()) {
 		table.partitioning = partitioning->second;
 		partitioning_given = true;
-	} else if (registered && registered->layout_reason.find("partitioning given") != std::string::npos) {
+	} else if (registered && registered->layout_reason.find("partitioning given") != std::string::npos &&
+			   LayoutColumnsExist(registered->partitioning, table)) {
 		table.partitioning = registered->partitioning;
 		partitioning_given = true;
 	}
@@ -832,9 +911,56 @@ std::vector<std::string> TableLoadStatements(const ApplyBindData &bind, int64_t 
 	return sql;
 }
 
-//! The json columns' lake type: the one the lake was made with (`config`), else the target profile's.
+//! A json column the registry keeps as text (its note says why) stays text whatever json_type now says: the decision of
+//! its table's creation, so a table is not made again every step.
+void KeepJsonDecisions(const RegisteredTable &registered, SourceTable &table) {
+	for (auto &c : table.columns) {
+		if (c.sql_type != "json") {
+			continue;
+		}
+		for (const auto &was : registered.columns) {
+			if (was.column_id == c.column_id && was.lake_type == "VARCHAR" && !was.note.empty()) {
+				c.lake_type = was.lake_type;
+				c.note = was.note;
+			}
+		}
+	}
+}
+
+//! Whether a json column's reason for its lake type differs from the registry's (a probe decided it since).
+bool JsonNotesDiffer(const RegisteredTable &registered, const SourceTable &table) {
+	for (const auto &c : table.columns) {
+		for (const auto &was : registered.columns) {
+			if (was.column_id == c.column_id && was.note != c.note) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+//! At a table's creation (D11, or made again), a json column that would be a VARIANT whose documents hold more than
+//! MAX_VARIANT_KEYS distinct keys at `version` is a VARCHAR, with the reason (owner, 2026-12-21): DuckDB 2.0.1's
+//! Parquet writer shreds every distinct key of a VARIANT into a column of its own (measured: 1000 rows of 10 keys each
+//! their own, 3.7 GB), which DuckLake gives no way to turn off. One pass over the column's documents.
+void ProbeJsonColumns(ApplySession &session, const ApplyBindData &bind, int64_t version, SourceTable &table) {
+	for (auto &c : table.columns) {
+		if (c.sql_type != "json" || c.lake_type != "VARIANT" || !c.note.empty()) {
+			continue;
+		}
+		const auto keys = session.Query(DistinctJsonKeysSql(bind.source, version, table, c));
+		if (!keys[0][0].IsNull() && keys[0][0].GetValue<int64_t>() > MAX_VARIANT_KEYS) {
+			c.lake_type = "VARCHAR";
+			c.note = "its documents held more than " + std::to_string(MAX_VARIANT_KEYS) +
+					 " distinct keys when the table was made: kept as text (a VARIANT shreds a Parquet column a key)";
+		}
+	}
+}
+
+//! The json columns' lake type: the call's json_type, else the one the registry records (`config`), else the target
+//! profile's.
 std::string JsonTypeOf(const ApplyBindData &bind, const RegistryState &registry) {
-	return registry.json_type.empty() ? bind.json_type : registry.json_type;
+	return bind.json_type_given || registry.json_type.empty() ? bind.json_type : registry.json_type;
 }
 
 //! The tables' part of a step from the head P to Q, in `mirror` (PR 2b). Each registered table moves from its own
@@ -918,7 +1044,9 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 			auto v = version_of.find(r.applied_backup_set);
 			own_known = v != version_of.end();
 			own = own_known ? v->second : 0;
-			if (own_known && own == step.q) {
+			auto as_loaded = *found->second;
+			KeepJsonDecisions(r, as_loaded);
+			if (own_known && own == step.q && !ShapeChanged(r, as_loaded)) {
 				// Loaded ahead of this step (D11): it holds Q; the step's commit makes it follow the head.
 				work.resets_loaded = true;
 				auto loaded = r;
@@ -926,8 +1054,9 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 				work.after.push_back(std::move(loaded));
 				continue;
 			}
-			// Loaded ahead of a later version (a step cut short before): its rows are made Q's, as the snapshot says.
-			ahead = own_known && own > step.q;
+			// Loaded ahead of a later version (a step cut short before), or of this one in another shape (a json_type
+			// given since): made Q's, as the snapshot says.
+			ahead = own_known && own >= step.q;
 		}
 		// Its P is Q's on one chain and recovery fork: else (a lost P, a break, a P after Q) its rows are replaced (D7,
 		// PR 2c).
@@ -968,6 +1097,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 			continue;
 		}
 		auto table = at_q;
+		KeepJsonDecisions(r, table);
 		// D4's kept key: the registry's while the feed names no key change against it (a key added beside it, or one
 		// ranked first at Q, changes nothing), its columns named as Q names them (a key column renamed is the same
 		// column); with no feed between the two (a replaced table), Q's pick.
@@ -993,6 +1123,11 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 		next.partitioning = r.partitioning;
 		next.layout_reason = r.layout_reason;
 		const bool moved_schema = !StringUtil::CIEquals(table.schema_name, r.schema_name);
+		if (ShapeChanged(r, table)) {
+			// A json column that would turn a VARIANT (json_type given since) is probed first: one whose documents hold
+			// too many keys stays text, and the table is not made again for it.
+			ProbeJsonColumns(session, bind, q.number, table);
+		}
 		if (ShapeChanged(r, table) || moved_schema) {
 			// PR 2b: made again from Q (D5's DDL comes with PR 2c), under Q's names, with the layout it was given.
 			SettleLayout(bind, &r, table);
@@ -1041,7 +1176,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 		}
 		// The registry's rows again when what it records changed: names, the key, a column's description (a widened
 		// varchar, its nullability or collation: D5, review of #851).
-		if (renamed || key_changed || !same_chain || r.described != next.described ||
+		if (renamed || key_changed || !same_chain || r.described != next.described || JsonNotesDiffer(r, table) ||
 			r.key.size() != table.key.size() || [&] {
 				for (size_t i = 0; i < r.key.size(); i++) {
 					if (r.key[i].duckdb_name != table.key[i].duckdb_name) {
@@ -1081,7 +1216,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 	}
 	// The tables the lake lacks: loaded (D11).
 	std::vector<PlannedStatement> made;
-	for (const auto &t : source_tables) {
+	for (auto &t : source_tables) {
 		if (live_ids.count(t.object_id)) {
 			continue;
 		}
@@ -1098,13 +1233,16 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 												"names apart by case): loaded once the name is free");
 			continue;
 		}
-		// A dropped row of the same object gives way to the table loaded again.
+		// A dropped row of the same object gives way to the table loaded again, which keeps the layout a call gave it.
 		for (auto it = work.after.begin(); it != work.after.end(); ++it) {
 			if (it->object_id == t.object_id) {
+				SettleLayout(bind, &*it, t);
+				KeepJsonDecisions(*it, t);
 				work.after.erase(it);
 				break;
 			}
 		}
+		ProbeJsonColumns(session, bind, q.number, t);
 		auto c = head_changes.find(t.object_id);
 		const bool created_in_step = c != head_changes.end() && HasEvent(&c->second, "table_created");
 		// A name another table gives up in this step is free only once the step's statements ran.
@@ -1180,6 +1318,17 @@ std::vector<PlannedStatement> StepStatements(const ApplyBindData &bind, const Ap
 								  SQLString::ToString(q.backup_set) + "::UUID",
 							  ""});
 	}
+	// The json columns' lake type the step applied, recorded for the calls after it (a change of it made the tables
+	// with json columns again: their lake columns' types differ, ShapeChanged).
+	if (registry.complete && registry.json_type != JsonTypeOf(bind, registry)) {
+		const auto json_type = SQLString::ToString(JsonTypeOf(bind, registry));
+		statements.push_back({registry.json_type.empty()
+								  ? "INSERT INTO " + RegistryTable(bind.lake, "config") +
+										" (key, value, commits) VALUES ('json_type', " + json_type + ", NULL)"
+								  : "UPDATE " + RegistryTable(bind.lake, "config") + " SET value = " + json_type +
+										" WHERE key = 'json_type'",
+							  ""});
+	}
 	if (registry.complete) {
 		// Q's loads are in; a version passed over keeps no `loading` row either (its loads went with a cut-short step).
 		statements.push_back({DropLoadingSql(bind.lake, q.backup_set), ""});
@@ -1214,6 +1363,17 @@ TableScope ScopeOf(const ApplyBindData &bind, const RegistryState &registry) {
 	return registry.scope;
 }
 
+//! Nothing to apply, yet the call gives the lake another json_type: refused, not passed over -- a step makes the tables
+//! again under it, and the lake holds the newest version (review of #851).
+void RequireJsonTypeApplied(const ApplyBindData &bind, const RegistryState &registry) {
+	if (bind.json_type_given && !registry.json_type.empty() && registry.json_type != bind.json_type) {
+		throw InvalidInputException(
+			"%s: json_type := '%s' takes effect at a version applied, and the lake holds the newest (its json columns "
+			"are %s): apply it with the next version",
+			APPLY, bind.json_type, StringUtil::Upper(registry.json_type));
+	}
+}
+
 void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 	auto &session = *state.session;
 	state.registry = ReadRegistry(session, bind.lake);
@@ -1222,6 +1382,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 	auto steps = Plan(state, bind.options);
 	if (steps.empty()) {
 		RequireSourceOfRegistry(state.registry, state);
+		RequireJsonTypeApplied(bind, state.registry);
 	}
 	// The plan runs nothing: what each step would leave (the registry made, the tables loaded) is carried to the next.
 	auto registry = state.registry;
@@ -1230,7 +1391,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 	for (const auto &step : steps) {
 		const auto &q = state.versions[step.q];
 		RequireSameSource(state.registry, q);
-		auto work = PlanStepWork(session, bind, state, step, scope, JsonTypeOf(bind, state.registry), registered);
+		auto work = PlanStepWork(session, bind, state, step, scope, JsonTypeOf(bind, registry), registered);
 		int32_t commit = 0;
 		auto emit = [&](const std::vector<std::string> &statements) {
 			commit++;
@@ -1251,6 +1412,9 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 		};
 		for (const auto &load : work.loads) {
 			emit(LoadCommitStatements(bind, state, registry, step, scope, load));
+			if (!registry.complete) {
+				registry.json_type = JsonTypeOf(bind, registry);  // the first load's ConfigStartSql wrote it
+			}
 			registry.complete = true;
 			registry.head_row = true;
 		}
@@ -1261,6 +1425,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 		emit(own);
 		registry.complete = true;
 		registry.head_row = true;
+		registry.json_type = JsonTypeOf(bind, registry);
 		registered = std::move(work.after);
 		number++;
 	}
@@ -1320,6 +1485,7 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 				const auto steps = Plan(state, bind.options);
 				if (steps.empty()) {
 					RequireSourceOfRegistry(state.registry, state);
+					RequireJsonTypeApplied(bind, state.registry);
 					session.Rollback();
 					return false;
 				}
@@ -1396,6 +1562,13 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 		} catch (std::exception &e) {
 			ErrorData error(e);
 			session.Rollback();
+			if (error.Type() == ExceptionType::OUT_OF_MEMORY && JsonTypeOf(bind, state.registry) == "variant") {
+				// DuckDB's Parquet writer of a VARIANT shreds a column a distinct key (D6): name the way out.
+				throw OutOfMemoryException(
+					"%s; %s: a json column written as a VARIANT holds a Parquet column a distinct key -- json_type := "
+					"'varchar' writes its documents as text",
+					error.RawMessage(), APPLY);
+			}
 			if (!ApplySession::IsConflict(error)) {
 				error.Throw();
 			}
@@ -1649,6 +1822,7 @@ void AddApplyParameters(TableFunction &function, bool apply) {
 	function.GetSignature().AddKeywordOnly("schemas", LogicalType::ANY, Value());
 	function.GetSignature().AddKeywordOnly("initial_load", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 	function.GetSignature().AddKeywordOnly("unrecoverable", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+	function.GetSignature().AddKeywordOnly("json_type", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 	const auto layout = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
 	function.GetSignature().AddKeywordOnly("sorting", layout, Value(layout));
 	function.GetSignature().AddKeywordOnly("partitioning", layout, Value(layout));
