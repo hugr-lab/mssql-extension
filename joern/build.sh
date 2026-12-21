@@ -61,7 +61,24 @@ tds)
 	STAGE="$OUT_DIR/stage-tds"
 	rm -rf "$STAGE"
 	mkdir -p "$STAGE/src/tds" "$STAGE/src/connection" "$STAGE/src/codec/staging"
-	ln -s "$ROOT/src/include" "$STAGE/src/include"
+	# The headers, less the backup reader's (src/include/backup, src/include/catalog/backup): no file of this scope
+	# includes them, and in the graph their inline parsers counted as wire-parsing methods (q1) that no harness of
+	# this scope reaches (q9), though fuzz/'s fuzz_backup_* harnesses cover them -- which roughly doubled both. They
+	# are still on the include path, and the `all` scope still has them.
+	stage_headers() { # $1 = a directory under src/include, relative
+		local entry rel
+		mkdir -p "$STAGE/src/include/$1"
+		for entry in "$ROOT/src/include/$1"/*; do
+			rel="${1:+$1/}$(basename "$entry")"
+			case "$rel" in
+			backup) ;;
+			catalog) stage_headers catalog ;;
+			catalog/backup) ;;
+			*) ln -s "$entry" "$STAGE/src/include/$rel" ;;
+			esac
+		done
+	}
+	stage_headers ""
 	for d in "$ROOT"/src/tds/*; do ln -s "$d" "$STAGE/src/tds/$(basename "$d")"; done
 	ln -s "$ROOT/src/connection/instance_resolver.cpp" "$STAGE/src/connection/instance_resolver.cpp"
 	ln -s "$ROOT/src/codec/staging/row_stager.cpp" "$STAGE/src/codec/staging/row_stager.cpp"
