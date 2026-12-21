@@ -1274,6 +1274,237 @@ SELECT count(*) FROM (SELECT id, row_number() OVER (ORDER BY v_cyr, id) FROM ou_
 ----
 0
 
+# =============================================================================
+# A RANGE frame's ORDER BY list is at most 900 bytes (review of #847)
+# =============================================================================
+
+# The server refuses a longer one (8729), or a varbinary(max) in it (8728): the bytes of the key, 4 for the length that
+# breaks its tie, 4 for the CASE placing NULLs, every key summed. Such a window is DuckDB's: an aggregate, FIRST_VALUE
+# or LAST_VALUE over a RANGE frame, the default one included. ROWS frames, the whole partition and the functions that
+# take no frame have no such bound and stay the server's.
+statement ok
+SELECT mssql_exec('ou_off', 'DROP TABLE IF EXISTS dbo.OW; CREATE TABLE dbo.OW (id int PRIMARY KEY, x int NOT NULL,
+  n150 nvarchar(150) COLLATE Latin1_General_100_CI_AS NOT NULL,
+  n298 nvarchar(298) COLLATE Latin1_General_100_CI_AS NULL,
+  n299 nvarchar(299) COLLATE Latin1_General_100_CI_AS NOT NULL,
+  n400 nvarchar(400) COLLATE Latin1_General_100_CI_AS NOT NULL,
+  n4000 nvarchar(4000) COLLATE Latin1_General_100_CI_AS NOT NULL,
+  u896 varchar(896) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL,
+  u897 varchar(897) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL)');
+
+statement ok
+SELECT mssql_exec('ou_off', 'INSERT INTO dbo.OW SELECT id, id * 10, v, NULLIF(v, N''Z''), v, v, v, v, v FROM (VALUES
+  (1, N''b''), (2, N''a''), (3, N''B''), (4, NCHAR(0xE9)), (5, N''a''), (6, N''Z''), (7, N''ab''), (8, NCHAR(0xD83D) + NCHAR(0xDE00)), (9, NCHAR(0xFF41))) t(id, v)');
+
+statement ok
+SELECT mssql_invalidate_cache('ou_on');
+
+statement ok
+SELECT mssql_invalidate_cache('ou_off');
+
+# Past the bound: DuckDB computes the window (nothing converted is sent), where the server failed the statement. The
+# LIMIT makes each statement one worth sending whole
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n400) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n400) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n400) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n400 DESC) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n400 DESC) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n400 DESC) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, avg(x) OVER (PARTITION BY x ORDER BY n400) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, avg(x) OVER (PARTITION BY x ORDER BY n400) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, avg(x) OVER (PARTITION BY x ORDER BY n400) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, first_value(x) OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, first_value(x) OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, first_value(x) OVER (ORDER BY n400, id) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, last_value(x) OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, last_value(x) OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, last_value(x) OVER (ORDER BY n400, id) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n400 RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n400 RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n400 RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# varbinary(max)
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n4000) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n4000) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n4000) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# 897 bytes and the length's 4: 901
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY n299) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, count(*) OVER (ORDER BY n299) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, count(*) OVER (ORDER BY n299) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# a UTF-8 varchar's own bytes alike: 901
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY u897) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY u897) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY u897) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# 894, the length's 4 and the CASE's 4: 902
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n298) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n298) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n298) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# every key counts
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n150, n299) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<!REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n150, n299) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n150, n299) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# At the bound or without one: the server's
+# no CASE: 898
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n298 NULLS FIRST) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n298 NULLS FIRST) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n298 NULLS FIRST) AS w FROM ou_off.dbo.OW));
+----
+0
+
+# 900
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY u896) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY u896) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY u896) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n150) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n150) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n150) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n400, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n400, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n400, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, sum(x) OVER (ORDER BY n400 RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, sum(x) OVER (ORDER BY n400 RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, sum(x) OVER (ORDER BY n400 RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, row_number() OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, row_number() OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, row_number() OVER (ORDER BY n400, id) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, rank() OVER (ORDER BY n4000) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, rank() OVER (ORDER BY n4000) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, rank() OVER (ORDER BY n4000) AS w FROM ou_off.dbo.OW));
+----
+0
+
+query II
+EXPLAIN SELECT id, lag(x) OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20;
+----
+physical_plan	<REGEX>:.*varbinary.*
+
+query I
+SELECT count(*) FROM ((SELECT id, lag(x) OVER (ORDER BY n400, id) AS w FROM ou_on.dbo.OW ORDER BY id LIMIT 20) EXCEPT ALL (SELECT id, lag(x) OVER (ORDER BY n400, id) AS w FROM ou_off.dbo.OW));
+----
+0
+
+statement ok
+SELECT mssql_exec('ou_off', 'DROP TABLE dbo.OW');
+
 statement ok
 SELECT mssql_exec('ou_off', 'DROP TABLE dbo.OU');
 

@@ -179,6 +179,8 @@ struct MSSQLColumnInfo {
 	//! server spent 3 s of CPU on 2M rows of a varchar(20), sized 0.95 s (2025, spec 094 X6). Varbinary pads the
 	//! shorter value with zero bytes, so values that differ only in trailing NULs compare equal.
 	string Utf8BytesSql(const string &column_sql) const;
+	//! The most bytes of Utf8BytesSql's value (of a UTF-8 varchar's own bytes too); past every bound for a MAX column.
+	idx_t Utf8BytesLength() const;
 	//! A fixed-length string, `char(n)` / `nchar(n)`: stored blank-padded to its length and read trimmed, so what the
 	//! server matches against it (LIKE) is the padded value, not the one DuckDB reads (#653).
 	bool IsBlankPadded() const;

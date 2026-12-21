@@ -31,7 +31,13 @@ static bool SeenBefore(std::vector<std::string> &keys, const std::string &key) {
 	return false;
 }
 
-bool NodeWriter::WriteSortKeyTerm(const OrderByNode &node, const Operand &key, bool is_last_key, std::string &term) {
+//! A key other than a string's bytes, at most: a decimal(38)'s 17 bytes, the widest type OrdersLikeDuckDB takes.
+static constexpr idx_t FIXED_KEY_BYTES = 17;
+//! An int, the type of the term placing NULLs (CASE) and of the one breaking a bytes key's tie (DATALENGTH).
+static constexpr idx_t INT_TERM_BYTES = 4;
+
+bool NodeWriter::WriteSortKeyTerm(const OrderByNode &node, const Operand &key, bool is_last_key, std::string &term,
+								  idx_t &bytes) {
 	OrderType type;
 	OrderByNullType null_order;
 	OrderDirection(node, type, null_order);
@@ -47,6 +53,8 @@ bool NodeWriter::WriteSortKeyTerm(const OrderByNode &node, const Operand &key, b
 		if (!OrderTerm(fragment, key.sql, type, null_order, key.column->is_nullable, true, term)) {
 			return Veto("an ordering by " + key.column->name + ": NULL placement");
 		}
+		bytes = fragment == key.sql ? FIXED_KEY_BYTES : key.column->Utf8BytesLength() + INT_TERM_BYTES;
+		bytes += StringUtil::StartsWith(term, "CASE WHEN ") ? INT_TERM_BYTES : 0;
 		term += BytesTieBreak(fragment, key.sql, *key.column, type == OrderType::DESCENDING);
 		return true;
 	}
@@ -56,10 +64,12 @@ bool NodeWriter::WriteSortKeyTerm(const OrderByNode &node, const Operand &key, b
 	if (!OrderTerm(key.sql, key.sql, type, null_order, !key.not_null, true, term)) {
 		return Veto("an ordering by " + node.expression->ToString() + ": NULL placement");
 	}
+	bytes = FIXED_KEY_BYTES + INT_TERM_BYTES;
 	return true;
 }
 
-bool NodeWriter::WriteSortKeys(const std::vector<OrderByNode> &orders, std::string &sql) {
+bool NodeWriter::WriteSortKeys(const std::vector<OrderByNode> &orders, std::string &sql, idx_t &bytes) {
+	bytes = 0;
 	std::vector<std::string> keys;
 	for (idx_t key_index = 0; key_index < orders.size(); key_index++) {
 		auto &node = orders[key_index];
@@ -76,9 +86,11 @@ bool NodeWriter::WriteSortKeys(const std::vector<OrderByNode> &orders, std::stri
 			continue;
 		}
 		std::string term;
-		if (!WriteSortKeyTerm(node, key, is_last_key, term)) {
+		idx_t term_bytes = 0;
+		if (!WriteSortKeyTerm(node, key, is_last_key, term, term_bytes)) {
 			return false;
 		}
+		bytes += term_bytes;
 		sql += (sql.empty() ? "" : ", ") + term;
 	}
 	return true;

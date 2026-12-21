@@ -6,6 +6,7 @@
 #include "codec/target_string_type.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/extension_type_info.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "query/mssql_identifier.hpp"
 
@@ -579,6 +580,14 @@ static string SizedOrMax(const char *name, size_t k, bool is_max, size_t bound) 
 		return string(name) + "(max)";
 	}
 	return string(name) + "(" + std::to_string(k == 0 ? 1 : k) + ")";
+}
+
+idx_t MSSQLColumnInfo::Utf8BytesLength() const {
+	if (max_length < 0) {
+		return NumericLimits<int32_t>::Maximum();
+	}
+	const idx_t length = static_cast<idx_t>(max_length);
+	return !is_unicode && is_utf8 ? length : 3 * (is_unicode ? length / 2 : length);
 }
 
 string MSSQLColumnInfo::Utf8BytesSql(const string &column_sql) const {

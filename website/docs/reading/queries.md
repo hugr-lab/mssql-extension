@@ -441,7 +441,10 @@ only when SQL Server sorts it the way DuckDB would:
   extension reads it, a lone surrogate as U+FFFD). In a statement sent whole the
   same key goes inside a subquery, a CTE, a window or an aggregate's `ORDER BY`;
   a statement's own `ORDER BY` with no `LIMIT` is sorted by DuckDB, since every
-  row comes back anyway and the conversion costs the server CPU;
+  row comes back anyway and the conversion costs the server CPU. An aggregate,
+  `first_value` or `last_value` window over a `RANGE` frame (the default) stays in
+  DuckDB when its `ORDER BY` keys pass 900 bytes, which the server refuses: an
+  `nvarchar` of about 300 characters or more;
 - never a `varchar(max)` / `nvarchar(max)`, a string before SQL Server 2019
   other than a UTF-8 `varchar` (a code page's bytes are its own; UTF-16 order
   puts a character above the BMP, an emoji, before U+E000–U+FFFF; DuckDB after),

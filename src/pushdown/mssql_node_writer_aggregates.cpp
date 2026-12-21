@@ -372,7 +372,8 @@ bool NodeWriter::WriteStringAgg(const AggregateCall &call, const Operand &arg, c
 	std::string order;
 	if (call.orders && !call.orders->empty()) {
 		in_aggregate_ = true;
-		const bool written = WriteSortKeys(*call.orders, order);
+		idx_t bytes;  // no bound here: a RANGE frame's alone
+		const bool written = WriteSortKeys(*call.orders, order, bytes);
 		in_aggregate_ = false;
 		if (!written) {
 			return false;

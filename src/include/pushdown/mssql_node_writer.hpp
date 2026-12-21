@@ -780,8 +780,10 @@ private:
 	//! position. The server sorts these rows whatever the key, so a UTF-8
 	//! varchar goes by its bytes and NULL placement is emulated without the
 	//! LIMIT a statement's ORDER BY needs for either (spec 079 PR E2).
-	bool WriteSortKeys(const std::vector<OrderByNode> &orders, std::string &sql);
-	bool WriteSortKeyTerm(const OrderByNode &node, const Operand &key, bool is_last_key, std::string &term);
+	//! `bytes`: the size the server counts for the list, at most (a RANGE frame's is bounded: WriteOver).
+	bool WriteSortKeys(const std::vector<OrderByNode> &orders, std::string &sql, idx_t &bytes);
+	bool WriteSortKeyTerm(const OrderByNode &node, const Operand &key, bool is_last_key, std::string &term,
+						  idx_t &bytes);
 	bool ConstantCount(const ParsedExpression &expr, int64_t &out, const char *what = "LIMIT / OFFSET");
 
 	const SQLWriterOptions &options_;
