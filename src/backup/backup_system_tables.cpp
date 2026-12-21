@@ -270,8 +270,13 @@ void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std
 		}
 		return false;
 	};
+	// Spec 090 C2a: a log version's copies (LogVersionCopy) are no state -- it is read under recovery only, its final
+	// catalog over recovered pages --, and its path's log backups may carry allocation pages newer than them (a
+	// BULK_LOGGED window's extent 0): a page the path laid out after them is pending there, passed over -- the copy's
+	// catalog then holds the base's rows of the table, the recovered one every row.
+	const bool log_copy = store.LogVersionCopy();
 	auto read_in = [&](const ExtentCopy &extent, const PagePointer &at, Page &out) {
-		if (!recovered) {
+		if (!recovered && !log_copy) {
 			return ReadUnitDataPageIn(store, extent, unit, at, table, out);
 		}
 		try {
@@ -279,8 +284,11 @@ void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std
 		} catch (UnreadablePageError &) {
 			throw;
 		} catch (PendingPageError &e) {
-			return passed_over(at, e);
+			return recovered ? passed_over(at, e) : false;
 		} catch (ZeroCopyError &e) {
+			if (!recovered) {
+				throw;
+			}
 			return passed_over(at, e);
 		}
 	};
@@ -1257,7 +1265,7 @@ void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, con
 
 AuPages ReadUnitChain(const PageStore &store, const SysAllocUnit &unit) {
 	const RecoveredPages *recovered = store.Recovered();
-	AuPages pages = ReadIamChain(store, unit.first_iam, unit.auid, recovered != nullptr);
+	AuPages pages = ReadIamChain(store, unit.first_iam, unit.auid, recovered != nullptr || store.LogVersionCopy());
 	// An IAM page whose bits are all set lists 511,232 pages: no unit lists more pages than the backup
 	// carries (review of #549), and the list is built once at its size. Over recovered pages, its bits redone, a unit
 	// lists the extents the tail took too, each holding a page the tail laid out (the oracle lane's 2017 load_full:

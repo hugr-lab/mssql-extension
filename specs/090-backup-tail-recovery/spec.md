@@ -1169,6 +1169,24 @@ log backups (R§8 phase 4 stays out).
       filegroup 1 is named PRIMARY whatever its SFGI says, and a zero UniqueId is none. IsDamaged (0x20, as
       documented: a backup WITH CONTINUE_AFTER_ERROR over a damaged page) is not met yet.
     - The committed `bulk_logged` set (a BULK_LOGGED window, a copy-only log backup with bulk data) is a case too.
+    - *A log version's copy under a BULK_LOGGED window's allocation (found by 089 PR 2b, 2026-12-21; fixed after C4b):*
+      `chain`'s history without its differentials -- the full and c00-c14's log backups, a log version's path the full
+      and every log backup to it -- failed to open c12's version and after ("page 1:745 is live, and its copy is not a
+      page", reading syscsrowgroups). A log version's copies are its base's pages with its path's log backups' data
+      sections over them, and its allocation is read through the same overlay: c12's log backup, a BULK_LOGGED
+      window's, carries extent 0 (PFS, GAM, SGAM) in its data section, so 1:745 -- formatted by c11's log --
+      is live by allocation newer than its only copy (the full's zeros). Along the differentials' path c10's
+      differential is the base and the page passed unnoticed. Such a copy is no state (a log version is read under
+      recovery only): `PageStore::MarkLogVersionCopy` (OpenBackupPages, for a log version's pages) makes a live page
+      whose copy is a zero unit, a pad or none Pending there -- "laid out by a log backup of the log version's path,
+      after its copy" --, and every catalog table's walk there (ForEachDataPage, its IAM chain) passes such a page
+      over: the copy's catalog holds the base's rows of the table, the recovered one every row (review: not the
+      columnstore metadata alone). Data versions are never marked; over recovered pages (a recovered store is made
+      without the mark) such a page is checked as any other, and recovery's CopyOf took any copy that did not read as
+      Pending already. A locator's fault or a short backup in a log version's copies is told by the recovered store
+      then, not at the copy. `mssql_backup_chain_log_path.test`: c12's to c14's versions open, the latest the default,
+      and their tables read both ways as the same points along the differentials' path (all 15 log points' 185
+      tables compared while fixing, 0 differences).
     - RESTORE ... WITH RECOVERY at every point (STOPAT points with C5): every version's tables equal to it, on
       2017-2025 (acceptance 9).
   - **C3, P -> Q over redo** (4 d), after 089's PR 1a, since it touches the change listing. Within one base, the

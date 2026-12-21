@@ -973,6 +973,9 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 		throw FormatError("backup file \"" + first + "\": " + e.what());
 	}
 	pages->store.reset(new PageStore(pages->index, *pages->allocation));
+	if (log_extents) {
+		pages->store->MarkLogVersionCopy();	 // spec 090 C2a: its allocation may be newer than its copies
+	}
 	return pages;
 }
 

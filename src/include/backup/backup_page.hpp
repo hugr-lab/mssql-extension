@@ -281,6 +281,18 @@ public:
 	const RecoveredPages *Recovered() const {
 		return recovered_;
 	}
+	//! Spec 090 C2a: this store reads a log version's copies -- its base's pages, the data sections of its path's log
+	//! backups over them (a BULK_LOGGED window's extents) -- and its allocation as they are: set by OpenBackupPages
+	//! before the store is shared. Those sections can carry allocation pages (PFS, GAM: extent 0) newer than a data
+	//! page's copy, so a live page whose copy is a zero unit, a pad or none is one a log backup of the path laid out,
+	//! which only recovery holds: Pending here, never a ZeroCopyError. Over recovered pages (a recovered store, made
+	//! without it) such a page is checked as any other.
+	void MarkLogVersionCopy() {
+		log_version_copy_ = true;
+	}
+	bool LogVersionCopy() const {
+		return log_version_copy_ && !recovered_;
+	}
 
 private:
 	//! Whether the backup has a data pass after the first (one that ran under changes, 2019 and later).
@@ -299,9 +311,13 @@ private:
 	//! The recovered page `file`:`page` into `out` (its header read); false when recovery did not rebuild it.
 	bool FromRecovered(uint16_t file, uint32_t page, Page &out) const;
 
+	//! A pending page's error: the log version's path, or the backup's tail.
+	[[noreturn]] void ThrowPending(const PagePointer &p) const;
+
 	const PageIndex &index_;
 	const AllocationMap &allocation_;
 	const RecoveredPages *recovered_;
+	bool log_version_copy_ = false;
 };
 
 }  // namespace backup

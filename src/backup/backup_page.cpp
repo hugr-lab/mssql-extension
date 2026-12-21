@@ -97,17 +97,26 @@ bool PageStore::FromRecovered(uint16_t file, uint32_t page, Page &out) const {
 	return true;
 }
 
+void PageStore::ThrowPending(const PagePointer &p) const {
+	if (LogVersionCopy()) {
+		throw PendingPageError("backup: page " + p.ToString() +
+								   " was laid out by a log backup of the log version's path, after its copy: its "
+								   "content is recovery's",
+							   this);
+	}
+	throw PendingPageError("backup: page " + p.ToString() +
+							   " became live while the backup ran: its content is in the backup's log tail only (a "
+							   "fuzzy backup), replayed only under recovery := true",
+						   this);
+}
+
 bool PageStore::Read(uint16_t file, uint32_t page, Page &out) const {
 	const PageState state = Fetch(file, page, out);
 	if (state == PageState::Pending) {
 		PagePointer p;
 		p.file = file;
 		p.page = page;
-		throw PendingPageError(
-			"backup: page " + p.ToString() +
-				" became live while the backup ran: its content is in the backup's log tail only (a fuzzy "
-				"backup), replayed only under recovery := true",
-			this);
+		ThrowPending(p);
 	}
 	return state == PageState::Present;
 }
@@ -232,11 +241,7 @@ bool PageStore::ReadIn(const ExtentCopy &extent, uint32_t page, Page &out) const
 		PagePointer p;
 		p.file = extent.file;
 		p.page = page;
-		throw PendingPageError(
-			"backup: page " + p.ToString() +
-				" became live while the backup ran: its content is in the backup's log tail only (a fuzzy "
-				"backup), replayed only under recovery := true",
-			this);
+		ThrowPending(p);
 	}
 	return state == PageState::Present;
 }
@@ -245,7 +250,11 @@ PageState PageStore::CheckCopy(const PagePointer &want, bool copied, Page &out) 
 	// Spec 090: over recovered pages, a page the tail laid out that recovery holds no state of -- an index's page, no
 	// row of a recovered unit -- has no copy to find (its extent taken after the copy, now on its unit's IAM chain):
 	// Pending, as a page taken into use while the backup ran is (lane 2022, load_full: 1:49196).
-	const bool laid_out = recovered_ && recovered_->Meta().owner.count(RecoveredPages::Key(want.file, want.page));
+	// Spec 090 C2a: a log version's copies under allocation pages a log backup of its path carried, newer than them
+	// (LogVersionCopy): a live page with no copy of its time is one the path laid out -- Pending, recovery's.
+	const bool recovered_owner =
+		recovered_ && recovered_->Meta().owner.count(RecoveredPages::Key(want.file, want.page));
+	const bool laid_out = LogVersionCopy() || recovered_owner;
 	if (!copied) {
 		if (laid_out) {
 			return PageState::Pending;
@@ -269,6 +278,9 @@ PageState PageStore::CheckCopy(const PagePointer &want, bool copied, Page &out) 
 		// id, an LSN and a flag set). A unit with bytes in it that names another page is a misplaced copy, a
 		// locator's fault: refused, never taken for Pending (as IsPendingCopy draws it; review of #591).
 		if (out.header.version == 0 && ZeroOrNamesItself(want, out)) {
+			if (LogVersionCopy()) {
+				return PageState::Pending;
+			}
 			throw ZeroCopyError(message, want, this);
 		}
 		throw FormatError(message);
@@ -289,7 +301,7 @@ PageState PageStore::CheckCopy(const PagePointer &want, bool copied, Page &out) 
 		throw FormatError("backup: the copy of page " + want.ToString() + " says it is page " +
 						  out.header.page_id.ToString());
 	}
-	if (laid_out) {
+	if (recovered_owner) {
 		// Laid out by the tail after this copy was taken, with no state recovered: the copy is an earlier use's -- an
 		// extent freed and taken again, the copy a full's under a differential that does not carry it -- and holds
 		// none of what the page holds now (review of spec 090 PR 3: a stale leaf read where an interior page is).

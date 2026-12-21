@@ -1,0 +1,105 @@
+# name: test/sql/backup/mssql_backup_chain_log_path.test
+# description: Spec 090 C2a: a log version whose path's log backups carry allocation pages newer than its base's copies -- a BULK_LOGGED window's data section holding extent 0 -- opens, its pages laid out along the path read as recovery gives them
+# group: [mssql]
+#
+# test/data/backup/chain without its differentials: c00's full and c00-c14's log backups, a history of 16 versions, each
+# log version's path the full and every log backup up to it. c11's log formats page 1:745 (syscsrowgroups' index); c12's
+# log backup, a BULK_LOGGED window's, carries extent 0 (PFS, GAM, SGAM) in its data section, so from c12's version on
+# the page is live by allocation pages newer than its only copy (the full's: zeros). That copy is no state (a log
+# version is read under recovery only): the page is pending there, one its path laid out, and the copy's catalog names
+# the columnstore metadata it holds as unread, where the open failed ("page 1:745 is live, and its copy is not a page";
+# found by 089 PR 2b); the recovered catalog reads it. Tables of the log versions are checked against the same points
+# read along the differentials' path, where c10's differential is the base.
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+ATTACH 'test/data/backup/chain/chain_c*_[fl]*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'test/data/backup/chain/*.[bt][ar][kn]' AS ch (TYPE mssql_backup, history true, recovery true);
+
+query II
+SELECT count(*), max(snapshot_id) FROM mssql_backup_snapshots('src');
+----
+16	16
+
+# c12's, c13's and c14's log versions open: their catalogs listed.
+query I
+SELECT count(*) > 100 FROM mssql_backup_tables('src', version := 14);
+----
+true
+
+query I
+SELECT count(*) > 100 FROM mssql_backup_tables('src', version := 16);
+----
+true
+
+# The latest version is the default (the ATTACH read it): c14's log.
+query I
+SELECT count(*) = (SELECT count(*) FROM ch.dbo.cci_ds AT (VERSION => 21)) FROM src.dbo.cci_ds;
+----
+true
+
+# cci_bulk, loaded in the BULK_LOGGED window as compressed rowgroups, and cci_bm, its second rowgroup loaded there and
+# T3's deletes after it: as the differentials' path reads the same points (versions 18 and 21 there).
+query II
+SELECT count(*), sum(id) FROM src.dbo.cci_bulk AT (VERSION => 14);
+----
+102400	5242931200
+
+query I
+SELECT count(*) FROM (SELECT * FROM src.dbo.cci_bulk AT (VERSION => 14) EXCEPT ALL SELECT * FROM ch.dbo.cci_bulk AT (VERSION => 18));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM src.dbo.cci_bm AT (VERSION => 16) EXCEPT ALL SELECT * FROM ch.dbo.cci_bm AT (VERSION => 21));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM ch.dbo.cci_bm AT (VERSION => 21) EXCEPT ALL SELECT * FROM src.dbo.cci_bm AT (VERSION => 16));
+----
+0
+
+# The tables of c13's version, both ways, as the differentials' path reads them (version 19 there): none missing, none
+# more, every row of k and lob_t in both.
+query I
+SELECT count(*) FROM (SELECT table_name FROM mssql_backup_tables('src', version := 15) EXCEPT SELECT table_name FROM mssql_backup_tables('ch', version := 19));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT table_name FROM mssql_backup_tables('ch', version := 19) EXCEPT SELECT table_name FROM mssql_backup_tables('src', version := 15));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM src.dbo.k AT (VERSION => 15) EXCEPT ALL SELECT * FROM ch.dbo.k AT (VERSION => 19));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM ch.dbo.k AT (VERSION => 19) EXCEPT ALL SELECT * FROM src.dbo.k AT (VERSION => 15));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM src.dbo.lob_t AT (VERSION => 15) EXCEPT ALL SELECT * FROM ch.dbo.lob_t AT (VERSION => 19));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM ch.dbo.lob_t AT (VERSION => 19) EXCEPT ALL SELECT * FROM src.dbo.lob_t AT (VERSION => 15));
+----
+0
+
+# cci_bulk both ways too.
+query I
+SELECT count(*) FROM (SELECT * FROM ch.dbo.cci_bulk AT (VERSION => 18) EXCEPT ALL SELECT * FROM src.dbo.cci_bulk AT (VERSION => 14));
+----
+0

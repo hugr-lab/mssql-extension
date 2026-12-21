@@ -1162,7 +1162,8 @@ void RegisterBackupTableChangesFunctions(ExtensionLoader &loader, const vector<L
 		 "mssql_backup_schema_changes takes them. Under recovery := true (else an attached backup's ATTACH option) "
 		 "both states as RESTORE ... WITH RECOVERY leaves them, the pages written past the older one's watermark "
 		 "compared (the lower of its LastLSN and its oldest open transaction's BEGIN); a table recovery does not cover "
-		 "in a state it is read in is refused by name."},
+		 "in a state it is read in is refused by name, unless the step between them, read from log backups, touched "
+		 "none of it (no page of it written, its catalog rows alike): no rows then, nothing recovered or read."},
 		{"mssql_backup_table_insertions", TableInsertionsBind,
 		 "The rows an importer inserts for a table between two states of a backup history: the inserts and the "
 		 "updates' new rows (mssql_backup_table_changes' insert and update_postimage)."},
