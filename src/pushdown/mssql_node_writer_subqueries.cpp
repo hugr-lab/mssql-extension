@@ -234,6 +234,7 @@ bool NodeWriter::WriteScalarSubquery(const SubqueryExpression &subquery, Operand
 	WrittenQuery inner_out;
 	NodeWriter inner(*this, inner_out, Correlated());
 	inner.in_expression_ = true;
+	inner.result_computed_with_ = true;
 	if (!WriteSubqueryNode(subquery, inner, 1)) {
 		return false;
 	}

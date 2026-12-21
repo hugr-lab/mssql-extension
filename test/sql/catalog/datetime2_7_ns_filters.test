@@ -40,6 +40,12 @@ statement ok
 SELECT mssql_exec('d27s', 'DROP TABLE IF EXISTS dbo.D27Copy; CREATE TABLE dbo.D27Copy (id int PRIMARY KEY, d27 datetime2(7) NULL)');
 
 statement ok
+SELECT mssql_exec('d27s', 'DROP TABLE IF EXISTS dbo.D27T; CREATE TABLE dbo.D27T (id int PRIMARY KEY, d27 datetime2(7) NULL); INSERT INTO dbo.D27T VALUES (1, ''2000-01-01''), (2, ''2000-01-01''), (3, ''2000-01-01'')');
+
+statement ok
+SELECT mssql_exec('d27s', 'DROP TABLE IF EXISTS dbo.D27S; CREATE TABLE dbo.D27S (id int PRIMARY KEY, d27 datetime2(7) NULL); INSERT INTO dbo.D27S VALUES (1, ''2026-05-01''), (2, ''2300-01-01''), (3, NULL)');
+
+statement ok
 SELECT mssql_invalidate_cache('d27s');
 
 statement ok
@@ -187,6 +193,22 @@ SELECT count(*), sum(id) FROM d27w.dbo.D27R a WHERE EXISTS (SELECT 1 FROM d27w.d
 ----
 5	23
 
+# a scalar subquery's result is the value the read gives too (review of #842): ids 2 and 3 are 2 5
+query II
+EXPLAIN SELECT count(*), sum(t.id) FROM d27w.dbo.D27T t WHERE (SELECT s.d27 FROM d27w.dbo.D27S s WHERE s.id = t.id) IS NULL;
+----
+physical_plan	<REGEX>:.*\(SELECT CASE WHEN \([^ ]*\[d27\] IS NOT NULL AND .* THEN [^ ]*\[d27\] END AS \[d27\] FROM .*
+
+query II
+SELECT count(*), sum(t.id) FROM d27w.dbo.D27T t WHERE (SELECT s.d27 FROM d27w.dbo.D27S s WHERE s.id = t.id) IS NULL;
+----
+2	5
+
+query II
+SELECT count(*), sum(t.id) FROM d27s.dbo.D27T t WHERE (SELECT s.d27 FROM d27s.dbo.D27S s WHERE s.id = t.id) IS NULL;
+----
+2	5
+
 # a comparison stays with DuckDB's catalog scan, and answers over the values read
 query II
 SELECT count(*), sum(id) FROM d27w.dbo.D27R WHERE d27 > TIMESTAMP '2027-01-01';
@@ -250,6 +272,20 @@ SELECT list(id ORDER BY id) FROM mssql_scan('d27s', 'SELECT id FROM dbo.D27R WHE
 ----
 [7]
 
+# an UPDATE sent whole that sets the column from a scalar subquery stores the value read, as the shipped path does
+query II
+EXPLAIN UPDATE d27w.dbo.D27T SET d27 = (SELECT s.d27 FROM d27w.dbo.D27S s WHERE s.id = D27T.id);
+----
+physical_plan	<REGEX>:.*\(SELECT CASE WHEN \([^ ]*\[d27\] IS NOT NULL AND .* THEN [^ ]*\[d27\] END AS \[d27\] FROM .*
+
+statement ok
+UPDATE d27w.dbo.D27T SET d27 = (SELECT s.d27 FROM d27w.dbo.D27S s WHERE s.id = D27T.id);
+
+query T
+SELECT list(id ORDER BY id) FROM mssql_scan('d27s', 'SELECT id FROM dbo.D27T WHERE d27 IS NULL');
+----
+[2, 3]
+
 # an INSERT ... SELECT sent whole stores what DuckDB reads: NULL past 1677-2262
 query II
 EXPLAIN INSERT INTO d27w.dbo.D27Copy SELECT id, d27 FROM d27w.dbo.D27R;
@@ -265,7 +301,7 @@ SELECT list(id ORDER BY id) FROM mssql_scan('d27s', 'SELECT id FROM dbo.D27Copy 
 [2, 3, 4, 6, 8]
 
 statement ok
-SELECT mssql_exec('d27s', 'DROP TABLE dbo.D27R; DROP TABLE dbo.D27Copy');
+SELECT mssql_exec('d27s', 'DROP TABLE dbo.D27R; DROP TABLE dbo.D27Copy; DROP TABLE dbo.D27T; DROP TABLE dbo.D27S');
 
 statement ok
 DETACH d27s;

@@ -879,6 +879,10 @@ private:
 	idx_t cte_parent_limit_ = DConstants::INVALID_INDEX;
 	//! A subquery expression's node: evaluated per row of the node around it.
 	bool in_expression_ = false;
+	//! A scalar subquery's node: its result is a value the node around it computes with, compares or stores -- a
+	//! datetime2(7) read as TIMESTAMP_NS is the value the read gives there (#806). Selected as a result itself it
+	//! comes back NULL from the server, with no WARNING from the read.
+	bool result_computed_with_ = false;
 	//! A derived table (or inlined CTE) whose own joins are of uncertain gain:
 	//! this node's gain is uncertain too unless it reduces the rows.
 	bool derived_uncertain_ = false;
