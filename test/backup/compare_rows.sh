@@ -110,6 +110,26 @@ else
 	SQLCMD=(/opt/mssql-tools/bin/sqlcmd)
 fi
 sql() { docker exec -e SQLCMDPASSWORD "${CONTAINER}" "${SQLCMD[@]}" -S localhost -U sa -b "$@"; }
+# The MOVE clauses restoring set $1's files into the container's data directory: FILELISTONLY's logical names, rows
+# after its header and dashes, separated by |. Spec 101 part 2: a set with a memory-optimized filegroup's container
+# (Type S) moves the container into a directory of its own -- a RESTORE into the container directory an In-Memory cmp
+# dropped before had used failed its recovery now and then (3414, on 2019 and 2022) -- and drops cmp first, should a
+# failed RESTORE have left one.
+moves_of() {
+	local own=""
+	if awk -F'|' 'NR > 2 && NF > 3 && $3 == "S" { found = 1 } END { exit !found }' "${DIR}/$1.filelistonly.txt"; then
+		sql -Q "IF DB_ID('cmp') IS NOT NULL BEGIN ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp; END" \
+			>/dev/null 2>&1 || true
+		own="$1_$(date +%s)_"
+	fi
+	awk -F'|' -v own="${own}" 'NR > 2 && NF > 3 {
+		path = ($3 == "S" && own != "") ? "cmp_" own NR ".f" : "cmp_" NR ".f"
+		printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/%s'\''", $1, path }' "${DIR}/$1.filelistonly.txt"
+}
+# The server's error log's last lines, after a RESTORE that failed: why its recovery stopped.
+server_log() {
+	docker exec -u 0 "${CONTAINER}" sh -c "tail -n 30 /var/opt/mssql/log/errorlog" 2>/dev/null | sed 's/^/  log: /' >&2 || true
+}
 ready=0
 for _ in $(seq 1 90); do
 	if sql -Q "SELECT 1" >/dev/null 2>&1; then
@@ -144,14 +164,14 @@ while IFS='|' read -r name files; do
 	done
 	# Every file of the set moved into the container's data directory: FILELISTONLY's logical names,
 	# rows after its header and dashes, separated by |.
-	moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
-		"${DIR}/${name}.filelistonly.txt")"
+	moves="$(moves_of "${name}")"
 	position="$(position_of "${name}")"
 	# KEEP_CDC: a RESTORE drops change data capture's tables otherwise (table_kinds); nothing where there are none. The
 	# other paths' RESTOREs restore no database with CDC: a fixture that does adds it there (compare_rows.py lists cdc's).
 	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${from} WITH FILE = ${position}, REPLACE, RECOVERY, KEEP_CDC${moves}" 2>&1)"; then
 		echo "ERROR: RESTORE of ${name} failed:" >&2
 		echo "${restored}" | tail -5 >&2
+		server_log
 		failed=$((failed + 1))
 		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 		continue
@@ -255,14 +275,14 @@ if [ -f "${DIR}/overlays.txt" ]; then
 		stage_set "${diff}"
 		diff_from="${from}"
 		diff_files="${local_files}"
-		moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
-			"${DIR}/${full}.filelistonly.txt")"
+		moves="$(moves_of "${full}")"
 		full_position="$(position_of "${full}")"
 		diff_position="$(position_of "${diff}")"
 		positions=(--position "${full_position}" --diff-position "${diff_position}")
 		if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${full_from} WITH FILE = ${full_position}, REPLACE, NORECOVERY${moves}; RESTORE DATABASE cmp FROM ${diff_from} WITH FILE = ${diff_position}, RECOVERY" 2>&1)"; then
 			echo "ERROR: RESTORE of ${name} failed:" >&2
 			echo "${restored}" | tail -5 >&2
+			server_log
 			failed=$((failed + 1))
 			docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 			continue
@@ -326,11 +346,11 @@ for name in ${FUZZY}; do
 	fi
 	echo ">> ${name} (fuzzy)"
 	stage_set "${name}"
-	moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
-		"${DIR}/${name}.filelistonly.txt")"
+	moves="$(moves_of "${name}")"
 	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${from} WITH REPLACE, RECOVERY${moves}" 2>&1)"; then
 		echo "ERROR: RESTORE of ${name} failed:" >&2
 		echo "${restored}" | tail -5 >&2
+		server_log
 		failed=$((failed + 1))
 		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 		continue
@@ -371,11 +391,11 @@ for name in ${RECOVERY}; do
 	fi
 	echo ">> ${name} (recovery)"
 	stage_set "${name}"
-	moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
-		"${DIR}/${name}.filelistonly.txt")"
+	moves="$(moves_of "${name}")"
 	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${from} WITH REPLACE, RECOVERY${moves}" 2>&1)"; then
 		echo "ERROR: RESTORE of ${name} failed:" >&2
 		echo "${restored}" | tail -5 >&2
+		server_log
 		failed=$((failed + 1))
 		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 		continue
@@ -412,11 +432,11 @@ for want in ${RECOVERY_OVERLAYS}; do
 	full_from="${from}"
 	full_files="${local_files}"
 	stage_set "${diff}"
-	moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
-		"${DIR}/${full}.filelistonly.txt")"
+	moves="$(moves_of "${full}")"
 	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${full_from} WITH REPLACE, NORECOVERY${moves}; RESTORE DATABASE cmp FROM ${from} WITH RECOVERY" 2>&1)"; then
 		echo "ERROR: RESTORE of ${want} failed:" >&2
 		echo "${restored}" | tail -5 >&2
+		server_log
 		failed=$((failed + 1))
 		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 		continue
@@ -536,11 +556,11 @@ for want in ${FUZZY_OVERLAYS}; do
 	full_from="${from}"
 	full_files="${local_files}"
 	stage_set "${diff}"
-	moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
-		"${DIR}/${full}.filelistonly.txt")"
+	moves="$(moves_of "${full}")"
 	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${full_from} WITH REPLACE, NORECOVERY${moves}; RESTORE DATABASE cmp FROM ${from} WITH RECOVERY" 2>&1)"; then
 		echo "ERROR: RESTORE of ${want} failed:" >&2
 		echo "${restored}" | tail -5 >&2
+		server_log
 		failed=$((failed + 1))
 		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 		continue
