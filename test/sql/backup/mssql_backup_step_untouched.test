@@ -1,0 +1,105 @@
+# name: test/sql/backup/mssql_backup_step_untouched.test
+# description: Spec 090 C3 speed-ups: a table the step between two versions touched no page of is recovered in neither state and lists no change; one whose delete bitmap or delta store alone the step wrote is touched
+# group: [mssql]
+#
+# test/data/backup/chain (test/backup/gen/chain*.sql): quiet is never changed after c00; cci_bm's only change between
+# c13's version and c14's log version is T3's bitmap delete, open across c13's log backup and committed after it (its
+# delete bitmap's pages, no rowgroup row); cci_ds's delta store stays OPEN across c11-c14, grown at each point (its
+# pages, no rowgroup row), T3 changing it too. Versions: 16 c10's log, 17 c11's, 18 c12's (BULK_LOGGED), 19 c13's, 21
+# c14's. compare_feed.py checks every pair of every chain fixture, so every untouched table there is checked against the
+# scans of both versions.
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+CALL enable_logging(level := 'debug');
+
+statement ok
+ATTACH 'test/data/backup/chain/*.[bt][ar][kn]' AS ch (TYPE mssql_backup, history true, recovery true);
+
+# quiet between two log versions: no change, and neither state recovers it (the step wrote no page of it, its catalog
+# rows alike).
+query I
+SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'quiet', start_version := 16, end_version := 17);
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_%: dbo.quiet untouched by the step%';
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup: dbo.quiet recovered%';
+----
+0
+
+# The same for insertions and deletions, which take the same path.
+statement ok
+CREATE TABLE said AS SELECT count(*) AS n FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_%: dbo.quiet untouched by the step%';
+
+query I
+SELECT count(*) FROM mssql_backup_table_insertions('ch', 'dbo', 'quiet', start_version := 19, end_version := 21);
+----
+0
+
+query I
+SELECT count(*) - (SELECT n FROM said) FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_%: dbo.quiet untouched by the step%';
+----
+1
+
+query I
+SELECT count(*) FROM mssql_backup_table_deletions('ch', 'dbo', 'quiet', start_version := 19, end_version := 21);
+----
+0
+
+statement ok
+CREATE OR REPLACE TABLE said AS SELECT count(*) AS n FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_%: dbo.quiet untouched by the step%';
+
+query I
+SELECT n FROM said;
+----
+3
+
+# A clustered columnstore's delete bitmap alone written (a DELETE of compressed rows changes no rowgroup row): touched,
+# its deletes listed (spec 089 PR 1d's rows: T3's deletes, id % 100 = 3 of cci_bm's two rowgroups).
+query TI
+SELECT change_type, count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'cci_bm', start_version := 19, end_version := 21)
+GROUP BY ALL ORDER BY ALL;
+----
+delete	2048
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_%: dbo.cci_bm untouched%';
+----
+0
+
+# Its delta store alone written (rows into a rowgroup still OPEN -- T3's and c14's -- change no rowgroup row either):
+# touched. (test_backup_step_touch.cpp checks why on built catalogs: a delete bitmap's or a delta store's unit is one
+# of the table's units.)
+query TI
+SELECT change_type, count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'cci_ds', start_version := 19, end_version := 21)
+GROUP BY ALL ORDER BY ALL;
+----
+delete	20
+insert	122
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_%: dbo.cci_ds untouched%';
+----
+0
+
+# Across a step whose pages are not known -- c12's log backup carries bulk-logged data -- nothing is short-circuited:
+# quiet is compared as before.
+query I
+SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'quiet', start_version := 17, end_version := 18);
+----
+0
+
+query I
+SELECT count(*) - (SELECT n FROM said) FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_%: dbo.quiet untouched by the step%';
+----
+0

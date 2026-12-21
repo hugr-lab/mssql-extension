@@ -156,7 +156,7 @@ test/
                         # from mssql_backup_snapshots, the versions read again in order in one DuckDB), census_log_kinds.py (the
                         # log record kinds of a version's sets against log_record_kinds.txt, RecordKindOf's), compare_info.py (mssql_backup_info vs RESTORE,
                         # local dir or s3://), compare_remote.py / .sh (every backup function over s3:// and
-                        # https:// against the local files, an S3 server of its own: RustFS on TLS; spec 085 task 25), httpfs_extension_config.cmake + oracle_vcpkg_manifest.py
+                        # https:// against the local files, an S3 server of its own: RustFS on TLS; spec 085 task 25), bench/ (spec 090 C3's speed-ups, not run by CI: changes_bench.py -- the change functions over every pair of a chain's versions, bytes read per file, HTTP requests, run times --, changes_summary.py, latency_lab.sh + delay_proxy.py -- RustFS behind proxies adding 0 / 20 / 100 ms each way --, big_chain.sh / .sql -- a large chain on a throwaway 2022), httpfs_extension_config.cmake + oracle_vcpkg_manifest.py
                         # (the oracle build: httpfs static, curl from vcpkg)
   data/backup/          # Synthetic backup samples + golden RESTORE HEADERONLY/LABELONLY/FILELISTONLY,
                         # made by generate.sh on a throwaway container. Never commit a backup of

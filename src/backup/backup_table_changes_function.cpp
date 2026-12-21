@@ -98,6 +98,8 @@ struct TableChangesState : public GlobalTableFunctionState {
 	uint64_t chunk_bytes[2] = {0, 0};
 	uint64_t chunk_allowance[2] = {0, 0};
 	uint64_t virtual_row = 0;
+	//! Spec 090 C3 speed-ups: the step touched no page of the table (StepTouch::Untouched): no rows, nothing read.
+	bool untouched = false;
 
 	idx_t MaxThreads() const override {
 		return max_threads;
@@ -427,6 +429,21 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 		BindFiles bound_new(data.states.new_catalog->Binding());
 		BindFiles bound_old(data.states.old_catalog->Binding());
 		const bool old_read = data.old_table && !data.all_inserts;
+		if (data.recovery && old_read && data.states.written &&
+			TouchOf(data.states, data.old_stage.get(), data.new_stage.get(), *data.old_table, *data.new_table)
+				.Untouched()) {
+			// Spec 090 C3 speed-ups: the step wrote no page of the table and the catalogs, RESTORE's, show nothing of
+			// it changed, so RESTORE's two states hold its rows alike -- recovered in neither (its recovery in a log
+			// version redoes that version's whole log for it), no page or log read. Even where its own recovery would
+			// not be exact (an unrecoverable table is refused by name otherwise): the two states are alike whatever
+			// they hold.
+			DUCKDB_LOG_DEBUG(context,
+							 "%s: %s.%s untouched by the step between the states (no page of it written, its catalog "
+							 "rows alike): not recovered, no row changed",
+							 data.function, data.new_table->schema_name.c_str(), data.new_table->name.c_str());
+			state->untouched = true;
+			return std::move(state);
+		}
 		std::shared_ptr<const RecoveredTable> new_own, old_own;
 		if (data.recovery) {
 			new_own = RecoverSide(context, data, *data.states.new_catalog, data.new_stage, *data.new_table, "newer");
@@ -590,7 +607,7 @@ unique_ptr<LocalTableFunctionState> TableChangesInitLocal(ExecutionContext &exec
 														  GlobalTableFunctionState *global_state) {
 	const auto &data = input.bind_data->Cast<TableChangesBindData>();
 	auto local = make_uniq<TableChangesLocal>();
-	if (data.states.same) {
+	if (data.states.same || global_state->Cast<TableChangesState>().untouched) {
 		return std::move(local);
 	}
 	ClientContext *context = &execution.client;
@@ -1053,7 +1070,7 @@ void TableChangesExecute(ClientContext &context, TableFunctionInput &input, Data
 	const auto &data = input.bind_data->Cast<TableChangesBindData>();
 	auto &global = input.global_state->Cast<TableChangesState>();
 	auto &local = input.local_state->Cast<TableChangesLocal>();
-	if (data.states.same) {
+	if (data.states.same || global.untouched) {
 		output.SetChildCardinality(0);
 		return;
 	}

@@ -46,6 +46,37 @@ struct WrittenPages {
 	std::unique_ptr<ReservedBytes> memory;
 };
 
+//! Spec 090 C3 speed-ups (with #826): what the step from the older state to the newer one did to one table, told
+//! without reading a page of it -- from the step's written pages (WrittenPages) and the two states' catalogs.
+struct StepTouch {
+	//! The step's written pages are known (TwoStates::written: a step read from log backups, under recovery).
+	bool known = false;
+	//! The table's units, in either state and of every type, the step wrote a page of (WrittenPages::by_unit), by auid.
+	std::vector<uint64_t> written_units;
+	//! Its units whose catalog row (SysAllocUnit: type, owner, first, root and first IAM page) differs between the
+	//! states, or that one state has and the other does not -- a REBUILD, a TRUNCATE that freed or replaced its pages,
+	//! a SWITCH --, by auid.
+	std::vector<uint64_t> changed_units;
+	//! Its description differs (SameDescription: base units, columns), or its partitions' rowsets, a columnstore's
+	//! rowgroups or delete bitmaps do.
+	bool described_otherwise = false;
+	//! Both states' catalogs say how a table is stored as RESTORE does (StorageRowsExact): else a unit's row is the
+	//! copy's, and a TRUNCATE that freed its pages (IAM, PFS and GAM records, a HOBT_DDL of no unit, sysallocunits'
+	//! own rows) shows in neither the written pages nor the rows compared.
+	bool catalogs_exact = false;
+
+	//! Both states hold its rows alike: the step known, no page of it written, nothing of it changed in the catalogs.
+	//! Exact as RESTORE gives the two states, given what `known` rests on: the written pages are every page the
+	//! records in [the older state's recovered W, the newer state's LastLSN) write (FindStepWritten) -- so a
+	//! transaction open at the older state, undone there and committed in the step, or open at the newer state and
+	//! undone there, wrote its pages inside that range. A row then changes only by a write of a page of its units, or
+	//! by a page freed or replaced, which the catalog shows (a TRUNCATE's freed IAM chain or new first page, a
+	//! deferred drop's new unit; one whose reload takes the freed page back writes it).
+	bool Untouched() const {
+		return known && catalogs_exact && written_units.empty() && changed_units.empty() && !described_otherwise;
+	}
+};
+
 //! Spec 089 PR 1b: a state's indexes (ReadIndexCatalog) through its catalog's files, a failure naming the state
 //! (`which`: "the older state's"): without them no key change could be told, so the call fails rather than miss one.
 IndexCatalog ReadStateIndexes(const OpenedCatalog &catalog, const PageStore &store, const BootstrapTables &tables,
@@ -113,6 +144,15 @@ struct TwoStates {
 //! unset otherwise (every page of the newer state then compared past the watermark, as between two fulls before).
 //! `watermark`: the older state's W (RecoveredBackup::watermark).
 void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &watermark);
+
+//! Spec 090 C3 speed-ups: whether `stage`'s final catalog says how its tables are stored as RESTORE does -- pass 1
+//! made every catalog unit exact and kept no unit of the base tables that define a table's storage back (none in
+//! RecoveredBackup::unrecoverable, none left in its RecoveryPlan::defining): else such a row is the copy's.
+bool StorageRowsExact(const RecoveredBackup &stage);
+//! Spec 090 C3 speed-ups: StepTouch of the table `old_t` is in the older state and `new_t` in the newer (one object);
+//! `old_stage` / `new_stage` the states' recoveries (null: not recovered, nothing untouched).
+StepTouch TouchOf(const TwoStates &states, const RecoveredBackup *old_stage, const RecoveredBackup *new_stage,
+				  const CatalogTable &old_t, const CatalogTable &new_t);
 
 //! `open_same`: when the bounds are one state, open it (table_changes names its columns by it);
 //! schema_changes, which returns no rows then, opens nothing.
