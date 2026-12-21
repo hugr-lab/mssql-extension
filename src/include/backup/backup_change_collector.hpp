@@ -16,6 +16,7 @@
 #include "backup/backup_scan_internal.hpp"
 #include "backup/backup_schema_changes.hpp"
 #include "backup/columnstore/cs_catalog.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
@@ -194,7 +195,7 @@ public:
 				throw OutOfMemoryException(
 					"%s: the row changes held to pair them (%s) pass what DuckDB's memory_limit "
 					"leaves: %s",
-					what_, StringUtil::BytesToHumanReadableString(used_), e.what());
+					what_, StringUtil::BytesToHumanReadableString(used_), ErrorData(e).RawMessage());
 			}
 			reserved_ += STEP;
 		}

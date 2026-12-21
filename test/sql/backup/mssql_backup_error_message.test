@@ -1,0 +1,40 @@
+# name: test/sql/backup/mssql_backup_error_message.test
+# description: an error the backup reader words around a DuckDB exception carries that exception's message, not its JSON envelope
+# group: [mssql]
+#
+# On DuckDB 2.0 what() of a DuckDB exception is its serialized form ({"exception_type":...}); a message built
+# from it showed that envelope. An attached backup whose file is gone is one such error: the file's IO error
+# inside the reader's own. No SQL Server is needed.
+
+require mssql
+
+# A copy of the sample in a directory of its own, which a partitioned COPY with OVERWRITE empties.
+statement ok
+COPY (SELECT 1 AS p, 1 AS v) TO '__TEST_DIR__/backup_gone' (FORMAT csv, PARTITION_BY (p));
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/full.bak')) TO '__TEST_DIR__/backup_gone/full.bak' (FORMAT blob);
+
+statement ok
+ATTACH '__TEST_DIR__/backup_gone/full.bak' AS bk_gone (TYPE mssql_backup);
+
+query I
+SELECT count(*) > 0 FROM bk_gone.dbo.items;
+----
+true
+
+statement ok
+COPY (SELECT 1 AS p, 1 AS v) TO '__TEST_DIR__/backup_gone' (FORMAT csv, PARTITION_BY (p), OVERWRITE);
+
+statement error
+SELECT count(*) FROM bk_gone.dbo.items;
+----
+<!REGEX>:.*exception_type.*
+
+statement error
+SELECT count(*) FROM bk_gone.dbo.items;
+----
+<REGEX>:.*a file of bk_gone is gone or unreadable since it was attached \(Cannot open file.*
+
+statement ok
+DETACH bk_gone;
