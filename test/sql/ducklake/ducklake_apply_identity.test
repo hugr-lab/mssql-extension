@@ -122,7 +122,7 @@ SELECT list((id, v) ORDER BY id) FROM lake.dbo.x;
 # j: json documents with integers of 2^63 and more, at several depths, kept exact -- DuckLake refuses them as DuckDB
 # tags them (a UINT64), which failed every call (review of #851)
 query IT
-SELECT id, doc::JSON FROM lake.dbo.j AT (VERSION => getvariable('second')) ORDER BY id;
+SELECT id, doc::JSON FROM lake.dbo.j AT (VERSION => getvariable('second')) WHERE id <= 4 ORDER BY id;
 ----
 1	{"a":1,"b":[true,null,"x"]}
 2	{"id":18446744073709551615,"in":{"deep":[0,9223372036854775808,-5]}}
@@ -130,12 +130,22 @@ SELECT id, doc::JSON FROM lake.dbo.j AT (VERSION => getvariable('second')) ORDER
 4	NULL
 
 query IT
-SELECT id, doc::JSON FROM lake.dbo.j ORDER BY id;
+SELECT id, doc::JSON FROM lake.dbo.j WHERE id <= 4 ORDER BY id;
 ----
 1	{"id":9223372036854775809}
 2	{"id":18446744073709551615,"in":{"deep":[0,9223372036854775808,-5]}}
 3	[9223372036854775807]
 4	NULL
+
+# An integer past 64 bits is a rounded DOUBLE by DuckDB's cast: its document is kept as its text, exact. -2^63 fits, and
+# digits in a string are none: that one stays an object
+query ITT
+SELECT id, variant_typeof(doc), doc::VARCHAR FROM lake.dbo.j WHERE id > 4 ORDER BY id;
+----
+5	VARCHAR	{"id":18446744073709551616}
+6	VARCHAR	{"in":[1,{"n":-9223372036854775809}]}
+7	VARCHAR	[12345678901234567890123456789]
+8	OBJECT(n, s)	{'n': -9223372036854775808, 's': 18446744073709551616}
 
 # One registry row a table, live, its columns once
 query III
@@ -193,7 +203,7 @@ SELECT list((id, v) ORDER BY id) FROM atomic.dbo.x;
 ----
 [(1, 1), (2, 20), (3, 3)]
 
-# The source attached with json_as 'variant': the same
+# The source attached with json_as 'variant': the same, but for the integers past 64 bits, which that reading rounded
 statement ok
 ATTACH 'test/data/backup/lake_identity/li_*.[bt][ar][kn]' AS srcv (TYPE mssql_backup, history true, recovery true, json_as 'variant');
 
@@ -206,7 +216,7 @@ SELECT count(*) FROM mssql_backup_apply('srcv', 'lakev');
 4
 
 query I
-SELECT (SELECT list(doc::JSON::VARCHAR ORDER BY id) FROM lakev.dbo.j) = (SELECT list(doc::JSON::VARCHAR ORDER BY id) FROM lake.dbo.j);
+SELECT (SELECT list(doc::JSON::VARCHAR ORDER BY id) FROM lakev.dbo.j WHERE id NOT IN (5, 6, 7)) = (SELECT list(doc::JSON::VARCHAR ORDER BY id) FROM lake.dbo.j WHERE id NOT IN (5, 6, 7));
 ----
 true
 
@@ -354,3 +364,35 @@ query TTI
 SELECT sorting, layout_reason, (SELECT max(column_id) FROM byrid.__mssql_backup.columns) FROM byrid.__mssql_backup.tables;
 ----
 _mssql_rid DESC	sorting given	2
+
+# A table written whole again because it moved to another schema is probed for its json keys as one made again for its
+# columns is (roborev 3124): j_page's documents hold more than 1000. The registry's rows made so by hand
+statement ok
+ATTACH 'test/data/backup/json/*.bak' AS js (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+SET VARIABLE j1 = (SELECT min(snapshot_time) FROM mssql_backup_snapshots('js'));
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity_moved.ducklake' AS moved (DATA_PATH '{TEST_DIR}/identity_moved/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('js', 'moved', tables := ['dbo.j_page'], until := getvariable('j1'));
+----
+1
+
+statement ok
+UPDATE moved.__mssql_backup.columns SET lake_type = 'VARIANT', note = NULL WHERE sql_type = 'json';
+
+statement ok
+UPDATE moved.__mssql_backup.tables SET schema_name = 'elsewhere';
+
+query I
+SELECT count(*) FROM mssql_backup_apply('js', 'moved', tables := ['dbo.j_page'], foreign_writes := 'ignore');
+----
+1
+
+query TTT
+SELECT t.schema_name, c.lake_type, c.note LIKE '%more than 1000 distinct keys%' FROM moved.__mssql_backup.columns c JOIN moved.__mssql_backup.tables t USING (object_id) WHERE c.sql_type = 'json';
+----
+dbo	VARCHAR	true

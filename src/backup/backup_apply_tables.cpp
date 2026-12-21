@@ -229,6 +229,28 @@ std::string JsonKeys(const std::string &text) {
 	return "regexp_extract_all(" + text + ", '\"((?:[^\"\\\\]|\\\\.)*)\"\\s*:', 1)";
 }
 
+//! A pattern of the integers above `max`, written as JSON writes them (no leading zero): more digits, or as many and
+//! one above max's where the digits before it are max's.
+std::string DigitsAbove(const std::string &max) {
+	std::string out = "[1-9][0-9]{" + std::to_string(max.size()) + ",}";
+	for (size_t i = 0; i < max.size(); i++) {
+		if (max[i] == '9') {
+			continue;
+		}
+		const size_t rest = max.size() - i - 1;
+		out += "|" + max.substr(0, i) + "[" + std::string(1, static_cast<char>(max[i] + 1)) + "-9]" +
+			   (rest ? "[0-9]{" + std::to_string(rest) + "}" : std::string());
+	}
+	return out;
+}
+
+//! Whether a JSON text holds an integer no 64 bits do (past 2^64 - 1, or below -2^63), which DuckDB's JSON -> VARIANT
+//! cast reads as a DOUBLE, rounded. Told by the text: a match inside a string only keeps a document as text needlessly.
+std::string HoldsIntegerPast64Bits(const std::string &text) {
+	return "regexp_matches(" + text + ", '(^|[\\[:,\\s])(" + DigitsAbove("18446744073709551615") + "|-(" +
+		   DigitsAbove("9223372036854775808") + "))([\\],}\\s]|$)')";
+}
+
 }  // namespace
 
 std::string DistinctJsonKeysSql(const std::string &source, int64_t version, const SourceTable &table,
@@ -250,14 +272,15 @@ std::string LakeValueExpression(const SourceColumn &column, const std::string &q
 		// DECIMAL(20,0): DuckLake refuses the write of a UINT64 there (review of #851). A document of more than
 		// MAX_VARIANT_KEYS distinct keys, wherever nested, is kept as its text, a VARCHAR in the VARIANT (a column of
 		// many such is a VARCHAR, decided at its table's creation: DistinctJsonKeysSql); a shorter text cannot hold
-		// that many.
+		// that many. So is one holding an integer past 64 bits, exact as text and a rounded DOUBLE by the cast (a
+		// source attached with json_as 'variant' has rounded it already: the reader's VARIANT is that cast's).
 		const auto text = JsonText(column, value);
 		const auto parsed =
 			std::string(LAKE_VARIANT) + "(" +
 			(column.duckdb_type == "VARIANT" ? value : "TRY_CAST(TRY_CAST(" + text + " AS JSON) AS VARIANT)") + ")";
 		return "CASE WHEN length(" + text + ") > " + std::to_string(4 * MAX_VARIANT_KEYS) + " AND len(list_distinct(" +
-			   JsonKeys(text) + ")) > " + std::to_string(MAX_VARIANT_KEYS) + " THEN CAST(" + text +
-			   " AS VARIANT) ELSE " + parsed + " END";
+			   JsonKeys(text) + ")) > " + std::to_string(MAX_VARIANT_KEYS) + " OR " + HoldsIntegerPast64Bits(text) +
+			   " THEN CAST(" + text + " AS VARIANT) ELSE " + parsed + " END";
 	}
 	if (column.duckdb_type == "VARIANT") {
 		// D6: DuckLake refuses a write holding one of these tags. A sql_variant's datetime2(0-3) is a TIMESTAMP,

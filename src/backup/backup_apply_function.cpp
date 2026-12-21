@@ -1131,10 +1131,12 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 		next.partitioning = r.partitioning;
 		next.layout_reason = r.layout_reason;
 		const bool moved_schema = !StringUtil::CIEquals(table.schema_name, r.schema_name);
-		if (ShapeChanged(r, table)) {
-			// A json column that would turn a VARIANT (json_type given since) is probed first: one whose documents hold
-			// too many keys stays text, and the table is not made again for it.
+		if (ShapeChanged(r, table) || moved_schema) {
+			// A json column that would turn a VARIANT (json_type given since), or be written whole again as one, is
+			// probed first: one whose documents hold too many keys is text, and the table is not made again for that
+			// alone. The next step of a plan starts from what was decided.
 			ProbeJsonColumns(session, bind, q.number, table);
+			next.columns = RegisteredFrom(table).columns;
 		}
 		if (ShapeChanged(r, table) || moved_schema) {
 			// PR 2b: made again from Q (D5's DDL comes with PR 2c), under Q's names, with the layout it was given.

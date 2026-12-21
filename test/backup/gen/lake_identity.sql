@@ -31,6 +31,9 @@ INSERT INTO dbo.keep VALUES (1);
 CREATE TABLE dbo.j (id int NOT NULL CONSTRAINT pk_j PRIMARY KEY, doc json NULL);
 INSERT INTO dbo.j VALUES (1, N'{"a":1,"b":[true,null,"x"]}'), (2, N'{"id":18446744073709551615,"in":{"deep":[0,9223372036854775808,-5]}}'),
 	(3, N'[9223372036854775807]'), (4, NULL);
+-- and ones no 64 bits hold, which DuckDB's cast rounds; -2^63 itself, and digits in a string, which it does not
+INSERT INTO dbo.j VALUES (5, N'{"id":18446744073709551616}'), (6, N'{"in":[1,{"n":-9223372036854775809}]}'),
+	(7, N'[12345678901234567890123456789]'), (8, N'{"n":-9223372036854775808,"s":"18446744073709551616"}');
 GO
 CHECKPOINT;
 GO

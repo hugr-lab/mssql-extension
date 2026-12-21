@@ -1159,7 +1159,9 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      `TIMESTAMP_SEC` / `TIMESTAMP_MILIS` a `TIMESTAMP`, `TIME_NANOS` / `TIMESTAMP_NANOS_TZ` truncated to microseconds
      through the value's text (DuckDB's cast rounds, and the reader truncates the columns of those types), a json
      document's integers of 2^63 or more, at any depth, `DECIMAL(20,0)` by `mssql_backup_lake_variant`, whichever
-     `json_as` the source was attached with (review of #851: DuckLake refused the write, and every later call). A
+     `json_as` the source was attached with (review of #851: DuckLake refused the write, and every later call); a
+     document holding an integer past 64 bits is kept as its text, exact, as DuckDB's cast rounds it to a DOUBLE (a
+     source attached with `json_as := 'variant'` has rounded it by then). A
      column the scan does not read (a column set) is left out of the lake and recorded with no `lake_type`.
    - D12 as built: the sort is the clustered rowstore key when every key column's SQL type orders in DuckDB as on disk
      (integers, decimals, money, floats, dates and times; no string, binary or uniqueidentifier); the call's `sorting` /
