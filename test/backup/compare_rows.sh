@@ -143,6 +143,27 @@ moves_of() {
 		path = ($3 == "S" && own != "") ? "cmp_" own NR ".f" : "cmp_" NR ".f"
 		printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/%s'\''", $1, path }' "${DIR}/$1.filelistonly.txt"
 }
+# RESTORE statement(s) $1 of cmp. One failure is the server's own and is tried once more, said so: an In-Memory set whose
+# recovery stopped (3414) as the server could not write a table's C code (41311 in its log, "error code was 13", access
+# denied; seen on 2019 right after another In-Memory cmp was dropped). The second try drops cmp and moves the container
+# into another directory. Any other failure, and a second one, stands.
+restore_cmp() {
+	local out own
+	if out="$(sql -Q "$1" 2>&1)"; then
+		echo "${out}"
+		return 0
+	fi
+	own="$(grep -oE "cmp_[A-Za-z0-9_]+_[0-9]{10}_" <<<"$1" | head -1)" || true
+	if [ -n "${own}" ] && grep -q "Msg 3414," <<<"${out}" &&
+		docker exec -u 0 "${CONTAINER}" tail -n 30 /var/opt/mssql/log/errorlog 2>/dev/null | grep -a "Msg 41311," >/dev/null; then
+		echo "   the server could not compile an In-Memory table (41311): RESTORE tried once more" >&2
+		sql -Q "IF DB_ID('cmp') IS NOT NULL DROP DATABASE cmp" >/dev/null 2>&1 || true
+		sql -Q "${1//${own}/${own}again_}" 2>&1
+		return
+	fi
+	echo "${out}"
+	return 1
+}
 # The server's error log's last lines, after a RESTORE that failed: why its recovery stopped.
 server_log() {
 	docker exec -u 0 "${CONTAINER}" sh -c "tail -n 30 /var/opt/mssql/log/errorlog" 2>/dev/null | sed 's/^/  log: /' >&2 || true
@@ -186,7 +207,7 @@ while IFS='|' read -r name files; do
 	# KEEP_CDC: a RESTORE drops change data capture's tables otherwise (table_kinds); nothing where there are none. The
 	# overlays' RESTORE takes it too; the other paths' restore no database with CDC: a fixture that does adds it there
 	# (compare_rows.py lists cdc's).
-	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${from} WITH FILE = ${position}, REPLACE, RECOVERY, KEEP_CDC${moves}" 2>&1)"; then
+	if ! restored="$(restore_cmp "RESTORE DATABASE cmp FROM ${from} WITH FILE = ${position}, REPLACE, RECOVERY, KEEP_CDC${moves}")"; then
 		echo "ERROR: RESTORE of ${name} failed:" >&2
 		echo "${restored}" | tail -5 >&2
 		server_log
@@ -289,7 +310,7 @@ if [ -f "${DIR}/overlays.txt" ]; then
 		full_position="$(position_of "${full}")"
 		diff_position="$(position_of "${diff}")"
 		positions=(--position "${full_position}" --diff-position "${diff_position}")
-		if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${full_from} WITH FILE = ${full_position}, REPLACE, NORECOVERY${moves}; RESTORE DATABASE cmp FROM ${diff_from} WITH FILE = ${diff_position}, RECOVERY, KEEP_CDC" 2>&1)"; then
+		if ! restored="$(restore_cmp "RESTORE DATABASE cmp FROM ${full_from} WITH FILE = ${full_position}, REPLACE, NORECOVERY${moves}; RESTORE DATABASE cmp FROM ${diff_from} WITH FILE = ${diff_position}, RECOVERY, KEEP_CDC")"; then
 			echo "ERROR: RESTORE of ${name} failed:" >&2
 			echo "${restored}" | tail -5 >&2
 			server_log
@@ -357,7 +378,7 @@ for name in ${FUZZY}; do
 	echo ">> ${name} (fuzzy)"
 	stage_set "${name}"
 	moves="$(moves_of "${name}")"
-	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${from} WITH REPLACE, RECOVERY${moves}" 2>&1)"; then
+	if ! restored="$(restore_cmp "RESTORE DATABASE cmp FROM ${from} WITH REPLACE, RECOVERY${moves}")"; then
 		echo "ERROR: RESTORE of ${name} failed:" >&2
 		echo "${restored}" | tail -5 >&2
 		server_log
@@ -402,7 +423,7 @@ for name in ${RECOVERY}; do
 	echo ">> ${name} (recovery)"
 	stage_set "${name}"
 	moves="$(moves_of "${name}")"
-	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${from} WITH REPLACE, RECOVERY${moves}" 2>&1)"; then
+	if ! restored="$(restore_cmp "RESTORE DATABASE cmp FROM ${from} WITH REPLACE, RECOVERY${moves}")"; then
 		echo "ERROR: RESTORE of ${name} failed:" >&2
 		echo "${restored}" | tail -5 >&2
 		server_log
@@ -443,7 +464,7 @@ for want in ${RECOVERY_OVERLAYS}; do
 	full_files="${local_files}"
 	stage_set "${diff}"
 	moves="$(moves_of "${full}")"
-	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${full_from} WITH REPLACE, NORECOVERY${moves}; RESTORE DATABASE cmp FROM ${from} WITH RECOVERY" 2>&1)"; then
+	if ! restored="$(restore_cmp "RESTORE DATABASE cmp FROM ${full_from} WITH REPLACE, NORECOVERY${moves}; RESTORE DATABASE cmp FROM ${from} WITH RECOVERY")"; then
 		echo "ERROR: RESTORE of ${want} failed:" >&2
 		echo "${restored}" | tail -5 >&2
 		server_log
@@ -573,7 +594,7 @@ for want in ${FUZZY_OVERLAYS}; do
 	full_files="${local_files}"
 	stage_set "${diff}"
 	moves="$(moves_of "${full}")"
-	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${full_from} WITH REPLACE, NORECOVERY${moves}; RESTORE DATABASE cmp FROM ${from} WITH RECOVERY" 2>&1)"; then
+	if ! restored="$(restore_cmp "RESTORE DATABASE cmp FROM ${full_from} WITH REPLACE, NORECOVERY${moves}; RESTORE DATABASE cmp FROM ${from} WITH RECOVERY")"; then
 		echo "ERROR: RESTORE of ${want} failed:" >&2
 		echo "${restored}" | tail -5 >&2
 		server_log

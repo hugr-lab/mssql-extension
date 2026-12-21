@@ -864,7 +864,9 @@ no output). A count leaving it shorter than a header is no block.
   ("File error during C code generation. The error code was 13", 41311), and the RESTORE ended in 3414. Without it,
   every In-Memory restore of a run passed (16 of 16).
 - **Restores in the lane.** `compare_rows.sh`'s `moves_of` puts a set's container (Type S) into a directory of its
-  own, and `server_log` prints the server's log after a failed RESTORE.
+  own, and `server_log` prints the server's log after a failed RESTORE. The 41311 failure came back on 2019 with
+  `in_memory_xpress`, restored right after `in_memory_full` (main's run of 077ee032): `restore_cmp` tries such a
+  RESTORE once more, and says so. Any other failure, and a second one, fails the job.
 - **Oracle lane.** `compare_rows.sh`'s QUIET (`in_memory_full`, `in_memory_xpress`), OVERLAYS (`in_memory_over`) and
   RECOVERY (`in_memory_full`):
   - the disk-based tables against RESTORE;
