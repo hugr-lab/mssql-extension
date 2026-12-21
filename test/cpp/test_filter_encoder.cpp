@@ -480,7 +480,11 @@ static void TestParameterSinkDeclaresFromColumn() {
 	auto month = Call1("month", LogicalType::TIMESTAMP_NS, LogicalType::BIGINT, ColRef(fx, COL_DT));
 	auto yc =
 		BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(month), Const(Value::BIGINT(5)));
-	ASSERT_SQL(FilterEncoder::EncodeSearchCondition(*yc, ctx), "(MONTH([dt]) = @p3)");
+	// (#806: dt is a datetime2(7) read as TIMESTAMP_NS, so outside a scan's own condition it is the value the read
+	// gives, NULL past 1677-2262)
+	ASSERT_SQL(FilterEncoder::EncodeSearchCondition(*yc, ctx),
+			   "(MONTH(CASE WHEN ([dt] IS NOT NULL AND [dt] >= CAST('1677-09-21T00:12:43.1452242' AS datetime2(7)) AND "
+			   "[dt] <= CAST('2262-04-11T23:47:16.8547758' AS datetime2(7))) THEN [dt] END) = @p3)");
 	ASSERT_TRUE(params.params[3].declaration == "bigint");
 	ASSERT_TRUE(params.params.size() == 4);
 

@@ -1,0 +1,274 @@
+# name: test/sql/catalog/datetime2_7_ns_filters.test
+# description: #806 -- a datetime2(7) read as TIMESTAMP_NS is NULL past 1677-2262 here, and a filter pushed to the server answers as DuckDB does over that NULL
+# group: [catalog]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN - the run's database (scripts/ci/test_db.sh)
+#   MSSQL_TEST_RUN - the run's id: the plan-cache probe reads the run's database only
+#
+# Read as TIMESTAMP_NS (mssql_datetime2_7_as's default) a datetime2(7) outside the finite TIMESTAMP_NS values --
+# 1677-09-21 00:12:43.1452242 to 2262-04-11 23:47:16.8547758 in its ticks -- is NULL here (spec 093 D8). A filter the
+# server ran compared the stored value: `d27 > TIMESTAMP '2027-01-01'` returned 2300-01-01's row, shown as NULL, and
+# `d27 IS NULL` none of them. Now:
+# - the scan's filters are written over the stored value with the read's range tested around them, by what DuckDB
+#   answers on a NULL row: `(… AND d27 within the range)`, or `(… OR d27 outside it or NULL)` -- sargable;
+# - a statement sent whole reads the column as `CASE WHEN d27 within the range THEN d27 END` wherever it computes
+#   with it (a count, a copy), and IS [NOT] NULL tests the range on the column itself;
+# - a result column is read as before, NULL with the WARNING.
+# DuckDB's own answers come first (over LIMIT 100, which takes no filter).
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_RUN
+
+statement ok
+SET memory_limit = '16GB';
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS d27s (TYPE mssql, remote_pushdown false);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS d27w (TYPE mssql, remote_pushdown true);
+
+# 1 inside; 2, 3 past either end; 4 NULL; 5 / 7 the read's first / last tick, 6 / 8 the tick past it
+statement ok
+SELECT mssql_exec('d27s', 'DROP TABLE IF EXISTS dbo.D27R; CREATE TABLE dbo.D27R (id int PRIMARY KEY, d27 datetime2(7) NULL, v int NULL); CREATE INDEX ix_d27 ON dbo.D27R (d27); INSERT INTO dbo.D27R VALUES (1, ''2026-05-01'', 0), (2, ''2300-01-01'', 0), (3, ''1600-01-01'', 0), (4, NULL, 0), (5, ''1677-09-21 00:12:43.1452242'', 0), (6, ''1677-09-21 00:12:43.1452241'', 0), (7, ''2262-04-11 23:47:16.8547758'', 0), (8, ''2262-04-11 23:47:16.8547759'', 0)');
+
+statement ok
+SELECT mssql_exec('d27s', 'DROP TABLE IF EXISTS dbo.D27Copy; CREATE TABLE dbo.D27Copy (id int PRIMARY KEY, d27 datetime2(7) NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('d27s');
+
+statement ok
+SELECT mssql_invalidate_cache('d27w');
+
+# =============================================================================
+# DuckDB's answers, over the values it reads
+# =============================================================================
+
+query IT
+SELECT id, d27::VARCHAR FROM (SELECT * FROM d27s.dbo.D27R LIMIT 100) ORDER BY id;
+----
+1	2026-05-01 00:00:00
+2	NULL
+3	NULL
+4	NULL
+5	1677-09-21 00:12:43.1452242
+6	NULL
+7	2262-04-11 23:47:16.8547758
+8	NULL
+
+# =============================================================================
+# The catalog scan's filters
+# =============================================================================
+
+query T
+SELECT list(id ORDER BY id) FROM d27s.dbo.D27R WHERE d27 > TIMESTAMP '2027-01-01';
+----
+[7]
+
+query T
+SELECT list(id ORDER BY id) FROM d27s.dbo.D27R WHERE d27 < TIMESTAMP '1700-01-01';
+----
+[5]
+
+query T
+SELECT list(id ORDER BY id) FROM d27s.dbo.D27R WHERE d27 IS NULL;
+----
+[2, 3, 4, 6, 8]
+
+query T
+SELECT list(id ORDER BY id) FROM d27s.dbo.D27R WHERE d27 IS NOT NULL;
+----
+[1, 5, 7]
+
+query T
+SELECT list(id ORDER BY id) FROM d27s.dbo.D27R WHERE NOT (d27 > TIMESTAMP '2027-01-01');
+----
+[1, 5]
+
+query T
+SELECT list(id ORDER BY id) FROM d27s.dbo.D27R WHERE d27 > TIMESTAMP '2027-01-01' OR d27 IS NULL;
+----
+[2, 3, 4, 6, 7, 8]
+
+query T
+SELECT list(id ORDER BY id) FROM d27s.dbo.D27R WHERE year(d27) > 2026;
+----
+[7]
+
+query T
+SELECT list(id ORDER BY id) FROM d27s.dbo.D27R WHERE d27 BETWEEN TIMESTAMP_NS '1677-09-21 00:12:43.1452242' AND TIMESTAMP_NS '2262-04-11 23:47:16.8547758';
+----
+[1, 5, 7]
+
+query T
+SELECT list(id ORDER BY id) FROM d27s.dbo.D27R WHERE d27 IN (TIMESTAMP_NS '2026-05-01', TIMESTAMP_NS '2262-04-11 23:47:16.8547758');
+----
+[1, 7]
+
+query T
+SELECT list(id ORDER BY id) FROM d27s.dbo.D27R WHERE d27 <> TIMESTAMP_NS '2026-05-01';
+----
+[5, 7]
+
+query T
+SELECT list(id ORDER BY id) FROM d27s.dbo.D27R WHERE coalesce(d27, TIMESTAMP_NS '2000-01-01') = TIMESTAMP_NS '2000-01-01';
+----
+[2, 3, 4, 6, 8]
+
+query T
+SELECT list(id ORDER BY id) FROM d27s.dbo.D27R WHERE d27 IS DISTINCT FROM NULL;
+----
+[1, 5, 7]
+
+# a condition over two columns: the column is the value the read gives (8's stored value is past 2027)
+query T
+SELECT list(id ORDER BY id) FROM d27s.dbo.D27R WHERE d27 > TIMESTAMP '2027-01-01' OR id = 2;
+----
+[2, 7]
+
+# the server compiled the stored value's comparison with the read's range beside it (EXPLAIN does not show what a
+# catalog scan pushes)
+query I
+SELECT n > 0 FROM mssql_scan('d27s', 'SELECT count(*) AS n FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) t WHERE CHARINDEX(N''[d27] >= CAST(''''1677-09-21T00:12:43.1452242'''' AS datetime2(7))'', t.text) > 0 AND CHARINDEX(N''D27R'', t.text) > 0 AND CHARINDEX(N''CASE WHEN'', t.text) = 0 AND t.dbid = DB_ID()');
+----
+true
+
+# =============================================================================
+# A statement sent whole (an aggregate: a plain SELECT of one table stays a catalog scan). The writer compares no
+# datetime2 with a constant or another column, so the column reaches it in IS [NOT] NULL, a count, a CASE and a
+# copy: there the server reads it as DuckDB does. count(*) and sum(id) name the rows: [2, 3, 4, 6, 8] is 5 23,
+# [1, 5, 7] 3 13.
+# =============================================================================
+
+query II
+EXPLAIN SELECT count(*), sum(id) FROM d27w.dbo.D27R WHERE d27 IS NULL;
+----
+physical_plan	<REGEX>:.*\[d27\] IS NULL OR \[d27\] < CAST\('1677-09-21T00:12:43\.1452242' AS datetime2\(7\)\) OR \[d27\] > CAST\('2262-04-11T23:47:16\.8547758' AS datetime2\(7\)\).*
+
+query II
+SELECT count(*), sum(id) FROM d27w.dbo.D27R WHERE d27 IS NULL;
+----
+5	23
+
+query II
+SELECT count(*), sum(id) FROM d27w.dbo.D27R WHERE d27 IS NOT NULL;
+----
+3	13
+
+query II
+SELECT count(*), sum(id) FROM d27w.dbo.D27R WHERE NOT (d27 IS NULL);
+----
+3	13
+
+query II
+EXPLAIN SELECT count(d27) FROM d27w.dbo.D27R;
+----
+physical_plan	<REGEX>:.*COUNT_BIG\(CASE WHEN \(\[d27\] IS NOT NULL AND .* THEN \[d27\] END\).*
+
+# counted, filtered in an aggregate, tested in a CASE
+query III
+SELECT count(d27), count(*) FILTER (WHERE d27 IS NULL), sum(CASE WHEN d27 IS NOT NULL THEN 1 ELSE 0 END) FROM d27w.dbo.D27R;
+----
+3	5	3
+
+# a subquery's correlated column too
+query II
+EXPLAIN SELECT count(*), sum(id) FROM d27w.dbo.D27R a WHERE EXISTS (SELECT 1 FROM d27w.dbo.D27R b WHERE b.id = a.id AND a.d27 IS NULL);
+----
+physical_plan	<REGEX>:.*\.\[d27\] IS NULL OR \[[a-z0-9]+\]\.\[d27\] < CAST\('1677-09-21T00:12:43\.1452242'.*
+
+query II
+SELECT count(*), sum(id) FROM d27w.dbo.D27R a WHERE EXISTS (SELECT 1 FROM d27w.dbo.D27R b WHERE b.id = a.id AND a.d27 IS NULL);
+----
+5	23
+
+# a comparison stays with DuckDB's catalog scan, and answers over the values read
+query II
+SELECT count(*), sum(id) FROM d27w.dbo.D27R WHERE d27 > TIMESTAMP '2027-01-01';
+----
+1	7
+
+# a join on it matches the values read
+query I
+SELECT count(*) FROM d27w.dbo.D27R a JOIN d27w.dbo.D27R b ON a.d27 = b.d27;
+----
+3
+
+# GROUP BY / DISTINCT: one NULL here, a group per value there -- DuckDB's
+query I
+SELECT count(*) FROM (SELECT d27 FROM d27w.dbo.D27R GROUP BY d27);
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT d27 FROM d27w.dbo.D27R);
+----
+4
+
+# a result column is read as before: NULL
+query IT
+SELECT id, d27::VARCHAR FROM d27w.dbo.D27R WHERE id IN (1, 2) ORDER BY id;
+----
+1	2026-05-01 00:00:00
+2	NULL
+
+# =============================================================================
+# DML: the rows DuckDB's condition takes, the values it reads
+# =============================================================================
+
+# sent whole: an UPDATE's WHERE
+query II
+EXPLAIN UPDATE d27w.dbo.D27R SET v = 1 WHERE d27 IS NULL;
+----
+physical_plan	<REGEX>:.*\[d27\] IS NULL OR [^ ]*\[d27\] < CAST\('1677-09-21T00:12:43\.1452242'.*
+
+statement ok
+UPDATE d27w.dbo.D27R SET v = 1 WHERE d27 IS NULL;
+
+query T
+SELECT list(id ORDER BY id) FROM mssql_scan('d27s', 'SELECT id FROM dbo.D27R WHERE v = 1');
+----
+[2, 3, 4, 6, 8]
+
+# through the scan: its filter
+statement ok
+SET mssql_dml_pushdown = false;
+
+statement ok
+UPDATE d27s.dbo.D27R SET v = 2 WHERE d27 > TIMESTAMP '2027-01-01';
+
+statement ok
+RESET mssql_dml_pushdown;
+
+query T
+SELECT list(id ORDER BY id) FROM mssql_scan('d27s', 'SELECT id FROM dbo.D27R WHERE v = 2');
+----
+[7]
+
+# an INSERT ... SELECT sent whole stores what DuckDB reads: NULL past 1677-2262
+query II
+EXPLAIN INSERT INTO d27w.dbo.D27Copy SELECT id, d27 FROM d27w.dbo.D27R;
+----
+physical_plan	<REGEX>:.*CASE WHEN \([^ ]*\[d27\] IS NOT NULL AND .* THEN [^ ]*\[d27\] END AS .*
+
+statement ok
+INSERT INTO d27w.dbo.D27Copy SELECT id, d27 FROM d27w.dbo.D27R;
+
+query T
+SELECT list(id ORDER BY id) FROM mssql_scan('d27s', 'SELECT id FROM dbo.D27Copy WHERE d27 IS NULL');
+----
+[2, 3, 4, 6, 8]
+
+statement ok
+SELECT mssql_exec('d27s', 'DROP TABLE dbo.D27R; DROP TABLE dbo.D27Copy');
+
+statement ok
+DETACH d27s;
+
+statement ok
+DETACH d27w;

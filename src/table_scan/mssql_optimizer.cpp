@@ -627,7 +627,7 @@ static bool ScanHasClientSideFilters(ClientContext &context, const LogicalGet &g
 		}
 		auto encoded = mssql::FilterEncoder::Encode(&get.table_filters, column_ids, bind_data.all_column_names,
 													bind_data.all_types, &bind_data.mssql_columns, nullptr,
-													LoadErrorOnDivisionByZero(context));
+													LoadErrorOnDivisionByZero(context), &context);
 		// An optional filter -- the dynamic filter TopN itself pushes into the
 		// scan, a join's min/max -- only ever removes rows that cannot be in
 		// the result, so running it after TOP N loses nothing.

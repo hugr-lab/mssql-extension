@@ -288,16 +288,14 @@ SELECT id, col_int FROM testdb_filter.dbo.AllDataTypes WHERE col_datetime >= '20
 # unshifted — adding a day to the datetime2 maximum is what used to abort the
 # whole seed (see Test 27).
 #
-# The comparison happens on the SERVER, so 9999-12-31 participates normally here
-# even though reading it back into a DuckDB TIMESTAMP_NS yields NULL — that
-# domain ends around 2262 (issue #168).
+# 9999-12-31 reads as NULL into a DuckDB TIMESTAMP_NS -- that domain ends around
+# 2262 (issue #168) -- and the comparison the server runs takes it so too (#806):
+# ids 3 and 6 are not greater than anything.
 query II
 SELECT id, col_int FROM testdb_filter.dbo.AllDataTypes WHERE col_datetime2 > '2024-06-15 00:00:00' ORDER BY id;
 ----
 1	2147483647
-3	0
 4	2147483647
-6	0
 
 # Test 30: Filter on TIMESTAMP column with less than
 # id=2 is 1900-01-01 and id=5 is its two-day shift from the second INSERT.

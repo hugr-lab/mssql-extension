@@ -793,7 +793,8 @@ as not granted), is read as `CAST(col AS NCHAR(n))`, and past 4000 as
 
 **`datetime2(7)` is read in one of two forms per catalog (spec 093 D8).** The kernel writes a
 datetime2 into whatever TIMESTAMP variant its vector is (`Datetime2WireToNativeUnit`): TIMESTAMP_NS
-keeps every 100 ns tick and reads a value outside 1677-2262 as NULL (#168); TIMESTAMP truncates the
+keeps every 100 ns tick and reads a value outside 1677-2262 as NULL (#168) -- and the filters sent to
+the server test that range, so they take the same rows (#806); TIMESTAMP truncates the
 seventh digit over the whole range. Which one a catalog's `datetime2(7)` columns are is
 `mssql_datetime2_7_as` (or the connection's `datetime2_7_as`: ATTACH option, secret, connection
 string, URI), fixed at ATTACH

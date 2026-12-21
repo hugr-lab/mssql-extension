@@ -132,6 +132,7 @@ bool NodeWriter::WriteOuterColumn(const ColumnRefExpression &ref, Operand &out, 
 		}
 		const auto &column = outer->columns_[index];
 		out.sql = outer->ColumnSql(index);
+		ReadAsTimestampNs(column, out);
 		out.type = column.duckdb_type;
 		out.kind = KindOf(column);
 		out.column = &column;

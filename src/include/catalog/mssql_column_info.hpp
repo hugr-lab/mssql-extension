@@ -112,6 +112,19 @@ struct MSSQLColumnInfo {
 	//! not one-to-one, so compared and keyed as time(7) is. Asked of the column's read type.
 	bool ReadsDatetime2Truncated() const;
 
+	//! A datetime2 column read as TIMESTAMP_NS (MSSQLDatetime2Read::Nanoseconds at scale 7): a stored value outside
+	//! 1677-2262 is read as NULL, so the server must compare it as NULL too (#806).
+	bool ReadsTimestampNsRange() const;
+	//! The two ends of what that read takes (codec::DayTicksToFinite), as datetime2(7) values the server folds.
+	static const char *const TIMESTAMP_NS_READ_LOW;
+	static const char *const TIMESTAMP_NS_READ_HIGH;
+	//! `column_sql` within those ends: the server's test of the values the read takes. TRUE or FALSE.
+	static string TimestampNsReadTest(const string &column_sql);
+	//! `column_sql` outside them or NULL: the server's test of the values the read gives as NULL.
+	static string TimestampNsNullTest(const string &column_sql);
+	//! The value the read gives, as the server's: `column_sql`, NULL outside the ends. Not sargable.
+	static string TimestampNsReadValue(const string &column_sql);
+
 	// Parse collation name to extract sensitivity flags
 	static bool IsCaseSensitiveCollation(const string &collation_name);
 	static bool IsAccentSensitiveCollation(const string &collation_name);

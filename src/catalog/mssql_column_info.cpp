@@ -51,6 +51,29 @@ bool MSSQLColumnInfo::ReadsDatetime2Truncated() const {
 		   StringUtil::CIEquals(sql_type_name, "datetime2");
 }
 
+bool MSSQLColumnInfo::ReadsTimestampNsRange() const {
+	return duckdb_type.id() == LogicalTypeId::TIMESTAMP_NS && StringUtil::CIEquals(sql_type_name, "datetime2");
+}
+
+// -INT64_MAX + 1 and INT64_MAX - 1 ns from 1970, the finite TIMESTAMP_NS values, rounded inward to the 100 ns tick.
+const char *const MSSQLColumnInfo::TIMESTAMP_NS_READ_LOW = "CAST('1677-09-21T00:12:43.1452242' AS datetime2(7))";
+const char *const MSSQLColumnInfo::TIMESTAMP_NS_READ_HIGH = "CAST('2262-04-11T23:47:16.8547758' AS datetime2(7))";
+
+string MSSQLColumnInfo::TimestampNsReadTest(const string &column_sql) {
+	// TRUE or FALSE, never UNKNOWN (the IS NOT NULL), so it is IS NOT NULL of the read value under a NOT too.
+	return "(" + column_sql + " IS NOT NULL AND " + column_sql + " >= " + TIMESTAMP_NS_READ_LOW + " AND " + column_sql +
+		   " <= " + TIMESTAMP_NS_READ_HIGH + ")";
+}
+
+string MSSQLColumnInfo::TimestampNsNullTest(const string &column_sql) {
+	return "(" + column_sql + " IS NULL OR " + column_sql + " < " + TIMESTAMP_NS_READ_LOW + " OR " + column_sql +
+		   " > " + TIMESTAMP_NS_READ_HIGH + ")";
+}
+
+string MSSQLColumnInfo::TimestampNsReadValue(const string &column_sql) {
+	return "CASE WHEN " + TimestampNsReadTest(column_sql) + " THEN " + column_sql + " END";
+}
+
 MSSQLColumnInfo::MSSQLColumnInfo()
 	: column_id(0),
 	  max_length(0),

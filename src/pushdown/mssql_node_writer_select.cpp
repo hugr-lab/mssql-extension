@@ -40,7 +40,11 @@ void NodeWriter::WriteColumnRead(idx_t index, const std::string &output, const s
 								 OutputColumn &entry) {
 	const auto &column = columns_[index];
 	const auto &relation = relations_[relation_of_[index]];
-	if (already_read_[index]) {
+	if (raw_columns_ && column.ReadsTimestampNsRange()) {
+		// #806: stored as DuckDB reads it, NULL past 1677-2262 -- no read of the result says so here.
+		list += MSSQLColumnInfo::TimestampNsReadValue(ColumnSql(index)) + " AS " + QuoteIdentifier(output);
+		entry.plain_read = false;
+	} else if (already_read_[index]) {
 		// A derived table's column: its node read it already.
 		list += ColumnSql(index) + " AS " + QuoteIdentifier(output);
 		entry.plain_read = true;

@@ -31,6 +31,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/null_filter.hpp"
 #include "pushdown/mssql_decimal_arithmetic.hpp"
 #include "pushdown/mssql_expression_vocabulary.hpp"
@@ -406,6 +407,38 @@ static bool IsLossyReadColumn(const MSSQLColumnInfo *column) {
 	return IsDatetimeColumn(column) || IsTruncatedReadColumn(column);
 }
 
+//! #806: a column reference as the server must read it to answer as DuckDB does. A datetime2(7) read as TIMESTAMP_NS
+//! is NULL past 1677-2262 in DuckDB, so the server reads it so too (TimestampNsReadValue), unless the caller tests
+//! the range around the whole condition (timestamp_ns_as_stored).
+static std::string ReadValueSql(const MSSQLColumnInfo &column, const std::string &sql,
+								const ExpressionEncodeContext &ctx) {
+	if (!column.ReadsTimestampNsRange() || ctx.timestamp_ns_as_stored) {
+		return sql;
+	}
+	return MSSQLColumnInfo::TimestampNsReadValue(sql);
+}
+
+//! #806: whether DuckDB keeps a row whose column is NULL under `condition`, written over BoundReference(0) -- its own
+//! answer, as a scan's zone map asks it (ExpressionFilter::EvaluateWithConstant). False when it cannot say.
+static bool KeepsNullRow(ClientContext &context, unique_ptr<Expression> condition, const LogicalType &type,
+						 bool &keeps) {
+	try {
+		keeps = ExpressionFilter(std::move(condition)).EvaluateWithConstant(context, Value(type));
+		return true;
+	} catch (InterruptException &) {
+		throw;
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
+//! #806: a condition written over a datetime2(7)'s stored value (`sql`), TRUE where DuckDB's is over the value it
+//! reads -- NULL outside the read's range: there the condition is what it is on NULL (`keeps_null`). Sargable.
+static std::string AroundTimestampNsRead(const std::string &sql, const std::string &column_sql, bool keeps_null) {
+	return keeps_null ? "(" + sql + " OR " + MSSQLColumnInfo::TimestampNsNullTest(column_sql) + ")"
+					  : "(" + sql + " AND " + MSSQLColumnInfo::TimestampNsReadTest(column_sql) + ")";
+}
+
 // A plain reference to a column (a scalar rowid over one counts): its info.
 static const MSSQLColumnInfo *ColumnRefInfo(const Expression &expr, const ExpressionEncodeContext &ctx) {
 	const auto cls = expr.GetExpressionClass();
@@ -775,14 +808,14 @@ FilterEncoderResult FilterEncoder::Encode(const TableFilterSet *filters, const s
 	// The convenience overload has no session to ask, so it takes DuckDB's own
 	// default for error_on_division_by_zero. Production paths pass the session's.
 	return Encode(filters, column_ids, column_names, column_types, nullptr, nullptr,
-				  /*division_by_zero_errors=*/true);
+				  /*division_by_zero_errors=*/true, /*context=*/nullptr);
 }
 
 FilterEncoderResult FilterEncoder::Encode(const TableFilterSet *filters, const std::vector<column_t> &column_ids,
 										  const std::vector<std::string> &column_names,
 										  const std::vector<LogicalType> &column_types,
 										  const std::vector<MSSQLColumnInfo> *mssql_columns, mssql::SqlParamSet *params,
-										  bool division_by_zero_errors) {
+										  bool division_by_zero_errors, ClientContext *context) {
 	FilterEncoderResult result;
 	result.needs_duckdb_filter = false;
 
@@ -867,7 +900,27 @@ FilterEncoderResult FilterEncoder::Encode(const TableFilterSet *filters, const s
 							   (unsigned long long)projected_col_idx, (unsigned long long)table_col_idx,
 							   col_name.c_str());
 
-		auto encode_result = EncodeFilter(filter_entry.Filter(), escaped_col, col_type, ctx);
+		// #806: a datetime2(7) read as TIMESTAMP_NS is NULL past 1677-2262 here. The filter is written over the stored
+		// value and the read's range tested around it, as DuckDB answers on a NULL row -- sargable; where DuckDB cannot
+		// say, over the value the read gives.
+		std::string filter_col = escaped_col;
+		bool keeps_null = false;
+		bool around_read = false;
+		if (ctx.filter_column_info && ctx.filter_column_info->ReadsTimestampNsRange()) {
+			around_read =
+				context &&
+				KeepsNullRow(*context, filter_entry.Filter().ToExpression(BoundReferenceExpression(col_type, 0)),
+							 col_type, keeps_null);
+			if (!around_read) {
+				filter_col = MSSQLColumnInfo::TimestampNsReadValue(escaped_col);
+			}
+		}
+		ctx.timestamp_ns_as_stored = around_read;
+		auto encode_result = EncodeFilter(filter_entry.Filter(), filter_col, col_type, ctx);
+		ctx.timestamp_ns_as_stored = false;
+		if (around_read && !encode_result.sql.empty()) {
+			encode_result.sql = AroundTimestampNsRead(encode_result.sql, escaped_col, keeps_null);
+		}
 
 		if (encode_result.supported && !encode_result.sql.empty()) {
 			where_conditions.push_back(encode_result.sql);
@@ -1087,6 +1140,45 @@ ExpressionEncodeResult FilterEncoder::EncodeSearchCondition(const Expression &ex
 		operand.is_condition = EncodesAsSearchCondition(expr);
 		operand.type = expr.GetReturnType();
 		result.sql = ExpressionVocabulary::AsCondition(operand);
+	}
+	return result;
+}
+
+ExpressionEncodeResult FilterEncoder::EncodeScanCondition(const Expression &condition,
+														  const ExpressionEncodeContext &ctx, ClientContext &context) {
+	// The one column the condition reads, when it reads one: a datetime2(7) read as TIMESTAMP_NS is NULL past
+	// 1677-2262 here (#806).
+	const BoundColumnRefExpression *column_ref = nullptr;
+	bool one_column = true;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(condition, [&](const BoundColumnRefExpression &ref) {
+		one_column = one_column && (!column_ref || column_ref->Binding() == ref.Binding());
+		column_ref = column_ref ? column_ref : &ref;
+	});
+	const auto *column = column_ref ? ColumnInfoOf(*column_ref, ctx) : nullptr;
+	if (!one_column || !column || !column->ReadsTimestampNsRange()) {
+		// Any other column, or one beside others: read as the read gives it (ReadValueSql), which no index serves.
+		return EncodeSearchCondition(condition, ctx);
+	}
+	// Written over the stored value, sargable, with the read's range tested around it: as DuckDB answers on a NULL
+	// row, its own answer (the condition over BoundReference(0), as a filter).
+	auto over_ref = condition.Copy();
+	ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
+		over_ref, [](BoundColumnRefExpression &ref, unique_ptr<Expression> &child) {
+			child = make_uniq<BoundReferenceExpression>(ref.GetReturnType(), 0);
+		});
+	bool keeps_null = false;
+	if (!KeepsNullRow(context, std::move(over_ref), column_ref->GetReturnType(), keeps_null)) {
+		return EncodeSearchCondition(condition, ctx);
+	}
+	auto stored = ctx;
+	stored.timestamp_ns_as_stored = true;
+	const auto column_sql = EncodeColumnRef(*column_ref, stored);
+	if (!column_sql.supported) {
+		return EncodeSearchCondition(condition, ctx);
+	}
+	auto result = EncodeSearchCondition(condition, stored);
+	if (!result.sql.empty()) {
+		result.sql = AroundTimestampNsRead(result.sql, column_sql.sql, keeps_null);
 	}
 	return result;
 }
@@ -2400,7 +2492,7 @@ ExpressionEncodeResult FilterEncoder::EncodeColumnRef(const BoundColumnRefExpres
 			!ctx.spatial_operand) {
 			return {"", false};	 // issue #514: compared as itself on the server, as text here
 		}
-		return {sql, true};
+		return {column && !ctx.resolver->IsStagedValue(expr) ? ReadValueSql(*column, sql, ctx) : sql, true};
 	}
 
 	// Get the column binding - this contains the table index and column index
@@ -2433,6 +2525,9 @@ ExpressionEncodeResult FilterEncoder::EncodeColumnRef(const BoundColumnRefExpres
 		// Only scalar PK can be used in arbitrary expressions
 		if (ctx.HasPKInfo() && !ctx.pk_is_composite) {
 			std::string sql = mssql::QuoteIdentifier((*ctx.pk_column_names)[0]);
+			if (const auto *key = ColumnInfoByName((*ctx.pk_column_names)[0], ctx)) {
+				sql = ReadValueSql(*key, sql, ctx);	 // #806: a datetime2(7) key read as TIMESTAMP_NS
+			}
 			MSSQL_FILTER_DEBUG_LOG(2, "EncodeColumnRef: rowid (scalar PK) -> %s", sql.c_str());
 			return {sql, true};
 		}
@@ -2465,6 +2560,9 @@ ExpressionEncodeResult FilterEncoder::EncodeColumnRef(const BoundColumnRefExpres
 
 	const std::string &col_name = ctx.column_names[table_col_idx];
 	std::string sql = mssql::QuoteIdentifier(col_name);
+	if (ctx.mssql_columns && table_col_idx < ctx.mssql_columns->size()) {
+		sql = ReadValueSql((*ctx.mssql_columns)[table_col_idx], sql, ctx);
+	}
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeColumnRef: encoded -> %s", sql.c_str());
 	return {sql, true};
 }

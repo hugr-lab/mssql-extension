@@ -121,6 +121,10 @@ struct Operand {
 	ComparableKind kind = ComparableKind::None;
 	//! The table column it IS, for a plain column reference.
 	const MSSQLColumnInfo *column = nullptr;
+	//! #806: a datetime2(7) read as TIMESTAMP_NS, whose `sql` is the value the read gives (NULL past 1677-2262,
+	//! MSSQLColumnInfo::TimestampNsReadValue): the column itself, which IS [NOT] NULL tests with the read's range
+	//! (sargable). Empty otherwise.
+	std::string stored_sql;
 	//! An untyped constant, awaiting its peer.
 	const ParsedExpression *constant = nullptr;
 	//! It is (a cast of) a division: NULL at a zero divisor where DuckDB says
@@ -226,6 +230,11 @@ bool HasSubqueryExpression(const SelectNode &node);
 //! server's). Geometry, xml and text are not comparable there at all (249,
 //! 421); datetime2(7) reads values past 2262 as NULL (#168).
 bool IsGroupable(const MSSQLColumnInfo &column);
+
+//! #806: `out`, a reference to `column` written as `out.sql`, made the value DuckDB reads when the column is a
+//! datetime2(7) read as TIMESTAMP_NS -- NULL past 1677-2262 (MSSQLColumnInfo::TimestampNsReadValue), the column
+//! itself kept in `out.stored_sql`. Any other column is left as it is.
+void ReadAsTimestampNs(const MSSQLColumnInfo &column, Operand &out);
 
 //! Integer and exact-decimal types that arithmetic keeps as they are on both
 //! sides: same-type operands give that type, overflow an error on both

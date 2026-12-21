@@ -140,6 +140,10 @@ public:
 		return false;
 	}
 
+	bool IsStagedValue(const BoundColumnRefExpression &expr) const override {
+		return expr.Binding().table_index == src_index_;
+	}
+
 private:
 	TableIndex target_index_;
 	const vector<ColumnIndex> &target_ids_;
