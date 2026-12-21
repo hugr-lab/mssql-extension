@@ -31,6 +31,7 @@
 
 #include "backup/backup_system_tables.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -227,9 +228,20 @@ struct RowRecord {
 		r.cd = &row;
 		return r;
 	}
+	//! A vardecimal's value (PhysicalColumn::Vardecimal) is decoded into `decimal`: its ValueRef holds until the next
+	//! Locate of this record's.
 	ValueRef Locate(const RowsetLayout &layout, size_t k) const {
-		return cd ? cd->Value(k) : LocateValue(*fixed, var_count, sparse, layout, k);
+		if (cd) {
+			return cd->Value(k);
+		}
+		const ValueRef v = LocateValue(*fixed, var_count, sparse, layout, k);
+		return layout.columns[k].Vardecimal() && v.state == ValueState::Inline ? Decimal(v, layout, k) : v;
 	}
+	//! A decimal's sign byte and magnitude, 16 bytes at most.
+	mutable std::array<uint8_t, 17> decimal;
+
+private:
+	ValueRef Decimal(const ValueRef &v, const RowsetLayout &layout, size_t k) const;
 };
 
 //! Unicode compression (E22): `size` bytes at `data` of an nchar / nvarchar value, odd: SCSU (UTS #6),

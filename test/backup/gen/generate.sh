@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves table_kinds in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal table_kinds in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -190,7 +190,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves table_kinds in_memory in_memory_cci}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal table_kinds in_memory in_memory_cci}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -811,6 +811,23 @@ for fixture in ${FIXTURES}; do
 		run_sql table_kinds_changes.sql
 		sets+=("table_kinds_full|table_kinds_full.bak" "table_kinds_diff|table_kinds_diff.bak")
 		overlays+=("table_kinds_over|table_kinds_full|table_kinds_diff")
+		;;
+	vardecimal)
+		# Decimals in the vardecimal storage format, and decimal defaults added over rows (table_kinds PR 2), compressed;
+		# then vardecimal_changes.sql's changes and differential. Run by default, compared with RESTORE; 2025's
+		# committed under test/data/backup/vardecimal.
+		golden bak_vardecimal vardecimal_full
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/vardecimal_t.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/vardecimal_t.sql
+		if ! run_sql vardecimal_changes.sql; then
+			echo "ERROR: the vardecimal fixture failed; its transaction's log:" >&2
+			docker exec "${CONTAINER}" cat /tmp/vardecimal_t.log >&2 || true
+			exit 1
+		fi
+		sets+=("vardecimal_full|vardecimal_full.bak" "vardecimal_diff|vardecimal_diff.bak"
+			"vardecimal_log1|vardecimal_log1.trn" "vardecimal_log2|vardecimal_log2.trn")
+		overlays+=("vardecimal_over|vardecimal_full|vardecimal_diff")
+		chains+=("vardecimal_chain|vardecimal_full,vardecimal_log1,vardecimal_log2,vardecimal_diff")
 		;;
 	keys)
 		# Every index form and the keys spec 089 D4 picks (PR 1b), compressed; then keys_changes.sql's key changes and

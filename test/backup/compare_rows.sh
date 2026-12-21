@@ -31,13 +31,13 @@ case " ${PARTS} " in *" rows "*) ;; *)
 esac
 case " ${PARTS} " in *" log "*) ;; *) LOG_SETS="" ;; esac
 case " ${PARTS} " in *" chain "*) ;; *) RECOVERY_CHAIN="" ;; esac
-QUIET="${QUIET-full init_over_full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full undo_keys_base row_window_after page_window_after xml_window_after keys_full moves_full in_memory_full in_memory_xpress}"
+QUIET="${QUIET-full init_over_full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full undo_keys_base row_window_after page_window_after xml_window_after keys_full moves_full vardecimal_full in_memory_full in_memory_xpress}"
 # Spec 085 PR 4c: the full + differential pairs of overlays.txt (name|full set|differential set) compared
 # too: the full restored WITH NORECOVERY, the differential WITH RECOVERY, against
 # mssql_backup_scan(full, diff := differential).
 # Spec 101 part 2 step A: in_memory's sets and pair, their disk-based tables compared, the memory-optimized ones
 # listed and skipped by name until step B reads them.
-OVERLAYS="${OVERLAYS-diffs_over init_over_over diffs_over_xpress page_over sparse_over clr_types_over variant_over datetime2_over xml_over keys_over moves_over in_memory_over table_kinds_over}"
+OVERLAYS="${OVERLAYS-diffs_over init_over_over diffs_over_xpress page_over sparse_over clr_types_over variant_over datetime2_over xml_over keys_over moves_over vardecimal_over in_memory_over table_kinds_over}"
 # Sets and pairs of fixtures expected, a missing one a failure, as an overlay is (review of #712: a set that stopped
 # being made would have gone uncompared): the columnstore ones (spec 088) on every version -- below 2022 their scripts
 # rewritten by gen/before_2022.py (GENERATE_SERIES, a UTF-8 collation), task 8 --, vector (spec 093 T8d) and json
@@ -57,7 +57,7 @@ OVERLAYS_SETS="${OVERLAYS_SETS-sets_plain_over sets_comp_over sets_stripe_over}"
 # version-gated cells a fixture exists for fail if they become unreadable, not pass with the rest (the review of #793).
 # WHOLE_2022 adds 2022's and 2025's, WHOLE_2025 2025's. A queue is named as such (its messages compared with its view).
 # An overlay pair's entries go by the pair's name.
-WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered table_kinds_full=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q table_kinds_over=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q}"
+WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered vardecimal_full=dbo.vd_heap,dbo.vd_many,dbo.vd_dup,dbo.vd_key,dbo.vd_after,dbo.vd_none,dbo.vd_plain,dbo.vd_off,dbo.def_plain,dbo.def_cd table_kinds_full=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q table_kinds_over=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q}"
 WHOLE_2022="${WHOLE_2022-table_kinds_full=dbo.l_account,dbo.l_account_history,dbo.l_audit}"
 WHOLE_2025="${WHOLE_2025-columnstore_gated_full=dbo.cs_json,dbo.cs_vector}"
 of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
@@ -468,7 +468,7 @@ done
 # of chains.txt's line), the new fork's full and log backup, a tail-log backup (spec 090 C4b); chain_damaged: a tail-log
 # backup WITH NO_TRUNCATE of a database whose data file is gone (HasIncompleteMetaData; C4b-2).
 # RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
-RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl chain_fulls chain_shapes chain_damaged}"
+RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl chain_fulls chain_shapes chain_damaged vardecimal_chain}"
 for want in ${RECOVERY_CHAIN}; do
 	chain="$(awk -F'|' -v n="${want}" '$1 == n { print $2 }' "${DIR}/chains.txt" 2>/dev/null || true)"
 	if [ -z "${chain}" ]; then

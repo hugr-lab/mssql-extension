@@ -187,6 +187,12 @@ bool AddedDefault(const std::map<std::pair<uint64_t, int32_t>, std::string> &def
 			  ", not in the column's own type";
 		return false;
 	}
+	// A decimal's magnitude is kept in as many 4-byte words as it needs (measured on 2017 and 2025: 7.25 of a
+	// decimal(10,2) in 5 bytes, a sign and one word, its record form 9), little-endian: the rest are zero.
+	if (decimal && column.max_length > 0 && v.value.size() >= 5 && v.value.size() % 4 == 1 &&
+		v.value.size() < static_cast<size_t>(column.max_length)) {
+		v.value.resize(static_cast<size_t>(column.max_length), '\0');
+	}
 	// A fixed column's record form has its declared size; a variable one at most its maximum.
 	const bool fits = VariableLength(v.xtype)
 						  ? column.max_length < 0 || v.value.size() <= static_cast<size_t>(column.max_length)
@@ -273,7 +279,7 @@ bool CheckDeclaredType(const PhysicalColumn &physical, const CatalogColumn &c, s
 // Where `physical` is stored against what its type allows, and its width: false with `why`.
 bool CheckStorageForm(const PhysicalColumn &physical, const CatalogColumn &c, bool cd, const std::string &table,
 					  std::string &why) {
-	// A fixed type stored as a variable column is the vardecimal storage format (or a layout the
+	// A fixed type stored as a variable column is a decimal in the vardecimal storage format (or a layout the
 	// reader does not know); a variable type at a fixed offset is not one either. Two are both: char /
 	// nchar / binary may be stored variable (and read so: their bytes, unpadded) -- a nullable one
 	// declared under ANSI_PADDING OFF with the table is stored fixed and padded, and trimmed on read
@@ -282,10 +288,10 @@ bool CheckStorageForm(const PhysicalColumn &physical, const CatalogColumn &c, bo
 	const bool padded = IsPaddedXtype(physical.xtype);
 	const bool fixed_type = KnownFixedXtype(physical.xtype) && !padded;
 	const bool variable_type = IsVariableXtype(physical.xtype);
-	if (!cd && ((fixed_type && physical.offset < 0) || (variable_type && physical.offset > 0))) {
+	if (!cd &&
+		((fixed_type && physical.offset < 0 && !physical.Vardecimal()) || (variable_type && physical.offset > 0))) {
 		why = "column " + c.name + " (xtype " + std::to_string(physical.xtype) + ") is stored as a " +
-			  (physical.offset < 0 ? "variable" : "fixed") +
-			  " column, which its type is not (the vardecimal storage format is not read)";
+			  (physical.offset < 0 ? "variable" : "fixed") + " column, which its type is not";
 		return false;
 	}
 	// A fixed char / nchar / binary is as wide as its declaration: a sysrscols width that disagrees

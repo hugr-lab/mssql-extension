@@ -73,6 +73,8 @@ OUT="${HERE}/chain_shapes" VERSION="${VERSION}" FIXTURES=chain_shapes "${HERE}/.
 OUT="${HERE}/chain_damaged" VERSION="${VERSION}" FIXTURES=chain_damaged "${HERE}/../../backup/gen/generate.sh"
 # Every index form and the keys spec 089 D4 picks, a full and a differential that changes keys (spec 089 PR 1b).
 OUT="${HERE}/keys" VERSION="${VERSION}" FIXTURES=keys "${HERE}/../../backup/gen/generate.sh"
+# Decimals in the vardecimal storage format, a log chain over them, and decimal defaults added over rows.
+OUT="${HERE}/vardecimal" VERSION="${VERSION}" FIXTURES=vardecimal "${HERE}/../../backup/gen/generate.sh"
 # Kinds of table no other fixture holds: ledger tables with a history, change tracking's and a Service Broker queue's
 # internal tables holding rows, change data capture's tables (table_kinds PR 1a).
 OUT="${HERE}/table_kinds" VERSION="${VERSION}" FIXTURES=table_kinds "${HERE}/../../backup/gen/generate.sh"

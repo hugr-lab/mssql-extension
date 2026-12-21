@@ -1,0 +1,13 @@
+schema_name|table_name|partition_number|filegroup|rows|compression
+-----------|----------|----------------|---------|----|-----------
+dbo|control|1|PRIMARY|1|NONE
+dbo|def_cd|1|PRIMARY|1|ROW
+dbo|def_plain|1|PRIMARY|1|NONE
+dbo|vd_after|1|PRIMARY|500|NONE
+dbo|vd_dup|1|PRIMARY|900|NONE
+dbo|vd_heap|1|PRIMARY|8|NONE
+dbo|vd_key|1|PRIMARY|4|NONE
+dbo|vd_many|1|PRIMARY|2000|NONE
+dbo|vd_none|1|PRIMARY|1|NONE
+dbo|vd_off|1|PRIMARY|3|NONE
+dbo|vd_plain|1|PRIMARY|3|NONE

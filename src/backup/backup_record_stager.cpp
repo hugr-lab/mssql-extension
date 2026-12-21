@@ -437,7 +437,8 @@ void RecordStager::UseLayout(const RowsetLayout &layout) {
 							  std::to_string(p.FixedLength(layout.table)) + " bytes, where its type takes " +
 							  std::to_string(width) + " fixed bytes");
 		}
-		if (fixed_arm && layout.compression == 0 && !p.Sparse() &&
+		// A vardecimal's is put in that width as it is located (RowRecord::Locate).
+		if (fixed_arm && layout.compression == 0 && !p.Sparse() && !p.Vardecimal() &&
 			(p.offset <= 0 || p.FixedLength(layout.table) != width)) {
 			throw FormatError("backup: " + col.name + " is stored " +
 							  (p.offset <= 0 ? std::string("as a variable column")
@@ -460,7 +461,7 @@ void RecordStager::UseLayout(const RowsetLayout &layout) {
 	map_columns_.clear();
 	for (size_t k = 0; k < layout.columns.size(); k++) {
 		const PhysicalColumn &p = layout.columns[k];
-		const bool variable = p.offset < 0 || (p.Sparse() && !KnownFixedXtype(p.xtype));
+		const bool variable = (p.offset < 0 && !p.Vardecimal()) || (p.Sparse() && !KnownFixedXtype(p.xtype));
 		if (variable && !p.Dropped() && !p.Uniquifier()) {
 			map_columns_.push_back(MapColumn{k, p.rscolid, table_ + "." + p.name});
 		}
