@@ -400,7 +400,8 @@ public:
 //! backup's tail), its records streamed through the statement's files, a cursor's blocks and what the scan holds
 //! reserved with DuckDB; opened under `strict_layout`, the states' (one cache entry, the attached backup's). A TDE
 //! database's log is read under its DEK (spec 101 part 5): its key asked once a statement, a cached answer's too (087
-//! D4), and with no secret holding it the call is refused by name (MissingBackupKey), as by every reader of that log.
+//! D4), and with no secret holding it the call is refused by name (MissingBackupKey), as by every reader of that log --
+//! when the logs are read: a step no rowset of which could hide a TRUNCATE (#826) opens none, and refuses nothing.
 //! A log that cannot be read otherwise (one not whole, one whose DEK the backup does not name) is none, with a WARNING:
 //! the units then say what they can (Truncated). A file the storage does not deliver (an I/O or HTTP error: gone,
 //! refused, a timeout), at its open here or mid-read, fails the call, as any read of the states' files does: were it
@@ -975,8 +976,8 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 		return unknown(e.what(), true);
 	} catch (MissingBackupKey &e) {
 		// An encrypted one with no key (a copy-only log backup under another certificate, say) -- one ending before
-		// the older state's LastLSN: one past it refuses the call anyway, its TRUNCATEs read by ReadLoggedTruncates
-		// (TruncatesOf). Not kept: a secret may be added.
+		// the older state's LastLSN: one past it refuses the call when its TRUNCATEs are read (ReadLoggedTruncates,
+		// TruncatesOf: only when a rowset could hide one, #826). Not kept: a secret may be added.
 		return unknown(e.what(), false);
 	} catch (InterruptException &) {
 		throw;
@@ -1040,7 +1041,15 @@ bool TableNeedsLoggedTruncates(const TwoStates &states, const WrittenPages *writ
 		try {
 			BindFiles bound(states.new_catalog->Binding());
 			Page page;
-			if (new_store.Fetch(first.file, first.page, page) != PageState::Present) {
+			const auto fetched = new_store.Fetch(first.file, first.page, page);
+			if (fetched == PageState::Pending && new_store.Recovered()) {
+				// Laid out after its copy (on a log version, anywhere on its path since the base): by the LSN of its
+				// last FORMAT_PAGE, so a table loaded before the step does not ask on every later one (review of #853).
+				const auto &laid_out_at = new_store.Recovered()->Meta().laid_out_at;
+				auto at = laid_out_at.find((static_cast<uint64_t>(first.file) << 32) | first.page);
+				return at == laid_out_at.end() || states.old_watermark <= at->second;
+			}
+			if (fetched != PageState::Present) {
 				return true;
 			}
 			return states.old_watermark <= page.header.lsn;
@@ -1055,21 +1064,18 @@ bool TableNeedsLoggedTruncates(const TwoStates &states, const WrittenPages *writ
 bool StepNeedsLoggedTruncates(const TwoStates &states, const WrittenPages *written, const RecoveredBackup *old_stage,
 							  const RecoveredBackup *new_stage, const PageStore &new_store,
 							  const CatalogModel &old_model, const CatalogModel &new_model, std::string &asking) {
+	// The tables CompareCatalogs compares partitions of: an indexed view's rows it asks nothing of (review of #853).
 	std::unordered_map<int32_t, const CatalogTable *> old_tables;
-	for (const auto *tables : {&old_model.tables, &old_model.indexed_views}) {
-		for (const auto &t : *tables) {
-			old_tables[t.object_id] = &t;
-		}
+	for (const auto &t : old_model.tables) {
+		old_tables[t.object_id] = &t;
 	}
 	int64_t page_reads_left = MAX_TRUNCATE_PAGE_READS;
-	for (const auto *tables : {&new_model.tables, &new_model.indexed_views}) {
-		for (const auto &t : *tables) {
-			auto o = old_tables.find(t.object_id);
-			if (o != old_tables.end() && TableNeedsLoggedTruncates(states, written, old_stage, new_stage, new_store,
-																   *o->second, t, page_reads_left)) {
-				asking = t.schema_name + "." + t.name;
-				return true;
-			}
+	for (const auto &t : new_model.tables) {
+		auto o = old_tables.find(t.object_id);
+		if (o != old_tables.end() && TableNeedsLoggedTruncates(states, written, old_stage, new_stage, new_store,
+															   *o->second, t, page_reads_left)) {
+			asking = t.schema_name + "." + t.name;
+			return true;
 		}
 	}
 	return false;
