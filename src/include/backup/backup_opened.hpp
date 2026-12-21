@@ -20,6 +20,7 @@
 #include "backup/backup_files.hpp"
 #include "backup/backup_fuzzy.hpp"
 #include "backup/backup_history.hpp"
+#include "backup/backup_in_memory_table.hpp"
 #include "backup/backup_mtf.hpp"
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_page.hpp"
@@ -479,6 +480,9 @@ public:
 	//! pages and tables, the rowgroups, segments and dictionaries as RESTORE gives them --, kept beside the copy's.
 	std::shared_ptr<const columnstore::ColumnstoreMetadata> Columnstore(ClientContext &context, bool *built = nullptr,
 																		const RecoveredBackup *stage = nullptr) const;
+	//! Spec 101 part 2: its memory-optimized tables -- the containers' files, the checkpoint the boot page names, what
+	//! the log tail did to the tables --, read at the first scan of one and kept, as Columnstore is.
+	std::shared_ptr<const InMemoryTables> InMemory(ClientContext &context, bool *built = nullptr) const;
 	//! Spec 090 D11: table `t` of the final catalog (`stage`'s) recovered alone: its units' records, through the tail's
 	//! log map, over the catalog stage. Its pages live while a statement holds it (step 1.5b: a statement after
 	//! recovers it again); what recovery could not make exact is kept with the entry, so `pages` false (a listing's
@@ -568,19 +572,27 @@ private:
 	mutable std::string fuzzy_error_;
 	//! The summary's memory reserved with DuckDB, until ReleaseReservations (fuzzy_lock_).
 	mutable std::unique_ptr<ReservedBytes> fuzzy_memory_;
-	//! A columnstore metadata read once and kept (Columnstore).
-	struct ColumnstoreSlot {
+	//! What is read once and kept: a columnstore metadata (Columnstore), the memory-optimized tables (InMemory).
+	template <class T>
+	struct KeptSlot {
 		std::mutex lock;
 		std::condition_variable built;
 		bool building = false;
-		std::shared_ptr<const columnstore::ColumnstoreMetadata> metadata;
+		std::shared_ptr<const T> metadata;
 		std::string error;	// why it was not read (a FormatError's text): thrown again
 		//! Its memory reserved with DuckDB, until ReleaseReservations (`lock`).
 		std::unique_ptr<ReservedBytes> memory;
 	};
+	using ColumnstoreSlot = KeptSlot<columnstore::ColumnstoreMetadata>;
 	//! The copy's, and (spec 090 PR 4) restore mode's, over the stage (recovered_).
 	mutable ColumnstoreSlot columnstore_;
 	mutable ColumnstoreSlot recovered_columnstore_;
+	mutable KeptSlot<InMemoryTables> in_memory_;
+	//! `slot`'s, or `read`'s, one statement reading while the others wait in 100 ms slices that ask for an interrupt.
+	//! A FormatError is kept and thrown again; a pending, zero-copied or changed file's page and an interrupt are not.
+	template <class T>
+	std::shared_ptr<const T> Kept(ClientContext &context, KeptSlot<T> &slot, bool *built, const std::string &what,
+								  const std::function<std::shared_ptr<const T>(ReservedBytes &)> &read) const;
 	mutable std::mutex recovery_lock_;
 	mutable std::condition_variable recovery_built_;
 	mutable bool recovery_building_ = false;
@@ -676,6 +688,10 @@ const FuzzySummary &StatementTail(ClientContext &context, const OpenedForStateme
 std::shared_ptr<const columnstore::ColumnstoreMetadata> StatementColumnstore(ClientContext &context,
 																			 const OpenedForStatement &opened,
 																			 const RecoveredBackup *stage = nullptr);
+//! `opened`'s memory-optimized tables (OpenedBackup::InMemory), weighed likewise.
+std::shared_ptr<const InMemoryTables> StatementInMemory(ClientContext &context, const OpenedForStatement &opened);
+//! Its log, for a reader of the memory-optimized tables' records, through `tail` (kept by the caller).
+InMemoryLog InMemoryLogOf(const OpenedHeaders &headers, const LogTailReader &tail);
 
 //! A backup attached as a catalog (ATTACH … (TYPE mssql_backup), task 23): what its ATTACH opened, held
 //! for its life -- the opened backup (the ObjectCache's entry, which stays alive while attached even if

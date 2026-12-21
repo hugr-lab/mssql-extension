@@ -1725,6 +1725,9 @@ flowchart BT
   store --> tail
   tail --> rec090["restore mode (spec 090 PR 1)<br/>backup_recovery: RecoverTail -- redo, then undo<br/>of the open transactions; RecoveredPages overlay"]
   model --> rec090
+  opened --> hk["memory-optimized tables (spec 101 part 2)<br/>backup_checkpoint: the PH6S files, the root;<br/>backup_in_memory_table: checkpoint + the tail's LOP_HK,<br/>rows in an uncompressed record's form"]
+  tail --> hk
+  hk --> stager
   rec090 --> store2["a second PageStore over the same PageIndex:<br/>recovered pages first, the tail's PFS bytes<br/>(recovery := true, ScanBindData::Store)"]
   store2 --> scan
 ```
@@ -1744,6 +1747,10 @@ flowchart BT
   are, between the catalog's first pass and its last (`PlanVersionStore`, `RecoveredBackup::versions`, spilled as a
   table's pages are); the aborted transactions are the whole path's. The change functions put each page of a state in
   that state's rows before they compare it (`PutInState`; a moved row's first place kept beside it, `Page::moved`).
+- **Memory-optimized tables** (spec 101 part 2 step B-1) have no pages. `OpenedBackup` builds `InMemoryTables` once a
+  backup, a cached stage: the checkpoint root its boot page names, with the DDL of the tail's LOP_HK records. A scan's
+  `InMemoryScan` holds the row versions the tail ended and where the off-row values lie (`ReservedBytes`), and its
+  units -- a checkpoint DATA file each, one for the tail -- are read by a thread each. The tail is always applied.
 - **The log tail read ahead** (spec 097 task 5): `LogTailCursor` reads the tail in 4 MiB chunks, one after another,
   and asks its stream once to read it in order (`RandomAccess::ReadInOrder`, DuckDB-free; null by default), telling
   it where before each chunk (`InOrderReads::Before`). A container maps the chunk to the file bytes its chain's reads

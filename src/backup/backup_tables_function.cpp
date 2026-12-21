@@ -161,7 +161,9 @@ std::vector<Column> TableColumns() {
 			{"columns", LogicalType::LIST(ColumnStructType())},
 			{"allocation_units", LogicalType::LIST(UnitStructType())},
 			{"partitioning", PartitioningType()},
-			{"partitions", LogicalType::LIST(PartitionStructType())}};
+			{"partitions", LogicalType::LIST(PartitionStructType())},
+			// Spec 101 part 2: sys.tables.is_memory_optimized -- its rows are the checkpoint files', its counts NULL.
+			{"is_memory_optimized", LogicalType::BOOLEAN}};
 }
 
 std::vector<Column> SchemaColumns() {
@@ -424,10 +426,14 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 	// D11 (task 27): the table's status from the tail over the copies, kept per unit. The tail not read: TailOrWarn
 	// said why. A TDE database's not read -- no secret holding its DEK (spec 101 part 5: its log is read under it) --:
 	// every table's status is 'unknown', which fuzzy := 'error' refuses.
-	// Spec 101 part 2 step A: a memory-optimized table's changes are LOP_HK records, no unit's -- 'unknown' as well.
-	Value raw = tde || t.memory_optimized ? Value("unknown") : Value(LogicalType::VARCHAR);
+	Value raw = tde ? Value("unknown") : Value(LogicalType::VARCHAR);
 	Value open(LogicalType::INTEGER), stale(LogicalType::INTEGER);
-	if (tail && !t.memory_optimized) {
+	if (t.memory_optimized && !tde) {
+		// Spec 101 part 2 step B: its rows are the checkpoint's and the tail's committed ones, recovery or not.
+		raw = Value("consistent");
+		open = Value::INTEGER(0);
+		stale = Value::INTEGER(0);
+	} else if (tail) {
 		const TableFuzziness fuzzy = memo.Of(*tail, BaseUnitsOf(t), pages, records, page_budget, hold);
 		raw = Text(pages.Unresolved().empty() ? fuzzy.Status() : "unknown");
 		open = Value::INTEGER(static_cast<int32_t>(fuzzy.open_transactions));
@@ -468,6 +474,7 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 		partitions.push_back(Value::STRUCT(std::move(f)));
 	}
 	row.push_back(Value::LIST(PartitionStructType(), std::move(partitions)));
+	row.push_back(Value::BOOLEAN(t.memory_optimized));
 	return row;
 }
 

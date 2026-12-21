@@ -83,11 +83,11 @@ Each of these is refused by name, before any value is returned:
   database): refused naming the container's flag word.
 - **A database file of a type other than data, log or a memory-optimized filegroup's container** in the file list
   (FILESTREAM, full-text): refused naming the file id.
-- **A memory-optimized table** (In-Memory OLTP) is not read yet. Its database's backups -- full, differential, log,
-  compressed or not -- read, and so do its disk-based tables; a memory-optimized table is listed
-  (`mssql_backup_tables`: `decodable` false, its counts NULL, the reason), read by name is refused, and between two
-  versions `mssql_backup_changed_tables` lists it as changed with its pages not listed (its changes are In-Memory
-  OLTP's checkpoint files and log records, not pages), never as unchanged.
+- **A memory-optimized table** (In-Memory OLTP) of a database under TDE, or in a version of a log backup: refused by
+  name. From a full or a differential it reads as `RESTORE` gives it, the changes in the backup's own log included,
+  with `recovery := true` or without. `mssql_backup_tables` marks it `is_memory_optimized`, its `row_count` NULL (the
+  database's catalog holds none). Between two versions `mssql_backup_changed_tables` lists it as changed with its
+  pages not listed (its changes are not in pages), never as unchanged.
 - **A file, filegroup or partial backup**, and its differential (`BACKUP DATABASE … FILEGROUP = …`,
   `READ_WRITE_FILEGROUPS`), for reading: it leaves data files out, and those files' pages in its full
   are of another time (a read/write filegroup is consistent with the rest of the database only

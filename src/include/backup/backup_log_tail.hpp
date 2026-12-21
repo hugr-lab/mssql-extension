@@ -59,6 +59,8 @@ constexpr uint8_t ABORT_XACT = 0x82;
 //! LOP_CTR_NEST_ABORT): its first and last nested ids u32 @24 and @28 (specs/085-backup-reader-core/research/adr).
 constexpr uint8_t XACT_CKPT = 0x98;
 constexpr uint8_t ABORT_NESTED = 0xF4;
+//! Spec 101 part 2: a transaction's changes of memory-optimized tables (LOP_HK; backup_in_memory).
+constexpr uint8_t HK = 0xE6;
 }  // namespace log_op
 
 //! The contexts the fuzzy status reads beside the row contexts (fn_dump_dblog's LCX_ codes).

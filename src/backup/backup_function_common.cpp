@@ -167,9 +167,8 @@ std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, Op
 RecoveryCoverage CoverageOf(const RecoveredBackup &stage, const RecoveredTable *own, const CatalogTable &t) {
 	RecoveryCoverage coverage;
 	if (t.memory_optimized) {
-		// Spec 101 part 2 step A: its changes are LOP_HK records, no unit's -- not judged by unit, never "recovered",
-		// and unrecoverable (not "as copied": it has no pages), as the scan refuses it by name (#813's rule).
-		coverage.unrecoverable = "a memory-optimized table: its In-Memory OLTP changes are not recovered yet";
+		// Spec 101 part 2: its rows are read as RESTORE gives them, the tail's LOP_HK records applied, with recovery
+		// or without; no unit's.
 		return coverage;
 	}
 	const std::vector<uint64_t> units = BaseUnitsOf(t);
@@ -292,9 +291,16 @@ const CatalogTable *CopiedModel::Find(int32_t id) {
 	return FindByObject(*Get(), id);
 }
 
+const char *const IN_MEMORY_LOG_VERSION =
+	"a memory-optimized table: its changes in the log backups are not read yet (its full's or differential's are)";
+
 RecoveryCoverage JudgeRecovery(const RecoveredBackup &stage, const RecoveredTable *own, const CatalogTable &t,
 							   bool log_version, CopiedModel &copy) {
 	RecoveryCoverage coverage = CoverageOf(stage, own, t);
+	if (log_version && t.memory_optimized) {
+		coverage.unrecoverable = IN_MEMORY_LOG_VERSION;
+		return coverage;
+	}
 	if (coverage.Covered() || !coverage.unrecoverable.empty()) {
 		return coverage;
 	}

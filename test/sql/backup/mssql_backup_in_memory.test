@@ -1,13 +1,14 @@
 # name: test/sql/backup/mssql_backup_in_memory.test
-# description: Spec 101 part 2 step A: a database with a memory-optimized filegroup -- its backups read, its memory-optimized tables listed, not read
+# description: Spec 101 part 2: a database with a memory-optimized filegroup -- its tables read out of the backup, the memory-optimized ones too
 # group: [mssql]
 #
 # The committed in_memory fixture (test/backup/gen/in_memory.sql, then in_memory_changes.sql; 2025). The memory-optimized
 # filegroup's container is carried as a PH6S block of its own -- a full's and a differential's file tree, a log
-# backup's end record alone (E4) -- and a compressed backup takes a pad block before it. Step A walks it: every backup
-# of the database opens, its disk-based tables read as any; a memory-optimized table is listed with its reason, its
-# counts unknown, refused by name when read, and never reported unchanged between two versions. Step B reads it. The
-# oracle lane compares the disk-based tables with RESTORE on every version. No SQL Server is needed.
+# backup's end record alone (E4) -- and a compressed backup takes a pad block before it. Every backup of
+# the database opens, its disk-based tables read as any (step A); a memory-optimized table of a full or a differential
+# is read out of the checkpoint files and the backup's own log tail, always applied (step B). At a log version of a
+# chain, and by the change functions, it is refused by name, never read as empty or reported unchanged. The oracle lane
+# compares every table with RESTORE on every version. No SQL Server is needed.
 
 require mssql
 
@@ -42,27 +43,27 @@ FROM (SELECT backup_type, unnest(files) f FROM mssql_backup_info(getvariable('d'
 ----
 differential	[data, log, filestream]
 
-# The memory-optimized tables: listed, not decodable, their counts unknown (their rowsets' counts are 0).
-query TTITT
-SELECT table_name, shape, row_count, decodable, reason FROM mssql_backup_tables(getvariable('d') || 'in_memory_full.bak')
+# The memory-optimized tables: listed, their counts unknown (their rowsets' counts are 0).
+query TTITTT
+SELECT table_name, shape, row_count, decodable, reason, is_memory_optimized FROM mssql_backup_tables(getvariable('d') || 'in_memory_full.bak')
 WHERE NOT is_ms_shipped ORDER BY table_name
 ----
-d_heap	heap	300	true	NULL
-d_keyed	clustered	500	true	NULL
-m_hash	heap	NULL	false	a memory-optimized table: its rows are in the In-Memory OLTP checkpoint files, not read yet
-m_rows	heap	NULL	false	a memory-optimized table: its rows are in the In-Memory OLTP checkpoint files, not read yet
-m_schema_only	heap	NULL	false	a memory-optimized table: its rows are in the In-Memory OLTP checkpoint files, not read yet
+d_heap	heap	300	true	NULL	false
+d_keyed	clustered	500	true	NULL	false
+m_hash	heap	NULL	true	NULL	true
+m_rows	heap	NULL	true	NULL	true
+m_schema_only	heap	NULL	true	NULL	true
 
-# Its status is not judged by unit (its changes are LOP_HK records, no unit's): unknown.
+# The tail's committed changes are in what a scan of one gives, recovery or not: consistent.
 query TT
 SELECT table_name, fuzzy_status FROM mssql_backup_tables(getvariable('d') || 'in_memory_full.bak')
 WHERE NOT is_ms_shipped ORDER BY table_name
 ----
 d_heap	consistent
 d_keyed	consistent
-m_hash	unknown
-m_rows	unknown
-m_schema_only	unknown
+m_hash	consistent
+m_rows	consistent
+m_schema_only	consistent
 
 # Its indexes list no included column, as sys.index_columns gives them (sysiscols holds every column as included).
 query TII
@@ -112,30 +113,77 @@ SELECT count(*) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak',
 ----
 500
 
-# A memory-optimized table read: refused by name, never read as empty.
-statement error
-SELECT count(*) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'm_rows')
+# The memory-optimized tables read: the checkpoint's rows and the tail's changes. A SCHEMA_ONLY one keeps no rows.
+query IIIII
+SELECT count(*), sum(id), sum(g), count(doc), sum(len(doc)) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'm_rows')
 ----
-dbo.m_rows is not read: a memory-optimized table
+401	180200	80200000561400	8	40000
+
+query IIIIIIIIIIIIII
+SELECT id, b, s, d, w, round(f, 6) = 2.333333, dt, dd, c, vc, nv, vb, bt, doc FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'm_rows') WHERE id = 7
+----
+7	7	-193	0.0007	-10.5000000000	true	2026-12-21 01:02:10.4567891	2026-01-08	c	vc7	nv7	\x00\x00\x00\x00\x00\x00\x00\x07	true	NULL
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'm_rows') WHERE COLUMNS(* EXCLUDE (id)) IS NULL
+----
+1
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('d') || 'in_memory_xpress.bak', 'dbo', 'm_hash')
+----
+300	316050
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'm_schema_only')
+----
+0
+
+# Over the differential, whose tail has changes after its last checkpoint: an insert with an off-row value, updates,
+# deletes. As in_memory_changes.sql leaves them, recovery asked for or not.
+foreach recovery false true
+
+query IIII
+SELECT count(*), count(*) FILTER (WHERE vc = 'changed'), count(*) FILTER (WHERE id % 25 = 0 AND id <= 400), max(len(doc)) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'm_rows', diff := getvariable('d') || 'in_memory_diff.bak', recovery := ${recovery})
+----
+385	32	0	9000
+
+query III
+SELECT count(*), sum(v), count(*) FILTER (WHERE id BETWEEN 11 AND 20) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'm_hash', diff := getvariable('d') || 'in_memory_diff.bak', recovery := ${recovery})
+----
+291	314196	0
+
+endloop
+
+# Its rows have ids of their own (0x04, the version's timestamp, its number in the transaction), no page and no LSN.
+query IIII
+SELECT count(DISTINCT _mssql_rid), min(octet_length(_mssql_rid)), count(_mssql_page_lsn), count(_mssql_lob) FROM mssql_backup_scan(getvariable('d') || 'in_memory_full.bak', 'dbo', 'm_rows')
+----
+401	13	0	0
 
 # One with a clustered columnstore index too (in_memory_cci, a fixture of its own the oracle lane does not restore): its
-# rowsets are not in the FX filegroup, its object's flag says it (review of #845: it read as 0 rows of 5000).
+# rowsets are not in the FX filegroup, its object's flag says it (review of #845: it read as 0 rows of 5000). Its rows
+# are kept whole in the checkpoint files beside its segments.
 query TTITT
 SELECT table_name, shape, row_count, decodable, fuzzy_status FROM mssql_backup_tables('test/data/backup/in_memory_cci/in_memory_cci_full.bak')
 WHERE NOT is_ms_shipped ORDER BY table_name
 ----
 d_rows	clustered	200	true	consistent
-m_cci	columnstore	NULL	false	unknown
+m_cci	columnstore	NULL	true	consistent
 
-statement error
-SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_cci/in_memory_cci_full.bak', 'dbo', 'm_cci')
+foreach recovery false true
+
+query IIII
+SELECT count(*), count(DISTINCT id), sum(id), sum(v) FROM mssql_backup_scan('test/data/backup/in_memory_cci/in_memory_cci_full.bak', 'dbo', 'm_cci', recovery := ${recovery})
 ----
-dbo.m_cci is not read: a memory-optimized table
+5000	5000	12502500	238887
 
 query I
-SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_cci/in_memory_cci_full.bak', 'dbo', 'd_rows')
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_cci/in_memory_cci_full.bak', 'dbo', 'd_rows', recovery := ${recovery})
 ----
 200
+
+endloop
 
 query TII
 SELECT table_name, index_id, len(included_columns) FROM mssql_backup_indexes('test/data/backup/in_memory_cci/in_memory_cci_full.bak')
@@ -152,7 +200,7 @@ WHERE operation IN ('LOP_HK', 'LOP_MODIFY_STREAMFILE_HDR') GROUP BY ALL ORDER BY
 LOP_HK	true
 LOP_MODIFY_STREAMFILE_HDR	true
 
-# Attached: the disk-based tables read, a memory-optimized one refused by name.
+# Attached: every table read.
 statement ok
 ATTACH 'test/data/backup/in_memory/in_memory_full.bak' AS bk (TYPE mssql_backup)
 
@@ -161,10 +209,10 @@ SELECT count(*) FROM bk.dbo.d_heap
 ----
 300
 
-statement error
-SELECT count(*) FROM bk.dbo.m_hash
+query II
+SELECT count(*), sum(v) FROM bk.dbo.m_hash
 ----
-dbo.m_hash is not read: a memory-optimized table
+300	316050
 
 statement ok
 DETACH bk
@@ -201,7 +249,19 @@ m_schema_only	true	NULL	unrecoverable	true
 statement error
 SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'm_rows', start_version := 1, end_version := 3)
 ----
-dbo.m_rows is not read: a memory-optimized table
+the changes of its rows are not listed yet
+
+# At a full's and a differential's version it is read; at a log backup's, whose LOP_HK records are not applied over it
+# yet, refused by name.
+query II
+SELECT (SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', 'm_rows', version := 1)), (SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', 'm_rows', version := 4))
+----
+401	385
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', 'm_rows', version := 3)
+----
+memory-optimized
 
 statement ok
 DETACH ch

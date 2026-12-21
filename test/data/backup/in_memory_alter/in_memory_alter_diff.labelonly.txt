@@ -1,0 +1,3 @@
+MediaName|MediaSetId|FamilyCount|FamilySequenceNumber|MediaFamilyId|MediaSequenceNumber|MediaLabelPresent|MediaDescription|SoftwareName|SoftwareVendorId|MediaDate|MirrorCount|IsCompressed
+---------|----------|-----------|--------------------|-------------|-------------------|-----------------|----------------|------------|----------------|---------|-----------|------------
+NULL|D1A48119-20EE-4347-94DD-F07EC8CCBB3E|1|1|84FE85AB-0000-0000-0000-000000000000|1|0|NULL|Microsoft SQL Server|4608|2026-12-21 22:42:44.000|1|1

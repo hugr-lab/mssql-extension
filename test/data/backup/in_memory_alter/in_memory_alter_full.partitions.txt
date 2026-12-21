@@ -1,0 +1,9 @@
+schema_name|table_name|partition_number|filegroup|rows|compression
+-----------|----------|----------------|---------|----|-----------
+dbo|a_guid|1|NULL|160|NONE
+dbo|a_key1|1|NULL|160|NONE
+dbo|a_long|1|NULL|60|NONE
+dbo|a_steps|1|NULL|3|NONE
+dbo|a_text|1|NULL|160|NONE
+dbo|a_types|1|NULL|103|NONE
+dbo|a_wide|1|NULL|150|NONE

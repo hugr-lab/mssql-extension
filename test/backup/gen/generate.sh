@@ -90,7 +90,11 @@
 # committed under test/data/backup/adr); in_memory.sql, a database with a memory-optimized filegroup beside
 # disk-based tables, then in_memory_changes.sql's changes, a log backup and a differential (spec 101 part 2:
 # in_memory_full plain, in_memory_xpress compressed, in_memory_log, in_memory_diff paired as in_memory_over; every
-# version; 2025's committed under test/data/backup/in_memory); in_memory_cci.sql, a memory-optimized table with a
+# version; 2025's committed under test/data/backup/in_memory); in_memory_alter.sql, rows
+# of several versions of their table -- ALTER COLUMN, ADD and DROP, in the checkpoint files and in the log's tail alone --,
+# rows updated twice in it, keys of every length, then in_memory_alter_changes.sql's changes and a differential
+# (in_memory_alter_full, in_memory_alter_diff, paired as in_memory_alter_over; every version; 2025's committed under
+# test/data/backup/in_memory_alter); in_memory_cci.sql, a memory-optimized table with a
 # clustered columnstore index, a compressed full the oracle lane does not restore (review of #845: its RESTORE's
 # recovery failed now and then on the lane's runners; 2025's committed under test/data/backup/in_memory_cci);
 # vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
@@ -199,7 +203,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on in_memory in_memory_cci}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on in_memory in_memory_alter in_memory_cci}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -919,6 +923,14 @@ for fixture in ${FIXTURES}; do
 		sets+=("in_memory_full|in_memory_full.bak" "in_memory_xpress|in_memory_xpress.bak"
 			"in_memory_log|in_memory_log.trn" "in_memory_diff|in_memory_diff.bak")
 		overlays+=("in_memory_over|in_memory_full|in_memory_diff")
+		;;
+	in_memory_alter)
+		# Memory-optimized rows of several versions of their table, and changes in the tail alone (spec 101 part 2 step
+		# B); then in_memory_alter_changes.sql's and a differential.
+		golden bak_in_memory_alter in_memory_alter_full
+		run_sql in_memory_alter_changes.sql
+		sets+=("in_memory_alter_full|in_memory_alter_full.bak" "in_memory_alter_diff|in_memory_alter_diff.bak")
+		overlays+=("in_memory_alter_over|in_memory_alter_full|in_memory_alter_diff")
 		;;
 	in_memory_cci)
 		# A memory-optimized table with a clustered columnstore index (review of #845), a compressed full; not in

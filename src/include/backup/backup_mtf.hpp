@@ -104,6 +104,21 @@ struct MtfStream {
 constexpr size_t MSTL_HEADER_BYTES = 112;
 constexpr size_t MSTL_KEPT_BYTES = 4096;
 
+//! Spec 101 part 2 (E4, E5): a file of a memory-optimized filegroup's container, as the PH6S block's tree carries it:
+//! its pieces, each where it lies in the file and in the stream. A file with no bytes is not kept.
+struct ContainerPiece {
+	uint64_t file_offset = 0;
+	uint64_t data_offset = 0;
+	uint64_t length = 0;
+	//! What it is read from: a striped set's files lie in any of its families (AddContainerFiles).
+	const RandomAccess *stream = nullptr;
+};
+struct ContainerFile {
+	std::string path;  // "/$HKv2/{guid}.hkckp"; a code unit past ASCII is '?'
+	uint64_t size = 0;
+	std::vector<ContainerPiece> pieces;
+};
+
 struct MtfBlock {
 	std::string type;
 	uint64_t offset = 0;
@@ -116,6 +131,8 @@ struct MtfBlock {
 	//! its VLF's DEK, ReadLogDek), read with its common header. Every other block keeps its 52-byte common header only.
 	std::vector<uint8_t> header;
 	std::vector<MtfStream> streams;
+	//! A PH6S block's files that have bytes (spec 101 part 2); empty for every other block.
+	std::vector<ContainerFile> container_files;
 	//! Where the next block starts.
 	uint64_t end = 0;
 

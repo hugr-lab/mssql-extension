@@ -47,6 +47,9 @@ void AddDiffParameter(TableFunction &function);
 //! version is one and `recovery` is off (a call's recovery := false over an ATTACH with recovery true).
 void RequireRecoveryOfLogVersion(const OpenedCatalog &catalog, bool recovery, const std::string &function);
 
+//! Why a log version reads no memory-optimized table (spec 101 part 2).
+extern const char *const IN_MEMORY_LOG_VERSION;
+
 //! D11's `fuzzy` (task 27): `given` ('warn', 'error' or 'ignore', any case), or when empty the setting
 //! mssql_backup_fuzzy. Anything else is an InvalidInputException naming `function`.
 FuzzyMode FuzzyModeOf(ClientContext &context, const std::string &given, const char *function);

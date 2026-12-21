@@ -31,13 +31,12 @@ case " ${PARTS} " in *" rows "*) ;; *)
 esac
 case " ${PARTS} " in *" log "*) ;; *) LOG_SETS="" ;; esac
 case " ${PARTS} " in *" chain "*) ;; *) RECOVERY_CHAIN="" ;; esac
-QUIET="${QUIET-full init_over_full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full undo_keys_base row_window_after page_window_after xml_window_after keys_full moves_full vardecimal_full in_memory_full in_memory_xpress}"
+QUIET="${QUIET-full init_over_full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full undo_keys_base row_window_after page_window_after xml_window_after keys_full moves_full vardecimal_full in_memory_full in_memory_xpress in_memory_alter_full}"
 # Spec 085 PR 4c: the full + differential pairs of overlays.txt (name|full set|differential set) compared
 # too: the full restored WITH NORECOVERY, the differential WITH RECOVERY, against
 # mssql_backup_scan(full, diff := differential).
-# Spec 101 part 2 step A: in_memory's sets and pair, their disk-based tables compared, the memory-optimized ones
-# listed and skipped by name until step B reads them.
-OVERLAYS="${OVERLAYS-diffs_over init_over_over diffs_over_xpress page_over sparse_over clr_types_over variant_over datetime2_over xml_over keys_over moves_over vardecimal_over in_memory_over table_kinds_over}"
+# Spec 101 part 2: in_memory's and in_memory_alter's sets and pairs, memory-optimized tables beside disk-based ones.
+OVERLAYS="${OVERLAYS-diffs_over init_over_over diffs_over_xpress page_over sparse_over clr_types_over variant_over datetime2_over xml_over keys_over moves_over vardecimal_over in_memory_over in_memory_alter_over table_kinds_over}"
 # Sets and pairs of fixtures expected, a missing one a failure, as an overlay is (review of #712: a set that stopped
 # being made would have gone uncompared): the columnstore ones (spec 088) on every version -- below 2022 their scripts
 # rewritten by gen/before_2022.py (GENERATE_SERIES, a UTF-8 collation), task 8 --, vector (spec 093 T8d) and json
@@ -58,7 +57,7 @@ OVERLAYS_SETS="${OVERLAYS_SETS-sets_plain_over sets_comp_over sets_stripe_over}"
 # version-gated cells a fixture exists for fail if they become unreadable, not pass with the rest (the review of #793).
 # WHOLE_2022 adds 2022's and 2025's, WHOLE_2025 2025's. A queue is named as such (its messages compared with its view).
 # An overlay pair's entries go by the pair's name.
-WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered xml_compression_full=dbo.src,dbo.xc_heap,dbo.xc_key,dbo.xc_row,dbo.xc_page,dbo.xc_after,dbo.xc_off,dbo.xc_part vardecimal_full=dbo.vd_heap,dbo.vd_many,dbo.vd_dup,dbo.vd_key,dbo.vd_after,dbo.vd_none,dbo.vd_plain,dbo.vd_off,dbo.def_plain,dbo.def_cd table_kinds_full=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs table_kinds_over=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs}"
+WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered xml_compression_full=dbo.src,dbo.xc_heap,dbo.xc_key,dbo.xc_row,dbo.xc_page,dbo.xc_after,dbo.xc_off,dbo.xc_part vardecimal_full=dbo.vd_heap,dbo.vd_many,dbo.vd_dup,dbo.vd_key,dbo.vd_after,dbo.vd_none,dbo.vd_plain,dbo.vd_off,dbo.def_plain,dbo.def_cd table_kinds_full=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs table_kinds_over=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs in_memory_full=dbo.m_rows,dbo.m_hash,dbo.m_schema_only in_memory_alter_full=dbo.a_types,dbo.a_wide,dbo.a_key1,dbo.a_guid,dbo.a_text,dbo.a_long,dbo.a_steps in_memory_alter_over=dbo.a_types,dbo.a_wide,dbo.a_key1,dbo.a_guid,dbo.a_text,dbo.a_long,dbo.a_steps}"
 WHOLE_2022="${WHOLE_2022-table_kinds_full=dbo.l_account,dbo.l_account_history,dbo.l_audit table_kinds_over=dbo.l_account,dbo.l_account_history,dbo.l_audit}"
 WHOLE_2025="${WHOLE_2025-columnstore_gated_full=dbo.cs_json,dbo.cs_vector}"
 of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
@@ -391,8 +390,8 @@ done
 # 4: stripe_tail and stripe_tail_x, a tail the families of a striped set split (plain over two files, compressed over
 # three), a transaction open across them. Issue #813: xml_window_full, a primary XML index REBUILT in the tail (its
 # LOP_ROOT_CHANGEs on sysallocunits of fields 6-8), its user tables recovered beside the nodes read as copied.
-# Spec 101 part 2 step A: in_memory_full, LOP_HK in its tail, its disk-based tables recovered.
-RECOVERY="${RECOVERY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full ddl_window_full undo_window_full undo_window_whole undo_keys_full row_window_full page_window_full xml_window_full columnstore_window_full chain_c00_full stripe_tail stripe_tail_x in_memory_full}"
+# Spec 101 part 2: in_memory_full and in_memory_alter_full, LOP_HK in their tails.
+RECOVERY="${RECOVERY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full ddl_window_full undo_window_full undo_window_whole undo_keys_full row_window_full page_window_full xml_window_full columnstore_window_full chain_c00_full stripe_tail stripe_tail_x in_memory_full in_memory_alter_full}"
 RECOVERY_UNRECOVERABLE="${RECOVERY_UNRECOVERABLE-}"
 for name in ${RECOVERY}; do
 	if [ -z "$(set_files "${name}")" ]; then

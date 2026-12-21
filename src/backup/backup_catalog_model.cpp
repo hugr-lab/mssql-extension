@@ -436,6 +436,10 @@ void DecideDecodable(const BootstrapTables &tables, const AddedDefaults &default
 				   " live base rowsets, and its index is on no partition scheme";
 		return;
 	}
+	if (t.memory_optimized) {
+		t.decodable = true;	 // no page or record layout to check: its rows are the checkpoint files'
+		return;
+	}
 	if (t.shape == TableShape::Columnstore) {
 		// Spec 088: its rows are its rowgroups' (columnstore/cs_rowgroup) and its delta stores' (the rowstore
 		// scan): decodable unless its columnstore metadata or a delta store's layout fails (DescribeColumnstore).
@@ -1389,8 +1393,8 @@ CatalogTable ModelBuilder::Describe(const SysObject &o, const std::string &schem
 	// Spec 101 part 2 (E4): a memory-optimized table -- the object's flag (sysschobjs.status2 0x8, what sys.tables and
 	// sys.index_columns read), or a rowset in an FX filegroup -- has its rows in the container's checkpoint files and
 	// the log's LOP_HK records, not in pages: its rowsets' counts (0) are not its rows either, and a clustered
-	// columnstore index on it keeps its rowsets out of the FX filegroup (review of #845: read as 0 rows). Read by part
-	// 2's step B; until then named, never read as empty.
+	// columnstore index on it keeps its rowsets out of the FX filegroup (review of #845: read as 0 rows). The scan
+	// reads it from there (backup_in_memory_table).
 	t.memory_optimized = (o.status2 & OBJECT_MEMORY_OPTIMIZED) != 0;
 	for (const auto &p : t.partitions) {
 		t.memory_optimized = t.memory_optimized || partition_catalog_.memory_optimized.count(p.filegroup_id) != 0;
@@ -1401,9 +1405,6 @@ CatalogTable ModelBuilder::Describe(const SysObject &o, const std::string &schem
 		}
 		t.row_count_known = false;
 		t.row_count = 0;
-		if (t.reason.empty()) {
-			t.reason = "a memory-optimized table: its rows are in the In-Memory OLTP checkpoint files, not read yet";
-		}
 	}
 	// Spec 101 part 2 step A: a FILESTREAM column's values are files in its FD filegroup's container, not the row's
 	// bytes (a pointer to them). Until a sample from Windows is read, a user table with one is not read, and in a

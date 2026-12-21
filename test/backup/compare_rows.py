@@ -288,7 +288,7 @@ def main():
 
     ok, tables = session.query(
         f"SELECT schema_name, table_name, is_ms_shipped, shape, decodable, reason, fuzzy_status, open_transactions, "
-        f"stale_transactions, row_count, "
+        f"stale_transactions, row_count, is_memory_optimized, "
         f"to_json([{{'name': c.name, 'decodable': c.decodable, 'reason': c.reason, 'system_type_id': c.system_type_id, "
         f"'duckdb_type': c.duckdb_type}} "
         f"FOR c IN columns]) AS columns "
@@ -425,7 +425,13 @@ def main():
             if status != "ok":
                 failures.append(f"{where}: {only_backup} rows only in the backup, {only_server} only on the server, "
                                 f"{backup_rows} against {server_rows} rows")
-            if args.recovery and t["shape"] != "columnstore":
+            # Spec 101 part 2: a memory-optimized table's rows are in no page: no count of them in the catalog, no
+            # %%physloc%% (error 207), and a value stored off row has no map.
+            in_memory = t["is_memory_optimized"] in (True, "true")
+            if in_memory and t["row_count"] is not None:
+                status = "DIFF"
+                failures.append(f"{where}: row_count {t['row_count']}, where a memory-optimized table's is not known")
+            if args.recovery and t["shape"] != "columnstore" and not in_memory:
                 # Spec 090 (row counts): under recovery the listing's row_count is RESTORE's (sys.partitions), the
                 # count the log last set plus the rows changed after it -- not the catalog's as copied.
                 object_name = (tsql_ident(schema) + "." + tsql_ident(table)).replace("'", "''")
@@ -446,7 +452,7 @@ def main():
             if not ok or int(rid[0]["rids"]) != backup_rows:
                 status = "DIFF"
                 failures.append(f"{where}: _mssql_rid is not one per row ({rid if not ok else rid[0]['rids']})")
-            elif t["shape"] == "heap":
+            elif t["shape"] == "heap" and not in_memory:
                 loc_sql = f"SELECT CAST(%%physloc%% AS varbinary(8)) AS loc FROM {tsql_ident(schema)}.{tsql_ident(table)}"
                 physloc = f"mssql_scan('srv', {sql_string(loc_sql)})"
                 ok, rid = session.query(
@@ -477,7 +483,7 @@ def main():
                         if c["decodable"] and not (xml_wrapped and c["system_type_id"] in (241, "241"))]
             long_sql = (f"SELECT count(*) AS n FROM {tsql_ident(schema)}.{tsql_ident(table)} WHERE " +
                         " OR ".join(f"DATALENGTH({tsql_ident(c)}) > 8000" for c in readable)) if readable else None
-            if t["shape"] == "columnstore":
+            if t["shape"] == "columnstore" and not in_memory:
                 # Spec 088 D3: a compressed row (_mssql_rid 0x02...) has no page and no map; a delta store's
                 # (0x03...) is a rowstore row, its off-row values mapped (review of #712) -- but none past 8,000
                 # bytes: that one is a blob container of the columnstore's LOB unit, no tree of the value (measured,
@@ -499,7 +505,10 @@ def main():
             else:
                 ok, lob = session.query(f"SELECT count(*) AS n, count(_mssql_lob) AS maps FROM {scan}")
                 ok_long, long_rows = (session.query(f"SELECT n FROM mssql_scan('srv', {sql_string(long_sql)})")
-                                      if long_sql else (True, [{"n": 0}]))
+                                      if long_sql and not in_memory else (True, [{"n": 0}]))
+                if in_memory and ok and int(lob[0]["maps"]) != 0:
+                    status = "DIFF"
+                    failures.append(f"{where}: _mssql_lob in {lob[0]['maps']} memory-optimized rows, which have none")
             lob_note = ""
             if not ok or not ok_long:
                 status = "DIFF"
