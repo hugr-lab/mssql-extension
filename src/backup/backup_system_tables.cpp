@@ -1481,7 +1481,9 @@ void AddBootstrapRow(BootstrapTables &out, const std::string &table, const Syste
 		o.parent_id = static_cast<int32_t>(RequiredInt(l, r, pid));
 		o.created = Required(l, r, created).bytes;
 		o.modified = Required(l, r, modified).bytes;
-		o.status2 = static_cast<int32_t>(RequiredInt(l, r, status2));
+		// Not required: the record's last column, NULL in a row written before the server had it. Such an object is not
+		// memory-optimized; refusing the row would refuse the whole backup (review of #845).
+		o.status2 = static_cast<int32_t>(ValueInt(l, status2, r.values[status2]));
 		out.objects.push_back(std::move(o));
 	} else if (table == "syscolpars") {
 		static const RowsetLayout &l = BootstrapLayout("syscolpars");

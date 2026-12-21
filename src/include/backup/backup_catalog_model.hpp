@@ -260,8 +260,9 @@ struct CatalogTable {
 	bool row_count_known = true;		 // false: a count negative, or the sum past int64
 	std::vector<CatalogColumn> columns;	 // by column id
 	std::vector<CatalogUnit> units;
-	//! Spec 101 part 2: its rowsets are in a memory-optimized (FX) filegroup -- its rows In-Memory OLTP's checkpoint
-	//! files and LOP_HK records, not pages. Not decodable until part 2's step B; its counts unknown.
+	//! Spec 101 part 2: a memory-optimized table, by its object's flag (sysschobjs.status2 0x8) or a rowset in an FX
+	//! filegroup (a clustered columnstore index's are not in one) -- its rows In-Memory OLTP's checkpoint files and
+	//! LOP_HK records, not pages. Not decodable until part 2's step B; its counts unknown.
 	bool memory_optimized = false;
 	//! Whether the scan can read the table; `reason` names what it cannot when not (spec 085 D13).
 	bool decodable = false;
