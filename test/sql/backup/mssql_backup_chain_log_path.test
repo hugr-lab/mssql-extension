@@ -6,9 +6,9 @@
 # log version's path the full and every log backup up to it. c11's log formats page 1:745 (syscsrowgroups' index); c12's
 # log backup, a BULK_LOGGED window's, carries extent 0 (PFS, GAM, SGAM) in its data section, so from c12's version on
 # the page is live by allocation pages newer than its only copy (the full's: zeros). That copy is no state (a log
-# version is read under recovery only): the page is pending there, one its path laid out, and the copy's catalog names
-# the columnstore metadata it holds as unread, where the open failed ("page 1:745 is live, and its copy is not a page";
-# found by 089 PR 2b); the recovered catalog reads it. Tables of the log versions are checked against the same points
+# version is read under recovery only): the page is pending there, one its path laid out, and every catalog table's walk
+# of the copy passes it over (its rows the recovered catalog's), where the open failed ("page 1:745 is live, and its
+# copy is not a page"; found by 089 PR 2b). Tables of the log versions are checked against the same points
 # read along the differentials' path, where c10's differential is the base.
 
 require mssql

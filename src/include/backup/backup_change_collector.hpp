@@ -329,9 +329,11 @@ struct CollectTask;
 //! (backup_change_collector.cpp).
 class ChangeCollector {
 public:
-	//! `whole`: spec 089 PR 1c (D3), the rowsets read whole (WholeRowsetsOf), by rowset id.
+	//! `whole`: spec 089 PR 1c (D3), the rowsets read whole (WholeRowsetsOf), by rowset id. `written`: spec 090 C3, the
+	//! pages the step between the states wrote when the pair knows them (StepWritten), else null.
 	ChangeCollector(ClientContext &context, const TableChangesBindData &data, const ChangeSide &now,
-					const ChangeSide *before, const WholeRowsets &whole, CollectMemory &memory, bool sha256);
+					const ChangeSide *before, const WholeRowsets &whole, CollectMemory &memory, bool sha256,
+					std::shared_ptr<const WrittenPages> written = nullptr);
 	~ChangeCollector();
 	ChangeCollector(const ChangeCollector &) = delete;
 	ChangeCollector &operator=(const ChangeCollector &) = delete;
