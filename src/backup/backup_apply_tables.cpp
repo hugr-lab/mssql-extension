@@ -349,7 +349,7 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 			}
 			if (orders && !sort.empty()) {
 				t.sorting = sort;
-				t.layout_reason = "sorted by the clustered key (spec 089 D12)";
+				t.layout_reason = PROPOSED_SORT;
 			}
 		}
 	}
@@ -360,7 +360,7 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const s
 	std::vector<RegisteredTable> tables;
 	const auto rows = session.Query(
 		"SELECT object_id, schema_name, table_name, lake_schema, lake_table, mode, key_columns, "
-		"applied_backup_set::VARCHAR, status FROM " +
+		"applied_backup_set::VARCHAR, status, sorting, partitioning, layout_reason FROM " +
 		RegistryTable(lake, "tables") + " ORDER BY object_id");
 	std::map<int32_t, size_t> by_id;
 	for (const auto &row : rows) {
@@ -374,17 +374,40 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const s
 		t.key = KeyColumns(row[6]);
 		t.applied_backup_set = Text(row[7]);
 		t.status = Text(row[8]);
+		t.sorting = Text(row[9]);
+		t.partitioning = Text(row[10]);
+		t.layout_reason = Text(row[11]);
 		by_id[t.object_id] = tables.size();
 		tables.push_back(std::move(t));
 	}
-	const auto columns =
-		session.Query("SELECT object_id, duckdb_name, duckdb_type FROM " + RegistryTable(lake, "columns") +
-					  " WHERE lake_type IS NOT NULL ORDER BY object_id, column_id");
+	const auto columns = session.Query(
+		"SELECT object_id, column_id, duckdb_name, duckdb_type, lake_type IS NOT NULL, sql_type, max_length, "
+		"\"precision\", scale, \"collation\", code_page, is_nullable, is_identity, is_computed, crs FROM " +
+		RegistryTable(lake, "columns") + " ORDER BY object_id, column_id");
 	for (const auto &row : columns) {
 		auto found = by_id.find(Int(row[0]));
-		if (found != by_id.end()) {
-			tables[found->second].columns.emplace_back(Text(row[1]), Text(row[2]));
+		if (found == by_id.end()) {
+			continue;
 		}
+		auto &t = tables[found->second];
+		SourceColumn c;
+		c.column_id = Int(row[1]);
+		c.duckdb_name = Text(row[2]);
+		c.duckdb_type = Text(row[3]);
+		c.sql_type = Text(row[5]);
+		c.max_length = Int(row[6]);
+		c.precision = Int(row[7]);
+		c.scale = Int(row[8]);
+		c.collation = Text(row[9]);
+		c.code_page = Int(row[10]);
+		c.is_nullable = Bool(row[11]);
+		c.is_identity = Bool(row[12]);
+		c.is_computed = Bool(row[13]);
+		c.crs = Text(row[14]);
+		if (Bool(row[4])) {
+			t.columns.push_back({c.column_id, c.duckdb_name, c.duckdb_type});
+		}
+		t.described.push_back(ColumnDescription(c));
 	}
 	return tables;
 }
@@ -537,6 +560,13 @@ std::string RowCountsSql(const SourceTable &table, const RegisteredTable &) {
 		   "), (SELECT count(*) FROM " + removed + " AS r WHERE NOT EXISTS (SELECT 1 FROM " + added + " AS a WHERE " +
 		   KeyMatch(table.key, "a", "r") + ")) + (SELECT count(*) FROM " + changes + " WHERE " + REMOVED +
 		   " AND _mssql_cause IS NOT NULL)";
+}
+
+std::string ColumnDescription(const SourceColumn &c) {
+	return std::to_string(c.column_id) + "|" + c.duckdb_name + "|" + c.duckdb_type + "|" + c.sql_type + "|" +
+		   std::to_string(c.max_length) + "|" + std::to_string(c.precision) + "|" + std::to_string(c.scale) + "|" +
+		   c.collation + "|" + std::to_string(c.code_page) + "|" + (c.is_nullable ? "1" : "0") +
+		   (c.is_identity ? "1" : "0") + (c.is_computed ? "1" : "0") + "|" + c.crs;
 }
 
 std::vector<std::string> RegisterTableSql(const std::string &lake, const SourceTable &table,

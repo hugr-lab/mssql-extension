@@ -1153,6 +1153,18 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      through `ducklake_table_info`, and only the registered tables of those names are read (`ducklake_table_changes` for
      rows, DESCRIBE against `columns`' lake types). A table made under a registered table's name is matched by the
      snapshot log's name, quoted as DuckDB quotes it. A table gone from the lake is refused whatever the policy.
+   - Review of #851 (oluies, two High reproduced on 2022): a column dropped and added again under its name kept its old
+     values (the lake's columns were compared by name and type only: now by column id too, the table made again); a
+     table the registry had as dropped never came back (a restore bringing it back, a rename out of the scope and in
+     again: a dropped row no longer passes the table over, and gives way to the one loaded). And: a table made again
+     keeps the layout a call gave it (`sorting` / `partitioning`, unless this call gives another); a column's
+     description changed (a widened varchar, its nullability, collation) rewrites the registry's rows; a new table whose
+     lake name a lagging table still holds is skipped, named, until that table moves (its CREATE failed every call).
+     Tested by the registry's states made by hand (the remake told by the lake table's DuckLake id), and chain_shapes'
+     rename. The layout's reason is composed of its parts (`sorting given`, the proposed sort, `partitioning given`), so
+     a later remake keeps what any call gave. Left to 2c's D5 renames: a rename or a remake onto a lake name a lagging
+     table still holds fails the step (a fresh review's finding; it takes an unrecoverable table and a rename into its
+     old name in one step).
    - Review of PR 2b (a fresh agent's): a renamed key column left the registry's key under its old name (every later
      step failed); a table skipped under a lost P was taken for the head's; a swap of two names, or a name freed and taken
      in one step, failed every call; versions renumbered by another connection's refresh were read under the old numbers;

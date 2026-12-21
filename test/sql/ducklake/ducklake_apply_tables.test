@@ -276,6 +276,84 @@ is gone: dropped or renamed by another writer
 statement ok
 DETACH scoped;
 
+# Review of #851, the registry's states made by hand (another writer's rows, accepted): a column dropped and added
+# again under its name -- its column id another -- makes the table again from Q, keeping the sort the first call gave;
+# a column's description changed (a widened varchar) rewrites the registry's rows; a table the registry has as
+# dropped that the source has again is loaded again.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_review.ducklake' AS rv (DATA_PATH '{TEST_DIR}/tables_review/');
+
+statement ok
+SET VARIABLE v7 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 7);
+
+statement ok
+SET VARIABLE v9 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 9);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'rv', tables := ['dbo.k'], sorting := MAP {'dbo.k': 'v DESC'}, until := getvariable('v3'));
+----
+3
+
+statement ok
+SET VARIABLE k_id = (SELECT table_id FROM ducklake_table_info('rv') WHERE table_name = 'k');
+
+statement ok
+UPDATE rv.__mssql_backup.columns SET column_id = column_id + 100 WHERE name = 'v';
+
+query II
+SELECT version, tables_changed FROM mssql_backup_apply('src', 'rv', foreign_writes := 'ignore', until := getvariable('v5')) ORDER BY version;
+----
+4	1
+5	1
+
+query TT
+SELECT sorting, layout_reason FROM rv.__mssql_backup.tables WHERE table_name = 'k';
+----
+v DESC	sorting given
+
+# Made again: another lake table (its DuckLake id), not the registry's rows rewritten alone.
+query IIII
+SELECT (SELECT table_id FROM ducklake_table_info('rv') WHERE table_name = 'k') <> getvariable('k_id'),
+       (SELECT count(*) FROM rv.__mssql_backup.columns WHERE column_id > 100),
+       (SELECT count(*) FROM (SELECT * FROM rv.dbo.k EXCEPT ALL SELECT * FROM src.dbo.k AT (VERSION => 5))),
+       (SELECT count(*) FROM (SELECT * FROM src.dbo.k AT (VERSION => 5) EXCEPT ALL SELECT * FROM rv.dbo.k));
+----
+true	0	0	0
+
+statement ok
+UPDATE rv.__mssql_backup.columns SET max_length = 1 WHERE name = 'note';
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'rv', foreign_writes := 'ignore', until := getvariable('v7'));
+----
+2
+
+query I
+SELECT max_length FROM rv.__mssql_backup.columns WHERE name = 'note';
+----
+40
+
+statement ok
+UPDATE rv.__mssql_backup.tables SET status = 'dropped' WHERE table_name = 'k';
+
+statement ok
+DROP TABLE rv.dbo.k;
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'rv', foreign_writes := 'ignore', until := getvariable('v9'));
+----
+2
+
+query TIII
+SELECT status, (SELECT count(*) FROM rv.__mssql_backup.tables), (SELECT count(*) FROM (SELECT * FROM rv.dbo.k EXCEPT ALL SELECT * FROM src.dbo.k AT (VERSION => 9))),
+       (SELECT count(*) FROM (SELECT * FROM src.dbo.k AT (VERSION => 9) EXCEPT ALL SELECT * FROM rv.dbo.k))
+FROM rv.__mssql_backup.tables WHERE table_name = 'k';
+----
+live	1	0	0
+
+statement ok
+DETACH rv;
+
 # Appliers at once, each table loaded by one of them and each version applied once (the head's count moved by every
 # commit, a load's too: the others plan again).
 statement ok
@@ -359,6 +437,37 @@ SELECT count(*) FROM (SELECT * FROM lkeys.dbo.c_rename EXCEPT ALL SELECT * FROM 
 
 statement ok
 DETACH lkeys;
+
+# A table renamed at the source (chain_shapes: ren_old to ren_new at csh_log2) follows in the lake, through a temporary
+# name.
+statement ok
+ATTACH 'test/data/backup/chain_shapes/*.[bt][ar][kn]' AS sh (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/tables_shapes.ducklake' AS lsh (DATA_PATH '{TEST_DIR}/tables_shapes/');
+
+statement ok
+SET VARIABLE s3 = (SELECT backup_set_guid FROM mssql_backup_snapshots('sh') WHERE snapshot_id = 3);
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_apply('sh', 'lsh', tables := ['dbo.ren*'], until := getvariable('s3'));
+----
+true
+
+query TTT
+SELECT table_name, lake_table, status FROM lsh.__mssql_backup.tables;
+----
+ren_new	ren_new	live
+
+query III
+SELECT (SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lsh' AND table_name LIKE 'ren%'),
+       (SELECT count(*) FROM (SELECT * FROM lsh.dbo.ren_new EXCEPT ALL SELECT * FROM sh.dbo.ren_new AT (VERSION => 3))),
+       (SELECT count(*) FROM (SELECT * FROM sh.dbo.ren_new AT (VERSION => 3) EXCEPT ALL SELECT * FROM lsh.dbo.ren_new));
+----
+1	0	0
+
+statement ok
+DETACH lsh;
 
 # The DuckLake profile's types (D6): a vector a LIST, a geography's CRS kept in the registry, a column set left out (and
 # recorded), a sql_variant's time(7) and datetimeoffset(7) with the 100 ns digit truncated as their columns are read.

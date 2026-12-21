@@ -89,8 +89,21 @@ struct RegisteredTable {
 	std::string applied_backup_set;
 	//! live / dropped
 	std::string status = "live";
-	//! Its columns' DuckDB types as last made or loaded (`columns`), by duckdb_name, in column order.
-	std::vector<std::pair<std::string, std::string>> columns;
+	//! Its lake columns as last made or loaded (`columns` with a lake type), in column order.
+	struct Column {
+		int32_t column_id = 0;
+		std::string duckdb_name;
+		std::string duckdb_type;
+	};
+	std::vector<Column> columns;
+	//! Every column's SQL Server description as the registry keeps it (ColumnDescription), a column the lake leaves out
+	//! among them, in column order: a change of one -- a widened varchar, its nullability, collation -- rewrites
+	//! `columns` (D5).
+	std::vector<std::string> described;
+	//! D12's layout at its creation, and why (a call's `sorting` / `partitioning` kept when the table is made again).
+	std::string sorting;
+	std::string partitioning;
+	std::string layout_reason;
 };
 
 //! The registry's scope: patterns over `schema.table` and over schema names, matched case-insensitively as GLOBs;
@@ -162,6 +175,12 @@ extern const char *const CHANGES_TABLE;
 
 //! The counts of a table's change set as D3 classifies it: inserted, updated (values differ), deleted.
 std::string RowCountsSql(const SourceTable &table, const RegisteredTable &registered);
+
+//! D12's proposed sort, as a table's layout reason names it.
+constexpr const char *PROPOSED_SORT = "sorted by the clustered key (spec 089 D12)";
+
+//! A column's SQL Server description, as `columns` records it: what a change of it at the source tells.
+std::string ColumnDescription(const SourceColumn &column);
 
 //! The registry rows of a table made or made again at `backup_set` (empty: it moves with the head): its `tables` row
 //! and its `columns`, replacing any of its object id.

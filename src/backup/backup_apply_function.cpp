@@ -740,19 +740,39 @@ bool HasEvent(const ChangedTable *changed, const char *event) {
 	return false;
 }
 
-//! The lake columns a registered table was made with differ from the source's at Q, or it changed between keyed and
-//! keyless (`_mssql_rid` comes or goes): PR 2b makes it again (D5's DDL comes with PR 2c).
+//! The lake columns a registered table was made with differ from the source's at Q -- by column id too: a column
+//! dropped and added again under its name is another column, its values the new one's (review of #851) --, or it
+//! changed between keyed and keyless (`_mssql_rid` comes or goes): PR 2b makes it again (D5's DDL comes with PR 2c).
 bool ShapeChanged(const RegisteredTable &registered, const SourceTable &table) {
 	if (registered.key.empty() != table.key.empty() || registered.columns.size() != table.columns.size()) {
 		return true;
 	}
 	for (size_t i = 0; i < table.columns.size(); i++) {
-		if (registered.columns[i].first != table.columns[i].duckdb_name ||
-			registered.columns[i].second != table.columns[i].duckdb_type) {
+		if (registered.columns[i].column_id != table.columns[i].column_id ||
+			registered.columns[i].duckdb_name != table.columns[i].duckdb_name ||
+			registered.columns[i].duckdb_type != table.columns[i].duckdb_type) {
 			return true;
 		}
 	}
 	return false;
+}
+
+//! Every column's description at Q, the lake's and those it leaves out, in column order (ColumnDescription).
+std::vector<std::string> DescribedAt(const SourceTable &table) {
+	std::vector<const SourceColumn *> all;
+	for (const auto &c : table.columns) {
+		all.push_back(&c);
+	}
+	for (const auto &c : table.omitted) {
+		all.push_back(&c);
+	}
+	std::sort(all.begin(), all.end(),
+			  [](const SourceColumn *a, const SourceColumn *b) { return a->column_id < b->column_id; });
+	std::vector<std::string> described;
+	for (const auto *c : all) {
+		described.push_back(ColumnDescription(*c));
+	}
+	return described;
 }
 
 RegisteredTable RegisteredFrom(const SourceTable &table) {
@@ -764,26 +784,43 @@ RegisteredTable RegisteredFrom(const SourceTable &table) {
 	r.lake_table = table.table_name;
 	r.key = table.key;
 	for (const auto &c : table.columns) {
-		r.columns.emplace_back(c.duckdb_name, c.duckdb_type);
+		r.columns.push_back({c.column_id, c.duckdb_name, c.duckdb_type});
 	}
+	r.described = DescribedAt(table);
+	r.sorting = table.sorting;
+	r.partitioning = table.partitioning;
+	r.layout_reason = table.layout_reason;
 	return r;
 }
 
-//! D12's layout of a table at its creation: the call's `sorting` / `partitioning` for it win over the proposal.
-void ApplyLayoutOptions(const ApplyBindData &bind, SourceTable &table) {
+//! D12's layout of a table made, or made again: the call's `sorting` / `partitioning` for it, else what a call gave it
+//! before (`registered`'s), else the proposal (ReadSourceTables: the clustered key's sort). Its reason composed of
+//! these parts, so a later remake reads what was given whatever the calls in between gave.
+void SettleLayout(const ApplyBindData &bind, const RegisteredTable *registered, SourceTable &table) {
 	const auto name = StringUtil::Lower(QualifiedName(table.schema_name, table.table_name));
+	bool sort_given = false;
+	bool partitioning_given = false;
 	auto sorting = bind.sorting.find(name);
 	if (sorting != bind.sorting.end()) {
 		table.sorting = sorting->second;
-		table.layout_reason = "sorting given";
+		sort_given = true;
+	} else if (registered && registered->layout_reason.find("sorting given") != std::string::npos) {
+		table.sorting = registered->sorting;
+		sort_given = true;
 	}
 	auto partitioning = bind.partitioning.find(name);
 	if (partitioning != bind.partitioning.end()) {
 		table.partitioning = partitioning->second;
-		table.layout_reason = sorting != bind.sorting.end() ? "sorting and partitioning given"
-							  : table.sorting.empty()		? "partitioning given"
-															: table.layout_reason + "; partitioning given";
+		partitioning_given = true;
+	} else if (registered && registered->layout_reason.find("partitioning given") != std::string::npos) {
+		table.partitioning = registered->partitioning;
+		partitioning_given = true;
 	}
+	std::string reason = sort_given ? "sorting given" : table.sorting.empty() ? "" : PROPOSED_SORT;
+	if (partitioning_given) {
+		reason += std::string(reason.empty() ? "" : "; ") + "partitioning given";
+	}
+	table.layout_reason = reason;
 }
 
 std::vector<std::string> TableLoadStatements(const ApplyBindData &bind, int64_t version, const SourceTable &table,
@@ -814,7 +851,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 	auto source_tables = ReadSourceTables(session, bind.source, q.number, scope, json_type == "variant");
 	std::map<int32_t, SourceTable *> by_id;
 	for (auto &t : source_tables) {
-		ApplyLayoutOptions(bind, t);
+		SettleLayout(bind, nullptr, t);
 		by_id[t.object_id] = &t;
 	}
 	std::map<std::string, size_t> version_of;
@@ -951,9 +988,15 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 		auto next = RegisteredFrom(table);
 		next.lake_schema = r.lake_schema;
 		next.lake_table = r.lake_table;
+		// Not made again: the layout it was made with.
+		next.sorting = r.sorting;
+		next.partitioning = r.partitioning;
+		next.layout_reason = r.layout_reason;
 		const bool moved_schema = !StringUtil::CIEquals(table.schema_name, r.schema_name);
 		if (ShapeChanged(r, table) || moved_schema) {
-			// PR 2b: made again from Q (D5's DDL comes with PR 2c), under Q's names.
+			// PR 2b: made again from Q (D5's DDL comes with PR 2c), under Q's names, with the layout it was given.
+			SettleLayout(bind, &r, table);
+			next = RegisteredFrom(table);
 			drops.push_back({"DROP TABLE " + lake_name, ""});
 			names_freed.insert(lower_name(r.lake_schema, r.lake_table));
 			for (auto &s : TableLoadStatements(bind, q.number, table, "")) {
@@ -996,7 +1039,10 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 		for (auto &s : sql) {
 			body.push_back(std::move(s));
 		}
-		if (renamed || key_changed || !same_chain || r.key.size() != table.key.size() || [&] {
+		// The registry's rows again when what it records changed: names, the key, a column's description (a widened
+		// varchar, its nullability or collation: D5, review of #851).
+		if (renamed || key_changed || !same_chain || r.described != next.described ||
+			r.key.size() != table.key.size() || [&] {
 				for (size_t i = 0; i < r.key.size(); i++) {
 					if (r.key[i].duckdb_name != table.key[i].duckdb_name) {
 						return true;
@@ -1004,6 +1050,9 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 				}
 				return false;
 			}()) {
+			table.sorting = r.sorting;
+			table.partitioning = r.partitioning;
+			table.layout_reason = r.layout_reason;
 			for (auto &s : RegisterTableSql(bind.lake, table, "", next.lake_schema, next.lake_table)) {
 				body.push_back({std::move(s), ""});
 			}
@@ -1015,20 +1064,46 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 		}
 		work.after.push_back(std::move(next));
 	}
-	std::set<int32_t> registered_ids;
+	// A table the registry follows live; one it records as dropped is loaded again when the source has it (a
+	// restore that brings it back, a rename out of the scope and in again: review of #851).
+	std::set<int32_t> live_ids;
 	for (const auto &r : registered) {
-		registered_ids.insert(r.object_id);
+		if (r.status == "live") {
+			live_ids.insert(r.object_id);
+		}
+	}
+	// The lake names the step leaves taken: a table that lags keeps its lake table whatever the source calls it now.
+	std::map<std::pair<std::string, std::string>, std::string> taken;
+	for (const auto &r : work.after) {
+		if (r.status == "live") {
+			taken[lower_name(r.lake_schema, r.lake_table)] = QualifiedName(r.schema_name, r.table_name);
+		}
 	}
 	// The tables the lake lacks: loaded (D11).
 	std::vector<PlannedStatement> made;
 	for (const auto &t : source_tables) {
-		if (registered_ids.count(t.object_id)) {
+		if (live_ids.count(t.object_id)) {
 			continue;
 		}
 		const auto name = QualifiedName(t.schema_name, t.table_name);
 		if (t.unrecoverable || !t.unreadable.empty()) {
 			skip(name, t.unreadable.empty() ? t.reason : t.unreadable, t.unreadable.empty());
 			continue;
+		}
+		auto holder = taken.find(lower_name(t.schema_name, t.table_name));
+		if (holder != taken.end()) {
+			// The lake table of that name is another source table's, which lags (D8): this one loads once it moves.
+			work.skipped.emplace_back(name, "its lake name is held by the lake table of " + holder->second +
+												", which the registry follows (it lags, or the source tells the two "
+												"names apart by case): loaded once the name is free");
+			continue;
+		}
+		// A dropped row of the same object gives way to the table loaded again.
+		for (auto it = work.after.begin(); it != work.after.end(); ++it) {
+			if (it->object_id == t.object_id) {
+				work.after.erase(it);
+				break;
+			}
 		}
 		auto c = head_changes.find(t.object_id);
 		const bool created_in_step = c != head_changes.end() && HasEvent(&c->second, "table_created");
