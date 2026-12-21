@@ -326,6 +326,7 @@ BACKUP_CATALOG_SRCS=(
 	"${BACKUP}/backup_sql_variant.cpp"
 	"${BACKUP}/backup_lob.cpp"
 	"${BACKUP}/backup_catalog_model.cpp"
+	"${BACKUP}/backup_graph.cpp"
 	"${BACKUP}/columnstore/cs_catalog.cpp"
 )
 # Values stored off row (PR 3): the walker above and the `_mssql_lob` map.

@@ -125,6 +125,10 @@ private:
 	std::map<std::tuple<uint64_t, int32_t, int32_t, std::string, bool>, std::shared_ptr<Slot>> slots_;
 };
 
+//! The stored columns `requested` of `table` are read from: themselves, and the internal columns a graph table's $ ones
+//! are computed from (backup_graph), each once -- what a rowgroup reader opens, so what its open is reserved for.
+std::vector<int32_t> StoredColumnsOf(const CatalogTable &table, const std::vector<int32_t> &requested);
+
 class RowgroupReader {
 public:
 	//! COMPRESSED rowgroup `rowgroup` of `partition` (a partition of `table`'s columnstore, its segments and
@@ -188,6 +192,14 @@ public:
 
 private:
 	struct Column;
+	//! A graph table's $ column (backup_graph), computed from the stored columns `id_at` and `object_at` of stored_.
+	struct GraphOutput {
+		size_t output = 0;
+		size_t id_at = 0;
+		size_t object_at = DConstants::INVALID_INDEX;  // the table's own id: none
+	};
+	//! Next's rows of column_ids_.
+	bool NextStored(DataChunk &out);
 	void Note(const std::string &column, const std::string &text);
 	//! The next chunk's rows and bytes decided (planned_), reading a window of encoding-5 values when needed.
 	void Plan();
@@ -199,8 +211,11 @@ private:
 	PrimaryDictionaries *primaries_;  // the statement's shared primaries (the constructor's), or none
 	LobLeavesAhead ahead_;			  // its blobs' leaves read ahead (the constructor's)
 	const CatalogTable &table_;
-	std::vector<int32_t> column_ids_;
-	vector<LogicalType> types_;
+	std::vector<GraphOutput> graph_;	// none but for a graph table's $ columns
+	std::vector<size_t> requested_at_;	// each requested column's place in column_ids_ (a $ one: none)
+	std::vector<int32_t> column_ids_;	// the columns read
+	vector<LogicalType> types_;			// the requested ones'
+	DataChunk stored_;					// column_ids_' rows, when some are computed
 	std::shared_ptr<const DeleteBitmap> bitmap_;
 	const std::vector<uint32_t> *deleted_ = nullptr;
 	size_t next_deleted_ = 0;

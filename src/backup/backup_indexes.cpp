@@ -71,6 +71,7 @@ std::string Unusable(const CatalogTable &table, const CatalogIndex &index, mssql
 	candidate.is_hypothetical = index.is_hypothetical;
 	const CatalogIndexColumn *missing = nullptr;
 	const CatalogColumn *not_stored = nullptr;
+	const CatalogColumn *graph = nullptr;
 	for (const auto &k : index.key_columns) {
 		const CatalogColumn *column = nullptr;
 		for (const auto &c : table.columns) {
@@ -86,6 +87,7 @@ std::string Unusable(const CatalogTable &table, const CatalogIndex &index, mssql
 		if (!not_stored && ((column->is_computed && !column->is_persisted) || column->is_column_set)) {
 			not_stored = column;
 		}
+		graph = !graph && column->graph != GraphRole::None ? column : graph;
 		candidate.columns.push_back(KeyColumnOf(*column));
 		candidate.columns.back().key_ordinal = k.key_ordinal;
 	}
@@ -107,6 +109,10 @@ std::string Unusable(const CatalogTable &table, const CatalogIndex &index, mssql
 	}
 	if (missing) {	// the candidate lacks it: before its column faults (or its NoColumns, every column missing)
 		return "its key column " + std::to_string(missing->column_id) + " is not among the table's columns";
+	}
+	if (graph) {
+		return "its key column '" + graph->name +
+			   "' is a graph table's own, internal or computed from an internal one: no column of the table's";
 	}
 	// Before the column faults: a computed column that is not persisted is nullable as the catalog types it.
 	if (not_stored) {

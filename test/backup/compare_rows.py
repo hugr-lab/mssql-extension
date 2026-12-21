@@ -329,6 +329,15 @@ def main():
         cols = [c["name"] for c in columns if c["decodable"] and c["reason"] is None]
         # A column the scan cannot read is left out of SELECT * and refuses a query that names it, by
         # name (owner, review of #552): checked on the first such column of each table.
+        # A graph table's internal columns are left out of SELECT *, as the server leaves them, and read when named (the
+        # server lets no query name them: nothing to compare).
+        by_name = [c["name"] for c in columns if "read when it is named" in (c["reason"] or "")]
+        if by_name:
+            scan_of = f"mssql_backup_scan({paths}, {sql_string(schema)}, {sql_string(table)}{scan_opts})"
+            ok, result = session.query(f"SELECT {', '.join(ident(c) for c in by_name)} FROM {scan_of} LIMIT 1")
+            if not ok:
+                failures.append(f"{where}: its internal columns, named, were not read: {result.splitlines()[0]}")
+        columns = [c for c in columns if c["name"] not in by_name]
         unread = [c["name"] for c in columns if not c["decodable"]]
         if unread:
             scan_of = f"mssql_backup_scan({paths}, {sql_string(schema)}, {sql_string(table)}{scan_opts})"

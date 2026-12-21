@@ -1384,6 +1384,11 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 			state->empty_outputs.push_back(c);
 		} else if (id >= UNREAD_COLUMN_START && id - UNREAD_COLUMN_START < data.unread.size()) {
 			const UnreadColumn &u = data.unread[id - UNREAD_COLUMN_START];
+			if (u.column_id != 0) {
+				staged.push_back(u.column_id);
+				state->stager_outputs.push_back(c);
+				continue;
+			}
 			throw InvalidInputException("%s: %s.%s.%s is not read: %s", data.function.c_str(), data.schema, data.table,
 										u.name, u.reason);
 		} else if (id < data.column_ids.size()) {
@@ -2475,7 +2480,7 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 				const std::map<int32_t, int32_t> hbcolid =
 					columnstore::HbColIds(*data.catalog->tables, data.entry->object_id, ip.columnstore);
 				std::vector<int32_t> hbcolids;
-				for (int32_t id : global.staged) {
+				for (int32_t id : columnstore::StoredColumnsOf(*data.entry, global.staged)) {
 					auto h = hbcolid.find(id);
 					if (h != hbcolid.end()) {
 						hbcolids.push_back(h->second);
@@ -2827,7 +2832,8 @@ ScanColumns ScanColumnsOf(const CatalogTable &table, const TypeForms &forms) {
 	for (const auto &c : table.columns) {
 		const ColumnReading reading = ReadingOf(c, forms);
 		if (!reading.readable) {
-			unread.push_back(UnreadColumn{c.DuckDBName(), reading.type, reading.note});
+			unread.push_back(
+				UnreadColumn{c.DuckDBName(), reading.type, reading.note, reading.by_name ? c.column_id : 0});
 			continue;
 		}
 		result.column_ids.push_back(c.column_id);

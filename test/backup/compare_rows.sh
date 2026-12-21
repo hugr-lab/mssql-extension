@@ -57,11 +57,17 @@ OVERLAYS_SETS="${OVERLAYS_SETS-sets_plain_over sets_comp_over sets_stripe_over}"
 # version-gated cells a fixture exists for fail if they become unreadable, not pass with the rest (the review of #793).
 # WHOLE_2022 adds 2022's and 2025's, WHOLE_2025 2025's. A queue is named as such (its messages compared with its view).
 # An overlay pair's entries go by the pair's name.
-WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered vardecimal_full=dbo.vd_heap,dbo.vd_many,dbo.vd_dup,dbo.vd_key,dbo.vd_after,dbo.vd_none,dbo.vd_plain,dbo.vd_off,dbo.def_plain,dbo.def_cd table_kinds_full=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q table_kinds_over=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q}"
-WHOLE_2022="${WHOLE_2022-table_kinds_full=dbo.l_account,dbo.l_account_history,dbo.l_audit}"
+WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered vardecimal_full=dbo.vd_heap,dbo.vd_many,dbo.vd_dup,dbo.vd_key,dbo.vd_after,dbo.vd_none,dbo.vd_plain,dbo.vd_off,dbo.def_plain,dbo.def_cd table_kinds_full=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs table_kinds_over=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs}"
+WHOLE_2022="${WHOLE_2022-table_kinds_full=dbo.l_account,dbo.l_account_history,dbo.l_audit table_kinds_over=dbo.l_account,dbo.l_account_history,dbo.l_audit}"
 WHOLE_2025="${WHOLE_2025-columnstore_gated_full=dbo.cs_json,dbo.cs_vector}"
 of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
 	printf '%s\n' $2 | awk -F= -v n="$1" '$1 == n { print $2 }'
+}
+whole_of() {	# $1 = a set or an overlay pair: its tables to compare whole on this version
+	local lists="${WHOLE}"
+	case "${VERSION}" in 2022 | 2025) lists="${lists} ${WHOLE_2022}" ;; esac
+	[ "${VERSION}" != 2025 ] || lists="${lists} ${WHOLE_2025}"
+	of_set "$1" "${lists}" | paste -sd, -
 }
 QUIET_REQUIRED=""
 [ -z "${QUIET}" ] || {
@@ -178,15 +184,7 @@ while IFS='|' read -r name files; do
 		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 		continue
 	fi
-	whole="$(of_set "${name}" "${WHOLE}")"
-	if [ "${VERSION}" = 2022 ] || [ "${VERSION}" = 2025 ]; then
-		more="$(of_set "${name}" "${WHOLE_2022}")"
-		whole="${whole}${whole:+${more:+,}}${more}"
-	fi
-	if [ "${VERSION}" = 2025 ]; then
-		more="$(of_set "${name}" "${WHOLE_2025}")"
-		whole="${whole}${whole:+${more:+,}}${more}"
-	fi
+	whole="$(whole_of "${name}")"
 	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --position "${position}" --whole "${whole}" \
 		"${local_files}"; then
 		compared=$((compared + 1))
@@ -295,7 +293,7 @@ if [ -f "${DIR}/overlays.txt" ]; then
 		events=()
 		[ ! -f "${HERE}/events/${name}.events" ] || events=(--events "${HERE}/events/${name}.events")
 		if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" ${events[@]+"${events[@]}"} "${positions[@]}" \
-			--whole "$(of_set "${name}" "${WHOLE}")" --diff "${diff_files}" "${full_files}"; then
+			--whole "$(whole_of "${name}")" --diff "${diff_files}" "${full_files}"; then
 			compared=$((compared + 1))
 		else
 			failed=$((failed + 1))

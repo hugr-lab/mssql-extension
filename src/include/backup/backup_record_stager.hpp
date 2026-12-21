@@ -190,6 +190,7 @@ public:
 	//! its rows (FinalizeChunk refuses it), and a chunk an Append left part of a row in is refused (InternalException).
 	//! A bit is a byte, 0 or 1. A variable-width column (strings, binaries:
 	//! tasks 4-5) is not staged this way yet: an InternalException.
+	//! Not on a stager of a graph table's $ columns (the caller computes them: GraphIdText).
 	void StageColumn(size_t column, const uint8_t *values, const bool *nulls, idx_t count);
 	//! StageColumn for values of their own lengths (task 4: strings, binaries, a dictionary's entries): value k is
 	//! the `sizes[k]` bytes at `data[k]` in its record form. A value read from the file that is no value of the
@@ -331,7 +332,24 @@ private:
 	//! ReadLeavesAhead says (kept until the next value's).
 	const LobPageFetch &AssembleFetch(const std::string &what, const PreparedValue &p);
 
+	//! A graph table's $ column (backup_graph): stored nowhere, written into its vector row by row from the record's
+	//! internal columns, so every reader of records -- the scan, a delta store, the changes, a log's row image -- gives
+	//! it alike.
+	struct GraphColumn {
+		size_t output = 0;	// in Types()
+		int32_t id_column = 0;
+		int32_t object_column = 0;				// 0: this table's own id
+		const std::string *own = nullptr;		// this table's prefix, for its own id
+		size_t id_index = 0, object_index = 0;	// in the current layout
+		std::string name;						// table.column, for errors
+	};
+	void AppendGraph(const GraphColumn &g, const RowRecord &row);
+
 	std::string table_;
+	std::vector<GraphColumn> graph_;
+	std::shared_ptr<const GraphNames> graph_names_;
+	std::vector<Vector *> graph_targets_;
+	std::vector<size_t> outputs_;  // columns_' places in Types()
 	std::vector<Column> columns_;
 	vector<LogicalType> types_;
 	codec::staging::StagingArena arena_;

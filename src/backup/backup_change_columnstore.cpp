@@ -603,12 +603,12 @@ ColumnstoreDigests::ColumnstoreDigests(const TableChangesBindData &data, const s
 	// NULL in its rows.
 	std::set<int32_t> older;
 	for (const auto &c : data.old_table->columns) {
-		if (!c.is_computed) {
+		if (!c.is_computed && !IsGraphId(c.graph)) {
 			older.insert(c.column_id);
 		}
 	}
 	for (const auto &c : data.new_table->columns) {
-		if (!c.is_computed) {
+		if (!c.is_computed && !IsGraphId(c.graph)) {
 			columns_.push_back(c.column_id);
 		}
 	}

@@ -340,7 +340,7 @@ SELECT schema_name, view_name, definition FROM mssql_backup_views('/backups/sale
 | `decodable`, `reason` | `BOOLEAN`, `VARCHAR` | whether `mssql_backup_scan` reads the table, and why not (ROW and PAGE compression and clustered columnstores are read) |
 | `fuzzy_status`, `open_transactions`, `stale_transactions` | `VARCHAR`, `INTEGER`, `INTEGER` | `consistent`, `stale`, `dirty` or `stale+dirty` (see [A backup taken under writes](#a-backup-taken-under-writes)); the transactions whose open changes the table's page copies hold, and those whose finished changes they lack. Under `recovery := true`: `recovered` or `unrecoverable`, `0`, `0` |
 | `raw_status` | `VARCHAR` | the table's status before recovery -- `fuzzy_status` without it --, so a recovered table still says whether the backup's log tail changed it after its copy |
-| `columns` | `LIST(STRUCT(…))` | `column_id`, `name`, `sql_type` (as T-SQL declares it, e.g. `nvarchar(40)`), `type_schema` (the schema of the column's type: `sys` for a system type, the one an alias or CLR type was created in), `system_type_id`, `max_length`, `precision`, `scale`, `collation`, `code_page`, `is_nullable`, `is_identity`, `is_computed`, `is_sparse`, `duckdb_type` (the type the scan returns: the one `TYPE mssql` reads the column as, with `mssql_catalog_native_types` off -- a plain `VARCHAR` for a string --, a `FLOAT[n]` for a `vector(n)`, or for now `BLOB`, its stored bytes, for `xml`, which a later release converts, and for a user CLR type), `decodable` (false only for a column the scan cannot read: a computed one not persisted, and a sparse table's column set, `COLUMN_SET FOR ALL_SPARSE_COLUMNS`, whose sparse columns are read one by one), `reason` (why a column is not converted or not readable) |
+| `columns` | `LIST(STRUCT(…))` | `column_id`, `name`, `sql_type` (as T-SQL declares it, e.g. `nvarchar(40)`), `type_schema` (the schema of the column's type: `sys` for a system type, the one an alias or CLR type was created in), `system_type_id`, `max_length`, `precision`, `scale`, `collation`, `code_page`, `is_nullable`, `is_identity`, `is_computed`, `is_sparse`, `duckdb_type` (the type the scan returns: the one `TYPE mssql` reads the column as, with `mssql_catalog_native_types` off -- a plain `VARCHAR` for a string --, a `FLOAT[n]` for a `vector(n)`, or for now `BLOB`, its stored bytes, for `xml`, which a later release converts, and for a user CLR type), `decodable` (false only for a column not among the scan's: a computed one not persisted, a sparse table's column set, `COLUMN_SET FOR ALL_SPARSE_COLUMNS`, whose sparse columns are read one by one, and a graph table's internal columns, read when they are named), `reason` (why a column is not converted or not readable) |
 | `allocation_units` | `LIST(STRUCT(…))` | the table's allocation units: `au_id`, `type` (`IN_ROW_DATA`, `LOB_DATA`, `ROW_OVERFLOW_DATA`), `rowset_id`, `index_id`, `partition_number`, `compression`, `filegroup_id`, `first_page`, `root_page`, `first_iam_page`, `live_pages` (NULL for now) |
 | `partitioning` | `STRUCT(…)` | for a partitioned table (NULL on a filegroup): `function_name`, `scheme_name`, `column_name`, `column_id`, `parameter_type`, `range_right`, `boundaries` (a list of `VARIANT`s in the parameter's type, in boundary order; a NULL boundary is a NULL element), `destinations` (the filegroup of each partition), `next_used`, and `reason` when the reader cannot give it exactly (the boundaries are then NULL, never a partial list; the destinations and `next_used` are still given when only a boundary's value could not be read). The table's rows are read either way |
 | `partitions` | `LIST(STRUCT(…))` | every partition: `partition_number`, `rows`, `compression`, `filegroup`, and a clustered columnstore's `rowgroups` (each `rowgroup_id`, `state` -- `invisible`, `open`, `closed`, `compressed`, `tombstone` --, `rows`, and `delta_store`, an open, closed or tombstone rowgroup's delta store rowset); empty for any other table |
@@ -528,6 +528,16 @@ SELECT count(*) FROM mssql_backup_scan('/backups/sales_full.bak', 'sales', 'orde
 -- Import into DuckDB
 CREATE TABLE orders AS SELECT * FROM mssql_backup_scan('/backups/sales_full.bak', 'sales', 'orders');
 ```
+
+A graph table (`AS NODE` / `AS EDGE`, SQL Server 2017 on) has the columns its `SELECT *` has on the server:
+`$node_id_…`, or `$edge_id_…`, `$from_id_…` and `$to_id_…`, and its own. The `$` ones are stored nowhere; they are
+computed from the row's internal columns as the server computes them, a JSON text of the table's schema and name
+as the backup's catalog has them (`{"type":"node","schema":"dbo","table":"person","id":0}`), NULL for an end
+whose table was dropped. The internal columns (`graph_id_…`, `from_obj_id_…`, `from_id_…`, `to_obj_id_…`,
+`to_id_…`) are left out of `SELECT *`, and read when a query names them, which SQL Server refuses. A node
+table renamed, moved to another schema or dropped between two backups changes the text of the ids that name it
+and no row: `mssql_backup_table_changes` lists nothing for it, so a copy kept from the changes holds the old
+text.
 
 Four virtual columns, which `SELECT *` leaves out:
 

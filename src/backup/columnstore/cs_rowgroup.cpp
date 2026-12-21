@@ -12,6 +12,9 @@
 #include "codec/staging/column_staging.hpp"
 #include "duckdb/common/types/selection_vector.hpp"
 #include "duckdb/common/vector/constant_vector.hpp"
+#include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/common/vector/string_vector.hpp"
+#include "duckdb/common/vector/unified_vector_format.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 
 #include <algorithm>
@@ -336,6 +339,38 @@ uint64_t RowgroupReader::HeldBytes() const {
 	return bytes;
 }
 
+static GraphRole RoleOf(const CatalogTable &table, int32_t column_id) {
+	for (const auto &c : table.columns) {
+		if (c.column_id == column_id) {
+			return c.graph;
+		}
+	}
+	return GraphRole::None;
+}
+
+std::vector<int32_t> StoredColumnsOf(const CatalogTable &table, const std::vector<int32_t> &requested) {
+	std::vector<int32_t> stored;
+	std::vector<int32_t> sources;
+	for (int32_t id : requested) {
+		const GraphRole role = RoleOf(table, id);
+		if (!IsGraphId(role)) {
+			stored.push_back(id);
+			continue;
+		}
+		const GraphSources from = GraphSourcesOf(role);
+		sources.push_back(from.id_column);
+		if (from.object_column) {
+			sources.push_back(from.object_column);
+		}
+	}
+	for (int32_t id : sources) {
+		if (std::find(stored.begin(), stored.end(), id) == stored.end()) {
+			stored.push_back(id);
+		}
+	}
+	return stored;
+}
+
 RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &tables, const CatalogTable &table,
 							   const ColumnstorePartition &p, const Rowgroup &g, std::vector<int32_t> column_ids,
 							   const TypeForms &forms, std::shared_ptr<const DeleteBitmap> bitmap, BlobPageFetch fetch,
@@ -345,10 +380,28 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 	  primaries_(primaries),
 	  ahead_(std::move(ahead)),
 	  table_(table),
-	  column_ids_(std::move(column_ids)),
+	  column_ids_(StoredColumnsOf(table, column_ids)),
 	  bitmap_(std::move(bitmap)),
 	  limit_(CHUNK_VALUE_BYTES) {
-	types_ = RecordStager(table_, column_ids_, forms).Types();
+	types_ = RecordStager(table_, column_ids, forms).Types();
+	auto at = [&](int32_t id) {
+		return static_cast<size_t>(std::find(column_ids_.begin(), column_ids_.end(), id) - column_ids_.begin());
+	};
+	for (size_t i = 0; i < column_ids.size(); i++) {
+		const GraphRole role = RoleOf(table_, column_ids[i]);
+		requested_at_.push_back(IsGraphId(role) ? DConstants::INVALID_INDEX : at(column_ids[i]));
+		if (IsGraphId(role)) {
+			const GraphSources from = GraphSourcesOf(role);
+			GraphOutput g;
+			g.output = i;
+			g.id_at = at(from.id_column);
+			g.object_at = from.object_column ? at(from.object_column) : DConstants::INVALID_INDEX;
+			graph_.push_back(g);
+		}
+	}
+	if (!graph_.empty()) {
+		stored_.Initialize(Allocator::DefaultAllocator(), RecordStager(table_, column_ids_, forms).Types());
+	}
 	const std::string where = table_.schema_name + "." + table_.name + " partition " +
 							  std::to_string(p.partition_number) + " rowgroup " + std::to_string(g.id);
 	rowgroup_ = g.id;
@@ -797,6 +850,50 @@ uint64_t RowgroupReader::PeekChunkBytes() {
 }
 
 bool RowgroupReader::Next(DataChunk &out) {
+	if (graph_.empty()) {
+		return NextStored(out);
+	}
+	const bool more = NextStored(stored_);
+	const idx_t n = stored_.size();
+	out.Reset();
+	for (size_t i = 0; i < requested_at_.size(); i++) {
+		if (requested_at_[i] != DConstants::INVALID_INDEX) {
+			out.data[i].Reference(stored_.data[requested_at_[i]]);
+		}
+	}
+	for (const auto &g : graph_) {
+		// The ids in the forms their segments gave them: a dictionary, a slice past the deleted rows, flat.
+		UnifiedVectorFormat ids, objects;
+		stored_.data[g.id_at].ToUnifiedFormat(ids);
+		const bool own = g.object_at == DConstants::INVALID_INDEX;
+		if (!own) {
+			stored_.data[g.object_at].ToUnifiedFormat(objects);
+		}
+		const std::string *name = own ? table_.graph_names->Find(table_.object_id) : nullptr;
+		Vector &target = out.data[g.output];
+		auto *text = FlatVector::GetDataMutable<string_t>(target);
+		for (idx_t r = 0; r < n; r++) {
+			const idx_t id = ids.sel->get_index(r);
+			const idx_t object = own ? 0 : objects.sel->get_index(r);
+			const std::string *prefix = name;
+			if (!own) {
+				prefix = objects.validity.RowIsValid(object)
+							 ? table_.graph_names->Find(UnifiedVectorFormat::GetData<int32_t>(objects)[object])
+							 : nullptr;
+			}
+			if (!prefix || !ids.validity.RowIsValid(id)) {
+				FlatVector::SetNull(target, r, true);
+				continue;
+			}
+			text[r] =
+				StringVector::AddString(target, GraphIdText(*prefix, UnifiedVectorFormat::GetData<int64_t>(ids)[id]));
+		}
+	}
+	out.SetChildCardinality(n);
+	return more;
+}
+
+bool RowgroupReader::NextStored(DataChunk &out) {
 	tuples_.clear();
 	if (position_ < rows_) {
 		Plan();

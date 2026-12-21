@@ -1,5 +1,5 @@
 # name: test/sql/backup/mssql_backup_table_kinds.test
-# description: kinds of table no other fixture holds, read from the committed table_kinds sample (SQL Server 2025) -- ledger tables, change-tracked tables and change tracking's side tables, a Service Broker queue's messages, change data capture's tables
+# description: kinds of table no other fixture holds, read from the committed table_kinds sample (SQL Server 2025) -- ledger tables, change-tracked tables and change tracking's side tables, a Service Broker queue's messages, change data capture's tables, graph nodes and edges
 # group: [mssql]
 #
 # test/backup/gen/table_kinds.sql (PR 1a), compared with RESTORE on every version in the oracle lane
@@ -29,6 +29,15 @@ dbo	ct_before	U	4
 dbo	ct_item	U	3
 dbo	ct_page	U	2002
 dbo	ct_row	U	3
+dbo	g_city	U	2
+dbo	g_cs	U	5
+dbo	g_ends	U	3
+dbo	g_friend	U	12
+dbo	g_lives	U	4
+dbo	g_new	U	1
+dbo	g_page	U	2000
+dbo	g_person	U	3
+dbo	g_row	U	3
 dbo	l_account	U	2
 dbo	l_account_history	U	3
 dbo	l_audit	U	3
@@ -164,6 +173,66 @@ SELECT * FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.b
 1	11	a
 2	21	y
 4	40	x
+
+# Graph tables: the server's SELECT * columns, the $ ones computed from the row's internal ones as the server computes them
+query T
+SELECT string_agg(regexp_replace(column_name, '_[0-9A-F]{32}$', ''), ',') FROM (DESCRIBE SELECT * FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'g_ends'));
+----
+$edge_id,$from_id,$to_id,what
+
+# Names escaped; an end whose table was dropped is NULL, a renamed one by its new name; ends in columnstore and ROW tables
+query TTTT
+SELECT what, columns('^.edge_id'), columns('^.from_id'), columns('^.to_id') FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'g_ends') ORDER BY 2;
+----
+escaped name	{"type":"edge","schema":"dbo","table":"g_ends","id":0}	{"type":"node","schema":"dbo","table":"g_person","id":0}	{"type":"node","schema":"g\"s\\x\/é","table":"n\"t\\d\/é","id":0}
+dropped, renamed	{"type":"edge","schema":"dbo","table":"g_ends","id":1}	NULL	{"type":"node","schema":"dbo","table":"g_new","id":0}
+columnstore, row	{"type":"edge","schema":"dbo","table":"g_ends","id":2}	{"type":"node","schema":"dbo","table":"g_cs","id":4}	{"type":"node","schema":"dbo","table":"g_row","id":2}
+
+# A PAGE-compressed edge table joined with its nodes by the $ columns
+statement ok
+ATTACH 'test/data/backup/table_kinds/table_kinds_full.bak' AS g (TYPE mssql_backup);
+
+query III
+SELECT count(*), count(DISTINCT e.e), sum(e.w) FROM (SELECT columns('^.edge_id') AS e, columns('^.from_id') AS f, columns('^.to_id') AS t, w FROM g.dbo.g_page) e JOIN (SELECT columns('^.node_id') AS n FROM g.dbo.g_person) p ON p.n = e.f JOIN (SELECT columns('^.node_id') AS n FROM g.dbo.g_city) c ON c.n = e.t;
+----
+2000	2000	2001000
+
+statement ok
+DETACH g;
+
+# A columnstore node: compressed rows and a delta store's
+query IT
+SELECT id, columns('^.node_id') FROM mssql_backup_scan('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'g_cs') WHERE id IN (1, 5) ORDER BY id;
+----
+1	{"type":"node","schema":"dbo","table":"g_cs","id":0}
+5	{"type":"node","schema":"dbo","table":"g_cs","id":4}
+
+# The internal columns: listed with why they are not in SELECT *, no $ column said to be computed, their unique index no key
+query TTT
+SELECT regexp_replace(column_name, '_[0-9A-F]{32}$', ''), state, reason FROM mssql_backup_columns('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'g_person') ORDER BY column_id;
+----
+graph_id	converted	a graph table's internal column, not in its SELECT *; read when it is named
+$node_id	converted	NULL
+id	converted	NULL
+name	converted	NULL
+
+query I
+SELECT count(*) FROM (SELECT unnest(columns) AS c FROM mssql_backup_tables('test/data/backup/table_kinds/table_kinds_full.bak') WHERE table_name LIKE 'g\_%' ESCAPE '\') WHERE c.is_computed;
+----
+0
+
+# The change feed over the differential
+query TTT
+SELECT change_type, what, columns('^.to_id') FROM mssql_backup_table_changes('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'g_ends', diff := 'test/data/backup/table_kinds/table_kinds_diff.bak') ORDER BY 1;
+----
+update_postimage	new	{"type":"node","schema":"dbo","table":"g_city","id":1}
+update_preimage	escaped name	{"type":"node","schema":"g\"s\\x\/é","table":"n\"t\\d\/é","id":0}
+
+query TIT
+SELECT change_type, id, columns('^.node_id') FROM mssql_backup_table_changes('test/data/backup/table_kinds/table_kinds_full.bak', 'dbo', 'g_cs', diff := 'test/data/backup/table_kinds/table_kinds_diff.bak') ORDER BY id;
+----
+delete	2	{"type":"node","schema":"dbo","table":"g_cs","id":1}
+insert	6	{"type":"node","schema":"dbo","table":"g_cs","id":5}
 
 # The same through an attached backup
 statement ok
