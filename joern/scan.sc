@@ -104,6 +104,73 @@ import io.shiftleft.codepropertygraph.generated.nodes.{AstNode, Expression, Meth
 		.filter(m => m.parameter.exists(_.typeFullName.matches(bytePtr)) || m.ast.isCall.name("Current|Available|Peek").nonEmpty)
 		.l
 
+	// The fuzz harnesses' entry points into src/, per harness in fuzz/: the project functions each
+	// LLVMFuzzerTestOneInput calls. q5 taints from their parameters and q9 walks their callees. A plain name
+	// matches every method of that name; "Class.Method" (or "namespace.Function") only the one whose full name
+	// ends so -- for names too common to match alone (Read, Next, Encode). A harness whose entries the CPG lacks
+	// altogether is outside the scope (the `tds` scope has no backup reader); one that matches only some of them
+	// names the rest below the header, since a renamed function would otherwise drop out of q5 / q9 unseen.
+	val harnessEntryNames: List[(String, List[String])] = List(
+		"fuzz_tds_tokens" -> List("Feed", "TryParseNext"),
+		"fuzz_row_stager" -> List("Feed", "TryParseNext", "StageRow", "StageNBCRow", "ResolveWireCodePages"),
+		"fuzz_login_response" -> List("ParseLoginResponse"),
+		"fuzz_browser_response" -> List("ParseBrowserResponse"),
+		"fuzz_envchange_txn" -> List("FindBeginTxnDescriptor"),
+		"fuzz_utf16" -> List("Utf16LEDecode", "LegacyUtf16LEByteLength", "LegacyUtf16LEEncodeDirect"),
+		"fuzz_bcp_encode" -> List("string.EncodeToBcp", "string.EncodeToBcpUtf8", "string.PlanColumn", "string.ScatterVarBlock"),
+		"fuzz_code_page" -> List("DecodeColumn", "DecodeToUtf16", "DecodeToUtf8", "DecodeToUtf8Block", "DecodeValues", "CopyAscii",
+			"ExactUtf8Length", "Utf8Bound"),
+		"fuzz_binxml" -> List("RenderBinXml"),
+		"fuzz_json_binary" -> List("JsonDocument.Open", "RenderJsonText", "UnescapeJsonKey"),
+		"fuzz_hierarchyid" -> List("hierarchyid.Decode", "hierarchyid.Encode"),
+		"fuzz_ssclrt" -> List("ToWkb", "WkbDecoder.Read", "WkbDecoder.Write"),
+		"fuzz_ssclrt_write" -> List("SsclrtEncoder.Read", "SsclrtEncoder.Write", "SsclrtEncoder.Add", "WkbDecoder.Read", "WkbDecoder.Write"),
+		"fuzz_variant_envelope" -> List("SplitDiskVariant", "SplitTdsVariant"),
+		"fuzz_vector" -> List("EncodeValue", "ParseText", "ValueBytes", "WidenElements", "FloatToHalf", "HalfToFloat"),
+		"fuzz_backup_mtf" -> List("LocateMtfFileSets", "LocateMtfSets", "WalkMtf", "WalkMtfSet", "WalkMtfDataSet", "WalkMtfTape",
+			"ReadBackupSet", "ReadMediaFields", "ReadSsetIdentity", "SsetHeaderOf"),
+		"fuzz_backup_container" -> List("IsContainer", "ReadContainerHeader", "ReadContainerTape", "LocateContainerSets",
+			"LocateFilemarks", "ReadChainHead", "OpenChainFromTail", "WalkChain", "ReadSeekIndex", "BuildPageIndex", "ReadExtent",
+			"PrefetchExtent", "PrefetchPlaced", "PlacedReads", "PlaceByStride", "XpressHuffmanDecode", "XpressHuffmanDecodePrefix"),
+		"fuzz_backup_enc_chain" -> List("SetPageKey", "ReadContainerHeader", "OpenChainFromTail", "WalkChain", "BuildPageIndex"),
+		"fuzz_backup_xpress" -> List("XpressHuffmanDecode", "XpressHuffmanDecodePrefix"),
+		"fuzz_backup_page" -> List("BuildPageIndex", "BuildPassMap", "BuildRankedPassMap"),
+		"fuzz_backup_catalog" -> List("ReadBootPage", "ReadIamPage", "ReadLobValue", "ReadPageHeader", "ForEachPageRow",
+			"BuildIndexes", "CheckBootstrapLayouts", "AddBootstrapRow", "RowsetsOf"),
+		"fuzz_backup_record" -> List("DecodeRecord", "ReadSlot", "RecordSpans", "SameRecords", "FindSparseVector", "IndexSparse",
+			"LocateValue", "ForwardedFrom", "HasVersionTag", "RowVarCount"),
+		"fuzz_backup_cd" -> List("ReadCdRecord", "DecodeCompressedUnicode", "DecodeVardecimal", "CdRow.Read"),
+		"fuzz_backup_page_ci" -> List("ReadPageCompression", "ReadCdBytes", "ReadCdRecord", "CdRecordRowForm", "CdRow.Read",
+			"PageEncoder.Encode"),
+		"fuzz_backup_lob" -> List("ParseLobMap", "ParseOffRowPointer", "ReadLobLeaf", "WalkLob", "MapLeaves", "MapLobLeaves",
+			"AppendLobMap", "ReadValuesLeavesAhead"),
+		"fuzz_backup_log" -> List("ParseLogBlock", "ReadLogRange", "RestoreSectorParity", "DecryptLogBlock", "SummarizeLogRecords",
+			"SummarizeLogTail", "ForEachUnitRecord"),
+		"fuzz_backup_recovery" -> List("RedoRowRecord", "UndoRowRecord", "RowLogElements", "StoredRecordLength", "RecoveryKeyOf"),
+		"fuzz_backup_keyblob" -> List("ReadPlaintextKeyBlob", "DecryptCbc"),
+		"fuzz_backup_pvk" -> List("ReadPrivateKey"),
+		"fuzz_backup_cs_container" -> List("OpenUnwrapped", "ReadSegmentHead", "UnwrapBlob"),
+		"fuzz_backup_cs_dictionary" -> List("ParseMaxEntry", "DictionarySize"),
+		"fuzz_backup_cs_segment" -> List("SegmentReader.SegmentReader", "SegmentReader.Next", "SegmentReader.Runs"),
+		"fuzz_backup_cs_vld" -> List("VldReader.VldReader", "VldReader.Next")
+	)
+
+	def entryMethods(entry: String): List[Method] =
+		if (!entry.contains(".")) cpg.method.internal.nameExact(entry).l
+		else {
+			val tail = "." + entry
+			cpg.method.internal.nameExact(entry.split("\\.").last).filter(_.fullName.split(":").head.endsWith(tail)).l
+		}
+
+	val harnessEntries: List[Method] =
+		harnessEntryNames.flatMap(_._2).distinct.flatMap(entryMethods).distinctBy(_.fullName)
+
+	// Harnesses partly found: an entry renamed or moved since this list was written.
+	val staleEntries: List[String] = harnessEntryNames.flatMap { case (harness, names) =>
+		val missing = names.filter(n => entryMethods(n).isEmpty)
+		if (missing.nonEmpty && missing.size < names.size) List(s"$harness: ${missing.mkString(", ")}") else Nil
+	}
+
 	val dataflowOk: Boolean =
 		try {
 			cpg.call.name(memSizeFns).argument.reachableByFlows(cpg.method.nameExact("Feed").parameter).size
@@ -115,6 +182,8 @@ import io.shiftleft.codepropertygraph.generated.nodes.{AstNode, Expression, Meth
 	println(s"CPG: $cpgFile")
 	println(s"files: ${cpg.file.size}   methods: ${cpg.method.internal.size}   calls: ${cpg.call.size}")
 	println(s"dataflow engine: ${if (dataflowOk) "available" else "UNAVAILABLE — dataflow queries skipped"}")
+	println(s"fuzz entry points: ${harnessEntries.size} methods, from the harnesses in fuzz/ (q5, q9)")
+	staleEntries.foreach(l => println(s"  NOT FOUND -- renamed? update harnessEntryNames: $l"))
 
 	// ------------------------------------------------------------------- q1
 
@@ -291,19 +360,16 @@ import io.shiftleft.codepropertygraph.generated.nodes.{AstNode, Expression, Meth
 		header(
 			"q5",
 			"[dataflow] Fuzz entry-point parameter reaching a copy size or an index",
-			"""Taint from the fuzz harness entry points (Feed, TryParseNext,
-			  |ParseLoginResponse, ParseBrowserResponse, Utf16LEDecode,
-			  |FindBeginTxnDescriptor) to a memcpy size or an array index. Joern's OSS
+			"""Taint from the fuzz harness entry points (harnessEntryNames: the
+			  |functions of src/ each harness in fuzz/ calls) to a memcpy size or an
+			  |array index. Joern's OSS
 			  |engine is conservative -- an argument taints the result of a call it cannot
 			  |see into -- so a flow here is a candidate fuzz seed, never a proven bug.""".stripMargin
 		)
 
 		if (!dataflowOk) println("    (skipped: dataflow engine unavailable)")
 		else {
-			val entry = cpg.method
-				.nameExact("Feed", "TryParseNext", "ParseLoginResponse", "ParseBrowserResponse", "Utf16LEDecode", "LegacyUtf16LEDecode", "FindBeginTxnDescriptor")
-				.parameter
-				.l
+			val entry = harnessEntries.flatMap(_.parameter.l)
 
 			val sinks =
 				cpg.call.name(memSizeFns).argument.argumentIndex(3).l ++
@@ -426,19 +492,33 @@ import io.shiftleft.codepropertygraph.generated.nodes.{AstNode, Expression, Meth
 			  |is parsing code no harness can reach -- either because it needs a new
 			  |harness, or because it is write-path code that never sees wire bytes (the
 			  |BCP encoders and the row stager's append side are the honest exceptions).
-			  |CDT leaves some callees unresolved, so this over-reports rather than under.""".stripMargin
+			  |CDT leaves many calls unresolved (a callee in another namespace, a type it
+			  |could not parse), so a call with no resolved callee is followed to every
+			  |method of its name, and a lambda or function a method refers to counts as
+			  |called. That can over-reach on a common name (Read, Next); calls through a
+			  |virtual (a sink's Data, a RandomAccess's ReadAt) or a std::function the
+			  |walk cannot see, so it still over-reports rather than under.""".stripMargin
 		)
 
-		val entryNames = List("Feed", "TryParseNext", "ParseLoginResponse", "ParseBrowserResponse", "Utf16LEDecode", "LegacyUtf16LEDecode", "FindBeginTxnDescriptor", "StageRow", "StageNBCRow")
-		val reached = cpg.method
-			.nameExact(entryNames*)
-			.repeat(_.callee(NoResolve))(_.emit.maxDepth(10))
-			.fullName
-			.toSet
+		val entryNames = harnessEntries.map(_.fullName).toSet
+		val internal = cpg.method.internal.l
+		val byName: Map[String, List[Method]] = internal.groupBy(_.name)
+		val byFullName: Map[String, Method] = internal.map(m => m.fullName -> m).toMap
+		// A METHOD_REF's REF edge is missing on some nodes of this frontend's CPG, so it is looked up by name.
+		def calleesOf(m: Method): List[Method] =
+			m.call.l.flatMap { c =>
+				val resolved = c.callee(NoResolve).internal.l
+				if (resolved.nonEmpty) resolved else byName.getOrElse(c.name, Nil)
+			} ++ m.ast.isMethodRef.methodFullName.l.flatMap(byFullName.get)
+		val reached = scala.collection.mutable.Set[String]()
+		var frontier: List[Method] = harnessEntries.filter(m => reached.add(m.fullName))
+		while (frontier.nonEmpty) {
+			frontier = frontier.flatMap(calleesOf).filter(m => reached.add(m.fullName))
+		}
 
 		val rows = parseMethods
 			.filterNot(m => reached.contains(m.fullName))
-			.filterNot(m => entryNames.contains(m.name))
+			.filterNot(m => entryNames.contains(m.fullName))
 			.l
 		report(byLocation(rows).map(m => (loc(m), sig(m.asInstanceOf[Method]))), 80)
 	}
