@@ -6,6 +6,7 @@
 #include "codec/code_page/code_page.hpp"
 #include "codec/staging/row_stager.hpp"
 #include "codec/string_codec.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -658,7 +659,7 @@ void RecordStager::AppendDirect(size_t column, Column &c, ColumnStaging &st, con
 		value = StringVector::EmptyString(*targets_[column], p.length);
 	} catch (OutOfMemoryException &e) {
 		throw OutOfMemoryException("backup: %s holds a value of %s stored off row, which DuckDB cannot allocate: %s",
-								   c.name, StringUtil::BytesToHumanReadableString(p.length), e.what());
+								   c.name, StringUtil::BytesToHumanReadableString(p.length), ErrorData(e).RawMessage());
 	}
 	DirectSink sink(value.GetDataWriteable(), p.length, c.name);
 	PrefixSink prefix(sink, c.name);
@@ -690,7 +691,7 @@ void RecordStager::AppendStream(size_t column, Column &c, ColumnStaging &st, con
 			"backup: %s holds a value of %s stored off row, which DuckDB cannot allocate "
 			"room to decode (%s): %s",
 			c.name, StringUtil::BytesToHumanReadableString(p.length), StringUtil::BytesToHumanReadableString(p.output),
-			e.what());
+			ErrorData(e).RawMessage());
 	}
 	if (stream_block_.size() != STREAM_BLOCK_BYTES) {
 		stream_block_.resize(STREAM_BLOCK_BYTES);

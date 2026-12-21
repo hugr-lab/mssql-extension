@@ -43,6 +43,7 @@
 #include "backup/columnstore/cs_rowgroup.hpp"
 #include "codec/clr/ssclrt_wkb.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/radix_partitioning.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
@@ -1487,7 +1488,7 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 				manager->ReserveMemory(bytes);
 				return true;
 			} catch (OutOfMemoryException &e) {
-				why = e.what();
+				why = ErrorData(e).RawMessage();
 				return false;
 			}
 		},

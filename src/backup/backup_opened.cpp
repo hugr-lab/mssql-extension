@@ -2623,7 +2623,7 @@ static OpenedForStatement OpenHeld(ClientContext &context, const shared_ptr<Open
 		throw InvalidInputException(
 			"mssql backup: a file of %s is gone or unreadable since it was attached (%s): "
 			"refresh a history (mssql_backup_refresh) or DETACH %s and ATTACH it again",
-			name, e.what(), name);
+			name, ErrorData(e).RawMessage(), name);
 	}
 	const auto &source = opened.files->Source();
 	for (const auto &key : headers.files) {

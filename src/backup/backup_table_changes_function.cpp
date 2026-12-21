@@ -21,6 +21,7 @@
 #include "backup/backup_schema_changes.hpp"
 #include "backup/columnstore/cs_rowgroup.hpp"
 #include "connection/mssql_settings.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/radix_partitioning.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
@@ -502,7 +503,7 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 				manager->ReserveMemory(bytes);
 				return true;
 			} catch (OutOfMemoryException &e) {
-				why = e.what();
+				why = ErrorData(e).RawMessage();
 				return false;
 			}
 		},

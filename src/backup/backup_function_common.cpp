@@ -897,7 +897,7 @@ ColumnReading TypeReading(const CatalogColumn &c, const TypeForms &forms) {
 		r.type = MSSQLColumnInfo::MapSQLServerTypeToDuckDB(c.system_type_name, c.max_length, c.precision, c.scale,
 														   forms.datetime2_read);
 	} catch (std::exception &e) {
-		return raw(type + " has no DuckDB type here (" + std::string(e.what()) + ")");
+		return raw(type + " has no DuckDB type here (" + ErrorData(e).RawMessage() + ")");
 	}
 	return r;
 }
