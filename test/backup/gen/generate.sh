@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves table_kinds"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves table_kinds in_memory"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -76,7 +76,11 @@
 # 089 PR 1c: moves_full, moves_log -- the step's TRUNCATEs read from the log --, moves_diff, paired as moves_over; 2025's
 # committed under test/data/backup/moves); table_kinds.sql, kinds of table no other fixture holds -- ledger tables (2022 on)
 # with a history, change tracking's and a Service Broker queue's internal tables holding rows, change data capture's
-# tables (table_kinds_full; 2025's committed under test/data/backup/table_kinds); vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
+# tables (table_kinds_full; 2025's committed under test/data/backup/table_kinds); in_memory.sql, a database with a memory-optimized filegroup beside
+# disk-based tables, then in_memory_changes.sql's changes, a log backup and a differential (spec 101 part 2:
+# in_memory_full plain, in_memory_xpress compressed, in_memory_log, in_memory_diff paired as in_memory_over; every
+# version; 2025's committed under test/data/backup/in_memory);
+# vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
 # dimension limits) in every storage form and off row, then vector_changes.sql's changes and a differential
 # (spec 093 T8d: vector_full, vector_diff, paired as vector_over; skipped before 2025, which has no vector;
 # committed under test/data/backup/vector);
@@ -177,7 +181,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves table_kinds}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves table_kinds in_memory}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -781,6 +785,15 @@ for fixture in ${FIXTURES}; do
 		run_sql moves_changes.sql
 		sets+=("moves_full|moves_full.bak" "moves_log|moves_log.trn" "moves_diff|moves_diff.bak")
 		overlays+=("moves_over|moves_full|moves_diff")
+		;;
+	in_memory)
+		# A memory-optimized filegroup's container (spec 101 part 2, E4) beside disk-based tables, a plain and a
+		# compressed full; then in_memory_changes.sql's changes, a log backup and a differential.
+		golden bak_in_memory in_memory_full
+		run_sql in_memory_changes.sql
+		sets+=("in_memory_full|in_memory_full.bak" "in_memory_xpress|in_memory_xpress.bak"
+			"in_memory_log|in_memory_log.trn" "in_memory_diff|in_memory_diff.bak")
+		overlays+=("in_memory_over|in_memory_full|in_memory_diff")
 		;;
 	xml)
 		# xml in a backup (spec 086 PR 4, MS-BINXML), compressed; then xml_changes.sql's changes and differential.

@@ -62,7 +62,7 @@ const char *RecoveryModelName(RecoveryModel model);
 struct DatabaseFile {
 	std::string logical_name;
 	std::string physical_name;
-	//! 'D' data, 'L' log.
+	//! 'D' data, 'L' log, 'S' a memory-optimized filegroup's container (spec 101 part 2: FILELISTONLY's S).
 	char type = 'D';
 	uint32_t file_id = 0;
 	uint32_t filegroup_id = 0;

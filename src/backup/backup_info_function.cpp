@@ -142,7 +142,7 @@ Value FileValue(const DatabaseFile &f, bool present) {
 	child_list_t<Value> fields;
 	fields.emplace_back("logical_name", Value(f.logical_name));
 	fields.emplace_back("physical_name", Value(f.physical_name));
-	fields.emplace_back("type", Value(f.type == 'L' ? "log" : "data"));
+	fields.emplace_back("type", Value(f.type == 'L' ? "log" : f.type == 'S' ? "filestream" : "data"));
 	fields.emplace_back("file_id", Value::INTEGER(static_cast<int32_t>(f.file_id)));
 	fields.emplace_back("filegroup_id", Value::INTEGER(static_cast<int32_t>(f.filegroup_id)));
 	fields.emplace_back("filegroup_name", Text(f.filegroup_name));

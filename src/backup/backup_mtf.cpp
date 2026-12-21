@@ -198,6 +198,69 @@ static uint64_t ReadBlockStreams(const RandomAccess &file, MtfBlock &block) {
 	}
 }
 
+// Spec 101 part 2 (E4): a memory-optimized filegroup's container is carried as a descriptor block of its own, PH6S,
+// after a full's or a differential's data streams and before a log backup's tail (there its end record alone). It
+// has no stream: the u32 at +60 gives where a file tree starts, records each beginning 01 64 and a u16 kind --
+// 1 a file's piece and 2 a directory (a header of +56 bytes, 4096, then the piece, +52 bytes long; a file in a
+// differential comes in pieces), 4 a gap of zeros (+56 bytes long), 8 the end, the next block +4 bytes from it.
+// Measured on 2022 and 2025. What the tree holds -- the checkpoint files -- is part 2's later step's.
+static constexpr size_t CONTAINER_TREE_AT = 60;
+static constexpr size_t TREE_RECORD_BYTES = 64;	 // a record's fields read
+static constexpr uint16_t TREE_FILE = 1;
+static constexpr uint16_t TREE_DIRECTORY = 2;
+static constexpr uint16_t TREE_GAP = 4;
+static constexpr uint16_t TREE_END = 8;
+
+//! Where a PH6S block ends: its tree walked to the end record.
+static uint64_t ReadContainerTree(const RandomAccess &file, const MtfBlock &block) {
+	auto head = ReadExact(file, block.offset, CONTAINER_TREE_AT + 4, "the PH6S block's header");
+	ByteReader h(head.data(), head.size(), "the PH6S block", block.offset);
+	const uint32_t tree_at = h.U32(CONTAINER_TREE_AT);
+	if (tree_at < CONTAINER_TREE_AT + 4) {
+		throw FormatError(Where(file, block.offset) + ": the PH6S block's tree starts at " + std::to_string(tree_at) +
+						  ", inside its own header");
+	}
+	const uint64_t size = file.Size();
+	uint64_t at = block.offset + tree_at;
+	while (true) {
+		auto bytes = ReadExact(file, at, TREE_RECORD_BYTES, "a record of the PH6S block's tree");
+		ByteReader r(bytes.data(), bytes.size(), "a record of the PH6S block's tree", at);
+		if (bytes[0] != 0x01 || bytes[1] != 0x64) {
+			throw FormatError(Where(file, at) +
+							  ": no record of the PH6S block's tree (01 64) where the one before ended");
+		}
+		const uint16_t kind = r.U16(2);
+		uint64_t next;
+		if (kind == TREE_FILE || kind == TREE_DIRECTORY) {
+			const uint32_t header = r.U32(56);
+			if (header < TREE_RECORD_BYTES) {
+				throw FormatError(Where(file, at) + ": a PH6S tree record's header of " + std::to_string(header) +
+								  " bytes, shorter than its fields");
+			}
+			next = at + header + r.U32(52);
+		} else if (kind == TREE_GAP) {
+			next = at + r.U32(56);
+		} else if (kind == TREE_END) {
+			next = at + r.U32(4);
+			if (next < at + TREE_RECORD_BYTES || next > size) {
+				throw FormatError(Where(file, at) + ": the PH6S block's end record gives its block's end at " +
+								  std::to_string(next) + ", not past itself within the " + std::to_string(size) +
+								  "-byte file");
+			}
+			return next;
+		} else {
+			throw FormatError(Where(file, at) + ": a PH6S tree record of kind " + std::to_string(kind) +
+							  ", not a file (1), a directory (2), a gap (4) or the end (8)");
+		}
+		if (next <= at || next > size) {
+			throw FormatError(Where(file, at) + ": a PH6S tree record of kind " + std::to_string(kind) + " ends at " +
+							  std::to_string(next) + ", not past itself within the " + std::to_string(size) +
+							  "-byte file");
+		}
+		at = next;
+	}
+}
+
 //! The blocks of `file` from `from` to `to` exactly, appended to `layout` (spec 101: a set's after the TAPE and head
 //! SFMB walked first).
 static void WalkRange(const RandomAccess &file, bool data_set, bool tape_only, uint64_t from, uint64_t to,
@@ -209,7 +272,9 @@ static void WalkRange(const RandomAccess &file, bool data_set, bool tape_only, u
 		if (block.type == "TAPE") {
 			ReadSoftFilemarkSize(file, block, layout);
 		}
-		block.end = block.type == "SFMB" ? SoftFilemarkEnd(file, block, layout) : ReadBlockStreams(file, block);
+		block.end = block.type == "SFMB"   ? SoftFilemarkEnd(file, block, layout)
+					: block.type == "PH6S" ? ReadContainerTree(file, block)
+										   : ReadBlockStreams(file, block);
 		if (block.end <= offset) {
 			throw FormatError(Where(file, offset) + ": the " + block.type + " block does not advance");
 		}

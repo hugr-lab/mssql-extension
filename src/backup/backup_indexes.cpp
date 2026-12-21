@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace duckdb {
@@ -163,6 +164,9 @@ std::string IndexTypeName(uint8_t type) {
 	}
 }
 
+// sysschobjs.status2: a memory-optimized table (sys.index_columns' definition).
+static constexpr int64_t OBJTAB2_HEKATON = 0x8;
+
 IndexCatalog ReadIndexCatalog(const PageStore &store, const BootstrapTables &tables,
 							  const std::unordered_set<int32_t> *objects) {
 	IndexCatalog out;
@@ -181,7 +185,7 @@ IndexCatalog ReadIndexCatalog(const PageStore &store, const BootstrapTables &tab
 		return tables.InRowUnit(layout.rowset_id, name);
 	};
 	// Both tables warmed together where that pays (a remote file: spec 097 task 5), not one round each.
-	WarmSystemTables(store, tables, {"sysidxstats", "sysiscols"});
+	WarmSystemTables(store, tables, {"sysidxstats", "sysiscols", "sysschobjs"});
 	std::map<std::pair<int32_t, int32_t>, CatalogIndex> indexes;
 	RowsetLayout idx;
 	const SysAllocUnit idx_unit = open("sysidxstats", idx);
@@ -209,6 +213,22 @@ IndexCatalog ReadIndexCatalog(const PageStore &store, const BootstrapTables &tab
 			doubt(object, "sysidxstats lists its index " + std::to_string(index_id) + " twice");
 		}
 	});
+	// Spec 101 part 2: a memory-optimized table's (sysschobjs.status2 0x8, OBJTAB2_HEKATON) indexes list no included
+	// column but in index 1 -- sys.index_columns' own filter (ISC_IC_INCLUDED, OBJTAB2_HEKATON): sysiscols holds every
+	// column of its rows as included.
+	std::set<int32_t> hekaton;
+	{
+		RowsetLayout sch;
+		const SysAllocUnit sch_unit = open("sysschobjs", sch);
+		const size_t oid = sch.IndexOf("id"), status2 = sch.IndexOf("status2");
+		ForEachRowsetRow(store, sch_unit, sch, [&](const SystemRow &row) {
+			const int32_t object = static_cast<int32_t>(ValueInt(sch, oid, row.values[oid]));
+			if ((!objects || objects->count(object)) && !row.values[status2].is_null &&
+				(ValueInt(sch, status2, row.values[status2]) & OBJTAB2_HEKATON) != 0) {
+				hekaton.insert(object);
+			}
+		});
+	}
 	RowsetLayout isc;
 	const SysAllocUnit isc_unit = open("sysiscols", isc);
 	const size_t im = isc.IndexOf("idmajor"), in = isc.IndexOf("idminor"), sub = isc.IndexOf("subid"),
@@ -230,6 +250,9 @@ IndexCatalog ReadIndexCatalog(const PageStore &store, const BootstrapTables &tab
 		// A key column's ordinal; an included column (0x10) has none. A partitioning column the index carries for its
 		// scheme alone has neither, and neither list holds it.
 		const bool included = (s & ISC_IC_INCLUDED) != 0;
+		if (included && key.second != 1 && hekaton.count(key.first)) {
+			return;
+		}
 		column.key_ordinal = included ? 0 : static_cast<int32_t>(ValueInt(isc, t1, row.values[t1]));
 		if (!included && column.key_ordinal <= 0) {
 			return;

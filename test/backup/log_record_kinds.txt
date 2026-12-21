@@ -29,6 +29,8 @@ LOP_HOBT_DELTA|LCX_NULL|ignored|a rowset's counters in memory (no page)
 LOP_CREATE_ALLOCCHAIN|LCX_NULL|ignored|an allocation chain made (no page: its IAM page is a FORMAT_PAGE in LCX_IAM)
 LOP_BULK_EXT_ALLOCATION|LCX_NULL|ignored|a bulk load's extents (no page: its pages are their own records)
 LOP_CSI_ROWGROUP|LCX_NULL|ignored|a columnstore rowgroup's state (no page: its catalog rows are their own records)
+LOP_HK|LCX_NULL|ignored|a memory-optimized table's changes, In-Memory OLTP's own (no page; such a table is not read until spec 101 part 2 step B)
+LOP_HK_DEPLOYED|LCX_NULL|ignored|In-Memory OLTP set up in the database (no page)
 #
 # A heap's, a clustered index's leaf, LOB fragments, a row ghosted: D2's row operations, redone.
 LOP_FORMAT_PAGE|LCX_HEAP|redone|a page laid out (a heap's, or a B-tree leaf's)
@@ -94,6 +96,7 @@ LOP_SET_BITS|LCX_ML_MAP|ignored|the bulk-changed map (not read; a log backup's e
 LOP_CLEAR_GAM_BITS|LCX_DIFF_MAP|ignored|the differential map cleared by a backup (not read)
 LOP_CLEAR_GAM_BITS|LCX_ML_MAP|ignored|the bulk-changed map cleared by a log backup (not read)
 LOP_FILE_HDR_MODIFY|LCX_FILE_HEADER|ignored|the file's size (D12: a lower bound liveness does not stop at)
+LOP_MODIFY_STREAMFILE_HDR|LCX_FILE_HEADER|ignored|a memory-optimized filegroup's container's header (no page of a table)
 #
 # The boot page (1:9): its row redone as a heap's when pass 1 plans it (C4, #824).
 LOP_MODIFY_ROW|LCX_BOOT_PAGE on 1:9|boot page|an ALTER DATABASE's name, level or collation, a checkpoint's fields

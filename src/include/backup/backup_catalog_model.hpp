@@ -61,6 +61,8 @@ static constexpr int32_t COLUMN_ANSI_PADDED = 0x2;	// sys.columns.is_ansi_padded
 static constexpr int32_t COLUMN_IDENTITY = 0x4;
 static constexpr int32_t COLUMN_ROWGUIDCOL = 0x8;
 static constexpr int32_t COLUMN_COMPUTED = 0x10;
+// sys.columns.is_filestream (its definition; not measured: FILESTREAM runs on Windows only, spec 101 part 2 E4).
+static constexpr int32_t COLUMN_FILESTREAM = 0x20;
 static constexpr int32_t COLUMN_PERSISTED = 0x40;
 static constexpr int32_t COLUMN_SPARSE = 0x1000000;
 static constexpr int32_t COLUMN_SET = 0x2000000;
@@ -258,6 +260,9 @@ struct CatalogTable {
 	bool row_count_known = true;		 // false: a count negative, or the sum past int64
 	std::vector<CatalogColumn> columns;	 // by column id
 	std::vector<CatalogUnit> units;
+	//! Spec 101 part 2: its rowsets are in a memory-optimized (FX) filegroup -- its rows In-Memory OLTP's checkpoint
+	//! files and LOP_HK records, not pages. Not decodable until part 2's step B; its counts unknown.
+	bool memory_optimized = false;
 	//! Whether the scan can read the table; `reason` names what it cannot when not (spec 085 D13).
 	bool decodable = false;
 	std::string reason;
@@ -348,10 +353,12 @@ struct PartitionCatalog {
 	std::map<int32_t, std::map<int32_t, PartitionBoundary>> boundaries;	 // sysobjvalues valclass 30
 	std::set<std::pair<int32_t, int32_t>> boundaries_twice;				 // (function, boundary id)
 	std::map<int32_t, std::string> filegroups, schemes;					 // sysclsobjs class 31
-	std::map<int32_t, int32_t> scheme_function;							 // syssingleobjrefs class 31
-	std::map<int32_t, std::map<int32_t, int32_t>> destinations;			 // class 30: scheme -> dest -> fg
-	std::map<std::pair<int32_t, int32_t>, int32_t> data_space;			 // class 7: (object, index) -> space
-	std::map<std::pair<int32_t, int32_t>, int32_t> partition_column;	 // sysiscols, partition ordinal 1
+	std::set<int32_t> memory_optimized;							 // class 31's filegroups of type FX (spec 101 part 2)
+	std::set<int32_t> filestream;								 // class 31's filegroups of type FD (spec 101 part 2)
+	std::map<int32_t, int32_t> scheme_function;					 // syssingleobjrefs class 31
+	std::map<int32_t, std::map<int32_t, int32_t>> destinations;	 // class 30: scheme -> dest -> fg
+	std::map<std::pair<int32_t, int32_t>, int32_t> data_space;	 // class 7: (object, index) -> space
+	std::map<std::pair<int32_t, int32_t>, int32_t> partition_column;  // sysiscols, partition ordinal 1
 	std::set<int32_t> functions_twice, data_spaces_twice, parameters_twice, schemes_twice;
 	std::set<std::pair<int32_t, int32_t>> destinations_twice, data_space_twice, partition_column_twice;
 	std::set<int32_t> boundaries_off_row;  // functions with a boundary stored off-row

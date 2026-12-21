@@ -81,8 +81,13 @@ Each of these is refused by name, before any value is returned:
   a compressed one only at position 1.
 - **A compressed format the reader does not know** (`QAT_DEFLATE`, an encrypted `ZSTD` backup of a TDE
   database): refused naming the container's flag word.
-- **A database file of a type other than data or log** in the file list (FILESTREAM, full-text):
-  refused naming the file id.
+- **A database file of a type other than data, log or a memory-optimized filegroup's container** in the file list
+  (FILESTREAM, full-text): refused naming the file id.
+- **A memory-optimized table** (In-Memory OLTP) is not read yet. Its database's backups -- full, differential, log,
+  compressed or not -- read, and so do its disk-based tables; a memory-optimized table is listed
+  (`mssql_backup_tables`: `decodable` false, its counts NULL, the reason), read by name is refused, and between two
+  versions `mssql_backup_changed_tables` lists it as changed with its pages not listed (its changes are In-Memory
+  OLTP's checkpoint files and log records, not pages), never as unchanged.
 - **A file, filegroup or partial backup**, and its differential (`BACKUP DATABASE … FILEGROUP = …`,
   `READ_WRITE_FILEGROUPS`), for reading: it leaves data files out, and those files' pages in its full
   are of another time (a read/write filegroup is consistent with the rest of the database only

@@ -1,6 +1,7 @@
 # Spec 101: every correct backup reads -- the file forms refused today
 
-Status: **part 1 implemented**, 2026-12-18 (§ Part 1 as built); parts 2-5 are outlined, each to be measured first.
+Status: **part 1 implemented**, 2026-12-18 (§ Part 1 as built); parts 4 and 5 built 2026-12-19; part 3 waits for a
+Windows sample; part 2 measured 2026-12-21 (E4), its step A built (§ Part 2 step A as built), step B specified.
 Draft of 2026-12-18. The work was handed to the 097 session by the 090 session's owner while spec 090 does chain
 mode's C2a. The owner chose all five parts on 2026-12-18. Amends spec 085 (the `position` parameter, "What is
 refused"; marked there) and spec 090 D12's history. Markers as in 085.
@@ -17,6 +18,8 @@ by name. These are not damaged or partial backups. They are forms SQL Server wri
      and a history over it has its first set only (E1). The docs say otherwise.
 2. **A database with FILESTREAM, full-text or In-Memory OLTP files** in its file list. The whole backup is
    refused, naming the file id, though its disk-based tables are all there.
+   *E4: an In-Memory OLTP database's backups failed earlier, in the MTF walk at the container's PH6S block; part 2
+   step A reads them.*
 3. **QAT_DEFLATE** (SQL Server 2022+, `COMPRESSION (ALGORITHM = QAT_DEFLATE)`). It needs no QAT hardware: software
    mode works. It is refused, naming the container's flag word.
 4. **A striped set's log tail.** Its families split the tail in units that do not follow the log's blocks (spec 090
@@ -293,14 +296,11 @@ Results:
 
 ## Parts 2-5 (outlines; each measured before it is specified)
 
-- **Part 2 -- FILESTREAM, full-text and In-Memory OLTP files.** Read the disk-based tables, and refuse by name
-  only the tables stored in those files: a table with a FILESTREAM column, and a memory-optimized table. First,
-  measure what the backup holds for each file type:
-  - its FILELISTONLY row and file id;
-  - whether its pages are in the data passes, or the file is carried as a file stream;
-  - how sysschobjs / sysrowsets mark the tables stored there.
-
-  Reading FILESTREAM values and memory-optimized tables is a later spec of its own.
+- **Part 2 -- FILESTREAM, full-text and In-Memory OLTP files.** *Measured 2026-12-21 (E4); step A built (such a
+  database's backups read, its memory-optimized tables listed, not read), step B specified (§ Part 2 step B).* The
+  outline was:
+  read the disk-based tables and refuse by name the tables stored in those files, after measuring the file list,
+  where the files' contents are carried, and how the catalog marks those tables.
 - **Part 3 -- QAT_DEFLATE.** Measure the container's flag word and a block's payload in software mode on 2022. If
   the payload is deflate (raw or zlib), decode it with DuckDB's bundled miniz; otherwise specify what it is.
   Fixture: every form of `compression_*` under QAT_DEFLATE beside MS_XPRESS. *Measured 2026-12-19: no SQL Server on
@@ -605,6 +605,355 @@ tried against `fn_dump_dblog`'s records over the same files (a scratch probe on 
     padding -- refused before -- and a block twice, in log order in both streams, refused by name).
   - Two comments that still said a TDE database's log is never read.
 
+## E4 -- FILESTREAM, full-text and In-Memory OLTP files (2026-12-20 / 21, SQL Server 2022 16.0 and 2025 17.0.5035.5)
+
+**The database.** `p2_mem` had:
+- FULL recovery;
+- a `MEMORY_OPTIMIZED_DATA` filegroup `fg_mem` with one container;
+- a disk table;
+- memory-optimized tables: SCHEMA_AND_DATA, SCHEMA_ONLY, one with a column of every type such a table takes, (max)
+  columns;
+- inserts, updates and deletes, with and without a CHECKPOINT before the backup;
+- an ALTER TABLE.
+
+The backups were fulls, a compressed full, differentials and log backups. They were read byte by byte against
+`sys.dm_db_xtp_checkpoint_files`, `sys.fn_dblog_xtp` and the C the engine generates for each table
+(`/var/opt/mssql/data/xtp/<dbid>/xtp_t_<db>_<object>_*.c`). Measured on 2022, all of it.
+
+On 2025, one full with the same tables, which gave:
+- the PH6S block;
+- the checkpoint files' kinds;
+- `hk_all`'s struct, field for field, and its values;
+- the boot page's root offset;
+- the fixture below (a full, a compressed full, a log backup, a differential), generated and read.
+
+**What could not be measured here:**
+- **FILESTREAM.** Linux refuses it (5591, "FILESTREAM feature is disabled"), so a sample needs SQL Server on
+  Windows, as part 3's does.
+- **Full-text files.** They exist only for catalogs made before 2008 (`sys.database_files` type 4); a catalog made
+  since then lives inside the database.
+- **2019.** The emulated amd64 server dies initialising the XTP engine on this Mac (`HkHostDbCtxt::Initialize`).
+- **2017.** Assumed the same; not run. The oracle lane's x86 runners take both.
+
+**The file list.** The container is SFIN type 7 (FILELISTONLY `S`; `sys.database_files` calls it 2, FILESTREAM):
+- file id 65537, flags 0x484;
+- size 0, while `BackupSizeInBytes` gives the space allocated (985 MB for a few KB stored).
+
+Before part 2 no backup of such a database got this far: the walk failed first, on the PH6S block below.
+
+**The container in the media: a descriptor block of its own, PH6S.**
+- It sits after a full's or a differential's data streams and before the tail's MSTL.
+- Its DBLK checksum is valid. Its first_event is 64, but no stream starts there; at +60 a u32 gives where its file
+  tree starts (3072).
+- The tree is a run of records, each starting `01 64` and a u16 kind:
+  - **1, a file's piece, and 2, a directory.** A header (+56 its size, 4096) holding:
+    - +8 u64 the file's size;
+    - +16 u64 this piece's offset in the file;
+    - +32 a FILETIME;
+    - +40 the attributes (0x10 / 0x80);
+    - +44 the name's bytes;
+    - +52 u32 this piece's length;
+    - +60 the UTF-16 path (`/$HKv2/{guid}.hkckp`, `/$FSLOG`).
+
+    The piece follows. The next record starts at header + piece length. In every full, a file was one piece
+    (+52 = +8); a differential's large file came in pieces (0x8b000 as 0x30000 + 0x5b000, the second header's +16
+    0x30000).
+  - **4, a gap.** +56 gives its length, all zeros.
+  - **8, the end.** The block ends +4 bytes from the end record's start (1 MB).
+- **A full carries every file of the container,** whatever its state. Files PRECREATED or FREE store 0 bytes; files
+  ACTIVE or WAITING FOR LOG TRUNCATION store what they use.
+- **A differential carries part of the tree.** Which files, and whether the base's fill the rest, is open point 1.
+- **A log backup carries the end record alone,** before the MSTL.
+
+**A compressed backup pads to the block's tree.** A container block of kind 0x20 has:
+- unit byte 0;
+- u16 @2 its count;
+- the next block 24 + count bytes on, at a 4 KB boundary;
+- zeros, and no output.
+
+The reader knew no such kind. Seen once in each compressed full (2022, 2025).
+
+**The checkpoint files (`$HKv2/*.hkckp`).**
+- Block 0 is the file header:
+  - it starts with a u16 magic (0x0d on 2022, 0x0e on 2025);
+  - `CKPT` @40, its version @44 (0x0b on 2022, 0x0c on 2025);
+  - the kind @48: 1 ROOT, 2 DATA, 3 DELTA, 4 LARGE DATA.
+- Segments follow. Each segment's header has:
+  - the same magic;
+  - its blocks and bytes;
+  - u16 @30;
+  - u32 @32 = the first chunk's length + 10;
+  - u32 @36 = the chunk's length;
+  - the chunk from @40.
+- Later chunks in a segment carry the same 10 bytes before them (u16, u32, u32). Records run across 4 KB blocks.
+- The file's stored size is `file_size_used_in_bytes`.
+
+**DATA records:** u32 payload length, u32 xtp_object_id, u32 seq, u64 BeginTs, then the row.
+- The xtp_object_id is `sys.memory_optimized_tables_internal_attributes`': 0x80000000 + n for a user table and its
+  off-row tables. Ids ≥ 0xFFFFFF00 are the engine's own.
+- (BeginTs, seq) names a row version. seq is the row's order in its transaction: 1..500 under one BeginTs. A row's
+  off-row values take the numbers before it (`hk_all`: values 1-3, the row 4).
+- An UPDATE writes the new version and ends the old one.
+
+**DELTA records:** u64 EndTs, u64 BeginTs, u32 seq -- the version (BeginTs, seq) ended at EndTs (a DELETE, or an
+UPDATE's old version).
+
+**LARGE DATA records:** the (max) values, one off-row table per column (`INTERNAL OFF-ROW DATA TABLE`, minor_id = the
+column id).
+- Read so far:
+  - u32 xtp_object_id, u64 BeginTs, u32 0, u16 1;
+  - u16 8 and 8 bytes: likely a key's length and the u64 handle the row holds (1, 2, 3 seen);
+  - u16 the length;
+  - the value.
+- Provisional: seen only with handles 1-3 and values under 64 KB (open point 2).
+
+**ROOT records: the checkpoint's own catalog.**
+- **Each table version.** A binary head with its xtp_object_id (24 bytes before the XML), then XML:
+  - `HkCTableMD`: ObjectId, MdVersion, IsNonDurableTable, ...;
+  - `HkCColumnMD`: ColumnId, OffRowTableId, with its `HkType` (type; precision / scale / collation / maxLength;
+    nullable);
+  - `HkCIndexMD`.
+- **The file inventory.** Each DATA / DELTA pair: its kind, lower and upper TS, its GUID and its partner's; then ROOT
+  and LARGE DATA entries.
+- **A state pair per file**, two numbers not explained. Matched against the DMV: (5, -1) is exactly its ACTIVE set,
+  (4, 5) WAITING FOR LOG TRUNCATION.
+- **Each off-row table's xtp id** with its offsets into the LARGE DATA file.
+
+**The current root is named by the boot page.** Its GUID is at page offset 1652 (record offset 1556), on 2022 and
+2025. Three 2022 fulls named the root the DMV then called ACTIVE.
+
+Whether a checkpoint's new root is logged as a MODIFY_ROW on 1:9, so that chain mode's redone boot page names it, is
+not measured (090 C4 measured other offsets of the row): open point 7.
+
+**ALTER TABLE rebuilds the table under a new xtp_object_id** (0x80000000 -> 0x80000007). The root keeps both
+versions' metadata; the old version's rows are ended.
+
+**The row: the struct the engine generates.** Its parts, in order:
+- **The fixed columns.** Stably sorted by size (16, 8, 4, 2, 1), column id order within a size, under natural
+  alignment (long = 4 bytes).
+- **The null bits.** One per nullable column, in column order, least significant bit first.
+- **The offsets.** `unsigned short hkvdo[n_var + 1]`: the var data's start (the struct's size, from the row's
+  start), then each var column's end.
+- **The var data.**
+
+Measured on `hk_all`, a column of every type a memory-optimized table takes (`datetimeoffset` is refused, 10794).
+The slot for each type:
+
+| type | slot |
+|---|---|
+| decimal / numeric p > 18 | HkInt128 (low, high), two's complement |
+| uniqueidentifier | 16 stored bytes |
+| bigint, decimal p ≤ 18 (scaled), money (scaled), time(n), datetime, datetime2(n) | int64 |
+| float | double |
+| (max) | u64 handle |
+| int, smallmoney (scaled), date, smalldatetime | int32 |
+| real | float |
+| smallint | int16 |
+| tinyint, bit | one byte |
+| char / varchar / nchar / nvarchar / binary / varbinary (n), sysname | var data, the fixed widths padded |
+
+The epochs and units:
+- date: days from 1900-01-01;
+- smalldatetime: minutes from 1900-01-01;
+- datetime: 1/300 s from 1900-01-01;
+- datetime2(n): 10^-n s from 1900-01-01;
+- time(n): 10^-n s from midnight.
+
+What a value's bits say:
+- A NULL's slot holds garbage; only its bit says NULL.
+- A NULL var column and an empty one are both length 0, told apart by the bit.
+- The log's copy of a row has other garbage in the null bits' unused bits.
+
+**The log.** In-Memory OLTP's own records, all LCX_NULL, no allocation unit:
+- `LOP_HK` (0xE6): a memory-optimized table's changes;
+- `LOP_HK_DEPLOYED` (0xE9): In-Memory OLTP set up;
+- `LOP_MODIFY_STREAMFILE_HDR` (0x92, LCX_FILE_HEADER): the container's header.
+
+The names are `fn_dump_dblog`'s, matched by count over two log backups.
+
+A transaction's `LOP_HK` is one record or more (5000 rows and a 20000-byte value: 23 records) between BEGIN_XACT and
+COMMIT_XACT. `sys.fn_dblog_xtp` splits them into HK ops; the head of the first carries the commit timestamp (the new
+rows' BeginTs). The ops:
+- **INSERT (3):** xtp id, seq, the row;
+- **UPDATE (5):** xtp id, old BeginTs, old seq, the key, new seq, the new row;
+- **DELETE (4):** xtp id, old BeginTs, old seq, the key;
+- **INSERT_LARGE_ROW:** a (max) value in pieces by handle (1624 + 18442 bytes);
+- **COMMIT.**
+
+So the log ends a version by (BeginTs, seq), as DELTA does, with no key matching. That the engine logs at commit
+only (no In-Memory change of an open transaction in the log) is its documented behaviour, not measured here (open
+point 8). Recovery classes `LOP_HK` Ignored (no page, never planned).
+
+## Part 2 step A as built (2026-12-21): such a database's backups read, its memory-optimized tables listed
+
+Owner, 2026-12-21: first the backups read with such tables not read, then reading them (step B). Earlier the same
+day the owner had chosen reading them in this part, without a refusal and without an early PR; this order supersedes
+that.
+
+**The walk.** `ReadContainerTree` (`backup_mtf.cpp`): `WalkRange` reads a PH6S block's tree to its end record, by the
+records' own lengths, and the next block starts where the end record says. Refused by name:
+- a record of a kind not known;
+- a record not where the one before ended;
+- a header shorter than its fields;
+- a record or an end past the file.
+
+The tree's files are not kept: step B's.
+
+**The container's pad.** Kind 0x20 (`backup_container.cpp`) is a block of no output. Every chain walk takes it as
+any block: `logical += 0`, `at += 28 + payload`. It is never decoded (`DecodeBlock` / `DecodeBytes` give nothing for
+no output). A count leaving it shorter than a header is no block.
+
+**The file list.**
+- SFIN type 7 is `DatabaseFile::type` 'S', `mssql_backup_info`'s `files.type` 'filestream' (`compare_info.py`:
+  FILELISTONLY's S).
+- Any other type but 1 / 2 is refused by name, as before.
+
+**The tables.**
+- **A memory-optimized table** is one with its rowsets in a filegroup of data-space type FX (sysclsobjs class 31;
+  `CatalogTable::memory_optimized`). Its rowsets' counts are 0, not its rows. It is listed (`mssql_backup_tables`):
+  - `decodable` false, `row_count` and its partitions' `rows` NULL;
+  - the reason "a memory-optimized table: its rows are in the In-Memory OLTP checkpoint files, not read yet".
+  
+  Read by name -- the scan, ATTACH, `table_changes` -- it is refused with it.
+- **`mssql_backup_changed_tables`** lists such a table between any two versions: `row_changes` true, `est_pages`
+  NULL, its reason "its pages are not listed: it is memory-optimized (...)". Its changes are no page's, so it is
+  never left out as unchanged.
+- **Its status is not judged by unit.** Its changes are LOP_HK records, no unit's:
+  - `fuzzy_status` is 'unknown', as a TDE database's is without its key;
+  - under recovery `CoverageOf` names it unrecoverable, with why -- not "as copied": it has no pages -- so every
+    listing agrees with the scan's refusal (#813's rule); `changed_tables`' `status` is 'unrecoverable'.
+- **Its indexes** list no included column but in index 1. This is `sys.index_columns`' own filter
+  (`sysschobjs.status2` 0x8, OBJTAB2_HEKATON): sysiscols holds every column of the row as included. Measured
+  against the golden; `compare_catalog.py` finds 0 differences on the fixture.
+- **FILESTREAM, until a sample from Windows.** A FILESTREAM column's in-row value points to its file. Not read:
+  - a user table with a FILESTREAM column (syscolpars status 0x20, `sys.columns.is_filestream`'s bit: the catalog's
+    definition, not measured);
+  - in a database with an FD filegroup, a user table with any varbinary(max) column.
+
+  System and internal tables hold none, and recovery's pass 1 needs theirs (sysobjvalues).
+
+  Never a pointer's bytes read as a value.
+
+**The log.**
+- `LogOperationName` names 0x92, 0xE6 and 0xE9.
+- `log_record_kinds.txt` lists `LOP_HK` and `LOP_HK_DEPLOYED` (LCX_NULL) and `LOP_MODIFY_STREAMFILE_HDR`
+  (LCX_FILE_HEADER) as ignored: none touches a page of a table recovery reads.
+
+**Testing.**
+- **Fixture `in_memory`** (generate.sh, every version; 2025's committed under test/data/backup/in_memory). It holds:
+  - a disk-based clustered table and a heap;
+  - memory-optimized tables: a nonclustered and a hash key, a column of most types, an nvarchar(max), SCHEMA_ONLY;
+  - a CHECKPOINT, then a plain full and a compressed copy-only full;
+  - changes before and after a CHECKPOINT, then a log backup and a differential over the plain full.
+
+  On this Mac's emulation the 2025 server sometimes died running it (a communication failure at the first
+  memory-optimized table); a second run went through.
+- **Oracle lane.** `compare_rows.sh`'s QUIET (`in_memory_full`, `in_memory_xpress`), OVERLAYS (`in_memory_over`) and
+  RECOVERY (`in_memory_full`):
+  - the disk-based tables against RESTORE;
+  - the memory-optimized ones skipped by name;
+  - LOG_SETS' `fn_dump_dblog` over every set.
+
+  `compare_catalog.py` skips a memory-optimized table's row counts and its partitions' filegroup (the golden's
+  partitions query joins FG filegroups only).
+- **SQL test** `mssql_backup_in_memory.test` (also under strict layout and read-ahead):
+  - the file lists of the four backups;
+  - the listing;
+  - the disk-based tables plain, compressed, over the differential and recovered;
+  - the refusals;
+  - the log's names;
+  - ATTACH;
+  - the history's versions and `changed_tables` across the log backup.
+- **C++ tests.**
+  - `test_backup_mtf`: a synthetic PH6S block (a directory, a file in two pieces, an empty file, a gap, the end), a
+    log backup's end record alone, every refusal above, and SFIN type 7 / 9.
+  - `test_backup_container`: pad blocks before blocks and mid-chain (the chain, `FindBlock`, the stream), and one
+    too short.
+
+## Part 2 step B -- reading memory-optimized tables (specified, not built)
+
+- **B1 The checkpoint to read.**
+  - The boot page names the root; in a differential, its own boot page (open point 1).
+  - The root's inventory gives the live DATA / DELTA / LARGE DATA files (state (5, -1)), and its metadata each
+    xtp_object_id's object, MdVersion and columns.
+  - A file the root names that the backup's tree lacks is a FormatError naming it (after open point 1).
+  - The tree's files are kept by path, a piece at a time.
+- **B2 The rows of a memory-optimized table.**
+  - Its current xtp_object_id's DATA records, less the versions a DELTA record ends.
+  - Then the tail's `LOP_HK` transactions that committed after the checkpoint, in log order, inserting and ending
+    versions by (BeginTs, seq), their (max) values from INSERT_LARGE_ROW.
+  - A transaction's ops are taken across its records, by transaction (its commit timestamp in its first).
+  - "After the checkpoint" is to be measured: the root's TS against the transactions' commit timestamps (open point 3).
+  - The current xtp_object_id is the one whose metadata names the object at its newest MdVersion, or the tail's ALTER
+    (open point 4).
+- **B3 When it applies.**
+  - Whether a scan without `recovery :=` applies the tail too, and the table's D11 status (085 D11's checks go by
+    allocation unit, and LOP_HK has none), is decided before building: apply it always, since only commits are logged
+    (open point 8), or mark the table stale.
+  - 090 D11's log map indexes records by unit, so B2 needs the LOP_HK blocks' positions of its own.
+- **B4 Chain mode.**
+  - A log version's state is its base's checkpoint (the full's or the differential's root) and every LOP_HK after it
+    along the path: a log backup carries no checkpoint file.
+  - So the redone boot page's root, if a checkpoint moved it, is not the one to read (open point 7).
+- **B5 Decoding.**
+  - The struct's layout is computed from the root's columns by the measured rule.
+  - The values go into the record stager's canonical forms through the existing kernels (epochs re-based, money and
+    decimal scaled).
+  - (max) values come from LARGE DATA and the tail by (off-row xtp id, handle), their pieces in order: how a value
+    ends (an UPDATE, a DELETE) and whether handles are reused is open point 2.
+  - A SCHEMA_ONLY table reads empty, as RESTORE gives it.
+- **B6 Exposure.**
+  - `mssql_backup_tables` gets a new column `is_memory_optimized`; such a table's `shape` / `row_count` /
+    `decodable` / `allocation_units` as B2 gives them.
+  - The `_mssql_*` columns:
+    - `_mssql_page` / `_mssql_page_lsn` NULL;
+    - `_mssql_rid` the version's (BeginTs, seq) in a form of its own (0x04 + 12 bytes);
+    - an UPDATE in `table_changes` a deletion and an insertion paired by (BeginTs, seq).
+- **B7 Changes and recovery.**
+  - `table_changes` / `changed_tables` take a memory-optimized table's changes from the checkpoints and the LOP_HK
+    between them; `schema_changes` gets an ALTER as a new xtp_object_id and MdVersion. Step A's "not listed" reason
+    goes.
+  - The census lines stay ignored: B2 applies LOP_HK beside recovery, not in its redo.
+- **B8 Versions.** The oracle lane on 2017-2025: the block magic and CKPT versions it meets are added as measured, any
+  other refused by name.
+
+**Costs step A leaves, results unaffected (review of step A):**
+- A compressed backup's tree is walked a record at a time through the container's stream. No seek index entry falls
+  inside the tree, so opening one reads the tree's compressed bytes whole; over S3 a large container is read at
+  open. A plain file reads 64 bytes a record. B1 keeps the files' places, and could keep them from this walk.
+- The pass search's `Plausible` (spec 097's targeted reads) knows no pad block. A resync within a few blocks of the
+  last pass's end can fail to chain four headers across the pad and fall back to mapping that pass by its headers:
+  correct, slower.
+- `ReadSeekIndex` (the walk) refuses a seek index entry naming a pad block, where `OpenChainFromTail` takes it as a
+  checkpoint. No backup seen has such an entry.
+
+**Open points, measured before their code:**
+1. A differential's tree: which files it carries, and whether the base's fill the rest.
+2. LARGE DATA: chunks past a segment, a value past 64 KB, an empty one, a handle past 65535; how an UPDATE / DELETE of
+   a (max) value ends it; whether handles are reused.
+3. Which LOP_HK a checkpoint covers: the root's TS against commit timestamps, for a full taken with no CHECKPOINT
+   before it.
+4. An ALTER after the last checkpoint (in the tail only).
+5. A columnstore index on a memory-optimized table (the root's HkSegTableId / HkRGInfoTableId); identity and computed
+   columns.
+6. An encrypted and a TDE backup of such a database (the PH6S block and the pad inside the container's stream).
+7. Whether a new root's GUID is logged on 1:9 (chain mode's redone boot page).
+8. An In-Memory transaction open across a backup (the engine logs at commit: documented, to confirm).
+9. The root states other than 4 and 5; 2017 / 2019's block magic and CKPT version.
+10. FILESTREAM: its container's SFIN type and tree, and the column bit 0x20, from a Windows sample.
+
+**Not in part 2:** pre-2008 full-text files.
+
+**Tasks of step B (≈ 2-3 w):**
+1. Open points 1-9.
+2. B1 / B5: the checkpoint and the values.
+3. B2 / B3: the tail, restore mode.
+4. B6: exposure.
+5. B4 / B7: the chain and the listings, with the 090 session.
+6. The fixture's memory-optimized tables compared whole (`compare_rows.sh`'s WHOLE), B8.
+7. Docs: "What is refused", the function rows, CLAUDE_FUNCTIONS.md, CHANGELOG, DATAMODEL.md where it lists the reader's
+   blocks.
+
 ## Tasks
 
 1. Part 1 (≈ 4 d), **done 2026-12-18** (§ Part 1 as built):
@@ -614,7 +963,7 @@ tried against `fn_dump_dblog`'s records over the same files (a scratch probe on 
    - D5: the cache key;
    - D3 per DQ-1;
    - the `sets` fixture, the oracle lane's FILE = n, the tests, and the docs ("What is refused", the function rows).
-2. Part 2: measure, then specify and build step 1 (≈ 1-2 d).
+2. Part 2: **measured 2026-12-21** (E4); step A **built 2026-12-21**; step B ≈ 2-3 w (its own task list there).
 3. Part 3: measure, then build (≈ 2-3 d). **Measured 2026-12-19**: not written on Linux (§ Part 3 measured); waits for a
    sample from Windows.
 4. Part 4, after C2a (≈ 1 w). **Built 2026-12-19** (E2, § Part 4 as built).

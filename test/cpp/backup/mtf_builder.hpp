@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -149,6 +150,48 @@ inline void AppendSfmb(Bytes &image, size_t soft_filemark) {
 	image.insert(image.end(), header.begin(), header.end());
 }
 
+//! Spec 101 part 2 (E4): a record of a PH6S block's tree -- kind 1 a file's piece / 2 a directory (a header of
+//! `header` bytes, the piece's `piece` bytes after it), 4 a gap of `gap` bytes, 8 the end (`gap`: the zeros after it).
+struct TreeRecord {
+	uint16_t kind = 1;
+	uint32_t header = 4096;
+	uint32_t piece = 0;
+	uint64_t size = 0;
+	uint64_t piece_at = 0;
+	uint32_t gap = 0;
+};
+//! A PH6S block: no stream; its tree at 3072 (+60), as measured; then `records` -- the end record last.
+inline void AppendContainerBlock(Bytes &image, const std::vector<TreeRecord> &records) {
+	Bytes header(3072, 0);
+	PutTag(header, 0, "PH6S");
+	Put16(header, 8, 64);
+	header[48] = 2;
+	Put16(header, 50, Xor16(header, 0, 50));
+	Put32(header, 60, 3072);
+	image.insert(image.end(), header.begin(), header.end());
+	for (const auto &r : records) {
+		const size_t bytes = r.kind == 4 || r.kind == 8 ? r.gap : r.header + r.piece;
+		Bytes rec(std::max<size_t>(bytes, 64), 0);
+		rec[0] = 0x01;
+		rec[1] = 0x64;
+		Put16(rec, 2, r.kind);
+		if (r.kind == 8) {
+			Put32(rec, 4, r.gap);
+		} else if (r.kind == 4) {
+			Put32(rec, 56, r.gap);
+		} else {
+			Put64(rec, 8, r.size);
+			Put64(rec, 16, r.piece_at);
+			Put32(rec, 52, r.piece);
+			Put32(rec, 56, r.header);
+			for (size_t i = r.header; i < rec.size(); i++) {
+				rec[i] = 0xC3;
+			}
+		}
+		image.insert(image.end(), rec.begin(), rec.end());
+	}
+}
+
 struct Options {
 	uint32_t sset_attributes = 0x4;
 	bool with_msda = true;
@@ -184,6 +227,8 @@ struct Options {
 	Bytes mqda_content;
 	//! SCIN +87, msdb's type letter ('D', 'I', 'L', ...); 0 leaves the byte zero, an unknown letter.
 	uint8_t type_letter = 0;
+	//! Spec 101 part 2: a PH6S block after MSDA with this tree, when not empty.
+	std::vector<TreeRecord> container;
 };
 
 inline Bytes BuildImage(const Options &o) {
@@ -226,6 +271,9 @@ inline Bytes BuildImage(const Options &o) {
 	if (o.with_msda) {
 		const Bytes mqda = o.mqda_content.empty() ? Bytes(o.mqda_bytes, 0x5A) : o.mqda_content;
 		AppendBlock(image, "MSDA", Bytes(o.msda_header, 0), {{"MQDA", mqda, 0x2}}, o.align_blocks ? 1 : 0);
+	}
+	if (!o.container.empty()) {
+		AppendContainerBlock(image, o.container);
 	}
 	if (o.with_log) {
 		AppendBlock(image, "MSTL", Bytes(596, 0), {{"MQTL", Bytes(4098, 0x11), 0}}, o.align_blocks ? 1 : 0);
