@@ -42,6 +42,9 @@ struct WrittenPages {
 	//! Spec 090 C3: the same pages by key ((file << 32) | page), whatever their unit -- a page a REBUILD freed and
 	//! another unit took is the table's either way.
 	std::unordered_set<uint64_t> pages;
+	//! #826 (d): the pages a FORMAT_PAGE in the range laid out, by key, whatever their context (an IAM page's too):
+	//! taken into use in the step -- a reload that took back the first page a TRUNCATE freed lays it out again.
+	std::unordered_set<uint64_t> formatted;
 	//! Held for the call: the lists' bytes, from DuckDB's pool.
 	std::unique_ptr<ReservedBytes> memory;
 };
@@ -171,7 +174,27 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 //! one not whole: none, with a WARNING). None across a history break, nor for one state. At init, not at bind (second
 //! review of #823: a DESCRIBE reads no log).
 std::shared_ptr<const LoggedTruncates> ReadLoggedTruncates(ClientContext &context, const TwoStates &states,
-														   const char *function);
+														   const char *function,
+														   const std::string &asking = std::string());
+
+//! #826 (d): whether the step between the two states needs its logs' TRUNCATEs for `old_t` / `new_t` (one object):
+//! AsksLoggedTruncates, under recovery with both catalogs exact (StorageRowsExact) only -- else always, the copies
+//! compared as they are among them (a TRUNCATE in the newer backup's own tail after its page was copied hides from its
+//! copy). A page (the first, its first IAM page) is taken as laid out in the step when a FORMAT_PAGE of the step's
+//! records did (`written`, FindStepWritten: WrittenPages::formatted), else when the newer recovered state's copy of it
+//! (`new_store`) carries an LSN at or past the older state's W, is Pending or cannot be read -- a read each, within
+//! `page_reads_left` (past it, the logs are read).
+static constexpr int64_t MAX_TRUNCATE_PAGE_READS = 256;
+bool TableNeedsLoggedTruncates(const TwoStates &states, const WrittenPages *written, const RecoveredBackup *old_stage,
+							   const RecoveredBackup *new_stage, const PageStore &new_store, const CatalogTable &old_t,
+							   const CatalogTable &new_t, int64_t &page_reads_left);
+//! None, said in the log (DEBUG): no rowset of the step could hide a TRUNCATE, so its logs are not read.
+std::shared_ptr<const LoggedTruncates> NoLoggedTruncates(ClientContext &context, const char *function);
+//! The same over every table the two models hold (CompareCatalogs' kept tables, indexed views' rows among them);
+//! `asking` the first table that needs them (`schema.name`), for the log.
+bool StepNeedsLoggedTruncates(const TwoStates &states, const WrittenPages *written, const RecoveredBackup *old_stage,
+							  const RecoveredBackup *new_stage, const PageStore &new_store,
+							  const CatalogModel &old_model, const CatalogModel &new_model, std::string &asking);
 
 }  // namespace backup
 }  // namespace mssql

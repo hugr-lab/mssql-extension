@@ -715,8 +715,17 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 			new_indexes = ReadStateIndexes(*states.new_catalog, *state->new_store, *states.new_catalog->tables,
 										   "the newer state's");
 		}
-		// Spec 089 PR 1c (review of #823): the TRUNCATEs the logs between the states hold.
-		const auto truncates = ReadLoggedTruncates(context, states, FUNCTION);
+		// Spec 089 PR 1c (review of #823): the TRUNCATEs the logs between the states hold -- read only when a rowset
+		// could hide one (#826).
+		std::shared_ptr<const LoggedTruncates> truncates;
+		if (!states.same && !states.history_break) {
+			std::string asking;
+			truncates = StepNeedsLoggedTruncates(states, states.written.get(), state->old_stage.get(),
+												 state->new_stage.get(), *state->new_store, states.old_catalog->Model(),
+												 states.new_catalog->Model(), asking)
+							? ReadLoggedTruncates(context, states, FUNCTION, asking)
+							: NoLoggedTruncates(context, FUNCTION);
+		}
 		FindTables(*state, CompareCatalogs(states.old_catalog->Model(), states.new_catalog->Model(),
 										   states.history_break, none, states.old_whole.get(), states.new_whole.get(),
 										   states.history_break ? nullptr : &old_indexes,

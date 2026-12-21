@@ -717,6 +717,26 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
       free is kept beside the allocated-first units, and Merge takes the earliest part's word. The scanner holds each
       unit's state for a lookup a record -- a bulk load allocates extents by the million, of thousands of
       partitions' units.
+  - #826 (owner, 2026-12-21: with spec 090 C3's speed-ups, the candidates rule 089's): the logs between the states are
+    read for their TRUNCATEs only when a rowset could hide one -- `AsksLoggedTruncates` over the rowsets
+    `ComparePartitions` asks `LoggedTruncates::Emptied` of: one gone in the step, or one kept that `Truncated` does not
+    decide whose unit keeps its first page while that page was laid out again in the step and its first IAM page is
+    another or was laid out again too (a TRUNCATE frees the IAM chain, measured: with nothing reloaded its first IAM
+    page goes; a reload allocates anew). Only under recovery with both catalogs exact (`StorageRowsExact`): with the
+    copies compared as they are, a TRUNCATE in the newer backup's own tail after its data pass copied the page it took
+    back leaves that copy below W (review of the PR), so the logs are always read there, and with a catalog not exact a
+    unit's row may be the copy's. Laid out again: by a FORMAT_PAGE of the step's records (spec 090 C3's `WrittenPages`,
+    which now keeps the pages a FORMAT_PAGE laid out, an IAM page's too) when they were read; else by the newer recovered
+    state's copy of the page, its LSN at or past the older state's W or Pending (a page laid out after its copy is) --
+    serial page reads, at most 256 a call before the logs are read instead (a remote backup of thousands of tables). One
+    result changes: a transaction `backup_log_truncates` reads as a TRUNCATE though it is none (an ALTER COLUMN beside a
+    DELETE) is so read only where it laid a first page out again. A first page written in place (a row updated on it,
+    inserted into it) does not ask: on `chain`, `changed_tables` of a step reads the logs only for a REBUILD (`h_rebuild`) or a
+    load laid out under an open transaction (`h_load`), and `table_changes` of `k`, `t0_upd` or `h` between versions 2
+    and 3 reads none; `moves`' `t_trunc` (its reload took the page back) still reads them, its rows with their cause.
+    Test `mssql_backup_truncate_candidates.test` (both ways of telling a page laid out again, and without recovery);
+    compare_feed.py over the committed chain, chain_fulls, bulk_logged, moves, chain_shapes and chain_damaged: 321 pairs,
+    no failure.
   - Second review of #823, point 1, for C3: with a log version as the older state, a transaction open across two or more
     log backups before it has its BEGIN in none read; the merge must reach back a log backup at a time until it finds
     the BEGIN or a data backup's tail. Today the older state is a full or a differential, whose tail holds it.
