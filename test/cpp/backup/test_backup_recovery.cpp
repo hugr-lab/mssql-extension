@@ -961,8 +961,8 @@ static void RecoveryChecks() {
 		RecoveredPage page = RecoveredPage::Formatted(PagePointer{100, 1}, SAU, 1, Lsn());
 		page.slots = {row};
 		const std::map<uint64_t, Page> copies = {{key, CopyOf(page, 1)}};
-		// The field's offset as the server writes it (fields 3, 4 and 5 are 0, 1 and 2 again: measured on 2025, chain's
-		// c12), or `offset` when given.
+		// The field's offset as the server writes it (fields 3-5 and 6-8 are 0, 1 and 2 again: measured on 2025,
+		// chain's c12; on 2022 and 2025, xml_window), or `offset` when given.
 		auto root_change = [&](uint32_t field, uint32_t new_page, uint32_t old_page, uint32_t offset = 0) {
 			static const uint32_t OFFSETS[] = {33, 27, 39};
 			BuiltRecord b = Row(0x13, CLUSTERED, 0, {});
@@ -1019,10 +1019,25 @@ static void RecoveryChecks() {
 				  std::to_string(field(a, 39)) + " / " + std::to_string(field(a, 27)) + " / " +
 				  std::to_string(field(a, 33)) +
 				  (a.unrecoverable.empty() ? "" : " / " + a.unrecoverable.begin()->second));
-		// A field past 5, a field at another field's offset, a field at no field's offset: not measured.
+		// Fields 6, 7 and 8 (xml_window, issue #813: a primary XML index REBUILT in a tail, on 2022 and 2025): the same
+		// three again.
+		BuiltTail rebuilt;
+		rebuilt.Mark(2, log_op::BEGIN_XACT, 45);
+		rebuilt.Add(3, root_change(8, 0x2b0, 0), 45);
+		rebuilt.Add(4, root_change(7, 0x202, 0), 45);
+		rebuilt.Add(5, root_change(6, 0x203, 0x228), 45);
+		rebuilt.Mark(6, log_op::COMMIT_XACT, 45);
+		const RecoveredState x = RecoverBuilt(rebuilt, copies, plan);
+		Check(field(x, 39) == 0x2b0 && field(x, 27) == 0x202 && field(x, 33) == 0x203 && x.unrecoverable.empty(),
+			  "ROOT_CHANGE fields 6, 7 and 8 redone as the root, first page and first IAM page: " +
+				  std::to_string(field(x, 39)) + " / " + std::to_string(field(x, 27)) + " / " +
+				  std::to_string(field(x, 33)) +
+				  (x.unrecoverable.empty() ? "" : " / " + x.unrecoverable.begin()->second));
+		// A field past 8, a field at another field's offset, a field at no field's offset: not measured.
 		const std::vector<std::pair<BuiltRecord, std::string>> unknowns = {
-			{root_change(6, 0x1, 0, 33), "field 6"},
+			{root_change(9, 0x1, 0, 33), "field 9"},
 			{root_change(5, 0x1, 0, 33), "field 5 at the root's offset"},
+			{root_change(8, 0x1, 0, 33), "field 8 at the root's offset"},
 			{root_change(0, 0x1, 0, 45), "field 0 at offset 45"}};
 		for (const auto &unknown_record : unknowns) {
 			BuiltTail unknown;

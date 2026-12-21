@@ -651,7 +651,8 @@ DDL made while the backup ran is recovered too: the catalog is recovered first, 
 its new name, an `ALTER TABLE` its new columns (a `DESCRIBE` shows them), a `TRUNCATE`, an index rebuilt or a partition
 switched as they are at the backup's end; a DDL left open or rolled back is undone. The tail is then read at bind, once
 per opened backup. The listings (`mssql_backup_tables`, `_columns`, `_views`, `_schemas`) take `recovery :=` too and
-list that catalog (`fuzzy_status` is then `recovered` or `unrecoverable` for a table recovery covers), and
+list that catalog (`fuzzy_status` is then `recovered` or `unrecoverable` for a table recovery covers, and
+`unrecoverable` for one it does not cover wherever the scan says so, below), and
 `mssql_backup_schema_changes(path, recovery := true)` lists what the tail's committed DDL changed -- the backup's copy
 against what `RESTORE` gives:
 
@@ -668,7 +669,11 @@ A table recovery cannot make exact is *unrecoverable*, with the reason, and the 
 the copy holds -- with a WARNING. That is a table:
 
 - whose catalog rows recovery cannot make exact (a catalog table's record it cannot apply, a layout it does not read);
-- that recovery does not cover (below) and whose schema the tail changed: as copied it is not what `RESTORE` gives;
+- that recovery does not cover (below) and whose schema the tail changed -- an `ALTER`, a `REBUILD` (an XML index's
+  nodes rebuilt), a `TRUNCATE` that gave it new storage -- or that the tail made: as copied it is not what `RESTORE`
+  gives;
+- that recovery does not cover, in a log version: its pages as copied are its base's, of another time;
+- whose storage the recovered catalog lists none of (a catalog table recovery could not make exact beside a new one);
 - where a transaction still open at the backup's end deleted a row whose ghost is gone -- or was taken by a row of
   the same key in another case or with trailing spaces --, and the clustered key has a string or `sql_variant` column:
   undo puts such a row back in the index's order, and a collation's order is not reproduced. Every other key form is
@@ -689,7 +694,7 @@ A database with accelerated database recovery (ADR), `READ_COMMITTED_SNAPSHOT` o
 tags into its rows; recovery of such a database has not been measured yet and is not refused: compare a table with a
 `RESTORE` before relying on it.
 
-A table recovery does not cover yet -- a PAGE-compressed table, a clustered columnstore whose delete bitmap the tail changed -- is read as the
+A table recovery does not cover -- an internal table (an XML index's nodes, Query Store's), a clustered columnstore whose delete bitmap the tail changed -- is read as the
 backup copied it, in the copy's schema (an attached backup's entry describes it so), which is exact when the tail did
 not change it: its status above decides, as without `recovery`, and a refusal under `fuzzy := 'error'` says why it was
 not recovered. The catalog's own tables are recovered first. One recovery cannot make exact is read as copied when it

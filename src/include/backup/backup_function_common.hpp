@@ -23,6 +23,8 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/table_function.hpp"
 
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -73,7 +75,8 @@ std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, Op
 //! null when recovery plans none of its units): it is recovered when every base unit is (D7: one recovery could not
 //! make exact makes it unrecoverable) or is guarded with no record in the tail (KeepsFromRecovery: exact as copied,
 //! spec 090 PR 4); a unit recovery does not cover -- a guarded unit the tail changed, an internal table's -- leaves
-//! it read as copied, D11's status deciding. The scan's BindCoverage and the change listing's (spec 089 D2) rule.
+//! it read as copied, D11's status deciding; a table the final catalog lists no base unit of is unrecoverable (#813).
+//! The scan's BindCoverage and the change listing's (spec 089 D2) rule.
 struct RecoveryCoverage {
 	std::string unrecoverable;	// why a base unit is not exact (D7): the first one's
 	std::string not_recovered;	// why recovery does not cover it: a guarded unit's, or an internal table
@@ -94,15 +97,61 @@ bool SameDescription(const CatalogTable &a, const CatalogTable &b);
 void JudgeAsCopied(RecoveryCoverage &coverage, const CatalogTable *copied, const CatalogTable &final_table);
 //! The table `id` of `model`, an indexed view's included; null when it has none.
 const CatalogTable *FindByObject(const CatalogModel &model, int32_t id);
-//! Restore mode's word for a table of the final catalog `t` in `stage`: "recovered" when every base unit is,
-//! "unrecoverable" when one is not exact (D7), "" when recovery does not cover it (a guarded or an uncovered table:
-//! its D11 status says). Spec 090 D11: `t` recovered alone to say it (RecoveredTableOf), through the statement's files
-//! bound to the thread.
+//! A state's copy as the backup holds it, for JudgeAsCopied: a table of it found by object id (a table renamed in the
+//! tail is found so) -- first in the copy's model the statement built already (`searched_first`: for its scope, or
+//! an ATTACH's, filtered by name), then in its whole model, built from the copy's bootstrap tables (the catalog's
+//! before RecoverCatalog turns them to the final ones) through its pages the first time a table is not found there
+//! (as the scan's BindCoverage searches), or given built (an ATTACH's). Built once, under its lock: not
+//! std::call_once, whose flag a throwing callable can leave stuck on some targets (backup_pass_search.cpp's
+//! PrimeTail; review of #811). Read through the statement's files bound to the thread.
+class CopiedModel {
+public:
+	CopiedModel() = default;
+	explicit CopiedModel(std::shared_ptr<const CatalogModel> whole) : built_(true), model_(std::move(whole)) {}
+	CopiedModel(const CopiedModel &) = delete;
+	CopiedModel &operator=(const CopiedModel &) = delete;
+	//! The copy's store and tables, and the model searched first (may be null), before the first Find.
+	void Set(const PageStore *store, const BootstrapTables *tables,
+			 std::shared_ptr<const CatalogModel> searched_first = nullptr) {
+		store_ = store;
+		tables_ = tables;
+		searched_first_ = std::move(searched_first);
+	}
+	//! The copy's table of object `id`, null when the copy has none (made in the tail).
+	const CatalogTable *Find(int32_t id);
+	//! The whole model. A build that failed fails each later ask the same way (FormatError), not built again; a file
+	//! changed under the statement ends it (FileChangedError).
+	std::shared_ptr<const CatalogModel> Get();
+
+private:
+	const PageStore *store_ = nullptr;
+	const BootstrapTables *tables_ = nullptr;
+	std::shared_ptr<const CatalogModel> searched_first_;
+	std::mutex lock_;
+	bool built_ = false;
+	std::shared_ptr<const CatalogModel> model_;
+	std::string error_;
+};
+//! Spec 090's verdict on `t`, a table of the final catalog `stage` holds, with its own recovery `own` (null when
+//! recovery plans none of its units) -- the listings' rule (#813): CoverageOf, then, for a table one recovery does not
+//! cover with nothing unrecoverable yet, unrecoverable in a log version (`log_version`: its pages as copied are its
+//! base's, another time's; the scan refuses it, spec 090 C2a), else JudgeAsCopied against `copy`'s table of its id.
+//! mssql_backup_tables' fuzzy_status and the ATTACH (RecoveryStatus), mssql_backup_changed_tables' status. The scan's
+//! BindCoverage takes the same steps and binds a table read as copied to the copy's description.
+RecoveryCoverage JudgeRecovery(const RecoveredBackup &stage, const RecoveredTable *own, const CatalogTable &t,
+							   bool log_version, CopiedModel &copy);
+//! Restore mode's word for a table of the final catalog `t` in `stage` (JudgeRecovery; `copy` the copy's model):
+//! "recovered" when every base unit is, "unrecoverable" when one is not exact (D7) or it is read as copied and the
+//! tail described it anew (or in a log version), "" when recovery does not cover it and it reads as copied (a guarded
+//! or an internal table: its D11 status says). Spec 090 D11: `t` recovered alone to say it (RecoveredTableOf),
+//! through the statement's files bound to the thread.
 std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &opened,
-						   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t);
+						   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t,
+						   CopiedModel &copy);
 //! Whether `t`'s RecoveryStatus is a status (recovered / unrecoverable) whatever its own recovery finds: the stage
-//! gave one of its base units up, or covers every one (planned, none guarded). Else ("" unless its own recovery gives
-//! a unit up) only the recovery says (review of #743).
+//! gave one of its base units up, or covers every one (planned, none guarded), or it has none (CoverageOf). Else (""
+//! unless its own recovery gives a unit up, or the copy describes it otherwise, #813) only the recovery says (review of
+//! #743).
 bool RecoveryStatusIsSet(const RecoveredBackup &stage, const CatalogTable &t);
 //! Spec 090 (row counts): a rowstore table's rows as RESTORE ... WITH RECOVERY counts them (sys.partitions), into
 //! `rows`: each in-row rowset's count as the log last set it (the final catalog's rcrows, `t.row_count`), the rows a

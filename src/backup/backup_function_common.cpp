@@ -162,8 +162,16 @@ std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, Op
 
 RecoveryCoverage CoverageOf(const RecoveredBackup &stage, const RecoveredTable *own, const CatalogTable &t) {
 	RecoveryCoverage coverage;
+	const std::vector<uint64_t> units = BaseUnitsOf(t);
+	if (units.empty()) {
+		// Every table has a base unit; the final catalog lists none of its when pass 1 gave a catalog table up (D10:
+		// sysallocunits read as copied beside a new rowset). Never covered for want of units (issue #813: the listing
+		// said recovered, the scan refused the table).
+		coverage.unrecoverable = "restore mode's final catalog lists no allocation unit of it";
+		return coverage;
+	}
 	bool covered = true;
-	for (uint64_t unit : BaseUnitsOf(t)) {
+	for (uint64_t unit : units) {
 		auto u = stage.unrecoverable.find(unit);
 		const bool mine = own && own->unrecoverable.count(unit);
 		if (u != stage.unrecoverable.end() || mine) {
@@ -239,11 +247,62 @@ bool SameDescription(const CatalogTable &a, const CatalogTable &b) {
 	return true;
 }
 
+std::shared_ptr<const CatalogModel> CopiedModel::Get() {
+	std::lock_guard<std::mutex> guard(lock_);
+	if (!built_) {
+		try {
+			if (!store_ || !tables_) {
+				throw FormatError("the backup's copy of the catalog is not known here");
+			}
+			model_ = std::make_shared<CatalogModel>(BuildCatalogModel(
+				*store_, *tables_, [](const SqlVariant &v, const std::string &what) { (void)SqlVariantValue(v, what); },
+				CatalogScope()));
+		} catch (FileChangedError &) {
+			throw;
+		} catch (FormatError &e) {
+			error_ = e.what();
+		}
+		built_ = true;
+	}
+	if (!model_) {
+		throw FormatError(error_);
+	}
+	return model_;
+}
+
+const CatalogTable *CopiedModel::Find(int32_t id) {
+	if (searched_first_) {
+		const CatalogTable *found = FindByObject(*searched_first_, id);
+		if (found) {
+			return found;
+		}
+	}
+	return FindByObject(*Get(), id);
+}
+
+RecoveryCoverage JudgeRecovery(const RecoveredBackup &stage, const RecoveredTable *own, const CatalogTable &t,
+							   bool log_version, CopiedModel &copy) {
+	RecoveryCoverage coverage = CoverageOf(stage, own, t);
+	if (coverage.Covered() || !coverage.unrecoverable.empty()) {
+		return coverage;
+	}
+	if (log_version) {
+		// Spec 090 C2a: the scan refuses it by name, never reading its base's pages as this version's.
+		static const char *const BASE_PAGES = "; in a log version its pages as copied are its base's, of another time";
+		coverage.unrecoverable = coverage.not_recovered + BASE_PAGES;
+		coverage.not_recovered.clear();
+		return coverage;
+	}
+	JudgeAsCopied(coverage, copy.Find(t.object_id), t);
+	return coverage;
+}
+
 std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &opened,
-						   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t) {
+						   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t,
+						   CopiedModel &copy) {
 	// Honest: recovered (owner 2026-12-06); its verdict alone when the entry keeps it, no pages (step 1.5b).
 	const auto table = StatementRecoveredTable(context, opened, stage, t, false);
-	const RecoveryCoverage coverage = CoverageOf(*stage, table.get(), t);
+	const RecoveryCoverage coverage = JudgeRecovery(*stage, table.get(), t, opened.backup->IsLogVersion(), copy);
 	if (!coverage.unrecoverable.empty()) {
 		return "unrecoverable";
 	}

@@ -31,7 +31,7 @@ case " ${PARTS} " in *" rows "*) ;; *)
 esac
 case " ${PARTS} " in *" log "*) ;; *) LOG_SETS="" ;; esac
 case " ${PARTS} " in *" chain "*) ;; *) RECOVERY_CHAIN="" ;; esac
-QUIET="${QUIET-full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full undo_keys_base row_window_after page_window_after keys_full moves_full}"
+QUIET="${QUIET-full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full undo_keys_base row_window_after page_window_after xml_window_after keys_full moves_full}"
 # Spec 085 PR 4c: the full + differential pairs of overlays.txt (name|full set|differential set) compared
 # too: the full restored WITH NORECOVERY, the differential WITH RECOVERY, against
 # mssql_backup_scan(full, diff := differential).
@@ -344,8 +344,9 @@ done
 # (syscsrowgroups, itself compressed) is recovered by pass 1 since the ROW / PAGE redo (2019 on until then). Spec 089
 # PR 1a: chain_c00_full, the chain fixture's base, taken while T0's TABLOCK load and inserts were open. Spec 101 part
 # 4: stripe_tail and stripe_tail_x, a tail the families of a striped set split (plain over two files, compressed over
-# three), a transaction open across them.
-RECOVERY="${RECOVERY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full ddl_window_full undo_keys_full row_window_full page_window_full columnstore_window_full chain_c00_full stripe_tail stripe_tail_x}"
+# three), a transaction open across them. Issue #813: xml_window_full, a primary XML index REBUILT in the tail (its
+# LOP_ROOT_CHANGEs on sysallocunits of fields 6-8), its user tables recovered beside the nodes read as copied.
+RECOVERY="${RECOVERY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full ddl_window_full undo_keys_full row_window_full page_window_full xml_window_full columnstore_window_full chain_c00_full stripe_tail stripe_tail_x}"
 RECOVERY_UNRECOVERABLE="${RECOVERY_UNRECOVERABLE-}"
 for name in ${RECOVERY}; do
 	if [ -z "$(set_files "${name}")" ]; then

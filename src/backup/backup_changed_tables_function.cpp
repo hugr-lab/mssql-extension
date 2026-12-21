@@ -137,18 +137,9 @@ struct ChangedTablesState : public GlobalTableFunctionState {
 	//! (same_full), a page the differential does not hold. Else its redo of committed changes is what every later
 	//! copy holds, at LSNs below W (review of #811).
 	bool old_tail_counts = false;
-	//! A state's copy as the backup holds it: the tables its catalog read before recovery, and its whole model, built
-	//! the first time a table one recovery does not cover is judged against it (JudgeAsCopied), or why it could not be
-	//! -- once, under its lock: not std::call_once, whose flag a throwing callable can leave stuck on some targets
-	//! (backup_pass_search.cpp's PrimeTail; review of #811).
-	struct Copy {
-		const BootstrapTables *tables = nullptr;
-		std::mutex lock;
-		bool built = false;
-		std::shared_ptr<const CatalogModel> model;
-		std::string error;
-	};
-	Copy old_copy, new_copy;
+	//! Each state's copy as the backup holds it (JudgeRecovery): a table one recovery does not cover found in its
+	//! whole model, which the state was opened with.
+	CopiedModel old_copy, new_copy;
 	std::vector<std::unique_ptr<TableWork>> tables;
 	std::atomic<size_t> next_table{0};
 	std::mutex lock;  // chunks, next_chunk, memory, held
@@ -389,45 +380,19 @@ void TailUnits(ClientContext &context, const OpenedCatalog &catalog, const Catal
 	}
 }
 
-//! The copy's whole model of a state, built once (JudgeAsCopied's: a table renamed in the tail is found by its id); a
-//! build that failed fails each later ask the same way, not built again. A file changed under the statement ends it.
-std::shared_ptr<const CatalogModel> CopyModel(ChangedTablesState::Copy &copy, const OpenedCatalog &catalog) {
-	std::lock_guard<std::mutex> guard(copy.lock);
-	if (!copy.built) {
-		try {
-			copy.model = std::make_shared<CatalogModel>(BuildCatalogModel(
-				*catalog.pages->store, *copy.tables,
-				[](const SqlVariant &v, const std::string &what) { (void)SqlVariantValue(v, what); }, CatalogScope()));
-		} catch (FileChangedError &) {
-			throw;
-		} catch (FormatError &e) {
-			copy.error = e.what();
-		}
-		copy.built = true;
-	}
-	if (!copy.model) {
-		throw FormatError(copy.error);
-	}
-	return copy.model;
-}
-
-//! Spec 089 D2, under recovery: `t`'s recovery verdict in each state it is read in, as the scan gives it -- CoverageOf
-//! over its verdict alone (RecoveredTableOf with no pages), then, for a table one recovery does not cover, the copy's
-//! description against the final one (JudgeAsCopied; review of #811) -- "recovered", "unrecoverable" (a unit not
-//! exact, D7, or a table read as copied the tail described anew) or "not_recovered" (a guarded unit the tail changed,
-//! an internal table), and why, by state.
+//! Spec 089 D2, under recovery: `t`'s recovery verdict in each state it is read in, as the scan gives it --
+//! JudgeRecovery over its verdict alone (RecoveredTableOf with no pages): CoverageOf, then, for a table one recovery
+//! does not cover, the copy's description against the final one (JudgeAsCopied; review of #811), unrecoverable in a
+//! log version (#813) -- "recovered", "unrecoverable" (a unit not exact, D7, or a table read as copied the tail
+//! described anew) or "not_recovered" (a guarded unit the tail changed, an internal table), and why, by state.
 void Judge(ClientContext &context, ChangedTablesState &state, TableWork &t) {
 	std::string unrecoverable, not_recovered;
 	auto judge = [&](const OpenedCatalog &catalog, const std::shared_ptr<const RecoveredBackup> &stage,
-					 ChangedTablesState::Copy &copy, const CatalogTable &table, const char *which) {
+					 CopiedModel &copy, const CatalogTable &table, const char *which) {
 		RecoveryCoverage coverage;
 		try {
 			const auto own = StatementRecoveredTable(context, catalog.opened, stage, table, false);
-			coverage = CoverageOf(*stage, own.get(), table);
-			if (!coverage.Covered() && coverage.unrecoverable.empty()) {
-				const auto model = CopyModel(copy, catalog);
-				JudgeAsCopied(coverage, FindByObject(*model, table.object_id), table);
-			}
+			coverage = JudgeRecovery(*stage, own.get(), table, catalog.opened.backup->IsLogVersion(), copy);
 		} catch (FileChangedError &) {
 			throw;
 		} catch (FormatError &e) {
@@ -710,9 +675,11 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		TwoStates &states = state->states;
 		if (data.recovery) {
 			// Both states as RESTORE gives them (spec 089 D2): their final catalogs, their allocation, the older one's
-			// W. Their copies' tables kept first, for a table one recovery does not cover (Judge).
-			state->old_copy.tables = states.old_catalog->tables;
-			state->new_copy.tables = states.new_catalog->tables;
+			// W. Their copies' tables and models kept first, for a table one recovery does not cover (Judge).
+			state->old_copy.Set(states.old_catalog->pages->store.get(), states.old_catalog->tables,
+								states.old_catalog->model);
+			state->new_copy.Set(states.new_catalog->pages->store.get(), states.new_catalog->tables,
+								states.new_catalog->model);
 			state->old_stage = RecoverCatalog(context, *states.old_catalog, FUNCTION);
 			state->new_stage = RecoverCatalog(context, *states.new_catalog, FUNCTION);
 			states.old_whole = state->old_stage->model;

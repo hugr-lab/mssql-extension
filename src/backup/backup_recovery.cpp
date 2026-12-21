@@ -2190,15 +2190,17 @@ private:
 	// first IAM page set in its row -- a new unit's first pages, a root split --, where no MODIFY_ROW sets them
 	// (measured against RESTORE's sys.system_internals_allocation_units: 4 of ddl_window's 262 units were short of
 	// them without it). Its layout, the same on 2019, 2022 and 2025: @48 u32 the field (0 root, 1 first page, 2 first
-	// IAM; 3, 4 and 5 the same three at the same offsets -- measured on 2025, in committed records: a shrink moving a
-	// unit's first IAM page, chain's c05, and a clustered columnstore index made under BULK_LOGGED, chain's c12; until
-	// then sysallocunits went unrecovered in such a log version; a compensation of one and its undo, not seen, are
-	// taken as 0-2's are), @64 u32 and @68 u16 the row's auid -- its key, as a page header's object and
-	// index ids --, @72 the new page pointer, @80 the old one, @88 u32 the field's offset in the record (33, 27, 39); a
-	// compensation the same, its new pointer the one it gives back. Rewritten into the MODIFY_ROW of six bytes it is --
-	// before, after and the key element (0x16, the key, its count and null bitmap) -- so redo, undo by key and a
-	// rollback take it as one. Any other unit's is left to the ignored list (measured: none). False for a layout not
-	// known.
+	// IAM; 3-5 and 6-8 the same three at the same offsets, what field / 3 tells apart not known -- seen: 3-5 in
+	// committed records of 2025, a shrink moving a unit's first IAM page (chain's c05) and a clustered columnstore
+	// index made under BULK_LOGGED (chain's c12), until then sysallocunits went unrecovered in such a log version; 6-8
+	// on 2022 and 2025, a primary XML index REBUILT in a tail (xml_window; issue #813: until then pass 1 gave
+	// sysallocunits up there, and the final catalog listed no unit of the index's nodes); the offset at @88 checked
+	// against the field's is what guards the layout; a compensation of one and its undo, not seen, are taken as 0-2's
+	// are), @64 u32 and @68 u16 the row's auid -- its key, as a page header's object and index ids --, @72 the new page
+	// pointer, @80 the old one, @88 u32 the field's offset in the record (33, 27, 39); a compensation the same, its new
+	// pointer the one it gives back. Rewritten into the MODIFY_ROW of six bytes it is -- before, after and the key
+	// element (0x16, the key, its count and null bitmap) -- so redo, undo by key and a rollback take it as one. Any
+	// other unit's is left to the ignored list (measured: none). False for a layout not known.
 	bool RootChangeAsModify(LogRecord &r, const RecoveryUnit &u) {
 		if (u.table != "sys.sysallocunits") {
 			return true;
@@ -2208,7 +2210,7 @@ private:
 			return false;
 		}
 		const uint32_t field = U32(r.bytes + 48) % 3;
-		if (U32(r.bytes + 48) > 5 || U32(r.bytes + 88) != FIELD_OFFSETS[field]) {
+		if (U32(r.bytes + 48) > 8 || U32(r.bytes + 88) != FIELD_OFFSETS[field]) {
 			return false;
 		}
 		modify_.assign(reinterpret_cast<const char *>(r.bytes), 56);
