@@ -465,7 +465,7 @@ static void ApplyLoginSettings(const MSSQLPoolConfig &pool_config, MSSQLConnecti
 //! Under lazy_validation the token is still built -- it does not touch SQL Server -- and only the
 //! TCP+LOGIN7 round trip is skipped.
 static std::vector<uint8_t> BuildFedAuthToken(ClientContext &context, const MSSQLConnectionInfo &connection_info,
-											  bool lazy_validation) {
+											  int attach_validation_timeout, bool lazy_validation) {
 	if (!connection_info.access_token.empty()) {
 		// Spec 032: Manual token authentication - validate token format and audience at ATTACH time
 		MSSQL_STORAGE_DEBUG_LOG(
@@ -498,7 +498,8 @@ static std::vector<uint8_t> BuildFedAuthToken(ClientContext &context, const MSSQ
 		// the pool factory -- which never prompts -- finds in TokenCache.
 		if (!lazy_validation) {
 			auto token_result =
-				mssql::azure::AcquireToken(context, connection_info.azure_secret_name, connection_info.azure_tenant_id);
+				mssql::azure::AcquireToken(context, connection_info.azure_secret_name, connection_info.azure_tenant_id,
+										   mssql::azure::TokenBudget(attach_validation_timeout));
 			if (!token_result.success) {
 				throw InvalidInputException("MSSQL Azure AD authentication failed: %s", token_result.error_message);
 			}
@@ -506,7 +507,8 @@ static std::vector<uint8_t> BuildFedAuthToken(ClientContext &context, const MSSQ
 		// Build FEDAUTH token for pool factory (uses validated credentials when
 		// not lazy; on lazy path the token still has to exist for pool fills).
 		auto fedauth_data = mssql::azure::BuildFedAuthExtension(context, connection_info.azure_secret_name,
-																connection_info.azure_tenant_id);
+																connection_info.azure_tenant_id,
+																mssql::azure::TokenBudget(attach_validation_timeout));
 		return std::move(fedauth_data.token_utf16le);
 	}
 	if (connection_info.auth_method == AuthMethod::KRB5 || connection_info.auth_method == AuthMethod::WINSSPI) {
@@ -627,7 +629,8 @@ unique_ptr<Catalog> MSSQLAttach(optional_ptr<StorageExtensionInfo> storage_info,
 	MSSQL_STORAGE_DEBUG_LOG(1, "ATTACH %s: lazy_validation=%s, attach_validation_timeout=%ds", name.c_str(),
 							attach.lazy_validation ? "true" : "false", attach_validation_timeout);
 
-	std::vector<uint8_t> fedauth_token_utf16le = BuildFedAuthToken(context, *connection_info, attach.lazy_validation);
+	std::vector<uint8_t> fedauth_token_utf16le =
+		BuildFedAuthToken(context, *connection_info, attach_validation_timeout, attach.lazy_validation);
 	tds::PoolConfiguration tds_pool_config = ToTdsPoolConfiguration(pool_config, attach.min_connections);
 
 	// Create MSSQLCatalog with connection info, pool config, FEDAUTH token,

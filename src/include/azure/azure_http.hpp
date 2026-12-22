@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <map>
 #include <string>
 
@@ -26,13 +27,20 @@ struct HttpResponse {
 	}
 };
 
+//! Spec 096 § D1: a request is given a deadline, not a timeout. What is left of
+//! it bounds each phase (connect, write, read); none left and the request is
+//! not sent. The device code's calls, which the token's budget does not bound,
+//! pass now + HTTP_FIXED_TIMEOUT_SECONDS, today's fixed 30 s per call.
+constexpr int HTTP_FIXED_TIMEOUT_SECONDS = 30;
+std::chrono::steady_clock::time_point HttpFixedDeadline();
+
 //! POST with form-encoded parameters (auto URL-encodes values)
 HttpResponse HttpPost(const std::string &host, const std::string &path,
-					  const std::map<std::string, std::string> &params, int timeout_seconds = 30);
+					  const std::map<std::string, std::string> &params, std::chrono::steady_clock::time_point deadline);
 
 //! POST with raw body string
 HttpResponse HttpPost(const std::string &host, const std::string &path, const std::string &body,
-					  const std::string &content_type, int timeout_seconds = 30);
+					  const std::string &content_type, std::chrono::steady_clock::time_point deadline);
 
 //! URL-encode a single string value
 std::string UrlEncode(const std::string &value);

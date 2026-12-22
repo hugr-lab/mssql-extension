@@ -64,7 +64,8 @@ namespace mssql {
 namespace azure {
 
 HttpResponse HttpPost(const std::string & /*host*/, const std::string & /*path*/,
-					  const std::map<std::string, std::string> & /*params*/, int /*timeout_seconds*/) {
+					  const std::map<std::string, std::string> & /*params*/,
+					  std::chrono::steady_clock::time_point /*deadline*/) {
 	HttpResponse r;
 	r.status = 0;
 	r.error = "stub: HttpPost should not be called from this test";
@@ -72,7 +73,7 @@ HttpResponse HttpPost(const std::string & /*host*/, const std::string & /*path*/
 }
 
 HttpResponse HttpPost(const std::string & /*host*/, const std::string & /*path*/, const std::string & /*body*/,
-					  const std::string & /*content_type*/, int /*timeout_seconds*/) {
+					  const std::string & /*content_type*/, std::chrono::steady_clock::time_point /*deadline*/) {
 	HttpResponse r;
 	r.status = 0;
 	r.error = "stub: HttpPost should not be called from this test";
@@ -87,7 +88,7 @@ AzureSecretInfo ReadAzureSecret(ClientContext & /*context*/, const std::string &
 	throw std::runtime_error("stub: ReadAzureSecret should not be called from this test");
 }
 
-TokenResult AcquireInteractiveToken(const AzureSecretInfo & /*info*/) {
+TokenResult AcquireInteractiveToken(const AzureSecretInfo & /*info*/, const std::function<bool()> & /*interrupted*/) {
 	return TokenResult::Failure("stub: AcquireInteractiveToken should not be called from this test");
 }
 

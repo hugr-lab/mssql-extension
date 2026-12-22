@@ -27,10 +27,29 @@ namespace httplib = duckdb_httplib_openssl;
 // family) leaves empty (spec 096's lab). The bundle is added to them (enable_system_ca: else a CA file replaces them),
 // so the token requests trust what the TDS tunnel trusts; SSL_CERT_FILE / SSL_CERT_DIR, when set, are httplib's to
 // honour as before.
-static void Configure(httplib::SSLClient &client, int timeout_seconds) {
-	client.set_connection_timeout(timeout_seconds);
-	client.set_read_timeout(timeout_seconds);
-	client.set_write_timeout(timeout_seconds);
+std::chrono::steady_clock::time_point HttpFixedDeadline() {
+	return std::chrono::steady_clock::now() + std::chrono::seconds(HTTP_FIXED_TIMEOUT_SECONDS);
+}
+
+// What is left of the deadline, or false when none is: the request is then not sent.
+static bool Remaining(std::chrono::steady_clock::time_point deadline, std::chrono::microseconds &left) {
+	left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now());
+	return left.count() > 0;
+}
+
+static HttpResponse DeadlinePassed() {
+	HttpResponse response;
+	response.status = 0;
+	response.error = "the deadline passed before the request was sent";
+	return response;
+}
+
+static void Configure(httplib::SSLClient &client, std::chrono::microseconds left) {
+	const time_t sec = static_cast<time_t>(left.count() / 1000000);
+	const time_t usec = static_cast<time_t>(left.count() % 1000000);
+	client.set_connection_timeout(sec, usec);
+	client.set_read_timeout(sec, usec);
+	client.set_write_timeout(sec, usec);
 	const std::string bundle = duckdb::tds::tls::SystemCaBundle();
 	if (!bundle.empty()) {
 		client.set_ca_cert_path(bundle);
@@ -39,9 +58,14 @@ static void Configure(httplib::SSLClient &client, int timeout_seconds) {
 }
 
 HttpResponse HttpPost(const std::string &host, const std::string &path,
-					  const std::map<std::string, std::string> &params, int timeout_seconds) {
+					  const std::map<std::string, std::string> &params,
+					  std::chrono::steady_clock::time_point deadline) {
+	std::chrono::microseconds left;
+	if (!Remaining(deadline, left)) {
+		return DeadlinePassed();
+	}
 	httplib::SSLClient client(host);
-	Configure(client, timeout_seconds);
+	Configure(client, left);
 
 	// Convert std::map to httplib::Params (multimap)
 	httplib::Params http_params;
@@ -64,9 +88,13 @@ HttpResponse HttpPost(const std::string &host, const std::string &path,
 }
 
 HttpResponse HttpPost(const std::string &host, const std::string &path, const std::string &body,
-					  const std::string &content_type, int timeout_seconds) {
+					  const std::string &content_type, std::chrono::steady_clock::time_point deadline) {
+	std::chrono::microseconds left;
+	if (!Remaining(deadline, left)) {
+		return DeadlinePassed();
+	}
 	httplib::SSLClient client(host);
-	Configure(client, timeout_seconds);
+	Configure(client, left);
 
 	auto res = client.Post(path, body, content_type);
 

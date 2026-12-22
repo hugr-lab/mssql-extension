@@ -53,6 +53,11 @@ static std::string TruncateToken(const std::string &token) {
 	return token.substr(0, 10) + "... [" + std::to_string(token.length()) + " chars]";
 }
 
+// Spec 096 § D1: the token's budget is mssql_connection_timeout here.
+static std::chrono::milliseconds TestBudget(ClientContext &context) {
+	return TokenBudget(static_cast<int>(MSSQLSettingInt(context, "mssql_connection_timeout")));
+}
+
 //===----------------------------------------------------------------------===//
 // AzureAuthTestFunction - Scalar function implementation (1 arg)
 //===----------------------------------------------------------------------===//
@@ -65,7 +70,7 @@ static void AzureAuthTestFunction(DataChunk &args, ExpressionState &state, Vecto
 		std::string name = secret_name.GetString();
 
 		// Acquire token (no tenant override)
-		auto token_result = AcquireToken(context, name);
+		auto token_result = AcquireToken(context, name, "", TestBudget(context));
 
 		if (token_result.success) {
 			return StringVector::AddString(result, TruncateToken(token_result.access_token));
@@ -90,7 +95,7 @@ static void AzureAuthTestFunctionWithTenant(DataChunk &args, ExpressionState &st
 			std::string tenant = tenant_id.GetString();
 
 			// Acquire token with tenant override for interactive auth
-			auto token_result = AcquireToken(context, name, tenant);
+			auto token_result = AcquireToken(context, name, tenant, TestBudget(context));
 
 			if (token_result.success) {
 				return StringVector::AddString(result, TruncateToken(token_result.access_token));
