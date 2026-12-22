@@ -3,6 +3,8 @@
 #include "backup/backup_collation.hpp"
 #include "backup/backup_function_common.hpp"
 #include "backup/backup_lob_map.hpp"
+#include "backup/columnstore/cs_container.hpp"
+#include "backup/columnstore/cs_dictionary.hpp"
 #include "codec/code_page/code_page.hpp"
 #include "codec/staging/row_stager.hpp"
 #include "codec/string_codec.hpp"
@@ -87,6 +89,8 @@ public:
 
 // E5§3.5: a columnstore's (max) / json value inline, after this byte.
 constexpr uint8_t VALUE_PREFIX_INLINE = 0x21;
+// ... and one whose value is a blob container in the columnstore's LOB unit: 22 bytes, 0x11 and a pointer.
+constexpr uint8_t VALUE_PREFIX_POINTER = 0x11;
 
 // A delta store's (max) / json value stored off row (UseValuePrefix): its tree's first byte is the prefix 0x21,
 // checked and dropped, the rest handed to `inner`.
@@ -604,6 +608,16 @@ OffRowNeed RecordStager::PrepareRow(const RowRecord &row) {
 		PreparedValue &p = prepared_[i];
 		p = PreparedValue();
 		const ValueRef v = row.Locate(*layout_, c.layout_index);
+		if (c.value_prefix && v.state == ValueState::Inline && v.size > 0 && v.data[0] == VALUE_PREFIX_POINTER) {
+			const columnstore::MaxEntry entry = columnstore::ParseMaxEntry(v.data, v.size, c.name);
+			p.entry = true;
+			p.length = entry.length;
+			p.entry_pointer = entry.pointer;
+			// Its container (about the value's length when it does not compress), the value unwrapped from it, then the
+			// staged copy; their buffers' growth past that is not counted.
+			need.staged += 3 * p.length + (c.arm == StageArm::Utf16 ? 2 : 0);
+			continue;
+		}
 		if (v.state != ValueState::OffRow) {
 			continue;
 		}
@@ -686,7 +700,8 @@ std::string RecordStager::DescribePrepared() const {
 	std::string out;
 	for (size_t i : var_columns_) {
 		const PreparedValue &p = prepared_[i];
-		if (p.off_row && !p.is_null && !p.oversized) {	// an oversized sql_variant: nothing reserved
+		// An oversized sql_variant: nothing reserved.
+		if (p.entry || (p.off_row && !p.is_null && !p.oversized)) {
 			out += (out.empty() ? "" : ", ") + columns_[i].name + " (" +
 				   StringUtil::BytesToHumanReadableString(p.length) + ")";
 		}
@@ -815,6 +830,28 @@ void RecordStager::AppendOffRow(Column &c, ColumnStaging &st, const PreparedValu
 	st.FinishVar();
 	payload_bytes_ += c.budget_weight * Rendered(c, st.buffer.data() + staged_before, value.length);
 	staged_bytes_ += value.length;
+}
+
+void RecordStager::AppendEntry(Column &c, ColumnStaging &st, const PreparedValue &p) {
+	std::string bytes;
+	if (!UnlessPending([&]() {
+			const LobPageFetch &fetch = Fetch(c.name);
+			bytes = columnstore::ReadOffRowEntry(
+				[&fetch](const PagePointer &at, Page &out, const std::string &) { fetch(at, out); }, units_.columnstore,
+				p.entry_pointer, static_cast<uint32_t>(p.length), c.name, &leaves_ahead_);
+		})) {
+		st.AppendNull();
+		return;
+	}
+	st.ReserveMore(bytes.size() + (c.arm == StageArm::Utf16 ? 2 : 0));
+	if (bytes.size() >= DIRECT_VALUE_BYTES) {
+		large_staged_ = true;
+	}
+	ValueRef value;
+	value.state = ValueState::Inline;
+	value.data = reinterpret_cast<const uint8_t *>(bytes.data());
+	value.size = static_cast<uint32_t>(bytes.size());
+	AppendValue(c, st, value);
 }
 
 void RecordStager::MapRow(const RowRecord &row) {
@@ -1157,6 +1194,10 @@ void RecordStager::Append(const RowRecord &row) {
 			st.AppendNull();
 			break;
 		case ValueState::Inline:
+			if (prepared_[i].entry) {
+				AppendEntry(c, st, prepared_[i]);
+				break;
+			}
 			if (c.value_prefix) {
 				// UseValuePrefix: the prefix, then the value.
 				if (v.size == 0 || v.data[0] != VALUE_PREFIX_INLINE) {

@@ -792,7 +792,9 @@ std::vector<uint64_t> ChangedOffRowPages(const ChangeSide &now, const std::funct
 	const PageStore &store = now.data.Store();	// the recovered state's under recovery (spec 089 D2)
 	Page page;
 	// A clustered columnstore's: its delta stores' only (spec 089 PR 1d) -- its columnstore rowset's LOB unit holds its
-	// segments and dictionaries, which no row's value tree points into.
+	// segments and dictionaries, and the blob containers of a delta store's longer (max) values: a changed value is a
+	// new container and a new pointer in its row (an UPDATE there deletes the row and inserts another), so the data
+	// pages show it.
 	std::set<uint64_t> off_row;
 	for (const auto &c : now.cursors) {
 		off_row.insert(c.off_row.lob);

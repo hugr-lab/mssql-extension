@@ -63,6 +63,14 @@ SELECT (SELECT count(*) FROM (FROM sides('cs_pk') EXCEPT ALL FROM sides('cs_pk_r
 ----
 0	0	0	0
 
+# cs_long: (max) values a delta store's rows have no room for, in both states.
+query III
+SELECT (SELECT count(*) FROM sides('cs_long')),
+	(SELECT count(*) FROM (FROM sides('cs_long') EXCEPT ALL FROM sides('cs_long_rows'))),
+	(SELECT count(*) FROM (FROM sides('cs_long_rows') EXCEPT ALL FROM sides('cs_long')))
+----
+13	0	0
+
 # The feed check by the key: the older state's rows less those deleted, with those inserted, are the newer state's.
 query I
 WITH p AS (FROM mssql_backup_scan(getvariable('f'), 'dbo', 'cs_pk')),
@@ -117,5 +125,7 @@ WHERE name LIKE 'cs_%' ORDER BY 1
 ----
 cs_addcol	true	[column_added]
 cs_addcol_rows	true	[column_added]
+cs_long	true	NULL
+cs_long_rows	true	NULL
 cs_pk	true	NULL
 cs_pk_rows	true	NULL

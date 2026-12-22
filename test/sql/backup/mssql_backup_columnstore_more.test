@@ -7,6 +7,7 @@
 #   A4: cs_pk, a nonclustered primary key and a second B-tree index beside the columnstore, compressed rows deleted
 #       and updated (the delete bitmap alone records them);
 #   B5: cs_rand_few / cs_rand_each, incompressible varbinary(max) values past 64 KB (their blobs' frames);
+#   cs_long, (max) values in a delta store too long for their rows (a pointer to the columnstore's LOB unit);
 #   A5: the differential -- deletes, updates, a trickle insert, a REORGANIZE (cs_pk) and a column added (cs_addcol).
 # No SQL Server.
 
@@ -18,7 +19,7 @@ SET VARIABLE b = 'test/data/backup/columnstore/columnstore_more_full.bak';
 statement ok
 SET VARIABLE d = 'test/data/backup/columnstore/columnstore_more_diff.bak';
 
-foreach t cs_addcol cs_pk cs_rand_few cs_rand_each
+foreach t cs_addcol cs_pk cs_rand_few cs_rand_each cs_long
 
 query II
 SELECT (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}')
@@ -54,3 +55,24 @@ SELECT (SELECT count(*) FILTER (WHERE octet_length(b) = 80000) FROM mssql_backup
 	(SELECT count(*) FILTER (WHERE b IS NULL) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_rand_each'));
 ----
 11	1	7	1
+
+# cs_long: the delta store's values by length -- in the row, in a tree of the delta store's own (the ones _mssql_lob
+# maps), and past 8,000 bytes a container of the columnstore's LOB unit, up to 1.2 MB.
+query IIIII
+SELECT id, length(s), length(n), octet_length(b), _mssql_lob IS NOT NULL
+FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_long') WHERE _mssql_rid[1:1] = '\x03'::BLOB ORDER BY id;
+----
+1001	0	0	0	false
+1002	1	0	1	false
+1003	100	50	100	false
+1004	4000	2000	4000	true
+1005	7900	3950	7900	true
+1006	7990	3995	7990	true
+1007	8000	4000	8000	false
+1008	8001	4000	8001	false
+1009	9000	4500	9000	false
+1010	20000	10000	NULL	false
+1011	65536	32768	NULL	false
+1012	70000	35000	70000	false
+1013	1200000	NULL	NULL	false
+2001	NULL	NULL	NULL	false

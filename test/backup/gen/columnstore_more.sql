@@ -11,6 +11,8 @@
 --       repeated and each row its own (measured on 2022: both keep a dictionary, encoding 3, and a value past 8,000
 --       bytes is an entry of its own row's, not shared -- 273 entries for 3 distinct values -- so the rows are few:
 --       the fixture is committed).
+--   Long values in a delta store: a (max) value its row has no room for is a pointer in the row and a blob container in
+--       the columnstore's own LOB unit, beside values that fit, in an OPEN rowgroup after a COMPRESSED one.
 -- Every insert MAXDOP 1, as columnstore.sql's. Synthetic rows only (T4); the random bytes are CRYPT_GEN_RANDOM's.
 -- GENERATE_SERIES is 2022's: below it generate.sh runs this through before_2022.py.
 SET NOCOUNT ON;
@@ -86,6 +88,29 @@ GO
 ALTER INDEX cci ON dbo.cs_rand_few REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
 ALTER INDEX cci ON dbo.cs_rand_each REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
 GO
+CREATE TABLE dbo.cs_long (id int NOT NULL, v int NOT NULL, s varchar(max) NULL, n nvarchar(max) NULL,
+	b varbinary(max) NULL, INDEX cci CLUSTERED COLUMNSTORE);
+INSERT INTO dbo.cs_long SELECT value, 0, REPLICATE(CAST('c' AS varchar(max)), value * 40), N'short', 0x01
+FROM GENERATE_SERIES(1, 300) OPTION (MAXDOP 1);
+ALTER INDEX cci ON dbo.cs_long REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+GO
+-- The random bytes past a container's 64 KB frame, once; the rest compressible.
+DECLARE @l TABLE (id int IDENTITY(1001, 1), len int NOT NULL);
+INSERT INTO @l VALUES (0), (1), (100), (4000), (7900), (7990), (8000), (8001), (9000), (20000), (65536), (70000), (1200000);
+DECLARE @r varbinary(max) = 0x, @i int = 0;
+WHILE @i < 9
+BEGIN
+	SET @r = @r + CRYPT_GEN_RANDOM(8000);
+	SET @i += 1;
+END;
+INSERT INTO dbo.cs_long
+SELECT id, len, REPLICATE(CAST(CAST(id AS varchar(10)) + '.' AS varchar(max)), len / 5) + REPLICATE('x', len % 5),
+	CASE WHEN len <= 70000 THEN REPLICATE(CAST(NCHAR(0x3042 + id % 50) AS nvarchar(max)), len / 2) END,
+	CASE WHEN len = 70000 THEN CAST(LEFT(@r, 70000) AS varbinary(max)) WHEN len <= 9000 THEN CAST(LEFT(@r, len) AS varbinary(max)) END
+FROM @l OPTION (MAXDOP 1);
+INSERT INTO dbo.cs_long VALUES (2001, 0, NULL, NULL, NULL);
+GO
+SELECT * INTO dbo.cs_long_rows FROM dbo.cs_long;
 SELECT * INTO dbo.cs_addcol_rows FROM dbo.cs_addcol;
 SELECT * INTO dbo.cs_pk_rows FROM dbo.cs_pk;
 SELECT * INTO dbo.cs_rand_few_rows FROM dbo.cs_rand_few;

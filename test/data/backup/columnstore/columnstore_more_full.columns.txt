@@ -12,6 +12,16 @@ dbo|cs_addcol_rows|3|n|int|sys|56|4|10|0|NULL|1|0|0|0|0|0
 dbo|cs_addcol_rows|4|d|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|cs_addcol_rows|5|s|varchar|sys|167|20|0|0|SQL_Latin1_General_CP1_CI_AS|0|0|0|0|0|0
 dbo|cs_addcol_rows|6|u|nvarchar|sys|231|-1|0|0|SQL_Latin1_General_CP1_CI_AS|1|0|0|0|0|0
+dbo|cs_long|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
+dbo|cs_long|2|v|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
+dbo|cs_long|3|s|varchar|sys|167|-1|0|0|SQL_Latin1_General_CP1_CI_AS|1|0|0|0|0|0
+dbo|cs_long|4|n|nvarchar|sys|231|-1|0|0|SQL_Latin1_General_CP1_CI_AS|1|0|0|0|0|0
+dbo|cs_long|5|b|varbinary|sys|165|-1|0|0|NULL|1|0|0|0|0|0
+dbo|cs_long_rows|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
+dbo|cs_long_rows|2|v|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
+dbo|cs_long_rows|3|s|varchar|sys|167|-1|0|0|SQL_Latin1_General_CP1_CI_AS|1|0|0|0|0|0
+dbo|cs_long_rows|4|n|nvarchar|sys|231|-1|0|0|SQL_Latin1_General_CP1_CI_AS|1|0|0|0|0|0
+dbo|cs_long_rows|5|b|varbinary|sys|165|-1|0|0|NULL|1|0|0|0|0|0
 dbo|cs_pk|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|cs_pk|2|k|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|cs_pk|3|v|varchar|sys|167|20|0|0|SQL_Latin1_General_CP1_CI_AS|1|0|0|0|0|0

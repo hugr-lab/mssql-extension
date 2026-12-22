@@ -145,7 +145,9 @@ across pages; 1 = repeat the addressed string), bits 29..15 index in page, bits 
 2. OPEN / CLOSED: the delta store `ds_hobtid` as a rowstore B-tree; live leaf records, ghosts skipped
    (085's record walk). Deletes there are physical. Its `(max)` / `json` values carry §3.5's prefix too (measured,
    task 6): `0x21` then the value in the row, and as the first byte of a value stored off row through an ordinary
-   in-row root (kind 4) in the delta store's own LOB unit.
+   in-row root (kind 4) in the delta store's own LOB unit. A value of 8,000 bytes or more is §3.5's `0x11` form
+   (measured 2026-12-22 on 2022 and 2025, columnstore_more's cs_long): 22 bytes in the row, its blob container in the
+   columnstore rowset's own LOB unit; it has no `_mssql_lob` entry, as a compressed row's has none.
 3. TOMBSTONE: skipped (its rows are in the rowgroup that replaced it); INVISIBLE (0): skipped
    (presumed, not seen). A state past 4, or an OPEN / CLOSED rowgroup with no delta store, is said with a
    WARNING and not read (review of #705, D5).

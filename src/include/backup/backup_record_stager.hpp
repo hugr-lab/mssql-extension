@@ -92,9 +92,10 @@ public:
 	//! Spec 088 task 6: the records appended from now on are a clustered columnstore's delta store's, whose (max) and
 	//! json values carry E5§3.5's prefix byte, 0x21, before the value -- in the row, and as the first byte of the
 	//! value a pointer stores off row (measured, fixture columnstore: an ordinary in-row root, kind 4, in the delta
-	//! store's own LOB unit). Stripped as the value is staged; another first byte, or none, is a FormatError naming
-	//! the column (E5's other form, 0x11 and a pointer into the columnstore's LOB unit, is a dictionary's and
-	//! encoding 5's, not seen in a delta store). `on` false: records of a rowset with no prefix again.
+	//! store's own LOB unit). Stripped as the value is staged. A value the row has no room for is E5's other form, 22
+	//! bytes in the row: 0x11, and a pointer to a blob container in the columnstore's own LOB unit
+	//! (LobUnits::columnstore; ReadOffRowEntry). Another first byte, or none, is a FormatError naming the column. `on`
+	//! false: records of a rowset with no prefix again.
 	void UseValuePrefix(bool on = true);
 	//! Build each row's `_mssql_lob` map (LastRowLobMap): every value of the row stored off row,
 	//! projected or not. Off: no map is built.
@@ -316,13 +317,16 @@ private:
 		OffRowPointer pointer;
 		uint64_t length = 0;
 		bool is_null = false;
-		bool direct = false;	 // written straight into the vector as its bytes (a BLOB, a UTF-8 text)
-		bool stream = false;	 // decoded block by block straight into the vector (UTF-16, a code page)
-		uint64_t output = 0;	 // what a direct or streamed value allocates in the vector's heap
-		bool oversized = false;	 // a sql_variant longer than any, a vector not its shape's length: NULL and
-								 // counted, its tree not read
-		bool prefixed = false;	 // its tree's first byte is UseValuePrefix's, not the value's (`length` without it)
+		bool direct = false;		// written straight into the vector as its bytes (a BLOB, a UTF-8 text)
+		bool stream = false;		// decoded block by block straight into the vector (UTF-16, a code page)
+		uint64_t output = 0;		// what a direct or streamed value allocates in the vector's heap
+		bool oversized = false;		// a sql_variant longer than any, a vector not its shape's length: NULL and
+									// counted, its tree not read
+		bool prefixed = false;		// its tree's first byte is UseValuePrefix's, not the value's (`length` without it)
+		bool entry = false;			// a value in the columnstore's LOB unit (UseValuePrefix's 0x11), `length` bytes
+		std::string entry_pointer;	// its blob container's root pointer
 	};
+	void AppendEntry(Column &c, codec::staging::ColumnStaging &st, const PreparedValue &p);
 	void AppendOffRow(Column &c, codec::staging::ColumnStaging &st, const PreparedValue &p);
 	void AppendDirect(size_t column, Column &c, codec::staging::ColumnStaging &st, const PreparedValue &p);
 	void AppendStream(size_t column, Column &c, codec::staging::ColumnStaging &st, const PreparedValue &p);
