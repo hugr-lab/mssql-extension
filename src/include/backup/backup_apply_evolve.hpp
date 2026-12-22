@@ -26,6 +26,13 @@ struct TableEvolution {
 	//! What follows the layout's own ALTERs: a remade key column's values cast from the old one, then the columns
 	//! dropped. DuckLake sets no sort or partitions on a table whose rows the transaction wrote inlined.
 	std::vector<std::string> last;
+	//! In an archive mode, what follows the step's row work: a column of another type is made beside the old one, which
+	//! holds the rows' values until then -- any row may be archived in the step, and `retain` judges by them --; then
+	//! the archived rows' values are cast into it and the old one is dropped.
+	std::vector<std::string> after;
+	//! SourceTable::judged_id's: the lake column holding its values during the step, and its type.
+	std::string judged_column;
+	std::string judged_type;
 	//! The columns (ids) whose values the change set of a step does not give -- added, dropped and added again, of
 	//! another type: a row the source did not touch is not listed, so they are read from Q (FillSql).
 	std::set<int32_t> filled;
@@ -46,6 +53,15 @@ bool PromotesInPlace(const std::string &from, const std::string &to);
 //! Whether a layout given for a column of type `from` holds for it in type `to`: the same, one it promotes to, or a
 //! date made a timestamp of any kind (DuckLake's transforms of a date are there for each).
 bool LayoutHolds(const std::string &from, const std::string &to);
+
+//! The lake columns of `table`'s (SourceColumn::lake_name) and the ones the lake keeps (`kept`), from what the registry
+//! records of lake table `name`. In `mirror`, the source's names, none kept. In an archive mode the lake's columns only
+//! grow (DQ-49): one dropped at the source is kept, and so is one changed to a type its values do not convert to
+//! and back -- every row's, as any may be archived in the step --; a column whose name one kept has is `<name>__v2`,
+//! `__v3` ..., and so is one kept under the name of the archive's own column. A table an earlier step of the plan makes
+//! or alters (`registered.planned`) is not read: its values are taken to convert.
+void AssignLakeNames(ApplySession &session, const std::string &name, const RegisteredTable &registered,
+					 SourceTable &table);
 
 //! D5's DDL for `registered`'s lake table (`name`, quoted) to hold `table`'s columns, matched by column id: renames
 //! (through temporary names when one takes another's), the types DuckLake promotes, the columns added, the ones dropped

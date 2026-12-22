@@ -101,14 +101,14 @@ const std::vector<RegistryColumns> &RegistryLayout() {
 		  // the lake table, made under the source's names
 		  {"lake_schema", "VARCHAR"},
 		  {"lake_table", "VARCHAR"},
-		  // mirror (PR 2b); accumulate / retain come with PR 2d
+		  // mirror / accumulate / retain (D10)
 		  {"mode", "VARCHAR"},
 		  {"keep_history", "BOOLEAN"},
 		  // D4's key the rows are matched by; empty: keyless, by _mssql_rid
 		  {"key_columns", "STRUCT(column_id INTEGER, \"name\" VARCHAR, duckdb_name VARCHAR)[]"},
 		  // the version the table holds when it is not the head's (D8; D11's per_table load); NULL: the head's
 		  {"applied_backup_set", "UUID"},
-		  // live / dropped
+		  // live / dropped / inactive (gone at the source, kept in the lake: an archive mode)
 		  {"status", "VARCHAR"},
 		  {"as_read", "BOOLEAN"},
 		  // D12's layout at creation, and why
@@ -116,7 +116,10 @@ const std::vector<RegistryColumns> &RegistryLayout() {
 		  {"partitioning", "VARCHAR"},
 		  {"layout_reason", "VARCHAR"},
 		  // why the table lags: unrecoverable at the step it skipped (D2)
-		  {"reason", "VARCHAR"}}},
+		  {"reason", "VARCHAR"},
+		  // retain's lake column and age (an INTERVAL's text)
+		  {"retain_column", "VARCHAR"},
+		  {"retain_older_than", "VARCHAR"}}},
 		{"columns",
 		 {{"object_id", "INTEGER"},
 		  {"column_id", "INTEGER"},
@@ -136,7 +139,11 @@ const std::vector<RegistryColumns> &RegistryLayout() {
 		  // a geography's or geometry's CRS, which the lake's GEOMETRY does not keep (D6)
 		  {"crs", "VARCHAR"},
 		  // why the lake type is not the profile's: a json column kept as text (D6)
-		  {"note", "VARCHAR"}}},
+		  {"note", "VARCHAR"},
+		  // the lake column that holds it, and whether the lake alone has it still (an archive mode: dropped at the
+		  // source, or of another type there)
+		  {"lake_name", "VARCHAR"},
+		  {"kept", "BOOLEAN"}}},
 		// the source's views as of the head (an older version's: AT its snapshot), their T-SQL (PR 2c)
 		{"views",
 		 {{"object_id", "INTEGER"},
@@ -163,6 +170,41 @@ std::vector<std::string> RegistryDdl(const std::string &lake) {
 	return ddl;
 }
 
+std::string ModeRequest::Text() const {
+	return mode + (column.empty() ? std::string() : " older than " + older_than + " by " + column);
+}
+
+ModeRequest ModeRequest::FromText(const std::string &text) {
+	ModeRequest request;
+	static const std::string OLDER = " older than ", BY = " by ";
+	const auto older = text.find(OLDER);
+	const auto by = older == std::string::npos ? older : text.find(BY, older);	// an INTERVAL's text has no "by"
+	request.mode = text.substr(0, older);
+	if (by != std::string::npos) {
+		request.older_than = text.substr(older + OLDER.size(), by - older - OLDER.size());
+		request.column = text.substr(by + BY.size());
+	}
+	return request;
+}
+
+std::vector<std::string> ModeRulesSql(const std::string &lake, const std::map<std::string, ModeRequest> &recorded,
+									  const std::map<std::string, ModeRequest> &rules) {
+	std::vector<std::string> sql;
+	for (const auto &rule : rules) {
+		auto was = recorded.find(rule.first);
+		if (was != recorded.end() && was->second.Text() == rule.second.Text()) {
+			continue;
+		}
+		const auto key = SQLString::ToString(MODE_KEY + rule.first);
+		const auto value = SQLString::ToString(rule.second.Text());
+		sql.push_back(was == recorded.end() ? "INSERT INTO " + RegistryTable(lake, "config") +
+												  " (key, value, commits) VALUES (" + key + ", " + value + ", NULL)"
+											: "UPDATE " + RegistryTable(lake, "config") + " SET value = " + value +
+												  " WHERE key = " + key);
+	}
+	return sql;
+}
+
 RegistryState ReadRegistry(ApplySession &session, const std::string &lake) {
 	RegistryState state;
 	// duckdb_tables() takes these filters into its scan: only the lake's schema is listed.
@@ -177,7 +219,9 @@ RegistryState ReadRegistry(ApplySession &session, const std::string &lake) {
 	}
 	const auto config =
 		session.Query("SELECT key, value, commits, TRY_CAST(value AS VARCHAR[]) FROM " + RegistryTable(lake, "config") +
-					  " WHERE key IN ('head', 'source_family', 'source_database', 'tables', 'schemas', 'json_type')");
+					  " WHERE key IN ('head', 'source_family', 'source_database', 'tables', 'schemas', 'json_type', "
+					  "'registry_version') OR starts_with(key, " +
+					  SQLString::ToString(MODE_KEY) + ")");
 	for (size_t i = 0; i < config.size(); i++) {
 		const auto key = Text(config[i][0]);
 		if (key == "tables" || key == "schemas") {
@@ -193,6 +237,10 @@ RegistryState ReadRegistry(ApplySession &session, const std::string &lake) {
 			state.head.backup_set = Text(config[i][1]);
 			state.commits = BigintOr(config[i][2], 0);
 			state.head_row = true;
+		} else if (key == "registry_version") {
+			state.version = std::strtoll(Text(config[i][1]).c_str(), nullptr, 10);
+		} else if (StringUtil::StartsWith(key, MODE_KEY)) {
+			state.rules[key.substr(std::string(MODE_KEY).size())] = ModeRequest::FromText(Text(config[i][1]));
 		} else if (key == "json_type") {
 			state.json_type = Text(config[i][1]);
 		} else if (key == "source_family") {

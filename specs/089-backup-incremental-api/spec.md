@@ -1255,6 +1255,62 @@ is applied by D7's comparison at each step that lists it: correct, slower)
    recovery, spec 090's PR): its tables lag as unrecoverable ones do, `unrecoverable := 'strict'` refusing the step. The doubt
    is the version's, not a table's, and the reason says so; the next full or differential whose log reads ends it. No
    fixture has such a version yet: spec 090's PR adds the state.
+
+   **PR 2d as built, slice 1: `accumulate` / `retain` (2026-12-22).** D3's archive and DQ-49's schema rules, fixture
+   `lake_modes`, `ducklake_apply_modes.test`. `keep_history`, `as_read` and lagging tables' statement order follow. What
+   the text above leaves open or has otherwise:
+   - The modes are declarative, by name: `config` keeps a rule a name (`mode:<name>`), a call's over it. **A table
+     never keeps less than before unless a call newly says so for the name it already has** (mirror < retain <
+     accumulate; another retain rule counts as less). Of the rules, given or recorded, of its name at Q and its name
+     before the step, the one that keeps more is taken; one that keeps more than the table does applies, one that keeps
+     less only when it is not the recorded one and of the name before the step; else the table's own mode stays. A rule
+     not followed gets a WARNING, once. A new table takes its name's rule. So a scheduled call can repeat its options
+     through swaps and rotations; a rule that keeps less is recorded with the step that follows it.
+   - `mirror` newly given for a name drops every lake table that had it before the step, one gone at the source too.
+     Without it a gone table's lake table is never dropped.
+   - A lake name held for good by an archive table (gone, or moved to another schema) makes the other table's `<name>__v2`,
+     `__v3`, …, until a step finds its own free: `t` is applied through rotations `t` -> `t_old`. A name held by a table
+     that lags, or by one that differs in case only, is a skip.
+   - A rule for a table that appears later in the call is recorded unchecked: a mistyped retain column then gives the
+     WARNING below.
+   - The WARNING (D3) is given when a table is given an archive mode, whatever `step` is; it names `step := 'each'` as a
+     way out under a coarser one, and not `keep_history`, which is not there yet.
+   - The registry's `tables` gain `retain_column` (the lake's) and `retain_older_than`, its `columns` `lake_name` and
+     `kept`; its version is 3, and one of version 2, made by a build of main between releases, is refused by name.
+   - **An added column's default is not in the archived rows** (DQ-49 has SQL Server's backfill there): the listing gives
+     no defaults, so an archived row has NULL, as has one deleted in the step that added the column.
+   - Any row may be archived in the step that changes a column's type, by its old value. So the old column stays through the
+     step's rows, `retain` judging by it; the archived rows' values are cast and the old column dropped after them; and
+     "every kept row" (D5) is every row the lake holds, live ones too. Only a key's casts come before, for D7 to pair by.
+   - A value converts when it comes back from the new type equal to itself (a decimal that rounds, `'007'` as
+     an int do not). `mssql_backup_apply_plan` asks this of the lake as it is; a table an earlier step of the plan makes or
+     alters is taken to convert, so a later step may add a `__v2` the plan did not list. A boolean's text, a string's instant, a nested type and a BLOB are not tried: `__v2`.
+   - A sort or partitioning naming a column the lake keeps stays, so after a type change that kept the old column it
+     names the old one, NULL in new rows: correct, but no longer of use to a reader; a call gives another only for a table
+     made again.
+   - A table of an archive mode moved to another schema keeps its lake table where it is.
+   - A comparison's unmatched rows (D7) are archived under `retain` whatever their age, as D7 says. A table
+     dropped at the source has every live row archived in that step, as a TRUNCATE's, whatever their age: back under its
+     name in a later step, it is compared with none of them and its rows are added (DQ-49; review of #873). Dropped and
+     made again within one step, it is D3's limit: compared by key, a row of the same key overwritten. A table no column of which tells rows apart (D7's reload) archives every live row at each
+     comparison.
+   - A table loaded ahead of its step (D11, a call cut short after its loads) holds rows of the source's future and no archive
+     of its own: it is dropped and loaded again at Q, not compared, one whose name another object has at Q too.
+   - A table built anew beside another and renamed over it (`t`, `t_new`), both followed: `t` is carried on, compared with
+     Q, and `t_new`'s lake table dropped when it mirrors. If it keeps rows of its own both stay, and
+     `tables_skipped` says so; if it has a column `_mssql_deleted_at` both stay too.
+   - `retain` by a `datetime2(7)` read as TIMESTAMP_NS: a value outside 1677-2262 is NULL, so has no age, and its delete is
+     applied; a WARNING says so when the rule is given. A negative `older_than` is refused.
+   - A source column named `_mssql_deleted_at` dropped in the step that gives an archive mode is kept as
+     `_mssql_deleted_at__v2`; a layout on a column the lake alone kept goes with it, back in `mirror`.
+   - `retain`'s column is, under a new rule, the one it names; else the one with the recorded column id (a rename), else of
+     its name (dropped and added again). With none, or no date there, a new rule is refused; a recorded one never fails a
+     step: every deleted row is kept, as `accumulate` does, and a WARNING says so.
+   - A promotion in place to REAL or DOUBLE from an integer or a decimal can round (D5 has it in place): in an archive mode
+     it is made so when every value comes back exactly, else the column is `__v2`.
+   - A table made again under its name in another case is carried on, unless a table at Q has the exact name; two that
+     differ in case at the source stay two.
+
 9. DDL planner: events → DDL by mode (D5), the DuckLake profile's types (D6), the layout proposal (D12),
    the registry's columns and views — 6 d
 10. Rows: the change set classified by key, equal updates dropped, TRUNCATE / SWITCH OUT first (by

@@ -1,0 +1,1728 @@
+# name: test/sql/ducklake/ducklake_apply_modes.test
+# description: Spec 089 PR 2d: mssql_backup_apply's modes (D3, D10, DQ-49) -- accumulate keeps every row the source deletes, retain the old ones, mirror none -- over purges, a purged key used again, refilled heap slots, a TRUNCATE, a SWITCH OUT and the schema changes of a table whose lake columns only grow. In every mode the live rows equal the source at every version, and the archived ones are exactly those expected
+# group: [ducklake]
+#
+# test/data/backup/lake_modes (test/backup/gen/lake_modes.sql lists each version's changes).
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+# retain judges an instant by its UTC clock, whatever the session's zone
+statement ok
+SET TimeZone = 'America/New_York';
+
+statement ok
+ATTACH 'test/data/backup/lake_modes/lm_*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+CREATE TABLE v AS SELECT snapshot_id AS version, backup_set_guid AS guid, snapshot_time AS taken FROM mssql_backup_snapshots('src');
+
+# What each mode is given: mirror; accumulate, but where a table is retained by a date: acc's and the layouts' are older
+# than a day, part's never as old as its rule (its SWITCH OUT is kept all the same)
+statement ok
+CREATE TABLE given (mode VARCHAR, modes MAP(VARCHAR, VARCHAR), rules MAP(VARCHAR, STRUCT("column" VARCHAR, older_than INTERVAL)));
+
+statement ok
+INSERT INTO given VALUES
+('mirror', MAP {'dbo.acc': 'mirror'}, MAP {}),
+('accumulate', MAP {'dbo.acc': 'accumulate', 'DBO.Slots': 'Accumulate', 'dbo.trunc': 'accumulate', 'dbo.part': 'accumulate', 'dbo.gone': 'accumulate',
+  'dbo.back': 'accumulate', 'dbo.mover': 'accumulate', 'dbo.ages': 'accumulate', 'dbo.instants': 'accumulate', 'dbo.lay_drop': 'accumulate',
+  'dbo.lay_type': 'accumulate', 'dbo.lay_key': 'accumulate', 'dbo.alt': 'accumulate', 'dbo.altk': 'accumulate', 'dbo.aged': 'accumulate',
+  'dbo.sw': 'accumulate', 'dbo.flt_in': 'accumulate', 'dbo.flt_ex': 'accumulate', 'dbo.cased': 'accumulate'}, MAP {}),
+('retain', MAP {'dbo.slots': 'accumulate', 'dbo.ages': 'retain'}, MAP {'dbo.ages': {'column': 'AT', 'older_than': INTERVAL 1 YEAR},
+  'dbo.instants': {'column': 'at', 'older_than': INTERVAL 1 YEAR}, 'dbo.acc': {'column': 'created', 'older_than': INTERVAL 1 DAY},
+  'dbo.part': {'column': 'd', 'older_than': INTERVAL 100 YEARS}, 'dbo.aged': {'column': 'at', 'older_than': INTERVAL 1 YEAR}});
+
+# Every version in every mode, inlined and in Parquet files, and all of them in one step
+foreach mode mirror accumulate retain
+
+foreach rows inlined parquet latest
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/m_{mode}_{rows}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/m_{mode}_{rows}/');
+
+statement ok
+CALL lake.set_option('data_inlining_row_limit', CASE '{rows}' WHEN 'inlined' THEN 100000 ELSE 0 END);
+
+statement ok
+CALL lake.set_option('target_file_size', '4KB');
+
+statement ok
+SET VARIABLE modes = (SELECT modes FROM given WHERE mode = '{mode}');
+
+statement ok
+SET VARIABLE rules = (SELECT rules FROM given WHERE mode = '{mode}');
+
+statement ok
+SET VARIABLE v1 = (SELECT guid FROM v WHERE version = 1);
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), modes := getvariable('modes'), retain := getvariable('rules'));
+----
+0
+
+# The registry keeps the modes: the later versions are applied without them
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', step := CASE '{rows}' WHEN 'latest' THEN 'latest' ELSE 'each' END);
+----
+0
+
+statement ok
+CREATE OR REPLACE TABLE applied AS SELECT v.version, s.snapshot_id AS sid FROM lake.__mssql_backup.imports i JOIN v ON v.guid = i.backup_set_guid
+JOIN ducklake_snapshots('lake') s ON s.author = 'mssql_backup_apply'
+ AND starts_with(s.commit_extra_info, '{"backup_set_guid":"' || i.backup_set_guid::VARCHAR || '"')
+WHERE i.role = 'snapshot';
+
+query I
+SELECT count(*) = CASE '{rows}' WHEN 'latest' THEN 2 ELSE 6 END FROM applied;
+----
+true
+
+# The live rows are the source's at the version, each column in the lake column that holds it, a keyless table's rids too
+loop n 1 7
+
+statement ok
+SET VARIABLE sid = coalesce((SELECT sid FROM applied WHERE version = {n}), (SELECT sid FROM applied WHERE version = 1));
+
+statement ok
+SET VARIABLE at_version = coalesce((SELECT version FROM applied WHERE version = {n}), 1);
+
+statement ok
+SET VARIABLE cmp = (SELECT string_agg(format('SELECT {} AS t, (SELECT count(*) FROM (SELECT {} FROM lake.{} AT (VERSION => {}) {} EXCEPT ALL SELECT {} FROM src.{} AT (VERSION => {}))) + (SELECT count(*) FROM (SELECT {} FROM src.{} AT (VERSION => {}) EXCEPT ALL SELECT {} FROM lake.{} AT (VERSION => {}) {})) AS differ',
+    '''' || n || '''', lc, ln, getvariable('sid'), live, sc, n, getvariable('at_version'), sc, n, getvariable('at_version'), lc, ln, getvariable('sid'), live), ' UNION ALL ')
+  FROM (SELECT t.schema_name || '.' || t.table_name AS n, r.lake_schema || '.' || r.lake_table AS ln,
+          CASE r.mode WHEN 'mirror' THEN '' ELSE 'WHERE _mssql_deleted_at IS NULL' END AS live,
+          list_aggregate(list_transform(list_sort(c.cols), lambda x: '"' || x.lake || '"') || CASE WHEN r.key_columns = [] THEN ['_mssql_rid'] ELSE [] END, 'string_agg', ', ') AS lc,
+          list_aggregate(list_transform(list_sort(c.cols), lambda x: '"' || x.source || '"') || CASE WHEN r.key_columns = [] THEN ['_mssql_rid'] ELSE [] END, 'string_agg', ', ') AS sc
+        FROM mssql_backup_tables('src', version := getvariable('at_version'), recovery := true) t
+        JOIN (FROM lake.__mssql_backup.tables AT (VERSION => getvariable('sid'))) r USING (object_id)
+        JOIN (SELECT object_id, list({'id': column_id, 'lake': lake_name, 'source': duckdb_name}) AS cols
+              FROM lake.__mssql_backup.columns AT (VERSION => getvariable('sid')) WHERE NOT kept GROUP BY 1) c USING (object_id)
+        WHERE t.type = 'U' AND NOT t.is_ms_shipped AND r.status = 'live'));
+
+query II
+SELECT count(*) = [29, 32, 29, 28, 29, 29][getvariable('at_version')], sum(differ) FROM query(getvariable('cmp'));
+----
+true	0
+
+endloop
+
+statement ok
+DETACH lake;
+
+endloop
+
+endloop
+
+# mirror: no table has the column, a table dropped at the source is dropped, one moved is under its new schema
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/m_mirror_inlined.ducklake' AS lake (DATA_PATH '{TEST_DIR}/m_mirror_inlined/');
+
+query TTT
+SELECT schema_name, table_name, column_name FROM duckdb_columns() WHERE database_name = 'lake' AND (column_name = '_mssql_deleted_at' OR table_name IN ('gone', 'mover')) ORDER BY ALL;
+----
+dbo	named	_mssql_deleted_at
+dbo	nm	_mssql_deleted_at
+other	mover	id
+other	mover	v
+
+# What the step that took the layouts apart left (D12): a partition column dropped, one of another type, and only the
+# clustered key's first column dropped -- the partitions stay then, and why with them
+query TTTT
+SELECT table_name, sorting, partitioning, layout_reason FROM lake.__mssql_backup.tables WHERE table_name LIKE 'lay%' ORDER BY 1;
+----
+lay_drop	NULL	NULL	NULL
+lay_key	b ASC	epoch_year(d)	sorted by the clustered key (spec 089 D12); partitioned as its partition function (spec 089 D12)
+lay_type	d ASC	epoch_year(d)	sorted by the clustered key (spec 089 D12); partitioned as its partition function (spec 089 D12)
+
+statement ok
+DETACH lake;
+
+# Rows deleted and their columns changed in one step -- one backup, or `latest` over several -- keep the values they had: a
+# column every value converts to is one column, one a deleted row's value does not has a second, the first kept
+foreach rows inlined parquet latest
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/m_accumulate_{rows}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/m_accumulate_{rows}/');
+
+query IITITITT
+SELECT id, conv, mixed, mixed__v2, dec, dec__v2, _mssql_deleted_at = (SELECT taken FROM v WHERE version = CASE '{rows}' WHEN 'latest' THEN 6 ELSE 4 END), typeof(conv) FROM lake.dbo.alt ORDER BY 1;
+----
+1	1	x1	NULL	1.125	NULL	true	INTEGER
+2	2	2	NULL	2.500	NULL	true	INTEGER
+3	NULL	NULL	NULL	NULL	NULL	true	INTEGER
+4	4	4	4	4.500	4.5	NULL	INTEGER
+5	5	5	5	5.500	5.5	NULL	INTEGER
+
+query ITTT
+SELECT id, v, _mssql_deleted_at IS NOT NULL, typeof(id) FROM lake.dbo.altk ORDER BY 1;
+----
+1	a	true	SMALLINT
+2	b	false	SMALLINT
+3	c	false	SMALLINT
+
+query ITT
+SELECT id, "at" AT TIME ZONE 'UTC', _mssql_deleted_at IS NOT NULL FROM lake.dbo.aged ORDER BY 1;
+----
+1	2001-01-01 00:00:00	true
+2	2091-01-01 00:00:00	true
+3	NULL	true
+4	2001-01-01 00:00:00	false
+
+# An exact numeric made a float: one column where every value comes back exactly, a second where one does not
+query IIIITIII
+SELECT id, b, i, d, _mssql_deleted_at IS NOT NULL, b__v2, i__v2, d__v2 FROM lake.dbo.flt_in ORDER BY 1;
+----
+1	9007199254740993	16777217	9007199254740993	true	NULL	NULL	NULL
+2	2	2	2	false	2.0	2.0	2.0
+3	3	3	3	false	3.0	3.0	3.0
+
+query ITTTTT
+SELECT id, b = 9007199254740992, i = 16777216, d, r = 0.1::FLOAT, _mssql_deleted_at IS NOT NULL FROM lake.dbo.flt_ex ORDER BY 1;
+----
+1	true	true	1.125	true	true
+2	false	false	0.1	false	false
+3	false	false	NULL	NULL	false
+
+query T
+SELECT string_agg(column_name || ' ' || data_type, ', ' ORDER BY column_name) FROM duckdb_columns() WHERE database_name = 'lake' AND table_name = 'flt_ex';
+----
+_mssql_deleted_at TIMESTAMP, b DOUBLE, d DOUBLE, i FLOAT, id INTEGER, r DOUBLE
+
+# Dropped and made again under its name in another case: one table
+query ITTT
+SELECT id, v, _mssql_deleted_at IS NOT NULL, (SELECT string_agg(table_name || ' ' || lake_table || ' ' || status, ', ') FROM mssql_backup_import_status('lake') WHERE lower(table_name) = 'cased')
+FROM lake.dbo.cased ORDER BY 1;
+----
+1	a	true	Cased Cased live
+2	b	false	Cased Cased live
+3	changed	false	Cased Cased live
+4	d	false	Cased Cased live
+
+# A table built anew beside it and renamed over it (DQ-49: one lake table): carried on, the new one's own gone
+query ITT
+SELECT id, v, _mssql_deleted_at IS NOT NULL FROM lake.dbo.sw ORDER BY 1;
+----
+1	a	true
+2	changed	false
+3	c	false
+4	d	false
+
+query TTTT
+SELECT table_name, lake_table, mode, status FROM mssql_backup_import_status('lake') WHERE table_name LIKE 'sw%' OR lake_table LIKE 'sw%';
+----
+sw	sw	accumulate	live
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'lake' AND table_name LIKE 'sw%';
+----
+sw
+
+# Every archived row of acc and trunc holds what the source had, in the columns kept too (`latest` goes from version 1)
+# -- ids 1 to 5, used again by version 3, are rows `latest` finds updated
+query IIIII
+SELECT count(*) = CASE '{rows}' WHEN 'latest' THEN 26 ELSE 31 END, count(*) - count(dropped), count(*) - count(renamed2), count(*) - count(narrowed), count(*) - count(retyped) FROM lake.dbo.acc
+WHERE _mssql_deleted_at IS NOT NULL;
+----
+true	0	0	0	0
+
+query I
+SELECT count(*) FROM (SELECT id, created, dropped, renamed2, widened, narrowed, retyped FROM lake.dbo.acc WHERE _mssql_deleted_at IS NOT NULL AND ('{rows}' = 'latest' OR id NOT IN (41, 42, 43, 44, 45, 50))
+  EXCEPT ALL SELECT id, created, dropped, renamed, widened, narrowed, retyped FROM src.dbo.acc AT (VERSION => 1));
+----
+0
+
+query II
+SELECT count(*), count(*) FILTER (v = id + 0.125) FROM lake.dbo.trunc WHERE _mssql_deleted_at IS NOT NULL AND id <= 50 AND v <> 1.5;
+----
+50	50
+
+statement ok
+DETACH lake;
+
+endloop
+
+# accumulate: the archived rows, by the version whose backup's finish time they carry
+foreach rows inlined parquet
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/m_accumulate_{rows}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/m_accumulate_{rows}/');
+
+query TIIII
+SELECT t, version, count(*), min(id), max(id) FROM (
+  SELECT 'acc' AS t, id, _mssql_deleted_at AS taken FROM lake.dbo.acc UNION ALL SELECT 'ages', id, _mssql_deleted_at FROM lake.dbo.ages
+  UNION ALL SELECT 'back', id, _mssql_deleted_at FROM lake.dbo.back UNION ALL SELECT 'gone', id, _mssql_deleted_at FROM lake.dbo.gone
+  UNION ALL SELECT 'instants', id, _mssql_deleted_at FROM lake.dbo.instants UNION ALL SELECT 'mover', id, _mssql_deleted_at FROM lake.dbo.mover
+  UNION ALL SELECT 'part', id, _mssql_deleted_at FROM lake.dbo.part UNION ALL SELECT 'slots', n, _mssql_deleted_at FROM lake.dbo.slots
+  UNION ALL SELECT 'trunc', id, _mssql_deleted_at FROM lake.dbo.trunc) JOIN v USING (taken) GROUP BY 1, 2 ORDER BY 1, 2;
+----
+acc	2	20	1	20
+acc	3	5	31	35
+acc	5	5	41	45
+acc	6	1	50	50
+ages	2	3	1	21
+ages	5	3	2	22
+ages	6	3	3	23
+back	4	3	1	3
+back	6	1	4	4
+gone	4	3	1	3
+instants	2	3	1	3
+mover	5	1	1	1
+part	3	30	1	30
+part	6	1	70	70
+slots	2	13	38	50
+slots	3	10	101	110
+slots	6	1	1	1
+trunc	3	50	1	50
+trunc	6	1	1	1
+
+# Their values are those the source had last, in the column that held them: `dropped` a varchar, then `__v2` an int
+# (its default, in a row deleted in the version that added it, is not known: NULL), then `__v3` a date
+query IIITTTIITTI
+SELECT id, created, widened, dropped, renamed2, retyped, retyped__v2, narrowed, dropped__v2, dropped__v3, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM lake.dbo.acc
+WHERE id IN (1, 2, 30, 31, 41, 50, 60, 201) ORDER BY id, _mssql_deleted_at;
+----
+1	2025-01-02	1	d1	r1	x1	NULL	1	NULL	NULL	2
+1	2026-01-01	1	again	again	again	1	1	7	NULL	NULL
+2	2025-01-03	2	d2	r2	2	NULL	2	NULL	NULL	2
+2	2026-01-01	2	again	again	again	2	2	7	NULL	NULL
+30	2026-01-01	30	replaced	replaced	30	30	30	7	NULL	NULL
+31	2025-02-01	31	d31	r31	x31	NULL	31	NULL	NULL	3
+41	2025-02-11	41	d41	r41	x41	41	41	NULL	NULL	5
+50	2025-02-20	50	d50	r50	50	50	50	7	NULL	6
+60	2025-03-02	60	d60	r60	60	60	60	7	2026-02-02	NULL
+201	2026-01-01	5000000000	NULL	new	NULL	201	201	201	NULL	NULL
+
+# A type every archived value converts to is the column's own; a decimal's that rounds one is a second column
+query TTTT
+SELECT t.table_name, c.lake_name, c.lake_type, c.kept FROM lake.__mssql_backup.columns c JOIN lake.__mssql_backup.tables t USING (object_id)
+WHERE t.table_name IN ('acc', 'trunc') ORDER BY 1, c.lake_name;
+----
+acc	created	DATE	false
+acc	dropped	VARCHAR	true
+acc	dropped__v2	INTEGER	true
+acc	dropped__v3	DATE	false
+acc	id	INTEGER	false
+acc	narrowed	SMALLINT	false
+acc	renamed2	VARCHAR	false
+acc	retyped	VARCHAR	true
+acc	retyped__v2	INTEGER	false
+acc	widened	BIGINT	false
+trunc	id	INTEGER	false
+trunc	v	DECIMAL(9,3)	true
+trunc	v__v2	DECIMAL(9,1)	false
+
+query I
+SELECT count(*) FROM (SELECT id, v FROM lake.dbo.trunc WHERE _mssql_deleted_at = (SELECT taken FROM v WHERE version = 3) EXCEPT ALL SELECT id, v FROM src.dbo.trunc AT (VERSION => 2));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT d, id, v FROM lake.dbo.part WHERE _mssql_deleted_at = (SELECT taken FROM v WHERE version = 3) EXCEPT ALL SELECT d, id, v FROM src.dbo.part AT (VERSION => 2));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT n, v FROM lake.dbo.slots WHERE _mssql_deleted_at = (SELECT taken FROM v WHERE version = 2) EXCEPT ALL SELECT n, v FROM src.dbo.slots AT (VERSION => 1));
+----
+0
+
+# A table dropped at the source is kept, inactive; one moved stays where it is; a layout names the columns kept
+query TTTTTTT
+SELECT schema_name, table_name, lake_schema, lake_table, status, sorting, partitioning FROM mssql_backup_import_status('lake')
+WHERE table_name IN ('back', 'gone', 'mover', 'lay_drop', 'lay_type', 'lay_key') ORDER BY 2;
+----
+dbo	back	dbo	back	live	id ASC	NULL
+dbo	gone	dbo	gone	inactive	id ASC	NULL
+dbo	lay_drop	dbo	lay_drop	live	d ASC	epoch_year(d)
+dbo	lay_key	dbo	lay_key	live	a ASC, b ASC	epoch_year(d)
+dbo	lay_type	dbo	lay_type	live	d ASC	epoch_year(d)
+other	mover	dbo	mover	live	id ASC	NULL
+
+query II
+SELECT count(*), count(_mssql_deleted_at) FROM lake.dbo.gone;
+----
+3	3
+
+statement ok
+DETACH lake;
+
+# retain: a purge of old rows is kept, a delete of a newer one, or of one with no date, applied; a SWITCH OUT is kept
+# whatever its rows' age. ages' column is gone at version 6: every row deleted from there on is kept
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/m_retain_{rows}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/m_retain_{rows}/');
+
+query IIT
+SELECT id, (SELECT version FROM v WHERE taken = _mssql_deleted_at), at2 FROM lake.dbo.ages ORDER BY 1;
+----
+1	2	2001-01-01 00:00:00
+2	5	2001-01-01 00:00:00
+3	6	2001-01-01 00:00:00
+4	NULL	2001-01-01 00:00:00
+13	6	2091-01-01 00:00:00
+14	NULL	2091-01-01 00:00:00
+23	6	NULL
+24	NULL	NULL
+
+query II
+SELECT id, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM lake.dbo.instants ORDER BY 1;
+----
+1	2
+4	NULL
+
+query TIIII
+SELECT t, version, count(*), min(id), max(id) FROM (SELECT 'acc' AS t, id, _mssql_deleted_at AS taken FROM lake.dbo.acc UNION ALL SELECT 'part', id, _mssql_deleted_at FROM lake.dbo.part)
+JOIN v USING (taken) GROUP BY 1, 2 ORDER BY 1, 2;
+----
+acc	2	20	1	20
+acc	3	5	31	35
+acc	5	5	41	45
+acc	6	1	50	50
+part	3	30	1	30
+
+# The rule follows its column: renamed at the source, then dropped there
+query TTTT
+SELECT table_name, mode, retain_column, retain_older_than FROM mssql_backup_import_status('lake') WHERE mode <> 'mirror' ORDER BY 1;
+----
+acc	retain	created	1 day
+aged	retain	at	1 year
+ages	retain	at2	1 year
+instants	retain	at	1 year
+part	retain	d	100 years
+slots	accumulate	NULL	NULL
+
+statement ok
+DETACH lake;
+
+endloop
+
+# retain's own column of another type in the step that purges by it: judged by the value the row had
+foreach rows inlined parquet latest
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/m_retain_{rows}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/m_retain_{rows}/');
+
+query ITT
+SELECT id, "at" AT TIME ZONE 'UTC', _mssql_deleted_at IS NOT NULL FROM lake.dbo.aged ORDER BY 1;
+----
+1	2001-01-01 00:00:00	true
+4	2001-01-01 00:00:00	false
+
+statement ok
+DETACH lake;
+
+endloop
+
+# retain's test does not depend on the session's zone
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/m_zone.ducklake' AS lake (DATA_PATH '{TEST_DIR}/m_zone/');
+
+# The age is that of the instant at UTC: 2000-12-31T22:00Z, against the backup's own finish time
+statement ok
+SET VARIABLE v2 = (SELECT guid FROM v WHERE version = 2);
+
+statement ok
+SET VARIABLE edge = (SELECT MAP {'dbo.instants': {'column': 'at', 'older_than': taken - TIMESTAMP '2000-12-31 22:00:01'}} FROM v WHERE version = 2);
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', tables := ['dbo.instants'], until := getvariable('v2'), retain := getvariable('edge'));
+
+query II
+SELECT id, _mssql_deleted_at IS NOT NULL FROM lake.dbo.instants ORDER BY 1;
+----
+1	true
+4	false
+
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/m_zone2.ducklake' AS lake (DATA_PATH '{TEST_DIR}/m_zone2/');
+
+statement ok
+SET VARIABLE edge = (SELECT MAP {'dbo.instants': {'column': 'at', 'older_than': taken - TIMESTAMP '2000-12-31 22:00:00'}} FROM v WHERE version = 2);
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', tables := ['dbo.instants'], until := getvariable('v2'), retain := getvariable('edge'));
+
+query II
+SELECT id, _mssql_deleted_at IS NOT NULL FROM lake.dbo.instants ORDER BY 1;
+----
+4	false
+
+statement ok
+DETACH lake;
+
+# retain's column no longer a date at the source, or gone: refused in the call that gives a new rule; recorded, or given
+# again as recorded, it never fails a step -- every row deleted is kept from then on, and the first such step says so
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/m_dated.ducklake' AS lake (DATA_PATH '{TEST_DIR}/m_dated/');
+
+statement ok
+SET VARIABLE v4 = (SELECT guid FROM v WHERE version = 4);
+
+statement ok
+SET VARIABLE v5 = (SELECT guid FROM v WHERE version = 5);
+
+statement ok
+SET VARIABLE rules = MAP {'dbo.dated': {'column': 'at', 'older_than': INTERVAL 1 YEAR}, 'dbo.ages': {'column': 'at2', 'older_than': INTERVAL 1 YEAR}};
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', tables := ['dbo.dated', 'dbo.ages'], until := getvariable('v4'));
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v5'), retain := getvariable('rules'));
+
+# a new rule naming no column of the table is mistyped, not renamed: refused, though the table is retained already
+statement error
+FROM mssql_backup_apply('src', 'lake', retain := MAP {'dbo.ages': {'column': 'at22', 'older_than': INTERVAL 1 YEAR}});
+----
+retain judges table dbo.ages by column at22, which it has not
+
+statement error
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v5'), retain := MAP {'dbo.ages': {'column': 'at22', 'older_than': INTERVAL 1 YEAR}});
+----
+retain judges table dbo.ages by column at22, which it has not
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', retain := getvariable('rules'));
+----
+0
+
+query T
+SELECT regexp_extract(message, 'retain judges.*kept') FROM duckdb_logs WHERE message LIKE '%retain judges%' ORDER BY 1;
+----
+retain judges table dbo.ages by column at2, which it has not: every row deleted is kept
+retain judges table dbo.dated by column at, which is varchar(20), not a date or a time stamp: every row deleted is kept
+
+statement ok
+CALL disable_logging();
+
+# Version 5's rows by the rule (22 has no date, 12 a new one), version 6's all
+query II
+SELECT id, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM lake.dbo.ages ORDER BY 1;
+----
+2	5
+3	6
+4	NULL
+13	6
+14	NULL
+23	6
+24	NULL
+
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/m_dated2.ducklake' AS lake (DATA_PATH '{TEST_DIR}/m_dated2/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', tables := ['dbo.dated'], modes := MAP {'dbo.dated': 'accumulate'});
+
+# The archived date is the same as a varchar: one column holds both
+query ITTI
+SELECT id, "at", typeof("at"), (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM lake.dbo.dated ORDER BY 1;
+----
+1	2001-01-01	VARCHAR	2
+2	2001-01-01	VARCHAR	NULL
+
+statement ok
+DETACH lake;
+
+# A mode changed: from mirror (rows deleted before are gone), to another, and back
+foreach rows inlined parquet
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/change_{rows}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/change_{rows}/');
+
+statement ok
+CALL lake.set_option('data_inlining_row_limit', CASE '{rows}' WHEN 'inlined' THEN 100000 ELSE 0 END);
+
+statement ok
+SET VARIABLE v2 = (SELECT guid FROM v WHERE version = 2);
+
+statement ok
+SET VARIABLE v3 = (SELECT guid FROM v WHERE version = 3);
+
+statement ok
+SET VARIABLE v5 = (SELECT guid FROM v WHERE version = 5);
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v2'));
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v3'), modes := MAP {'dbo.acc': 'accumulate', 'dbo.trunc': 'accumulate', 'dbo.ages': 'accumulate', 'dbo.gone': 'accumulate', 'dbo.mover': 'accumulate'});
+
+query II
+SELECT count(*), count(_mssql_deleted_at) FROM lake.dbo.acc;
+----
+85	5
+
+query II
+SELECT count(*), count(_mssql_deleted_at) FROM lake.dbo.trunc;
+----
+90	50
+
+# A rule given to a table gone at the source is checked against the columns the lake has
+statement error
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v5'), retain := MAP {'dbo.gone': {'column': 'v', 'older_than': INTERVAL 1 YEAR}}, step := 'latest');
+----
+retain judges table dbo.gone by column v, which is varchar(20), not a date or a time stamp
+
+# accumulate to retain: what is archived stays so
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', until := getvariable('v5'), retain := MAP {'dbo.ages': {'column': 'at2', 'older_than': INTERVAL 1 YEAR}}, step := 'latest');
+----
+0
+
+query II
+SELECT id, _mssql_deleted_at IS NOT NULL FROM lake.dbo.ages ORDER BY 1;
+----
+2	true
+3	false
+4	false
+13	false
+14	false
+23	false
+24	false
+
+query T
+SELECT column_name FROM (DESCRIBE lake.dbo.acc) ORDER BY 1;
+----
+_mssql_deleted_at
+created
+dropped
+dropped__v2
+id
+narrowed
+renamed2
+retyped
+retyped__v2
+widened
+
+# Back to mirror: the archived rows, their column and the columns only the lake had go, and the names are the source's;
+# a table gone at the source is dropped, a table moved is made under its schema
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.acc': 'mirror', 'dbo.trunc': 'mirror', 'dbo.ages': 'mirror', 'dbo.gone': 'mirror', 'other.mover': 'mirror'});
+----
+0
+
+query T
+SELECT column_name FROM (DESCRIBE lake.dbo.acc) ORDER BY 1;
+----
+created
+dropped
+id
+narrowed
+renamed2
+retyped
+widened
+
+query I
+SELECT count(*) FROM (SELECT id, created, dropped, narrowed, renamed2, retyped, widened FROM lake.dbo.acc EXCEPT ALL SELECT id, created, dropped, narrowed, renamed2, retyped, widened FROM src.dbo.acc);
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM lake.dbo.acc) = (SELECT count(*) FROM src.dbo.acc), (SELECT list((id, v) ORDER BY id) FROM lake.dbo.trunc) = (SELECT list((id, v) ORDER BY id) FROM src.dbo.trunc);
+----
+true	true
+
+query II
+SELECT (SELECT list((id, v) ORDER BY id) FROM lake.dbo.ages) = (SELECT list((id, v) ORDER BY id) FROM src.dbo.ages), (SELECT list((id, v) ORDER BY id) FROM lake.other.mover) = (SELECT list((id, v) ORDER BY id) FROM src.other.mover);
+----
+true	true
+
+query TT
+SELECT table_name, status FROM lake.__mssql_backup.tables WHERE mode <> 'mirror' OR table_name = 'gone';
+----
+gone	dropped
+
+query I
+SELECT count(*) FROM lake.__mssql_backup.columns WHERE kept OR lake_name <> duckdb_name;
+----
+0
+
+statement ok
+DETACH lake;
+
+endloop
+
+# The refusals: a mistyped table would mirror the deletes, so it is named; nothing is applied
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/refuse.ducklake' AS lake (DATA_PATH '{TEST_DIR}/refuse/');
+
+statement error
+FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.acc': 'keep'});
+----
+is 'mirror', 'accumulate' or 'retain', not 'keep'
+
+statement error
+FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.accc': 'accumulate'});
+----
+modes / retain name dbo.accc, no user table of the source
+
+statement error
+FROM mssql_backup_apply('src', 'lake', modes := MAP {'acc': 'accumulate'});
+----
+modes / retain name acc, no user table of the source
+
+statement error
+FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.ages': 'retain'});
+----
+table dbo.ages is given the mode 'retain' with no rule
+
+statement error
+FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.ages': 'accumulate'}, retain := MAP {'DBO.AGES': {'column': 'at', 'older_than': INTERVAL 1 YEAR}});
+----
+is given two modes
+
+statement error
+FROM mssql_backup_apply('src', 'lake', retain := MAP {'dbo.ages': {'column': 'at', 'older_than': NULL::INTERVAL}});
+----
+dbo.ages has not both
+
+statement error
+FROM mssql_backup_apply('src', 'lake', retain := MAP {'dbo.ages': {'column': 'at', 'older_than': INTERVAL (-1) YEAR}});
+----
+retain's older_than of table dbo.ages is negative (-1 year)
+
+statement error
+FROM mssql_backup_apply('src', 'lake', retain := MAP {'dbo.ages': {'column': 'when', 'older_than': INTERVAL 1 YEAR}});
+----
+retain judges table dbo.ages by column when, which it has not
+
+statement error
+FROM mssql_backup_apply('src', 'lake', retain := MAP {'dbo.ages': {'column': 'v', 'older_than': INTERVAL 1 YEAR}});
+----
+by column v, which is int, not a date or a time stamp
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'lake' AND schema_name = '__mssql_backup';
+----
+0
+
+# A source's column of the archive's own name: the table is not applied in an archive mode, and is in mirror
+query T
+SELECT DISTINCT unnest(tables_skipped).reason FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), modes := MAP {'dbo.named': 'accumulate'});
+----
+its column _mssql_deleted_at is named as the one mode 'accumulate' marks kept rows in: not applied
+
+# The warning of what a mode does not keep, once, when it is given; under step := 'each' (the default) that step is no
+# way out
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+# dbo.named has the mode it was given though it was not loaded: `mirror` loads it
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.acc': 'accumulate', 'dbo.named': 'mirror'});
+----
+0
+
+query II
+SELECT count(*), bool_and(contains(message, 'step := ''each'' applies every version')) FROM duckdb_logs WHERE message LIKE '%table dbo.acc in mode ''accumulate'': a row deleted and replaced%';
+----
+1	false
+
+statement ok
+CALL disable_logging();
+
+# No version left to apply: another mode is refused, the registry's own is not
+statement error
+FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.trunc': 'accumulate'});
+----
+the mode given to dbo.trunc takes effect at a version applied
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.acc': 'accumulate', 'dbo.trunc': 'mirror'});
+----
+0
+
+# A registry of a layout before the modes is refused by name
+statement ok
+UPDATE lake.__mssql_backup.config SET value = '2' WHERE key = 'registry_version';
+
+statement error
+FROM mssql_backup_apply('src', 'lake');
+----
+is of layout 2, made by a build before the tables' modes
+
+statement error
+FROM mssql_backup_import_status('lake');
+----
+is of layout 2, made by a build before the tables' modes
+
+statement ok
+DETACH lake;
+
+# An archive table altered by another writer is a foreign write; the applier's own columns are not
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/foreign.ducklake' AS lake (DATA_PATH '{TEST_DIR}/foreign/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v5'), modes := MAP {'dbo.acc': 'accumulate'});
+
+statement ok
+ALTER TABLE lake.dbo.acc DROP COLUMN dropped;
+
+statement error
+FROM mssql_backup_apply('src', 'lake');
+----
+the columns of the lake table dbo.acc are not those the applier made
+
+statement ok
+DETACH lake;
+
+# The same call at every version, as a scheduled job repeats it: the lake is the one a single call leaves, whatever was
+# renamed since (dbo.mover moved, dbo.ages' column renamed), and once more with no version left does nothing. ages' rule
+# names a column gone at version 6: it is given to version 5 only
+foreach calls repeated once
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/given_{calls}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/given_{calls}/');
+
+loop n 1 8
+
+statement ok
+SET VARIABLE upto = (SELECT guid FROM v WHERE version = CASE WHEN '{calls}' = 'once' THEN 6 ELSE least({n}, 6) END);
+
+query I
+SELECT coalesce(sum(len(tables_skipped)), 0) FROM mssql_backup_apply('src', 'lake',
+  until := getvariable('upto'),
+  modes := MAP {'dbo.mover': 'accumulate', 'dbo.sw': 'accumulate', 'dbo.gone': 'accumulate', 'dbo.back': 'accumulate', 'dbo.cased': 'accumulate', 'dbo.acc': 'accumulate'},
+  retain := MAP {'dbo.aged': {'column': 'at', 'older_than': INTERVAL 1 YEAR}, 'dbo.instants': {'column': 'at', 'older_than': INTERVAL 1 YEAR}});
+----
+0
+
+endloop
+
+query I
+SELECT count(*) FROM lake.__mssql_backup.imports WHERE role = 'snapshot';
+----
+6
+
+query TTTT
+SELECT table_name, lake_table, mode, status FROM mssql_backup_import_status('lake') WHERE mode <> 'mirror' ORDER BY 1;
+----
+Cased	Cased	accumulate	live
+acc	acc	accumulate	live
+aged	aged	retain	live
+back	back	accumulate	live
+gone	gone	accumulate	inactive
+instants	instants	retain	live
+mover	mover	accumulate	live
+sw	sw	accumulate	live
+
+statement ok
+CREATE TABLE left_{calls} AS SELECT 'acc' AS t, id, _mssql_deleted_at AS taken, retyped__v2::VARCHAR AS x FROM lake.dbo.acc UNION ALL SELECT 'aged', id, _mssql_deleted_at, "at"::VARCHAR FROM lake.dbo.aged
+UNION ALL SELECT 'back', id, _mssql_deleted_at, v FROM lake.dbo.back UNION ALL SELECT 'mover', id, _mssql_deleted_at, v FROM lake.dbo.mover
+UNION ALL SELECT 'sw', id, _mssql_deleted_at, v FROM lake.dbo.sw UNION ALL SELECT 'cased', id, _mssql_deleted_at, v FROM lake.dbo.cased;
+
+query TTT
+SELECT key, value, commits FROM lake.__mssql_backup.config WHERE key IN ('mode:dbo.aged', 'mode:dbo.mover') ORDER BY 1;
+----
+mode:dbo.aged	retain older than 1 year by at	NULL
+mode:dbo.mover	accumulate	NULL
+
+statement ok
+DETACH lake;
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM (FROM left_once EXCEPT ALL FROM left_repeated)) + (SELECT count(*) FROM (FROM left_repeated EXCEPT ALL FROM left_once)), (SELECT count(*) > 100 FROM left_once);
+----
+0	true
+
+# A name's mode is what a call gave it last. A table moved in this very step is named as the lake shows it, then keeps its
+# mode under the new name, which loses rows by an explicit 'mirror' only
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/moved.ducklake' AS lake (DATA_PATH '{TEST_DIR}/moved/');
+
+statement ok
+SET VARIABLE upto = (SELECT guid FROM v WHERE version = 3);
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('upto'));
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v4'), modes := MAP {'dbo.mover': 'accumulate'});
+
+statement ok
+FROM mssql_backup_apply('src', 'lake');
+
+query ITI
+SELECT id, v, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM lake.dbo.mover ORDER BY 1;
+----
+1	a	5
+2	moved	NULL
+3	c	NULL
+
+statement error
+FROM mssql_backup_apply('src', 'lake', modes := MAP {'other.mover': 'mirror'});
+----
+the mode given to other.mover takes effect at a version applied
+
+statement ok
+DETACH lake;
+
+# Two tables that swap their names in one step (dbo.s1, dbo.s2 of lake_ddl): neither keeps less than it did, whatever the
+# other name was given, in the step and with the same call at every version after it
+statement ok
+ATTACH 'test/data/backup/lake_ddl/*.[bt][ar][kn]' AS ddl (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/swap.ducklake' AS lake (DATA_PATH '{TEST_DIR}/swap/');
+
+statement ok
+SET VARIABLE upto = (SELECT backup_set_guid FROM mssql_backup_snapshots('ddl') WHERE snapshot_id = 1);
+
+statement ok
+FROM mssql_backup_apply('ddl', 'lake', tables := ['dbo.s1', 'dbo.s2'], until := getvariable('upto'), modes := MAP {'dbo.s1': 'accumulate', 'dbo.s2': 'mirror'});
+
+# A row archived before the swap
+statement ok
+INSERT INTO lake.dbo.s1 VALUES (999, 'archived', TIMESTAMP '2026-01-01');
+
+loop n 2 7
+
+statement ok
+SET VARIABLE upto = (SELECT backup_set_guid FROM mssql_backup_snapshots('ddl') WHERE snapshot_id = {n});
+
+query I
+SELECT coalesce(sum(len(tables_skipped)), 0) FROM mssql_backup_apply('ddl', 'lake', tables := ['dbo.s1', 'dbo.s2'], foreign_writes := 'ignore',
+  until := getvariable('upto'), modes := MAP {'dbo.s1': 'accumulate', 'dbo.s2': 'mirror'});
+----
+0
+
+endloop
+
+query TTT
+SELECT table_name, lake_table, mode FROM mssql_backup_import_status('lake') ORDER BY 1;
+----
+s1	s1	accumulate
+s2	s2	accumulate
+
+query IT
+SELECT id, v FROM lake.dbo.s2 WHERE _mssql_deleted_at = TIMESTAMP '2026-01-01';
+----
+999	archived
+
+statement ok
+DETACH lake;
+
+statement ok
+DETACH ddl;
+
+# A 'mirror' recorded for a name before does not hit the table renamed to it
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/recorded.ducklake' AS lake (DATA_PATH '{TEST_DIR}/recorded/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), tables := ['dbo.sw', 'dbo.sw_new'], modes := MAP {'dbo.sw': 'mirror'});
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v2'), modes := MAP {'dbo.sw_new': 'accumulate'});
+
+statement ok
+INSERT INTO lake.dbo.sw_new VALUES (999, 'archived', TIMESTAMP '2026-01-01');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', foreign_writes := 'ignore', modes := MAP {'dbo.sw_new': 'accumulate'});
+
+query IT
+SELECT id, v FROM lake.dbo.sw WHERE _mssql_deleted_at IS NOT NULL ORDER BY 1;
+----
+1	a
+999	archived
+
+statement ok
+DETACH lake;
+
+# Of the entries of its name now and of the one before, given or recorded, a table takes the one that keeps more; the
+# other is said. The swap again: dbo.s1's recorded accumulate holds both tables
+statement ok
+ATTACH 'test/data/backup/lake_ddl/*.[bt][ar][kn]' AS ddl (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/more.ducklake' AS lake (DATA_PATH '{TEST_DIR}/more/');
+
+statement ok
+SET VARIABLE upto = (SELECT backup_set_guid FROM mssql_backup_snapshots('ddl') WHERE snapshot_id = 1);
+
+statement ok
+FROM mssql_backup_apply('ddl', 'lake', tables := ['dbo.s1', 'dbo.s2'], until := getvariable('upto'), modes := MAP {'dbo.s1': 'accumulate'});
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+statement ok
+SET VARIABLE logged = (SELECT count(*) FROM duckdb_logs);
+
+statement ok
+SET VARIABLE upto = (SELECT backup_set_guid FROM mssql_backup_snapshots('ddl') WHERE snapshot_id = 2);
+
+statement ok
+FROM mssql_backup_apply('ddl', 'lake', until := getvariable('upto'), modes := MAP {'dbo.s2': 'mirror'});
+
+query T
+SELECT regexp_extract(message, 'table .*, would|table .* would') FROM (FROM duckdb_logs OFFSET getvariable('logged')) WHERE contains(message, 'would keep less') ORDER BY 1;
+----
+table dbo.s1 is in mode 'accumulate': the mode 'mirror' given to the name it had before, dbo.s2, would
+table dbo.s2 stays in mode 'accumulate': the mode 'mirror' given to the name dbo.s2 would
+
+query TT
+SELECT lake_table, mode FROM mssql_backup_import_status('lake') ORDER BY 1;
+----
+s1	accumulate
+s2	accumulate
+
+statement ok
+DETACH lake;
+
+statement ok
+DETACH ddl;
+
+# An entry recorded for the name a table takes is said then, though the call gives the name before it another; not again
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/said.ducklake' AS lake (DATA_PATH '{TEST_DIR}/said/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v2'), tables := ['dbo.rot', 'dbo.rot_old'], modes := MAP {'dbo.rot': 'accumulate', 'dbo.rot_old': 'mirror'});
+
+foreach step v3,rot,accumulate,1 v4,rot_old,mirror,0
+
+statement ok
+SET VARIABLE step = string_split('{step}', ',');
+
+statement ok
+SET VARIABLE modes = map([concat('dbo.', getvariable('step')[2])], [getvariable('step')[3]]);
+
+statement ok
+SET VARIABLE upto = (SELECT guid FROM v WHERE 'v' || version = getvariable('step')[1]);
+
+statement ok
+SET VARIABLE logged = (SELECT count(*) FROM duckdb_logs);
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('upto'), modes := getvariable('modes'));
+
+query I
+SELECT count(*) = getvariable('step')[4]::INT FROM (FROM duckdb_logs OFFSET getvariable('logged')) WHERE message LIKE '%table dbo.rot_old stays in mode ''accumulate'': the mode ''mirror'' given%';
+----
+true
+
+endloop
+
+statement ok
+DETACH lake;
+
+# A table that keeps rows and that the step makes a mirror is the one table of the name with the archive there
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/absorbed.ducklake' AS lake (DATA_PATH '{TEST_DIR}/absorbed/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v4'), tables := ['dbo.rot', 'dbo.rot_old'], modes := MAP {'dbo.rot': 'accumulate'});
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.rot': 'mirror'});
+----
+0
+
+query TTT
+SELECT lake_table, mode, status FROM mssql_backup_import_status('lake') WHERE status <> 'dropped' ORDER BY 1;
+----
+rot	mirror	live
+rot_old	accumulate	live
+
+query ITI
+SELECT id, v, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM lake.dbo.rot_old ORDER BY ALL;
+----
+1	A	2
+2	A	3
+3	A	4
+3	B	6
+4	B	NULL
+
+statement ok
+DETACH lake;
+
+# Back to mirror where the source's table has a column of the archive's own name by then: in the step that brings it, and
+# from the table that lagged for it
+foreach from v2 v3
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/own_{from}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/own_{from}/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('{from}'), tables := ['dbo.nm'], modes := MAP {'dbo.nm': 'accumulate'}, sorting := MAP {'dbo.nm': 'id DESC'});
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.nm': 'mirror'});
+----
+0
+
+query II
+SELECT id, _mssql_deleted_at FROM lake.dbo.nm ORDER BY 1;
+----
+1	NULL
+2	NULL
+
+query TTT
+SELECT string_agg(column_name, ','), any_value(mode), any_value(status) FROM (SELECT column_name FROM (DESCRIBE lake.dbo.nm)), mssql_backup_import_status('lake') WHERE status <> 'dropped';
+----
+id,_mssql_deleted_at	mirror	live
+
+statement ok
+DETACH lake;
+
+endloop
+
+# A table loaded before a step that then fails: what its mode does not keep is said with the load
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cut.ducklake' AS lake (DATA_PATH '{TEST_DIR}/cut/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), tables := ['dbo.acc', 'dbo.named']);
+
+statement ok
+DROP TABLE lake.dbo.acc;
+
+statement ok
+DELETE FROM lake.__mssql_backup.tables WHERE table_name = 'acc';
+
+statement ok
+SET VARIABLE logged = (SELECT count(*) FROM duckdb_logs);
+
+statement error
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v2'), modes := MAP {'dbo.acc': 'accumulate'});
+----
+foreign write
+
+query I
+SELECT count(*) FROM (FROM duckdb_logs OFFSET getvariable('logged')) WHERE contains(message, 'table dbo.acc in mode ''accumulate''');
+----
+1
+
+query I
+SELECT count(*) > 0 FROM lake.dbo.acc;
+----
+true
+
+statement ok
+CALL disable_logging();
+
+statement ok
+DETACH lake;
+
+# Rotations, twice: dbo.rot_old dropped, dbo.rot renamed to it, dbo.rot made. No archived row is lost, whatever dbo.rot_old
+# is given, and lake.dbo.rot is the source's dbo.rot at every version; the second dbo.rot_old is beside the first
+foreach old none mirror
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/rotate_{old}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/rotate_{old}/');
+
+loop n 1 7
+
+statement ok
+SET VARIABLE upto = (SELECT guid FROM v WHERE version = {n});
+
+statement ok
+SET VARIABLE modes = CASE '{old}' WHEN 'none' THEN MAP {'dbo.rot': 'accumulate'} ELSE MAP {'dbo.rot': 'accumulate', 'dbo.rot_old': 'mirror'} END;
+
+query I
+SELECT coalesce(string_agg(s.table_name), '') = CASE {n} WHEN 5 THEN 'dbo.rot_old' ELSE '' END FROM (SELECT unnest(tables_skipped) AS s FROM mssql_backup_apply('src', 'lake', until := getvariable('upto'), tables := ['dbo.rot', 'dbo.rot_old'], modes := getvariable('modes')));
+----
+true
+
+query I
+SELECT (SELECT count(*) FROM (SELECT id, v FROM lake.dbo.rot WHERE _mssql_deleted_at IS NULL EXCEPT ALL SELECT id, v FROM src.dbo.rot AT (VERSION => {n})))
+  + (SELECT count(*) FROM (SELECT id, v FROM src.dbo.rot AT (VERSION => {n}) EXCEPT ALL SELECT id, v FROM lake.dbo.rot WHERE _mssql_deleted_at IS NULL));
+----
+0
+
+endloop
+
+query TITI
+SELECT t, id, v, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM (SELECT 'rot' AS t, * FROM lake.dbo.rot UNION ALL SELECT 'rot_old', * FROM lake.dbo.rot_old UNION ALL SELECT 'rot_old__v2', * FROM lake.dbo.rot_old__v2) ORDER BY 1, 2;
+----
+rot	1	C	6
+rot	2	C	NULL
+rot	3	C	NULL
+rot	4	C	NULL
+rot_old	1	A	2
+rot_old	2	A	3
+rot_old	3	A	4
+rot_old	4	A	5
+rot_old__v2	1	B	4
+rot_old__v2	2	B	5
+rot_old__v2	3	B	6
+rot_old__v2	4	B	NULL
+
+statement ok
+DETACH lake;
+
+endloop
+
+# Rebuilt beside and renamed over, twice, both names keeping rows: a table each; one built and renamed within a version
+# then carries on the live one, not an older
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/rebuilt.ducklake' AS lake (DATA_PATH '{TEST_DIR}/rebuilt/');
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.rr': 'accumulate', 'dbo.rr_new': 'accumulate'}, tables := ['dbo.rr', 'dbo.rr_new']) ORDER BY 1;
+----
+1	0
+2	0
+3	1
+4	0
+5	1
+6	0
+
+query TTT
+SELECT table_name, lake_table, status FROM mssql_backup_import_status('lake') ORDER BY 2;
+----
+rr	rr	inactive
+rr	rr__v2	inactive
+rr	rr__v3	live
+
+query TITI
+SELECT t, id, v, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM (SELECT 1 AS t, * FROM lake.dbo.rr UNION ALL SELECT 2, * FROM lake.dbo.rr__v2 UNION ALL SELECT 3, * FROM lake.dbo.rr__v3) ORDER BY 1, 2;
+----
+1	1	first	2
+1	2	first	3
+2	1	second	3
+2	2	second	4
+2	3	second	5
+3	1	third	6
+3	2	third	6
+3	3	fourth	NULL
+3	4	fourth	NULL
+
+statement ok
+DETACH lake;
+
+# The new one has a column of the archive's own name: neither lake table goes
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/named_new.ducklake' AS lake (DATA_PATH '{TEST_DIR}/named_new/');
+
+query T
+SELECT DISTINCT unnest(tables_skipped).table_name FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.nm': 'accumulate'}, tables := ['dbo.nm', 'dbo.nm_new']);
+----
+dbo.nm_new
+
+query TTT
+SELECT lake_table, mode, status FROM mssql_backup_import_status('lake') ORDER BY 1;
+----
+nm	accumulate	inactive
+nm_new	mirror	live
+
+query II
+SELECT (SELECT count(*) FROM lake.dbo.nm), (SELECT count(*) FROM lake.dbo.nm_new);
+----
+2	2
+
+statement ok
+DETACH lake;
+
+# A table made under the name of one moved to another schema, whose lake table keeps it (in each of the two ways a new one
+# is loaded)
+foreach load per_table atomic
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/moved_{load}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/moved_{load}/');
+
+# A name the user has taken is passed over
+statement ok
+CREATE SCHEMA lake.dbo;
+
+statement ok
+CREATE TABLE lake.dbo.mover2__v2 AS SELECT 1 AS x;
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), modes := MAP {'dbo.mover2': 'accumulate'}, tables := ['dbo.mover2', 'other.mover2']);
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.mover2': 'accumulate'}, tables := ['dbo.mover2', 'other.mover2'], step := CASE '{load}' WHEN 'atomic' THEN 'latest' ELSE 'each' END, initial_load := '{load}');
+----
+0
+
+query TTT
+SELECT schema_name, lake_schema || '.' || lake_table, status FROM mssql_backup_import_status('lake') ORDER BY 1;
+----
+dbo	dbo.mover2__v3	live
+other	dbo.mover2	live
+
+query TI
+SELECT v, count(*) FROM (SELECT v FROM lake.dbo.mover2__v3 WHERE _mssql_deleted_at IS NULL UNION ALL SELECT v FROM src.dbo.mover2) GROUP BY 1;
+----
+new	2
+
+statement ok
+DETACH lake;
+
+endloop
+
+# A mode that keeps less is recorded with the step that follows it, not with a load before it: a call cut short between them
+# gives it as new again (dbo.named loads, dbo.acc goes back to mirror)
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/less.ducklake' AS lake (DATA_PATH '{TEST_DIR}/less/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), tables := ['dbo.acc', 'dbo.named'], modes := MAP {'dbo.acc': 'accumulate', 'dbo.named': 'accumulate'});
+
+query IT
+SELECT commit_index, regexp_extract(statement, 'mode:[a-z.]+') FROM mssql_backup_apply_plan('src', 'lake', until := getvariable('v2'), modes := MAP {'dbo.acc': 'mirror', 'dbo.named': 'mirror'})
+WHERE contains(statement, 'mode:dbo.') ORDER BY ALL;
+----
+1	mode:dbo.named
+2	mode:dbo.acc
+
+statement ok
+DETACH lake;
+
+# A name at neither the first nor the last version of the call is asked of those between, `latest` passing over them too;
+# a mistyped one is refused still
+foreach step each latest
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/between_{step}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/between_{step}/');
+
+statement error
+FROM mssql_backup_apply('src', 'lake', step := '{step}', modes := MAP {'dbo.sw_newer': 'accumulate'});
+----
+no user table of the source
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', step := '{step}', modes := MAP {'dbo.sw_new': 'accumulate'});
+
+statement ok
+DETACH lake;
+
+endloop
+
+# 'mirror' newly given for a name reaches every table the lake had under it before the step, one gone at the source too:
+# dbo.sw replaced by dbo.sw_new before it. In the very step that renames dbo.sw_new it reaches the old dbo.sw alone (below)
+foreach given_at 4 5
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/remirror_{given_at}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/remirror_{given_at}/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v2'), modes := MAP {'dbo.sw': 'accumulate', 'dbo.sw_new': 'accumulate', 'dbo.gone': 'accumulate'});
+
+statement ok
+SET VARIABLE upto = (SELECT guid FROM v WHERE version = {given_at} - 1);
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('upto'));
+
+statement ok
+SET VARIABLE upto = (SELECT guid FROM v WHERE version = {given_at});
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', until := getvariable('upto'), modes := MAP {'dbo.sw': 'mirror', 'dbo.gone': 'mirror'});
+----
+0
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake');
+----
+0
+
+query TTT
+SELECT lake_table, mode, status FROM mssql_backup_import_status('lake') WHERE table_name IN ('sw', 'sw_new', 'gone') AND status <> 'dropped';
+----
+sw	mirror	live
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'lake' AND (table_name LIKE 'sw%' OR table_name = 'gone');
+----
+sw
+
+query IT
+FROM lake.dbo.sw ORDER BY 1;
+----
+2	changed
+3	c
+4	d
+
+statement ok
+DETACH lake;
+
+endloop
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/remirror_3.ducklake' AS lake (DATA_PATH '{TEST_DIR}/remirror_3/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v2'), modes := MAP {'dbo.sw': 'accumulate', 'dbo.sw_new': 'accumulate'});
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.sw': 'mirror'});
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%table dbo.sw stays in mode ''accumulate'': the mode ''mirror'' given to the name dbo.sw would keep less%';
+----
+1
+
+statement ok
+CALL disable_logging();
+
+query ITT
+SELECT id, v, _mssql_deleted_at IS NOT NULL FROM lake.dbo.sw ORDER BY 1;
+----
+1	a	true
+2	changed	false
+3	c	false
+4	d	false
+
+query TT
+SELECT mode, status FROM mssql_backup_import_status('lake') WHERE table_name = 'sw' ORDER BY 2;
+----
+mirror	dropped
+accumulate	live
+
+statement ok
+DETACH lake;
+
+# With no version left it is refused, for a table gone at the source too
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/inactive.ducklake' AS lake (DATA_PATH '{TEST_DIR}/inactive/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.gone': 'accumulate'});
+
+statement error
+FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.gone': 'mirror'});
+----
+the mode given to dbo.gone takes effect at a version applied
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.gone': 'accumulate'});
+
+statement ok
+DETACH lake;
+
+# A mode given at the step where the source drops the table is recorded with it: a later call keeps the lake table. The
+# name taken by a table made later (dbo.back at version 5) carries the mode on
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/goes.ducklake' AS lake (DATA_PATH '{TEST_DIR}/goes/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v3'));
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', until := getvariable('v4'), modes := MAP {'dbo.gone': 'accumulate', 'dbo.back': 'accumulate', 'dbo.mark': 'accumulate', 'dbo.mark_ren': 'accumulate'});
+----
+0
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake');
+----
+0
+
+query TTTI
+SELECT table_name, mode, status, (SELECT count(*) FROM lake.dbo.gone) FROM mssql_backup_import_status('lake') WHERE table_name IN ('gone', 'back') ORDER BY 1;
+----
+back	accumulate	live	3
+gone	accumulate	inactive	3
+
+query ITI
+SELECT id, v, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM lake.dbo.back ORDER BY ALL;
+----
+1	a	4
+2	b	4
+2	b	NULL
+3	c	4
+3	changed	NULL
+4	d	6
+
+# The source's own column of the archive's name, dropped in the step that gives the mode: kept under another name
+query ITT
+SELECT id, _mssql_deleted_at__v2, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM lake.dbo.mark ORDER BY 1;
+----
+1	2025-01-01 00:00:00	4
+2	2025-01-02 00:00:00	NULL
+
+query ITT
+SELECT id, was_deleted, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM lake.dbo.mark_ren ORDER BY 1;
+----
+1	2025-01-01 00:00:00	4
+2	2025-01-02 00:00:00	NULL
+
+statement ok
+DETACH lake;
+
+# A mode given to a table the first call cannot load is not lost: it takes it when it is made (dbo.sw_new is no table of
+# version 1). Two tables that both keep rows stay two, and the step that gives the one the other's name says so
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/later.ducklake' AS lake (DATA_PATH '{TEST_DIR}/later/');
+
+statement ok
+SET VARIABLE v2 = (SELECT guid FROM v WHERE version = 2);
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v2'), modes := MAP {'dbo.sw_new': 'accumulate', 'dbo.sw': 'accumulate'});
+
+query ITT
+SELECT version, skipped.table_name, skipped.reason FROM (SELECT version, unnest(tables_skipped) AS skipped FROM mssql_backup_apply('src', 'lake'));
+----
+3	dbo.sw	it is now the table the lake holds as dbo.sw__v2, which keeps deleted rows of its own (mode 'accumulate'): both lake tables stay, the newer one following the source
+
+query TTT
+SELECT lake_table, mode, status FROM mssql_backup_import_status('lake') WHERE table_name = 'sw' ORDER BY 1;
+----
+sw	accumulate	inactive
+sw__v2	accumulate	live
+
+query ITT
+SELECT id, v, _mssql_deleted_at IS NOT NULL FROM lake.dbo.sw__v2 ORDER BY 1;
+----
+1	a	true
+2	changed	false
+3	c	false
+4	d	false
+
+statement ok
+DETACH lake;
+
+# Skipped at its first load (its column is named as the archive's own), dbo.mark keeps the mode for the version it loads at
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/skipped.ducklake' AS lake (DATA_PATH '{TEST_DIR}/skipped/');
+
+query T
+SELECT DISTINCT unnest(tables_skipped).table_name FROM mssql_backup_apply('src', 'lake', until := getvariable('v3'), modes := MAP {'dbo.mark': 'accumulate'});
+----
+dbo.mark
+
+query T
+SELECT value FROM lake.__mssql_backup.config WHERE key = 'mode:dbo.mark';
+----
+accumulate
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake');
+----
+0
+
+query TT
+SELECT mode, (SELECT string_agg(column_name, ',' ORDER BY column_name) FROM duckdb_columns() WHERE database_name = 'lake' AND table_name = 'mark') FROM mssql_backup_import_status('lake') WHERE table_name = 'mark';
+----
+accumulate	_mssql_deleted_at,id
+
+statement ok
+DETACH lake;
+
+# A table loaded ahead of its step (a step := 'latest' cut short after its loads) holds rows of the source's future: made
+# again at each version, it archives only what the source deleted. As such a call leaves the lake: the tables loaded at
+# the last version, named so, and no version applied
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ahead.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ahead/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', step := 'latest', modes := MAP {'dbo.acc': 'accumulate', 'dbo.trunc': 'accumulate', 'dbo.back': 'accumulate'});
+
+statement ok
+UPDATE lake.__mssql_backup.tables SET applied_backup_set = (SELECT guid FROM v WHERE version = 6);
+
+statement ok
+UPDATE lake.__mssql_backup.config SET value = NULL WHERE key = 'head';
+
+statement ok
+UPDATE lake.__mssql_backup.imports SET role = 'loading';
+
+query II
+SELECT count(*), sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', foreign_writes := 'ignore', modes := MAP {'dbo.dated': 'accumulate'});
+----
+6	0
+
+query TIIII
+SELECT t, version, count(*), min(id), max(id) FROM (SELECT 'acc' AS t, id, _mssql_deleted_at AS taken FROM lake.dbo.acc UNION ALL SELECT 'back', id, _mssql_deleted_at FROM lake.dbo.back
+  UNION ALL SELECT 'dated', id, _mssql_deleted_at FROM lake.dbo.dated UNION ALL SELECT 'trunc', id, _mssql_deleted_at FROM lake.dbo.trunc) JOIN v USING (taken) GROUP BY 1, 2 ORDER BY 1, 2;
+----
+acc	2	20	1	20
+acc	3	5	31	35
+acc	5	5	41	45
+acc	6	1	50	50
+back	4	3	1	3
+back	6	1	4	4
+dated	2	1	1	1
+trunc	3	50	1	50
+trunc	6	1	1	1
+
+query T
+SELECT column_name FROM (DESCRIBE lake.dbo.acc) WHERE column_name LIKE '%__v%' ORDER BY 1;
+----
+dropped__v2
+dropped__v3
+retyped__v2
+
+statement ok
+DETACH lake;
+
+# Loaded ahead at a version whose tables are other objects than the step's: dbo.sw and dbo.back of version 5 are made anew
+# at version 1, not compared with it, which would archive rows the source never deleted
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ahead5.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ahead5/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', step := 'latest', until := getvariable('v5'), tables := ['dbo.sw', 'dbo.back', 'dbo.cased'], modes := MAP {'dbo.sw': 'accumulate', 'dbo.back': 'accumulate', 'dbo.cased': 'accumulate'});
+
+statement ok
+UPDATE lake.__mssql_backup.tables SET applied_backup_set = getvariable('v5')::UUID;
+
+statement ok
+UPDATE lake.__mssql_backup.config SET value = NULL WHERE key = 'head';
+
+statement ok
+UPDATE lake.__mssql_backup.imports SET role = 'loading';
+
+query II
+SELECT count(*), sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', foreign_writes := 'ignore');
+----
+6	0
+
+query TITI
+SELECT t, id, v, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM (SELECT 'sw' AS t, * FROM lake.dbo.sw UNION ALL SELECT 'back', * FROM lake.dbo.back UNION ALL SELECT 'cased', * FROM lake.dbo.cased) ORDER BY ALL;
+----
+back	1	a	4
+back	2	b	4
+back	2	b	NULL
+back	3	c	4
+back	3	changed	NULL
+back	4	d	6
+cased	1	a	3
+cased	2	b	NULL
+cased	3	changed	NULL
+cased	4	d	NULL
+sw	1	a	3
+sw	2	changed	NULL
+sw	3	c	NULL
+sw	4	d	NULL
+
+statement ok
+DETACH lake;
+
+# A layout given on a column the lake alone keeps goes with it, back in mirror, though the source has another column of the
+# name by then
+foreach layout sorting partitioning
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/layout_{layout}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/layout_{layout}/');
+
+statement ok
+SET VARIABLE text = CASE '{layout}' WHEN 'sorting' THEN 'length(dropped)' ELSE 'dropped' END;
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), {layout} := MAP {'dbo.acc': getvariable('text')}, modes := MAP {'dbo.acc': 'accumulate'});
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v5'));
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.acc': 'mirror'});
+----
+0
+
+query TTT
+SELECT sorting, partitioning, contains(layout_reason, 'given before (' || getvariable('text') || ')') FROM lake.__mssql_backup.tables WHERE table_name = 'acc';
+----
+id ASC	NULL	true
+
+statement ok
+DETACH lake;
+
+endloop
+
+# A rule whose column goes later is no new rule there: the plan takes it as the apply does
+foreach table ages dated
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/plan_{table}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/plan_{table}/');
+
+query I
+SELECT max(step) FROM mssql_backup_apply_plan('src', 'lake', tables := ['dbo.{table}'], retain := MAP {'dbo.{table}': {'column': 'at', 'older_than': INTERVAL 1 YEAR}});
+----
+6
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', tables := ['dbo.{table}'], retain := MAP {'dbo.{table}': {'column': 'at', 'older_than': INTERVAL 1 YEAR}});
+
+statement ok
+DETACH lake;
+
+endloop
+
+# The plan: a table an earlier step of it makes or alters is not read as the lake has it now, and is taken to convert; one
+# the lake has is asked
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/plan.ducklake' AS lake (DATA_PATH '{TEST_DIR}/plan/');
+
+query I
+SELECT max(step) FROM mssql_backup_apply_plan('src', 'lake', modes := MAP {'dbo.acc': 'accumulate', 'dbo.alt': 'accumulate'});
+----
+6
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v3'), modes := MAP {'dbo.acc': 'accumulate', 'dbo.alt': 'accumulate'});
+
+query T
+SELECT statement FROM mssql_backup_apply_plan('src', 'lake') WHERE step = 1 AND statement LIKE 'ALTER TABLE lake.dbo.alt ADD%' ORDER BY 1;
+----
+ALTER TABLE lake.dbo.alt ADD COLUMN conv INTEGER
+ALTER TABLE lake.dbo.alt ADD COLUMN dec__v2 DECIMAL(9,1)
+ALTER TABLE lake.dbo.alt ADD COLUMN mixed__v2 INTEGER
+
+query I
+SELECT max(step) FROM mssql_backup_apply_plan('src', 'lake');
+----
+3
+
+statement ok
+DETACH lake;
+
+# retain by a datetime2(7): a value TIMESTAMP_NS cannot hold is read as NULL, has no age and goes; the rule's WARNING says so
+statement ok
+ATTACH 'test/data/backup/datetime2/*.[bt][ar][kn]' AS d7 (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/d7.ducklake' AS lake (DATA_PATH '{TEST_DIR}/d7/');
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+statement ok
+FROM mssql_backup_apply('d7', 'lake', tables := ['dbo.d_mixed'], retain := MAP {'dbo.d_mixed': {'column': 'd7', 'older_than': INTERVAL 1 DAY}});
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%dbo.d_mixed is retained by d7, a datetime2(7) read as TIMESTAMP_NS%';
+----
+1
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) FILTER (d7 IS NULL) FROM lake.dbo.d_mixed WHERE _mssql_deleted_at IS NOT NULL;
+----
+0

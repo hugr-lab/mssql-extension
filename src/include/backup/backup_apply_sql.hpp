@@ -24,12 +24,26 @@ std::string Column(const std::string &qualifier, const std::string &name);
 //! The columns a table's lake form has: its own, in the lake's types, and `_mssql_rid` when it is keyless (D4 (c)).
 std::vector<std::string> LakeColumnNames(const SourceTable &table);
 std::string JoinIds(const std::vector<std::string> &names, const std::string &qualifier = std::string());
-//! The source's columns in their lake form, read from `qualifier`, each named as its column.
+//! The source's columns in their lake form, read from `qualifier`, each named as its lake column.
 std::string LakeSelectList(const SourceTable &table, const std::string &qualifier);
 std::string SourceTableName(const std::string &source, const SourceTable &table);
-std::string KeyMatch(const std::vector<KeyColumn> &key, const std::string &a, const std::string &b);
+//! The key's columns equal in `a` and `b`, each a relation with the lake's column names, or the source's.
+enum class NamesOf { LAKE, SOURCE };
+std::string KeyMatch(const std::vector<KeyColumn> &key, const std::string &a, const std::string &b,
+					 NamesOf a_names = NamesOf::LAKE, NamesOf b_names = NamesOf::LAKE);
 //! Whether any of the table's columns differs between `a` and `b`; "false" with none.
-std::string ValuesDiffer(const SourceTable &table, const std::string &a, const std::string &b);
+std::string ValuesDiffer(const SourceTable &table, const std::string &a, const std::string &b,
+						 NamesOf names = NamesOf::LAKE);
+
+//! An archive table's column: NULL in a live row, else the finish time of the backup whose step kept a delete (D3).
+constexpr const char *DELETED_AT = "_mssql_deleted_at";
+//! " AND `qualifier`._mssql_deleted_at IS NULL" in an archive mode: archived rows take no part in any match (D3).
+std::string AndLive(const SourceTable &table, const std::string &qualifier);
+//! The live rows of the lake table `name` (AS l) that meet `condition` removed as the table's mode has it: deleted, or
+//! archived; `retain` archives the older ones and deletes the rest, but archives all when the rows went by a TRUNCATE,
+//! a SWITCH OUT or a comparison (`judged` false).
+std::vector<std::string> RemoveRowsSql(const std::string &name, const SourceTable &table, const std::string &condition,
+									   bool judged);
 
 }  // namespace backup
 }  // namespace mssql

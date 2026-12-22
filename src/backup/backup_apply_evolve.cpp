@@ -67,12 +67,146 @@ LogicalType ScalarType(const std::string &text) {
 std::string SetList(const SourceTable &table, const std::string &from) {
 	std::string set;
 	for (const auto &c : table.columns) {
-		set += (set.empty() ? "" : ", ") + Id(c.duckdb_name) + " = " + Column(from, c.duckdb_name);
+		set += (set.empty() ? "" : ", ") + Id(c.lake_name) + " = " + Column(from, c.lake_name);
 	}
 	return set;
 }
 
+//! `value`, of lake type `from`, in lake type `to`, as an archived row gets it, and back: a type change rewrites the
+//! column only when every value comes back (DQ-49). An instant and a clock are told by UTC, as SQL Server
+//! gives a date made a datetimeoffset the offset +00:00 (D5). False: no conversion is tried (a nested or binary type, a
+//! boolean's text, an instant's).
+bool Convert(const std::string &from, const std::string &to, const std::string &value, std::string &there,
+			 std::string &back) {
+	auto type_of = [](const std::string &text) {
+		const auto coarse = TransformStringToLogicalTypeId(text);
+		return coarse == LogicalTypeId::TIMESTAMP_SEC || coarse == LogicalTypeId::TIMESTAMP_MS ? LogicalType(coarse)
+																							   : ScalarType(text);
+	};
+	auto dated = [](const LogicalType &t) {
+		return t.id() == LogicalTypeId::DATE || t.id() == LogicalTypeId::TIMESTAMP ||
+			   t.id() == LogicalTypeId::TIMESTAMP_NS || t.id() == LogicalTypeId::TIMESTAMP_SEC ||
+			   t.id() == LogicalTypeId::TIMESTAMP_MS;
+	};
+	const auto source = type_of(from);
+	const auto target = type_of(to);
+	auto known = [](const LogicalType &t, const std::string &text) {
+		return t.id() != LogicalTypeId::INVALID || text == "VARCHAR";
+	};
+	if (!known(source, from) || !known(target, to) ||
+		((from == "VARCHAR" || to == "VARCHAR") &&
+		 (source.id() == LogicalTypeId::BOOLEAN || target.id() == LogicalTypeId::BOOLEAN))) {
+		return false;
+	}
+	auto instant = [](const std::string &v) {
+		return "TRY_CAST(CAST(CAST(" + v + " AS TIMESTAMP) AS VARCHAR) || '+00' AS TIMESTAMPTZ)";
+	};
+	auto clock = [](const std::string &v) { return "make_timestamp(epoch_us(" + v + "))"; };
+	const bool from_instant = source.id() == LogicalTypeId::TIMESTAMP_TZ;
+	const bool to_instant = target.id() == LogicalTypeId::TIMESTAMP_TZ;
+	if ((from_instant && !dated(target)) || (to_instant && !dated(source))) {
+		return false;
+	}
+	there = to_instant	   ? instant(value)
+			: from_instant ? "TRY_CAST(" + clock(value) + " AS " + to + ")"
+						   : "TRY_CAST(" + value + " AS " + to + ")";
+	back = to_instant	  ? "TRY_CAST(" + clock(there) + " AS " + from + ")"
+		   : from_instant ? instant(there)
+						  : "TRY_CAST(" + there + " AS " + from + ")";
+	return true;
+}
+
+//! Whether a type DuckLake promotes to holds not every value of `from`: a REAL or a DOUBLE an integer's or a decimal's.
+bool MayRound(const std::string &from, const std::string &to) {
+	const auto source = ScalarType(from).id();
+	const auto target = ScalarType(to).id();
+	return (target == LogicalTypeId::FLOAT || target == LogicalTypeId::DOUBLE) && source != LogicalTypeId::FLOAT &&
+		   source != LogicalTypeId::DOUBLE;
+}
+
+//! Whether every row's value of lake column `was` converts to `type` and back (DQ-49): the live rows' too, any of which
+//! the step may archive. `planned`: the lake table is not as the plan has it, and is not read.
+bool ValuesConvert(ApplySession &session, const std::string &name, const RegisteredColumn &was, const std::string &type,
+				   bool planned) {
+	const auto value = Column("t", was.lake_name);
+	std::string there, back;
+	const bool known = Convert(was.lake_type, type, value, there, back);
+	if (planned) {
+		return known;
+	}
+	const auto rows = session.Query("SELECT count(*) FROM " + name + " AS t WHERE " + value + " IS NOT NULL" +
+									(known ? " AND " + back + " IS DISTINCT FROM " + value : std::string()));
+	return rows[0][0].GetValue<int64_t>() == 0;
+}
+
 }  // namespace
+
+void AssignLakeNames(ApplySession &session, const std::string &name, const RegisteredTable &registered,
+					 SourceTable &table) {
+	table.kept.clear();
+	for (auto &c : table.columns) {
+		c.lake_name = c.duckdb_name;
+	}
+	if (!table.mode.Archives()) {
+		SettleNames(table);
+		return;
+	}
+	table.kept = registered.kept;
+	std::set<std::string> taken = {DELETED_AT, RID};
+	std::set<int32_t> stays, renamed;
+	for (const auto &was : registered.columns) {
+		SourceColumn *now = nullptr;
+		for (auto &c : table.columns) {
+			now = c.column_id == was.column_id ? &c : now;
+		}
+		if (!now || (now->lake_type != was.lake_type &&
+					 (!PromotesInPlace(was.lake_type, now->lake_type) || MayRound(was.lake_type, now->lake_type)) &&
+					 !ValuesConvert(session, name, was, now->lake_type, registered.planned))) {
+			table.kept.push_back(was);
+		} else if (now->duckdb_name == was.duckdb_name) {
+			now->lake_name = was.lake_name;
+			stays.insert(now->column_id);
+		} else {
+			renamed.insert(now->column_id);
+		}
+	}
+	for (auto &k : table.kept) {
+		if (!StringUtil::CIEquals(k.lake_name, DELETED_AT)) {
+			taken.insert(StringUtil::Lower(k.lake_name));
+		}
+	}
+	for (auto &k : table.kept) {
+		if (StringUtil::CIEquals(k.lake_name, DELETED_AT)) {
+			// The source's own, of a table that mirrored: the archive's has the name now.
+			auto used = taken;
+			for (const auto &was : registered.columns) {
+				used.insert(StringUtil::Lower(was.lake_name));
+			}
+			k.renamed_from = k.lake_name;
+			for (int i = 2; used.count(StringUtil::Lower(k.lake_name)); i++) {
+				k.lake_name = k.renamed_from + "__v" + std::to_string(i);
+			}
+			taken.insert(StringUtil::Lower(k.lake_name));
+		}
+	}
+	for (const auto &c : table.columns) {
+		if (stays.count(c.column_id)) {
+			taken.insert(StringUtil::Lower(c.lake_name));
+		}
+	}
+	// A rename before a column added: the name the older one had is the newer's second.
+	for (const bool renames : {true, false}) {
+		for (auto &c : table.columns) {
+			if (stays.count(c.column_id) || (renamed.count(c.column_id) > 0) != renames) {
+				continue;
+			}
+			for (int i = 2; !taken.insert(StringUtil::Lower(c.lake_name)).second; i++) {
+				c.lake_name = c.duckdb_name + "__v" + std::to_string(i);
+			}
+		}
+	}
+	SettleNames(table);
+}
 
 bool PromotesInPlace(const std::string &from, const std::string &to) {
 	const auto source = ScalarType(from);
@@ -98,14 +232,17 @@ bool LayoutHolds(const std::string &from, const std::string &to) {
 TableEvolution EvolveTable(const std::string &name, const RegisteredTable &registered, const SourceTable &table) {
 	TableEvolution e;
 	const auto alter = "ALTER TABLE " + name + " ";
-	std::vector<std::string> away, to_temporary, renames, types, adds, casts, drops;
+	std::vector<std::string> away, to_temporary, renames, types, adds, casts, casts_after, drops;
 	std::set<std::string> held;
 	for (const auto &was : registered.columns) {
-		held.insert(StringUtil::Lower(was.duckdb_name));
+		held.insert(StringUtil::Lower(was.lake_name));
+	}
+	for (const auto &was : registered.kept) {
+		held.insert(StringUtil::Lower(was.lake_name));
 	}
 	std::set<std::string> wanted;
 	for (const auto &c : table.columns) {
-		wanted.insert(StringUtil::Lower(c.duckdb_name));
+		wanted.insert(StringUtil::Lower(c.lake_name));
 	}
 	auto in_key = [&](int32_t id) {
 		for (const auto &k : table.key) {
@@ -119,53 +256,92 @@ TableEvolution EvolveTable(const std::string &name, const RegisteredTable &regis
 	bool crossed = false;
 	for (const auto &was : registered.columns) {
 		for (const auto &c : table.columns) {
-			if (c.column_id == was.column_id && !StringUtil::CIEquals(c.duckdb_name, was.duckdb_name) &&
-				held.count(StringUtil::Lower(c.duckdb_name))) {
+			if (c.column_id == was.column_id && !StringUtil::CIEquals(c.lake_name, was.lake_name) &&
+				held.count(StringUtil::Lower(c.lake_name))) {
 				crossed = true;
 			}
 		}
 	}
+	auto kept_as = [&](const RegisteredColumn &was) -> const RegisteredColumn * {
+		for (const auto &k : table.kept) {
+			if ((k.renamed_from.empty() ? k.lake_name : k.renamed_from) == was.lake_name) {
+				return &k;
+			}
+		}
+		return nullptr;
+	};
+	const bool archives = table.mode.Archives();
+	auto drop = [&](const RegisteredColumn &was) {
+		// Dropped last, under another name when its own is taken.
+		auto holds = was.lake_name;
+		if (wanted.count(StringUtil::Lower(holds))) {
+			holds = "__mssql_apply_drop_" + std::to_string(drops.size());
+			away.push_back(alter + "RENAME " + Id(was.lake_name) + " TO " + Id(holds));
+		}
+		drops.push_back(alter + "DROP COLUMN " + Id(holds));
+		e.dropped.push_back(was.lake_name);
+		return holds;
+	};
 	for (const auto &was : registered.columns) {
 		const SourceColumn *now = nullptr;
 		for (const auto &c : table.columns) {
 			now = c.column_id == was.column_id ? &c : now;
 		}
 		const bool same_type = now && now->lake_type == was.lake_type;
-		const bool promoted = now && !same_type && PromotesInPlace(was.lake_type, now->lake_type);
+		const auto *kept = kept_as(was);
+		const bool promoted = now && !same_type && !kept && PromotesInPlace(was.lake_type, now->lake_type);
+		const bool judged = archives && was.column_id == table.judged_id;
 		if (!now || (!same_type && !promoted)) {
-			// Gone, or of a type DuckLake does not change into: dropped last, under another name when its own is taken.
-			auto holds = was.duckdb_name;
-			if (wanted.count(StringUtil::Lower(was.duckdb_name))) {
-				holds = "__mssql_apply_drop_" + std::to_string(was.column_id < 0 ? -was.column_id : was.column_id) +
-						(was.column_id < 0 ? "n" : "");
-				away.push_back(alter + "RENAME " + Id(was.duckdb_name) + " TO " + Id(holds));
+			// Gone, or of a type DuckLake does not change into: dropped, or kept beside the new one (an archive mode).
+			if (kept && !kept->renamed_from.empty()) {
+				away.push_back(alter + "RENAME " + Id(was.lake_name) + " TO " + Id(kept->lake_name));
 			}
-			drops.push_back(alter + "DROP COLUMN " + Id(holds));
-			e.dropped.push_back(was.duckdb_name);
+			const auto holds = kept ? kept->lake_name : drop(was);
+			if (judged) {
+				e.judged_column = holds;
+				e.judged_type = was.lake_type;
+			}
 			if (now) {
 				e.filled.insert(now->column_id);
-				adds.push_back(alter + "ADD COLUMN " + Id(now->duckdb_name) + " " + now->lake_type);
+				adds.push_back(alter + "ADD COLUMN " + Id(now->lake_name) + " " + now->lake_type);
 				if (in_key(now->column_id)) {
 					// Through its text: a cast every pair of types has. A proposal for D7's pairing, not the value.
-					casts.push_back("UPDATE " + name + " SET " + Id(now->duckdb_name) + " = TRY_CAST(CAST(" +
+					casts.push_back("UPDATE " + name + " AS l SET " + Id(now->lake_name) + " = TRY_CAST(CAST(" +
 									Id(holds) + " AS VARCHAR) AS " + now->lake_type + ") WHERE " + Id(holds) +
-									" IS NOT NULL");
+									" IS NOT NULL" + AndLive(table, "l"));
 					e.converted.insert(now->column_id);
+					if (kept) {
+						// The proposal is no value of a row the step archived: that is in the column kept.
+						casts_after.push_back("UPDATE " + name + " AS l SET " + Id(now->lake_name) +
+											  " = NULL WHERE l." + DELETED_AT + " = " + table.archived_at);
+					}
+				}
+				std::string there, back;
+				if (!kept && archives && Convert(was.lake_type, now->lake_type, Column("l", holds), there, back)) {
+					// The archived rows' own values, those of this step among them, which AssignLakeNames found to
+					// convert.
+					casts_after.push_back("UPDATE " + name + " AS l SET " + Id(now->lake_name) + " = " + there +
+										  " WHERE l." + DELETED_AT + " IS NOT NULL AND " + Column("l", holds) +
+										  " IS NOT NULL");
 				}
 			}
 			continue;
 		}
-		if (now->duckdb_name != was.duckdb_name) {
+		if (judged) {
+			e.judged_column = now->lake_name;
+			e.judged_type = now->lake_type;
+		}
+		if (now->lake_name != was.lake_name) {
 			if (crossed) {
 				const auto temporary = "__mssql_apply_col_" + std::to_string(was.column_id);
-				to_temporary.push_back(alter + "RENAME " + Id(was.duckdb_name) + " TO " + Id(temporary));
-				renames.push_back(alter + "RENAME " + Id(temporary) + " TO " + Id(now->duckdb_name));
+				to_temporary.push_back(alter + "RENAME " + Id(was.lake_name) + " TO " + Id(temporary));
+				renames.push_back(alter + "RENAME " + Id(temporary) + " TO " + Id(now->lake_name));
 			} else {
-				renames.push_back(alter + "RENAME " + Id(was.duckdb_name) + " TO " + Id(now->duckdb_name));
+				renames.push_back(alter + "RENAME " + Id(was.lake_name) + " TO " + Id(now->lake_name));
 			}
 		}
 		if (promoted) {
-			types.push_back(alter + "ALTER COLUMN " + Id(now->duckdb_name) + " TYPE " + now->lake_type);
+			types.push_back(alter + "ALTER COLUMN " + Id(now->lake_name) + " TYPE " + now->lake_type);
 		}
 		// Of another type at the source, though the lake's be the same (a datetime made a datetime2, a vector of other
 		// dimensions): the server converted the values.
@@ -174,13 +350,18 @@ TableEvolution EvolveTable(const std::string &name, const RegisteredTable &regis
 			e.converted.insert(now->column_id);
 		}
 	}
+	for (const auto &was : registered.kept) {
+		if (!kept_as(was)) {
+			drop(was);	// the table mirrors again
+		}
+	}
 	for (const auto &c : table.columns) {
 		bool there = false;
 		for (const auto &was : registered.columns) {
 			there = there || was.column_id == c.column_id;
 		}
 		if (!there) {
-			adds.push_back(alter + "ADD COLUMN " + Id(c.duckdb_name) + " " + c.lake_type);
+			adds.push_back(alter + "ADD COLUMN " + Id(c.lake_name) + " " + c.lake_type);
 			e.filled.insert(c.column_id);
 		}
 	}
@@ -191,15 +372,27 @@ TableEvolution EvolveTable(const std::string &name, const RegisteredTable &regis
 		drops.push_back(alter + "DROP COLUMN " + RID);
 		e.dropped.push_back(RID);
 	}
+	if (table.mode.Archives() && !registered.mode.Archives()) {
+		adds.push_back(alter + "ADD COLUMN " + DELETED_AT + " TIMESTAMP");
+	} else if (!table.mode.Archives() && registered.mode.Archives()) {
+		// First: the source may have a column of the name.
+		e.ddl.push_back("DELETE FROM " + name + " WHERE " + DELETED_AT + " IS NOT NULL");
+		e.ddl.push_back(alter + "DROP COLUMN " + DELETED_AT);
+		e.dropped.push_back(DELETED_AT);
+	}
 	for (auto *phase : {&away, &to_temporary, &renames, &types, &adds}) {
 		for (auto &s : *phase) {
 			e.ddl.push_back(std::move(s));
 		}
 	}
-	for (auto *phase : {&casts, &drops}) {
-		for (auto &s : *phase) {
-			e.last.push_back(std::move(s));
-		}
+	for (auto &s : casts) {
+		e.last.push_back(std::move(s));
+	}
+	for (auto &s : casts_after) {
+		e.after.push_back(std::move(s));
+	}
+	for (auto &s : drops) {
+		(archives ? e.after : e.last).push_back(std::move(s));
 	}
 	return e;
 }
@@ -287,7 +480,8 @@ std::vector<std::string> FillSql(const std::string &lake, const std::string &sou
 	return {"MERGE INTO " + LakeTableName(lake, registered.lake_schema, registered.lake_table) +
 			" AS l USING (SELECT " + select + (select.empty() ? "" : ", ") + LakeSelectList(filled, "s") + " FROM " +
 			SourceTableName(source, table) + " AS s" + At(version) + where + ") AS s ON " + match +
-			" WHEN MATCHED AND " + ValuesDiffer(filled, "l", "s") + " THEN UPDATE SET " + SetList(filled, "s")};
+			AndLive(table, "l") + " WHEN MATCHED AND " + ValuesDiffer(filled, "l", "s") + " THEN UPDATE SET " +
+			SetList(filled, "s")};
 }
 
 std::vector<std::string> CompareSql(const std::string &lake, const std::string &source, int64_t version,
@@ -299,12 +493,15 @@ std::vector<std::string> CompareSql(const std::string &lake, const std::string &
 	const auto columns = JoinIds(LakeColumnNames(table));
 	const auto values = JoinIds(LakeColumnNames(table), "s");
 	if (kept_key && !keyless) {
-		return {"DELETE FROM " + name + " AS l WHERE NOT EXISTS (SELECT 1 FROM " + from + " WHERE " +
-					KeyMatch(table.key, "l", "s") + ")",
-				"MERGE INTO " + name + " AS l USING (SELECT " + LakeSelectList(table, "s") + " FROM " + from +
-					") AS s ON " + KeyMatch(table.key, "l", "s") + " WHEN MATCHED AND " +
-					ValuesDiffer(table, "l", "s") + " THEN UPDATE SET " + SetList(table, "s") +
-					" WHEN NOT MATCHED THEN INSERT (" + columns + ") VALUES (" + values + ")"};
+		auto sql = RemoveRowsSql(name, table,
+								 "NOT EXISTS (SELECT 1 FROM " + from + " WHERE " +
+									 KeyMatch(table.key, "l", "s", NamesOf::LAKE, NamesOf::SOURCE) + ")",
+								 false);
+		sql.push_back("MERGE INTO " + name + " AS l USING (SELECT " + LakeSelectList(table, "s") + " FROM " + from +
+					  ") AS s ON " + KeyMatch(table.key, "l", "s") + AndLive(table, "l") + " WHEN MATCHED AND " +
+					  ValuesDiffer(table, "l", "s") + " THEN UPDATE SET " + SetList(table, "s") +
+					  " WHEN NOT MATCHED THEN INSERT (" + columns + ") VALUES (" + values + ")");
+		return sql;
 	}
 	// The columns a row is told by: those the lake holds values of. A VARIANT is left out: Parquet changes its tags
 	// (T7), so equal values can hash apart.
@@ -316,7 +513,7 @@ std::vector<std::string> CompareSql(const std::string &lake, const std::string &
 	}
 	std::string lake_hash, source_hash, key_columns, lake_keys, source_keys;
 	for (const auto &c : told.columns) {
-		lake_hash += (lake_hash.empty() ? "" : ", ") + Column("t", c.duckdb_name);
+		lake_hash += (lake_hash.empty() ? "" : ", ") + Column("t", c.lake_name);
 		source_hash += (source_hash.empty() ? "" : ", ") + LakeValueExpression(c, "s");
 	}
 	// The leftovers by the new key, where the lake holds it.
@@ -333,7 +530,7 @@ std::vector<std::string> CompareSql(const std::string &lake, const std::string &
 					source_keys += ", " + LakeValueExpression(c, "s") + " AS " + k;
 				}
 			}
-			lake_keys += ", " + Column("t", table.key[i].duckdb_name) + " AS " + k;
+			lake_keys += ", " + Column("t", table.key[i].lake_name) + " AS " + k;
 			key_columns += ", " + k;
 			key_match += (i ? " AND l." : "l.") + k + " = s." + k;
 		}
@@ -342,15 +539,15 @@ std::vector<std::string> CompareSql(const std::string &lake, const std::string &
 	const bool by_rid = keyless && evolution.kept_rid;
 	const auto lake_order = by_rid ? std::string(" ORDER BY rid") : std::string();
 	const auto lake_rid = by_rid ? std::string(", t.") + RID + " AS rid" : std::string();
-	auto pairs = "CREATE OR REPLACE TEMP TABLE " + Id(PAIRS_TABLE) +
-				 " AS WITH l AS MATERIALIZED (SELECT lake_row, h, row_number() OVER (PARTITION BY h" + lake_order +
-				 ") AS n" + key_columns + (by_rid ? ", rid" : "") + " FROM (SELECT t.rowid AS lake_row, hash(" +
-				 lake_hash + ") AS h" + lake_rid + lake_keys + " FROM " + name +
-				 " AS t)), s AS MATERIALIZED (SELECT rid, h, row_number() OVER (PARTITION BY h ORDER BY rid) AS n" +
-				 key_columns + " FROM (SELECT s." + RID + " AS rid, hash(" + source_hash + ") AS h" + source_keys +
-				 " FROM " + from +
-				 ")), v AS MATERIALIZED (SELECT l.lake_row, s.rid FROM l JOIN s ON l.h = s.h AND "
-				 "l.n = s.n) SELECT lake_row, rid FROM v";
+	auto pairs =
+		"CREATE OR REPLACE TEMP TABLE " + Id(PAIRS_TABLE) +
+		" AS WITH l AS MATERIALIZED (SELECT lake_row, h, row_number() OVER (PARTITION BY h" + lake_order + ") AS n" +
+		key_columns + (by_rid ? ", rid" : "") + " FROM (SELECT t.rowid AS lake_row, hash(" + lake_hash + ") AS h" +
+		lake_rid + lake_keys + " FROM " + name + " AS t WHERE true" + AndLive(table, "t") +
+		")), s AS MATERIALIZED (SELECT rid, h, row_number() OVER (PARTITION BY h ORDER BY rid) AS n" + key_columns +
+		" FROM (SELECT s." + RID + " AS rid, hash(" + source_hash + ") AS h" + source_keys + " FROM " + from +
+		")), v AS MATERIALIZED (SELECT l.lake_row, s.rid FROM l JOIN s ON l.h = s.h AND "
+		"l.n = s.n) SELECT lake_row, rid FROM v";
 	const std::string left_s =
 		" JOIN (SELECT * FROM s WHERE NOT EXISTS (SELECT 1 FROM v WHERE v.rid = s.rid)) AS s ON ";
 	const std::string left_l =
@@ -369,14 +566,19 @@ std::vector<std::string> CompareSql(const std::string &lake, const std::string &
 		set += std::string(", ") + RID + " = s." + RID;
 		differ = "(" + differ + " OR l." + RID + " IS DISTINCT FROM s." + RID + ")";
 	}
-	return {pairs,
-			"DELETE FROM " + name + " AS l WHERE NOT EXISTS (SELECT 1 FROM " + Id(PAIRS_TABLE) +
-				" AS p WHERE p.lake_row = l.rowid)",
-			"MERGE INTO " + name + " AS l USING (SELECT " + LakeSelectList(table, "s") + ", s." + RID +
-				", p.lake_row AS __mssql_lake_row FROM " + from + " LEFT JOIN " + Id(PAIRS_TABLE) +
-				" AS p ON p.rid = s." + RID + ") AS s ON l.rowid = s.__mssql_lake_row WHEN MATCHED AND " + differ +
-				" THEN UPDATE SET " + set + " WHEN NOT MATCHED THEN INSERT (" + columns + ") VALUES (" + values + ")",
-			"DROP TABLE " + Id(PAIRS_TABLE)};
+	std::vector<std::string> sql = {pairs};
+	for (auto &s :
+		 RemoveRowsSql(name, table,
+					   "NOT EXISTS (SELECT 1 FROM " + Id(PAIRS_TABLE) + " AS p WHERE p.lake_row = l.rowid)", false)) {
+		sql.push_back(std::move(s));
+	}
+	sql.push_back("MERGE INTO " + name + " AS l USING (SELECT " + LakeSelectList(table, "s") + ", s." + RID +
+				  ", p.lake_row AS __mssql_lake_row FROM " + from + " LEFT JOIN " + Id(PAIRS_TABLE) +
+				  " AS p ON p.rid = s." + RID + ") AS s ON l.rowid = s.__mssql_lake_row WHEN MATCHED AND " + differ +
+				  " THEN UPDATE SET " + set + " WHEN NOT MATCHED THEN INSERT (" + columns + ") VALUES (" + values +
+				  ")");
+	sql.push_back("DROP TABLE " + Id(PAIRS_TABLE));
+	return sql;
 }
 
 }  // namespace backup
