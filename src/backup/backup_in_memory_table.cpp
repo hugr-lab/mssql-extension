@@ -379,7 +379,7 @@ void InMemoryScan::IndexFile(const CheckpointFileEntry &entry) {
 		const uint64_t end = reader.ChunkOffset() + CHECKPOINT_CHUNK_HEADER + size;
 		if (reader.SegmentOffset() != segment || !block.file || end - block.offset > BLOCK_BYTES) {
 			close();
-			segment = reader.SegmentOffset();
+			segment = block.segment = reader.SegmentOffset();
 			block.file = file;
 			block.offset = reader.ChunkOffset();
 			block.pieces = entry.kind == CheckpointKind::LARGE_DATA;
@@ -462,7 +462,7 @@ const InMemoryValueReader::Held &InMemoryValueReader::Load(const InMemoryValueIn
 		});
 	} else {
 		slot->bytes.resize(block.size);
-		ReadContainerFile(*block.file, block.offset, slot->bytes.data(), block.size);
+		ReadCheckpointChunks(*block.file, block.segment, block.offset, slot->bytes.data(), block.size);
 		const ByteReader r(slot->bytes.data(), slot->bytes.size(), "a checkpoint file's chunks", block.offset);
 		for (size_t at = 0; at < r.Size();) {
 			const uint32_t total = r.U32(at);

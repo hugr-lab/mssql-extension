@@ -954,6 +954,7 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 		// naive overlay doubled every row after a shrink (E2 apply_diff).
 		pages->index.SetBase(options.base);
 		ApplyTde(pages->index, options, first);
+		pages->index.FindKeyFlag();
 		// A file marked removed (SFIN flag 0x20, a hint: DatabaseFile::marked_removed) is one only when
 		// the backup carries no page 0 of it -- asked as an expected page, so a searched pass is mapped
 		// rather than trusted --; else it is a live file, read as any other (its id reused by a later ADD
@@ -1701,28 +1702,97 @@ static ContainerFiles CheckpointFilesOf(const OpenedHeaders &headers, const Page
 	return files;
 }
 
+std::shared_ptr<const OpenedBackup::CheckpointDeks> OpenedBackup::ReadCheckpointDeks() const {
+	auto known = std::atomic_load(&checkpoint_deks_);
+	if (known) {
+		return known;
+	}
+	auto found = std::make_shared<CheckpointDeks>();
+	std::string guid;
+	const ContainerFiles files = CheckpointFilesOf(*headers_, *pages_->store, guid);
+	const auto *file = FindCheckpointFile(files, guid);
+	// The root is in clear (measured). It names a DEK where its database had one; else no file is encrypted.
+	if (file && (headers_->Tde() || !ReadCheckpointSeal(*file).wrapped.empty())) {
+		for (const auto &entry : ReadCheckpointRoot(files, guid).files) {
+			file = entry.to == CHECKPOINT_NONE ? FindCheckpointFile(files, entry.guid) : nullptr;
+			if (!file) {
+				continue;
+			}
+			auto seal = ReadCheckpointSeal(*file);
+			if (!seal.sealed) {
+				continue;
+			}
+			if (seal.wrapped.empty()) {
+				continue;  // named by the read that meets it (CheckpointReader), a table without it being read
+			}
+			size_t at = 0;
+			while (at < found->deks.size() && found->deks[at].wrapped != seal.wrapped) {
+				at++;
+			}
+			if (at == found->deks.size()) {
+				OpenedHeaders::HeldKey dek;
+				dek.wrapped = std::move(seal.wrapped);
+				dek.thumbprint = seal.thumbprint;
+				found->deks.push_back(std::move(dek));
+			}
+			found->files[entry.guid] = at;
+		}
+	}
+	known = std::move(found);
+	std::atomic_store(&checkpoint_deks_, known);
+	return known;
+}
+
+void OpenedBackup::RequireCheckpointKeys(ClientContext &context) const {
+	const auto wanted = ReadCheckpointDeks();
+	if (wanted->deks.empty()) {
+		return;
+	}
+	UnwrapCache cache;
+	auto keys = std::make_shared<std::vector<OpenedHeaders::HeldKey>>();
+	for (const auto &dek : wanted->deks) {
+		DekOf(context, dek.thumbprint, dek.wrapped, *keys, cache);
+	}
+	std::atomic_store(&checkpoint_keys_, std::shared_ptr<const std::vector<OpenedHeaders::HeldKey>>(std::move(keys)));
+}
+
 std::shared_ptr<const InMemoryTables> OpenedBackup::InMemory(ClientContext &context, bool *built) const {
 	RequireLogKey(context);	 // before the lock, as Fuzzy asks it
-	return Kept<InMemoryTables>(
-		context, in_memory_, built, "its memory-optimized tables", [this, &context](ReservedBytes &memory) {
-			memory.Hold(LOG_CURSOR_BYTES);
-			std::string root;
-			ContainerFiles files = CheckpointFilesOf(*headers_, *pages_->store, root);
-			const LogTailReader tail = headers_->LogTail();
-			try {
-				return std::make_shared<const InMemoryTables>(std::move(files), root, InMemoryLogOf(*headers_, tail),
-															  [&context]() {
-																  if (context.IsInterrupted()) {
-																	  throw InterruptException();
-																  }
-															  });
-			} catch (FileChangedError &) {
-				throw;
-			} catch (FormatError &e) {
-				throw FormatError("backup file \"" + headers_->Path(headers_->families.front()->file) +
-								  "\": its memory-optimized tables: " + WithoutPrefix(e));
-			}
-		});
+	const auto in_memory_error = [this](const FormatError &e) {
+		return FormatError("backup file \"" + headers_->Path(headers_->families.front()->file) +
+						   "\": its memory-optimized tables: " + WithoutPrefix(e));
+	};
+	try {
+		RequireCheckpointKeys(context);
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &e) {
+		throw in_memory_error(e);
+	}
+	return Kept<InMemoryTables>(context, in_memory_, built, "its memory-optimized tables",
+								[this, &context, &in_memory_error](ReservedBytes &memory) {
+									memory.Hold(LOG_CURSOR_BYTES);
+									std::string root;
+									ContainerFiles files = CheckpointFilesOf(*headers_, *pages_->store, root);
+									if (const auto keys = std::atomic_load(&checkpoint_keys_)) {
+										for (const auto &file : ReadCheckpointDeks()->files) {
+											files.at(file.first).key = keys->at(file.second).key;
+										}
+									}
+									const LogTailReader tail = headers_->LogTail();
+									try {
+										return std::make_shared<const InMemoryTables>(
+											std::move(files), root, InMemoryLogOf(*headers_, tail), [&context]() {
+												if (context.IsInterrupted()) {
+													throw InterruptException();
+												}
+											});
+									} catch (FileChangedError &) {
+										throw;
+									} catch (FormatError &e) {
+										throw in_memory_error(e);
+									}
+								});
 }
 
 void PutInCache(ObjectCache &cache, const std::string &key, const shared_ptr<OpenedBackup> &backup) {
@@ -2581,39 +2651,27 @@ std::shared_ptr<const InMemoryTables> StatementInMemory(ClientContext &context, 
 	return tables;
 }
 
-InMemorySealed SealedInMemory(const OpenedForStatement &opened) {
-	InMemorySealed result;
-	const OpenedHeaders &headers = opened.backup->Headers();
-	if (!headers.Tde()) {
-		return result;
-	}
+std::string InMemoryUnread(ClientContext &context, const OpenedForStatement &opened) {
 	try {
-		std::string guid;
-		const ContainerFiles files = CheckpointFilesOf(headers, *opened.backup->Pages().store, guid);
-		const auto *file = FindCheckpointFile(files, guid);
-		if (!file) {
-			return result;
-		}
-		if (CheckpointSealed(*file)) {
-			result.sealed = true;
-			return result;
-		}
-		const CheckpointRoot root = ReadCheckpointRoot(files, guid);
-		for (const auto &entry : root.files) {
-			file = entry.to == CHECKPOINT_NONE ? FindCheckpointFile(files, entry.guid) : nullptr;
-			result.sealed = result.sealed || (file && CheckpointSealed(*file));
-		}
-		for (const auto &table : root.tables) {
-			if (!table.durable) {
-				result.schema_only.insert(table.object_id);
-			}
-		}
+		opened.backup->RequireLogKey(context);
+		opened.backup->RequireCheckpointKeys(context);
 	} catch (FileChangedError &) {
 		throw;
-	} catch (FormatError &) {
-		return InMemorySealed();  // damage, not encryption: the scan says what
+	} catch (HeldKeyMovedError &) {
+		throw;
+	} catch (FormatError &e) {
+		return "its rows are not read: " + WithoutPrefix(e);
+	} catch (std::exception &e) {
+		// A key no secret holds, one that does not unwrap, a secrets service that refuses or is down: these tables'
+		// alone.
+		const ErrorData error(e);
+		if (error.Type() != ExceptionType::INVALID_INPUT && error.Type() != ExceptionType::PERMISSION &&
+			error.Type() != ExceptionType::IO && error.Type() != ExceptionType::HTTP) {
+			throw;
+		}
+		return "its rows are encrypted under TDE: " + error.RawMessage();
 	}
-	return result;
+	return std::string();
 }
 
 std::shared_ptr<const RecoveredBackup> StatementRecovered(ClientContext &context, const OpenedForStatement &opened,
@@ -3235,6 +3293,65 @@ void OpenedBackup::RequirePathLogKeys(ClientContext &context) const {
 	}
 }
 
+static const char *const A_DEK = "a backup of a TDE database, its DEK";
+
+std::shared_ptr<const ContentKey> OpenedBackup::DekOf(ClientContext &context, const Thumbprint &thumbprint,
+													  const std::vector<uint8_t> &wrapped,
+													  std::vector<OpenedHeaders::HeldKey> &kept,
+													  UnwrapCache &cache) const {
+	const OpenedHeaders &headers = *headers_;
+	auto in = [&](const std::vector<OpenedHeaders::HeldKey> &keys) -> std::shared_ptr<const ContentKey> {
+		for (const auto &k : keys) {
+			if (k.wrapped == wrapped) {
+				return k.key;
+			}
+		}
+		return nullptr;
+	};
+	if (auto key = in(kept)) {
+		return key;
+	}
+	std::shared_ptr<const ContentKey> key = headers.HeldLogKey(wrapped);
+	if (!key) {
+		if (const auto keys = std::atomic_load(&checkpoint_keys_)) {
+			key = in(*keys);
+		}
+	}
+	for (const auto &f : headers.families) {
+		if (!key && f->keys.dek && f->container_header.wrapped_dek == wrapped) {
+			key = f->keys.dek;
+		}
+	}
+	if (!key && tde_dek_held_.load(std::memory_order_acquire) && tde_dek_wrapped_ == wrapped) {
+		key = tde_dek_key_;
+	}
+	const std::string path = headers.Path(headers.families.front()->file);
+	if (key) {
+		RequireBackupKeySecret(context, path, thumbprint, A_DEK, key.get());
+	} else {
+		key = SelectContentKey(context, path, thumbprint, wrapped, A_DEK, &cache);
+	}
+	OpenedHeaders::HeldKey held;
+	held.wrapped = wrapped;
+	held.thumbprint = thumbprint;
+	held.key = key;
+	kept.push_back(std::move(held));
+	return key;
+}
+
+void OpenedBackup::RequireNotMoved(ClientContext &context, const std::vector<OpenedHeaders::HeldKey> &keys) const {
+	for (const auto &k : keys) {
+		try {
+			RequireBackupKeySecret(context, headers_->Path(headers_->families.front()->file), k.thumbprint, A_DEK,
+								   k.key.get());
+		} catch (HeldKeyMovedError &) {
+			throw;
+		} catch (MissingBackupKey &) {
+			// D4's refusal is the statement's that needs the key.
+		}
+	}
+}
+
 void OpenedBackup::RequireLogKey(ClientContext &context) const {
 	const OpenedHeaders &headers = *headers_;
 	if (!headers.EncryptedLog()) {
@@ -3262,44 +3379,13 @@ void OpenedBackup::RequireLogKey(ClientContext &context) const {
 			"backup file \"" + path + "\": its log is a TDE database's (the DEK wrapped by the certificate " +
 			ThumbprintHex(database_thumbprint) + "), encrypted, and the backup names no DEK to decrypt it");
 	}
-	const std::string what = "a backup of a TDE database, its DEK";
 	UnwrapCache cache;	// one unwrap a (secret, certificate, wrapped key) in this call
 	auto keys = std::make_shared<OpenedHeaders::LogKeys>();
-	// One key a wrapped key: a previous statement's, the pages' build's or the container's open's -- its secret asked
-	// again, as RequireKeysHeld asks the pages' (087 D4: no key is used for a statement whose session holds no secret
-	// for it; D13: under the secret that unwrapped it) --, else selected now (087 D3).
-	auto key_of = [&](const Thumbprint &thumbprint, const std::vector<uint8_t> &wrapped) {
-		for (const auto &k : keys->by_wrapped) {
-			if (k.wrapped == wrapped) {
-				return k.key;
-			}
-		}
-		std::shared_ptr<const ContentKey> key = headers.HeldLogKey(wrapped);
-		for (const auto &f : headers.families) {
-			if (!key && f->keys.dek && f->container_header.wrapped_dek == wrapped) {
-				key = f->keys.dek;
-			}
-		}
-		if (!key && tde_dek_held_.load(std::memory_order_acquire) && tde_dek_wrapped_ == wrapped) {
-			key = tde_dek_key_;
-		}
-		if (key) {
-			RequireBackupKeySecret(context, path, thumbprint, what, key.get());
-		} else {
-			key = SelectContentKey(context, path, thumbprint, wrapped, what, &cache);
-		}
-		OpenedHeaders::HeldKey held;
-		held.wrapped = wrapped;
-		held.thumbprint = thumbprint;
-		held.key = key;
-		keys->by_wrapped.push_back(std::move(held));
-		return key;
-	};
 	for (const auto &d : deks) {
-		keys->by_vlf[d.vlf] = key_of(d.thumbprint, d.wrapped);
+		keys->by_vlf[d.vlf] = DekOf(context, d.thumbprint, d.wrapped, keys->by_wrapped, cache);
 	}
 	if (!database_wrapped.empty()) {
-		keys->database = key_of(database_thumbprint, database_wrapped);
+		keys->database = DekOf(context, database_thumbprint, database_wrapped, keys->by_wrapped, cache);
 	}
 	headers.HoldLogKeys(std::move(keys));
 	if (query != DConstants::INVALID_INDEX) {
@@ -3337,16 +3423,10 @@ void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
 	// with nothing to drop the entry (the final review of #829). A secret gone (D4) is not: a statement that reads no
 	// log uses none of these keys, and one that does is refused by name in RequireLogKey.
 	if (const auto log = headers.HeldLogKeys()) {
-		for (const auto &k : log->by_wrapped) {
-			try {
-				RequireBackupKeySecret(context, headers.Path(headers.families.front()->file), k.thumbprint,
-									   "a backup of a TDE database, its DEK", k.key.get());
-			} catch (HeldKeyMovedError &) {
-				throw;
-			} catch (MissingBackupKey &) {
-				// D4's refusal is the statement's that reads the log.
-			}
-		}
+		RequireNotMoved(context, log->by_wrapped);
+	}
+	if (const auto checkpoint = std::atomic_load(&checkpoint_keys_)) {
+		RequireNotMoved(context, *checkpoint);
 	}
 }
 

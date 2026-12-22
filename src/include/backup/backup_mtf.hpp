@@ -104,6 +104,8 @@ struct MtfStream {
 constexpr size_t MSTL_HEADER_BYTES = 112;
 constexpr size_t MSTL_KEPT_BYTES = 4096;
 
+struct ContentKey;	// backup_crypto.hpp
+
 //! Spec 101 part 2 (E4, E5): a file of a memory-optimized filegroup's container, as the PH6S block's tree carries it:
 //! its pieces, each where it lies in the file and in the stream. A file with no bytes is not kept.
 struct ContainerPiece {
@@ -117,6 +119,8 @@ struct ContainerFile {
 	std::string path;  // "/$HKv2/{guid}.hkckp"; a code unit past ASCII is '?'
 	uint64_t size = 0;
 	std::vector<ContainerPiece> pieces;
+	//! The DEK its segments are encrypted under (a TDE database's backup carrying them as on disk); null in clear.
+	std::shared_ptr<const ContentKey> key;
 };
 
 struct MtfBlock {

@@ -1750,7 +1750,9 @@ flowchart BT
 - **Memory-optimized tables** (spec 101 part 2 step B-1) have no pages. `OpenedBackup` builds `InMemoryTables` once a
   backup, a cached stage: the checkpoint root its boot page names, with the DDL of the tail's LOP_HK records. A scan's
   `InMemoryScan` holds the row versions the tail ended and where the off-row values lie (`ReservedBytes`), and its
-  units -- a checkpoint DATA file each, one for the tail -- are read by a thread each. The tail is always applied.
+  units -- a checkpoint DATA file each, one for the tail -- are read by a thread each. The tail is always applied. A file
+  encrypted under TDE is decrypted a segment at a time, under the DEK its own header names (`ContainerFile::key`), the
+  keys selected again for every statement (`OpenedBackup::RequireCheckpointKeys`).
 - **The log tail read ahead** (spec 097 task 5): `LogTailCursor` reads the tail in 4 MiB chunks, one after another,
   and asks its stream once to read it in order (`RandomAccess::ReadInOrder`, DuckDB-free; null by default), telling
   it where before each chunk (`InOrderReads::Before`). A container maps the chunk to the file bytes its chain's reads
@@ -1905,7 +1907,7 @@ flowchart BT
   v1.5 (2019's and 2022's `CERTIFICATE`) with OpenSSL's implicit rejection only, every failure one message
   (`UnwrapContentKey`). An uncompressed TDE backup's pages are decrypted by `PageIndex::ReadPage` with the DEK
   its data file's SFIN names, else its boot page's (`OpenPagesOptions::tde_key`, `ApplyTde`), wherever
-  `m_flagBits` 0x0800 says so. The header is then the server's for a page in clear, so both forms read the same
+  `m_flagBits` 0x0800 or 0x0400 (a regenerated DEK's) says so. The header is then the server's for a page in clear, so both forms read the same
   page, and a page with a checksum is verified against it: one that does not verify (another DEK, damage) is a
   `PageVerifyError`, which `PageStore` makes an `UnreadablePageError`. The scan passes over such a page as it
   does a Pending one (its rows not read, one WARNING, refused under `fuzzy := 'error'`). Without a key,

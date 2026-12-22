@@ -13,6 +13,7 @@
 
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_checkpoint.hpp"
+#include "backup/backup_crypto.hpp"
 
 using namespace duckdb::mssql::backup;
 
@@ -119,6 +120,62 @@ bool Has(const std::string &text, const char *part) {
 	return text.find(part) != std::string::npos;
 }
 
+std::vector<uint8_t> FileBytes(const std::string &path) {
+	std::ifstream in(path, std::ios::binary);
+	return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+//! Files encrypted under TDE (step B-2): each chunk alone (ReadCheckpointChunks) is the chunk its whole segment gives.
+void Sealed() {
+	const std::string dir = "test/data/backup/in_memory_tde/";
+	const Image image = FileBytes(dir + "in_memory_tde_rotated.bak");
+	const MemoryAccess stream("rotated", image.data(), image.size());
+	const MtfLayout layout = WalkMtf(stream);
+	ContainerFiles files;
+	for (const auto &block : layout.blocks) {
+		AddContainerFiles(stream, block.container_files, files);
+	}
+	std::vector<PrivateKey> keys;
+	for (const char *name : {"sample_tde_cert.pvk", "sample_enc_cert.pvk"}) {
+		keys.push_back(ReadPrivateKey(FileBytes(dir + name), "test-only sample key 087!", "pvk"));
+	}
+	std::set<std::string> deks;
+	std::set<int> openers;
+	size_t sealed = 0, chunks = 0, same = 0;
+	for (auto &entry : files) {
+		ContainerFile &file = entry.second;
+		const CheckpointSeal seal = ReadCheckpointSeal(file);
+		if (!seal.sealed) {
+			continue;
+		}
+		sealed++;
+		for (size_t k = 0; k < keys.size() && !file.key; k++) {
+			try {
+				auto key = std::make_shared<ContentKey>(
+					UnwrapContentKey(keys[k], seal.wrapped.data(), seal.wrapped.size(), "a DEK"));
+				deks.insert(std::string(key->key.data(), key->key.data() + key->key.size()));
+				file.key = std::move(key);
+				openers.insert(static_cast<int>(k));
+			} catch (FormatError &) {
+			}
+		}
+		uint8_t kind = 0;
+		ReadContainerFile(file, 48, &kind, 1);
+		CheckpointReader reader(file, static_cast<CheckpointKind>(kind));
+		const uint8_t *data = nullptr;
+		size_t size = 0;
+		while (reader.NextChunk(data, size)) {
+			std::vector<uint8_t> alone(size + CHECKPOINT_CHUNK_HEADER);
+			ReadCheckpointChunks(file, reader.SegmentOffset(), reader.ChunkOffset(), alone.data(), alone.size());
+			chunks++;
+			same += std::memcmp(alone.data() + CHECKPOINT_CHUNK_HEADER, data, size) == 0;
+		}
+	}
+	std::cout << "  (" << sealed << " encrypted files, " << chunks << " chunks)" << std::endl;
+	Check(sealed > 3 && chunks > sealed && same == chunks, "a chunk decrypted alone is its segment's");
+	Check(deks.size() == 2 && openers.size() == 2, "files under two DEKs and two certificates");
+}
+
 }  // namespace
 
 int main() {
@@ -177,6 +234,7 @@ int main() {
 		}
 		Check(Has(error, "which the backup does not carry"), "a root the backup lacks is named");
 	}
+	Sealed();
 	std::cout << (failures ? "FAILED" : "passed") << std::endl;
 	return failures ? 1 : 0;
 }

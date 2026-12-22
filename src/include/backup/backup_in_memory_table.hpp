@@ -90,7 +90,8 @@ public:
 		const ContainerFile *file = nullptr;  // null: a LOP_HK record, at `lsn`
 		uint64_t offset = 0;				  // its first chunk's header
 		uint32_t size = 0;
-		bool pieces = false;  // a LARGE DATA file's
+		uint64_t segment = 0;  // the segment it lies in
+		bool pieces = false;   // a LARGE DATA file's
 		Lsn lsn;
 		uint64_t first = ~static_cast<uint64_t>(0);	 // the handles, lowest and highest
 		uint64_t last = 0;

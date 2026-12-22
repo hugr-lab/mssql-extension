@@ -83,9 +83,7 @@ Each of these is refused by name, before any value is returned:
   database): refused naming the container's flag word.
 - **A database file of a type other than data, log or a memory-optimized filegroup's container** in the file list
   (FILESTREAM, full-text): refused naming the file id.
-- **A memory-optimized table** (In-Memory OLTP) in a backup of a database under TDE taken `WITH` neither `COMPRESSION` nor
-  `CHECKSUM` (either makes the server decrypt it into the backup, which is read), or in a version of a log backup:
-  refused by name. From a full or a differential it reads as `RESTORE` gives it, the changes in the backup's own log included,
+- **A memory-optimized table** (In-Memory OLTP) in a version of a log backup: refused by name. From a full or a differential it reads as `RESTORE` gives it, the changes in the backup's own log included,
   with `recovery := true` or without. `mssql_backup_tables` marks it `is_memory_optimized`, its `row_count` NULL (the
   database's catalog holds none). Between two versions `mssql_backup_changed_tables` lists it as changed with its
   pages not listed (its changes are not in pages), never as unchanged.
@@ -292,6 +290,13 @@ its data — `mssql_backup_scan`, `mssql_backup_catalog`, the listings, `ATTACH`
 backup is, and named in a WARNING in `duckdb_logs` once per query; the versions are those of the files that
 remain, so their numbers depend on which secrets exist. When no full backup is left because the fulls need a
 key, the error names the first one and its certificate. A refresh after `CREATE SECRET` takes them in.
+
+**A database encryption key changed** (`ALTER DATABASE ENCRYPTION KEY REGENERATE`, or `ENCRYPTION BY` another certificate):
+the backup's pages are read with the current certificate's key. The log, and the files of memory-optimized tables in a
+backup taken `WITH` neither `COMPRESSION` nor `CHECKSUM`, can still be under an earlier certificate: give its key as a
+second secret. Without it, `mssql_backup_tables` says `decodable` false for the memory-optimized tables, naming the
+certificate, and the other tables are read. A backup taken while the server is still re-encrypting after `REGENERATE` holds pages under the
+earlier key: their rows are left out with a warning, and a table whose allocation pages are among them is refused.
 
 **A TDE database's log** is read under its DEK, with the same secret its pages need: its tail's fuzzy status, restore
 mode (`recovery := true`), a log version of a history whose log backups belong to a TDE database, and

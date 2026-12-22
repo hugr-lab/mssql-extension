@@ -21,7 +21,11 @@ static constexpr uint16_t MAGIC_2025 = 0x0e;
 static constexpr size_t SEGMENT_HEADER = 32;
 static constexpr size_t SEGMENT_BYTES_AT = 4;
 static constexpr size_t SEGMENT_CHUNKS_AT = 24;
-static constexpr size_t SEGMENT_SEALED_AT = 28;		// 0 in clear, 2 under TDE
+static constexpr size_t SEGMENT_SEALED_AT = 28;	 // 0 in clear, 1 or 2 under TDE
+// The DEK a TDE database's file names in its header block, as an MSTL block does: u32 20, the certificate's thumbprint,
+// u32 the wrapped key's bytes, the key (2022 and 2025 measured).
+static constexpr size_t HEADER_DEK_AT = 0x66;
+static constexpr size_t WRAPPED_MAX = 1024;
 static constexpr uint32_t SEGMENT_MAX = 64U << 20;	// 256 KB measured: a bound on what a damaged header allocates
 static constexpr size_t ROW_HEADER = 20;
 static constexpr size_t PIECE_HEADER = 30;
@@ -107,13 +111,41 @@ CheckpointReader::CheckpointReader(const ContainerFile &file, CheckpointKind kin
 	}
 }
 
-bool CheckpointSealed(const ContainerFile &file) {
-	uint8_t head[SEGMENT_HEADER];
-	if (file.size < HEADER_BLOCK + sizeof(head)) {
-		return false;
+CheckpointSeal ReadCheckpointSeal(const ContainerFile &file) {
+	CheckpointSeal seal;
+	if (file.size < HEADER_BLOCK) {
+		return seal;
 	}
-	ReadContainerFile(file, HEADER_BLOCK, head, sizeof(head));
-	return ByteReader(head, sizeof(head), "a checkpoint segment's header").U32(SEGMENT_SEALED_AT) != 0;
+	std::vector<uint8_t> head(static_cast<size_t>(std::min<uint64_t>(file.size, HEADER_BLOCK + SEGMENT_HEADER)));
+	ReadContainerFile(file, 0, head.data(), head.size());
+	const ByteReader r(head.data(), head.size(), "a checkpoint file's header");
+	seal.sealed = head.size() == HEADER_BLOCK + SEGMENT_HEADER && IsMagic(r.U16(HEADER_BLOCK)) &&
+				  r.U32(HEADER_BLOCK + SEGMENT_SEALED_AT) != 0;
+	const size_t key_at = HEADER_DEK_AT + 4 + seal.thumbprint.size() + 4;
+	const uint32_t wrapped = r.U32(key_at - 4);
+	if (r.U32(HEADER_DEK_AT) == seal.thumbprint.size() && wrapped > 0 && wrapped <= WRAPPED_MAX) {
+		std::memcpy(seal.thumbprint.data(), r.Bytes(HEADER_DEK_AT + 4, seal.thumbprint.size()), seal.thumbprint.size());
+		const uint8_t *key = r.Bytes(key_at, wrapped);
+		seal.wrapped.assign(key, key + wrapped);
+	}
+	return seal;
+}
+
+void ReadCheckpointChunks(const ContainerFile &file, uint64_t segment, uint64_t offset, uint8_t *dest, size_t count) {
+	if (!file.key) {
+		ReadContainerFile(file, offset, dest, count);
+		return;
+	}
+	const size_t cipher = file.key->BlockSize();
+	const uint64_t run = segment + SEGMENT_HEADER;
+	const size_t skip = static_cast<size_t>((offset - run) % cipher);
+	const size_t before = offset - skip == run ? 0 : cipher;  // the run's first block has the zero IV
+	std::vector<uint8_t> bytes(before + (skip + count + cipher - 1) / cipher * cipher);
+	ReadContainerFile(file, offset - skip - before, bytes.data(), bytes.size());
+	uint8_t iv[16] = {0};
+	std::memcpy(iv, bytes.data(), before);
+	DecryptCbc(*file.key, iv, bytes.data() + before, bytes.size() - before);
+	std::memcpy(dest, bytes.data() + before + skip, count);
 }
 
 bool CheckpointReader::NextSegment() {
@@ -132,11 +164,23 @@ bool CheckpointReader::NextSegment() {
 		throw FormatError(Where(next_segment_) + ": no valid segment (magic " + std::to_string(r.U16(0)) + ", " +
 						  std::to_string(bytes) + " bytes of " + std::to_string(left) + " left)");
 	}
-	if (r.U32(SEGMENT_SEALED_AT) != 0) {
-		throw FormatError(Where(next_segment_) + ": encrypted under TDE, not read yet");
+	const bool sealed = r.U32(SEGMENT_SEALED_AT) != 0;
+	if (sealed && !file_.key) {
+		throw FormatError(Where(next_segment_) + ": encrypted under TDE, and its DEK was not selected");
+	}
+	if (!sealed && file_.key) {
+		throw FormatError(Where(next_segment_) + ": a segment in clear in an encrypted file");
 	}
 	segment_.resize(bytes);
 	ReadContainerFile(file_, next_segment_, segment_.data(), bytes);
+	if (sealed) {
+		if ((bytes - SEGMENT_HEADER) % file_.key->BlockSize() != 0) {
+			throw FormatError(Where(next_segment_) + ": an encrypted segment of " + std::to_string(bytes) +
+							  " bytes, not a whole number of cipher blocks");
+		}
+		const uint8_t iv[16] = {0};
+		DecryptCbc(*file_.key, iv, segment_.data() + SEGMENT_HEADER, bytes - SEGMENT_HEADER);
+	}
 	segment_at_ = next_segment_;
 	next_segment_ += bytes;
 	chunk_at_ = SEGMENT_HEADER;
