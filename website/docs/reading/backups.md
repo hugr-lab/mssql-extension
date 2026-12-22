@@ -587,7 +587,8 @@ open. By default this reader does not replay it: it reads the tail and says, tab
 can differ from the restored database's (`recovery := true` replays it: [below](#reading-a-table-as-restore-gives-it)):
 
 - `dirty`: a transaction still open at the backup's end changed the table, and the copies of its
-  pages hold that change (`RESTORE` undoes it);
+  pages hold a change without its undo (`RESTORE` undoes it). A rollback still under way at the end has
+  undone part of its changes: a table whose copies hold every change with its undo, or neither, is not `dirty`;
 - `stale`: a committed transaction changed the table after its pages were copied, or on a page the
   backup does not hold (`RESTORE` redoes it); or a rolled-back one changed a page before its copy and
   undid it after (`RESTORE` redoes the undo). A rolled-back transaction whose changes and undo are all
@@ -607,9 +608,11 @@ changed. (The query above keeps a NULL status: the tail could not be read, so no
 The status counts the log's row changes -- inserts, deletes and updates of rows, a rollback's undo
 included --, a bulk load logged as page images (`INSERT … WITH (TABLOCK)` into a heap) and extents freed
 from a table (a small table's `TRUNCATE TABLE`), each also when a transaction rolled back after the copy
-undid it (a bulk load's pages freed, a `TRUNCATE`'s extents given back), or is still open (a `TRUNCATE` the
-`RESTORE` undoes: the table reads `dirty`). An index rebuilt while the backup ran frees its old
-extents the same way, so its table reads `stale` though its rows are the ones `RESTORE` gives. What the
+undid it (a bulk load's pages freed, a `TRUNCATE`'s extents given back: the table reads `stale` when its copies
+hold the load and not that), or is still open (a `TRUNCATE` the
+`RESTORE` undoes: the table reads `dirty`). Extents the server frees when it takes emptied pages out of an
+index are not counted: no row goes with them. An index rebuilt while the backup ran frees its old
+extents as a `TRUNCATE` does, and those are counted, so its table reads `stale` though its rows are the ones `RESTORE` gives. What the
 log records otherwise is not counted yet: a large table's `TRUNCATE` (its extents freed later, in the
 background), a partition switch and other DDL leave the tables they touched `consistent` (for now),
 though `RESTORE` would give them as those left them. A log whose blocks do not follow one another is not

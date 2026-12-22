@@ -855,6 +855,46 @@ int main() {
 		const FuzzySummary unlinked = SummarizeLogRecords(shrink("ShrinkD", true), first, last, checkpoint);
 		Check(unlinked.committed_after_checkpoint == 0 && unlinked.units.count(au) == 1,
 			  "the database not called changed by it, the unit still one the tail names");
+		// The free before the key's delete; then one of two units, a page of each unlinked; then one of them only.
+		std::vector<LogRecord> free_first = shrink("ShrinkD", true);
+		std::swap(free_first[1].lsn, free_first[2].lsn);
+		std::swap(free_first[1], free_first[2]);
+		const auto counted = [&](const std::vector<LogRecord> &r) {
+			const FuzzySummary s = SummarizeLogRecords(r, first, last, checkpoint);
+			return std::to_string(s.transactions.at(r[0].transaction).row_operations) + "/" +
+				   std::to_string(s.committed_after_checkpoint) + (s.Consistent() ? " consistent" : "");
+		};
+		Check(counted(free_first) == "0/0 consistent" && status(free_first, 2, 0).empty(),
+			  "the extent freed before the key is deleted: no flag, the database consistent: " + counted(free_first));
+		std::vector<LogRecord> two = {begin("ShrinkD"),
+									  record(3, log_op::DELETE_ROWS, log_context::INDEX_INTERIOR, 310, 2),
+									  record(4, log_op::SET_BITS, log_context::IAM, 300, 3),
+									  record(5, log_op::DELETE_ROWS, log_context::INDEX_INTERIOR, 311, 4),
+									  record(6, log_op::SET_BITS, log_context::IAM, 301, 5),
+									  record(7, log_op::COMMIT_XACT, 0, 0, 6)};
+		two[3].allocation_unit = two[4].allocation_unit = au + (1 << 16);
+		const std::string both = counted(two);
+		two[3].allocation_unit = au;
+		Check(both == "0/0 consistent" && counted(two) == "1/1",
+			  "pages of two units unlinked: neither unit's extents count; of one: the other's do: " + both + ", " +
+				  counted(two));
+		// A user's transaction of that name: a TRUNCATE's extents freed before the checkpoint and given back after it.
+		std::vector<LogRecord> given_back = {begin("ShrinkD"), record(3, log_op::SET_BITS, log_context::IAM, 300, 2),
+											 record(6, log_op::SET_BITS, log_context::IAM, 300, 2, true),
+											 record(7, log_op::ABORT_XACT, 0, 0, 0)};
+		std::vector<uint8_t> set_value(54, 0);
+		set_value[50] = set_value[52] = 1;
+		keep.push_back(set_value);
+		given_back[2].bytes = keep.back().data();
+		given_back[2].length = given_back[2].fixed_length = 54;
+		const FuzzySummary back = SummarizeLogRecords(given_back, first, last, at(4));
+		Check(back.rolled_back_after_checkpoint == 1 && !back.Consistent(),
+			  "extents a transaction named ShrinkD frees before the checkpoint and sets after it: counted");
+		// Its load rolled back, the undo of a key it inserted a delete too: its frees are the load's.
+		std::vector<LogRecord> named = loaded;
+		named[0] = begin("ShrinkD");
+		named.insert(named.begin() + 2, record(5, log_op::DELETE_ROWS, log_context::INDEX_INTERIOR, 310, 2, true));
+		Check(status(named, 4, 5) == "stale", "a load rolled back by a transaction named ShrinkD: stale");
 	}
 	std::cout << "each log block follows the one before it, across the streams (review of #591)" << std::endl;
 	{

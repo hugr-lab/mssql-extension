@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <set>
 
 namespace duckdb {
@@ -60,8 +61,9 @@ const char *const UNLINK_TRANSACTION = "ShrinkD";
 
 //! Extents freed by such a transaction of the index it unlinked a page of: no row went with them. By its name and by
 //! the key it deleted, not the name alone, which a user's transaction may have (its TRUNCATE deletes no key).
-bool FreesUnlinked(const FuzzySummary::Transaction &t, const LogRecord &r) {
-	return r.op == log_op::SET_BITS && t.unlinks != 0 && t.unlinks == r.allocation_unit;
+bool FreesUnlinked(const FuzzySummary &tail, const LogRecord &r) {
+	return r.op == log_op::SET_BITS && !tail.unlinked.empty() &&
+		   tail.unlinked.count(std::make_pair(r.transaction, r.allocation_unit)) != 0;
 }
 
 bool HoldsPageImage(const LogRecord &r) {
@@ -125,8 +127,10 @@ public:
 		} else if (IsTailIamSet(r)) {
 			NoteIamSet(t, r);
 		} else if (r.op == log_op::DELETE_ROWS && r.context == log_context::INDEX_INTERIOR && r.has_allocation_unit &&
-				   t.state == FuzzySummary::State::Open && t.name == UNLINK_TRANSACTION) {
-			t.unlinks = r.allocation_unit;
+				   !(r.flags & LogRecord::COMPENSATION) && t.state == FuzzySummary::State::Open &&
+				   t.name == UNLINK_TRANSACTION) {
+			// Not a compensation: a user's transaction of that name undoing its own insert of a key.
+			summary_.unlinked.emplace(r.transaction, r.allocation_unit);
 		}
 	}
 
@@ -139,7 +143,8 @@ public:
 	//! builder's set beside it. Its units' part kept as it grows (review of #748: walked at every poll, it was
 	//! quadratic in a tail that names a new unit in nearly every record).
 	uint64_t Bytes() const {
-		return FuzzySummary::FixedBytes(summary_) + unit_bytes_ + after_checkpoint_.size() * 48;
+		return FuzzySummary::FixedBytes(summary_) + unit_bytes_ + after_checkpoint_.size() * 48 + held_.size() * 80 +
+			   set_after_held_.size() * 48;
 	}
 
 	//! The last record read before LastLSN (zero for none), and its block's bytes.
@@ -151,6 +156,7 @@ public:
 	}
 
 	FuzzySummary Finish() {
+		CountHeld();
 		auto open = [&](uint64_t transaction) {
 			auto it = summary_.transactions.find(transaction);
 			return it != summary_.transactions.end() && it->second.state == FuzzySummary::State::Open;
@@ -251,16 +257,52 @@ private:
 		if (pages.insert(PageKeyOf(r)).second) {
 			unit_bytes_ += FuzzySummary::IAM_PAGE_BYTES;
 		}
-		if (t.row_operations && Newer(r.lsn, summary_.checkpoint)) {
-			t.after_checkpoint = true;
-			after_checkpoint_.insert(r.transaction);
+		if (Newer(r.lsn, summary_.checkpoint)) {
+			if (t.row_operations) {
+				t.after_checkpoint = true;
+				after_checkpoint_.insert(r.transaction);
+			} else {
+				// After extents freed and not counted yet: with them (CountHeld), if they are. One flag a transaction:
+				// extents it frees after this are after the checkpoint themselves.
+				auto h = held_.lower_bound(std::make_pair(r.transaction, uint64_t(0)));
+				if (h != held_.end() && h->first.first == r.transaction) {
+					set_after_held_.insert(r.transaction);
+				}
+			}
 		}
 	}
 
+	//! The extents a ShrinkD freed, counted as row changes but those of a unit it unlinked a page of: known once its
+	//! records are all read, the key's delete being before the free or after it (oluies's review of #872).
+	void CountHeld() {
+		for (const auto &h : held_) {
+			if (summary_.unlinked.count(h.first)) {
+				continue;
+			}
+			auto &t = summary_.transactions[h.first.first];
+			t.row_operations += h.second.frees;
+			if (h.second.after_checkpoint || set_after_held_.count(h.first.first)) {
+				t.after_checkpoint = true;
+				after_checkpoint_.insert(h.first.first);
+			}
+		}
+		held_.clear();
+		set_after_held_.clear();
+	}
+
 	void NoteRowChange(FuzzySummary::Transaction &t, const LogRecord &r) {
-		const bool rows = !FreesUnlinked(t, r);
-		t.row_operations += rows;
-		t.after_checkpoint = t.after_checkpoint || (rows && Newer(r.lsn, summary_.checkpoint));
+		const bool after = Newer(r.lsn, summary_.checkpoint);
+		if (r.op == log_op::SET_BITS && t.name == UNLINK_TRANSACTION) {
+			auto &held = held_[std::make_pair(r.transaction, r.allocation_unit)];
+			held.frees++;
+			held.after_checkpoint = held.after_checkpoint || after;
+		} else {
+			t.row_operations++;
+			t.after_checkpoint = t.after_checkpoint || after;
+			if (after) {
+				after_checkpoint_.insert(r.transaction);
+			}
+		}
 		const uint64_t page = PageKeyOf(r);
 		auto made = summary_.units.emplace(r.allocation_unit, FuzzySummary::Unit());
 		auto &unit = made.first->second;
@@ -274,13 +316,18 @@ private:
 		if (r.op == log_op::SET_BITS && unit.iam_pages.insert(page).second) {
 			unit_bytes_ += FuzzySummary::IAM_PAGE_BYTES;
 		}
-		if (rows && Newer(r.lsn, summary_.checkpoint)) {
-			after_checkpoint_.insert(r.transaction);
-		}
 	}
 
 	FuzzySummary summary_;
 	std::unordered_set<uint64_t> after_checkpoint_;
+	//! (transaction, unit): extents freed by a transaction named ShrinkD, until its records are all read (CountHeld).
+	struct HeldFrees {
+		uint32_t frees = 0;
+		bool after_checkpoint = false;	// one of them after CheckpointLSN
+	};
+	std::map<std::pair<uint64_t, uint64_t>, HeldFrees> held_;
+	std::unordered_set<uint64_t>
+		set_after_held_;  // transactions that set extents after CheckpointLSN and after a held free
 	//! MemoryBytes's measure of the summary's units, kept as they grow.
 	uint64_t unit_bytes_ = 0;
 	bool saw_checkpoint_ = false;
@@ -305,7 +352,7 @@ PageState CopyOf(const PageStore &pages, uint64_t key, Page &copy) {
 
 size_t FuzzySummary::FixedBytes(const FuzzySummary &summary) {
 	return sizeof(summary) + summary.aborted.Undone().MemoryBytes() + summary.version_bytes +
-		   summary.transactions.size() * (sizeof(Transaction) + 48) +
+		   summary.unlinked.size() * 64 + summary.transactions.size() * (sizeof(Transaction) + 48) +
 		   summary.formatted.size() * (sizeof(uint64_t) + 2 * sizeof(void *)) +
 		   summary.formatted.bucket_count() * sizeof(void *);
 }
@@ -431,11 +478,10 @@ uint64_t PageSketch::Estimate() const {
 //!   its extents freed (PFS, GAM, its IAM), and read consistent with the copy's rows gone. An index rebuild frees
 //!   the old unit's extents the same way, and reads stale with its rows as the RESTORE's: the price of not missing
 //!   a TRUNCATE. The extents of index pages the server unlinks once emptied are not one (FreesUnlinked, the caller's:
-//!   it takes the transaction). Extents allocated (bits set)
-//!   are not counted: an allocation may commit on its own (AllocFirstPage, a transaction of the system's) while the
-//!   rows put there stay open, which a RESTORE undoes -- the table equal, read stale. Extents set where the same
-//!   transaction freed some widen that change instead (IsTailIamSet: a rolled-back TRUNCATE's compensation, review
-//!   of #619).
+//!   it asks the summary's set of transactions and units). Extents allocated (bits set) are not counted: an allocation
+//!   may commit on its own (AllocFirstPage, a transaction of the system's) while the rows put there stay open, which a
+//!   RESTORE undoes -- the table equal, read stale. Extents set where the same transaction freed some widen that change
+//!   instead (IsTailIamSet: a rolled-back TRUNCATE's compensation, review of #619).
 //! Still not counted, the table read consistent where a RESTORE differs: a large table's TRUNCATE (a deferred
 //! drop: the rowset replaced, its extents freed later, maybe past LastLSN), a partition switched in the tail, pages
 //! freed from a mixed extent (the IAM's single-page slots); a schema change shows on the system tables' rows only
@@ -638,7 +684,7 @@ public:
 		if (iam_page ? pass_ != 0 : (passes_ > 1 && Mix(page) % passes_ != pass_)) {
 			return;
 		}
-		if (row && FreesUnlinked(t->second, r)) {
+		if (row && FreesUnlinked(summary_, r)) {
 			return;
 		}
 		UnitShowing &shows = out_[r.allocation_unit];

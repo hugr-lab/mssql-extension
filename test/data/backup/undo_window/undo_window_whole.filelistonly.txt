@@ -1,4 +1,4 @@
 LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
 -----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
-bak_undo_window|/var/opt/mssql/data/bak_undo_window.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|D1BB6850-325E-4C49-9A61-990B9FC6B564|0|0|4521984|4096|1|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
-bak_undo_window_log|/var/opt/mssql/data/bak_undo_window_log.ldf|L|NULL|8388608|2199023255552|2|0|0|AF8CD99A-D26C-4025-8EC2-895BA87E054B|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+bak_undo_window|/var/opt/mssql/data/bak_undo_window.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|95978EAC-5829-478F-AE5A-E7A09F43E909|0|0|6225920|4096|1|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+bak_undo_window_log|/var/opt/mssql/data/bak_undo_window_log.ldf|L|NULL|75497472|2199023255552|2|0|0|E0361662-210B-4EC9-8251-C3DA572374FB|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

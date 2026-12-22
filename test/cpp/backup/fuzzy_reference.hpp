@@ -34,10 +34,29 @@ struct Pairs {
 	std::vector<Row> rows;
 };
 
-//! Extents freed with an emptied index page (ShrinkD), as the summary tells them: no change of rows.
-inline bool Unlinked(const FuzzySummary &summary, const LogRecord &r) {
-	auto t = summary.transactions.find(r.transaction);
-	return r.op == log_op::SET_BITS && t != summary.transactions.end() && t->second.unlinks == r.allocation_unit;
+//! (transaction, unit): the units a ShrinkD deletes an emptied index page's key of, from the records themselves.
+typedef std::set<std::pair<uint64_t, uint64_t>> UnlinkedUnits;
+
+inline UnlinkedUnits UnlinkedOf(const std::vector<LogRecord> &records, const FuzzySummary &summary) {
+	UnlinkedUnits out;
+	for (const auto &r : records) {
+		auto t = summary.transactions.find(r.transaction);
+		if (t == summary.transactions.end() || t->second.name != "ShrinkD" || t->second.begin.IsZero() ||
+			(!summary.last.IsZero() && summary.last <= r.lsn) || !(t->second.begin <= r.lsn) ||
+			(!t->second.end.IsZero() && t->second.end <= r.lsn)) {
+			continue;
+		}
+		if (r.op == log_op::DELETE_ROWS && r.context == log_context::INDEX_INTERIOR && r.has_allocation_unit &&
+			!(r.flags & LogRecord::COMPENSATION)) {
+			out.insert(std::make_pair(r.transaction, r.allocation_unit));
+		}
+	}
+	return out;
+}
+
+//! Extents freed with an emptied index page: no change of rows.
+inline bool Unlinked(const UnlinkedUnits &unlinked, const LogRecord &r) {
+	return r.op == log_op::SET_BITS && unlinked.count(std::make_pair(r.transaction, r.allocation_unit)) != 0;
 }
 
 inline bool Newer(const Lsn &a, const Lsn &b) {
@@ -61,12 +80,13 @@ inline Pairs PairsOf(const std::vector<LogRecord> &records, const FuzzySummary &
 	std::map<uint64_t, std::map<uint64_t, std::vector<FuzzySummary::Change>>> changes;
 	std::map<Key, size_t> index;
 	Pairs out;
+	const UnlinkedUnits unlinked = UnlinkedOf(records, summary);
 	for (const auto &r : records) {
 		if ((!summary.last.IsZero() && summary.last <= r.lsn) || r.transaction == 0) {
 			continue;
 		}
 		const bool row = IsTailRowChange(r);
-		if (row && Unlinked(summary, r)) {
+		if (row && Unlinked(unlinked, r)) {
 			continue;
 		}
 		if (row && !summary.IsIamPage(r.allocation_unit, (static_cast<uint64_t>(r.file) << 32) | r.page)) {
@@ -273,13 +293,14 @@ inline std::map<uint64_t, TransactionFacts> TransactionsOf(const std::vector<Log
 														   const FuzzySummary &summary) {
 	std::map<uint64_t, TransactionFacts> out;
 	std::set<std::tuple<uint64_t, uint64_t, uint64_t>> changed;	 // unit, page, transaction
+	const UnlinkedUnits unlinked = UnlinkedOf(records, summary);
 	for (const auto &r : records) {
 		if ((!summary.last.IsZero() && summary.last <= r.lsn) || r.transaction == 0) {
 			continue;
 		}
 		const uint64_t page = (static_cast<uint64_t>(r.file) << 32) | r.page;
 		const auto key = std::make_tuple(r.allocation_unit, page, r.transaction);
-		if (IsTailRowChange(r) && Unlinked(summary, r)) {
+		if (IsTailRowChange(r) && Unlinked(unlinked, r)) {
 			continue;
 		}
 		if (IsTailRowChange(r)) {
