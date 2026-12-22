@@ -46,7 +46,13 @@ void AbortedTransactions::Take(const LogRecord &record) {
 	if (record.op != log_op::XACT_CKPT || (!nested && record.context != log_context::ABORTED)) {
 		return;
 	}
-	const auto lists = RowLogElements(record, "the log's list of aborted transactions");
+	std::vector<LogElement> lists;
+	try {
+		lists = RowLogElements(record, "the log's list of aborted transactions");
+	} catch (const FormatError &e) {
+		doubt_ = e.what();
+		return;
+	}
 	if (lists.empty()) {
 		doubt_ = "a list of aborted transactions with no contents";	 // one that names none has an element of no bytes
 		return;

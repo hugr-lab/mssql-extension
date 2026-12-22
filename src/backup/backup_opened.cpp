@@ -3356,9 +3356,9 @@ static void TakeStages(ClientContext &context, OpenedCatalog &catalog) {
 
 //! Accelerated database recovery: a catalog row whose earlier version was not found, or an aborted transactions' list
 //! not known, said once a statement: the tables may then be described, and read, as an aborted transaction left them.
-static void SayUnresolved(ClientContext &context, const OpenedCatalog &catalog) {
+static void SayUnresolved(ClientContext &context, const OpenedCatalog &catalog, const std::string &fuzzy) {
 	const std::string why = catalog.pages->store->Unresolved();
-	if (!why.empty()) {
+	if (!why.empty() && FuzzyModeOf(context, fuzzy, "mssql backup") != FuzzyMode::Ignore) {
 		DUCKDB_LOG_WARNING(context,
 						   "backup file \"%s\": rows of aborted transactions (accelerated database recovery) may be "
 						   "read as the pages have them: %s",
@@ -3367,7 +3367,7 @@ static void SayUnresolved(ClientContext &context, const OpenedCatalog &catalog) 
 }
 
 std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const AttachedBackup &attached,
-												   int8_t call_validate) {
+												   int8_t call_validate, const std::string &fuzzy) {
 	std::unique_ptr<OpenedCatalog> catalog(new OpenedCatalog());
 	catalog->opened = OpenAttached(context, attached, call_validate);
 	TakeStages(context, *catalog);
@@ -3376,7 +3376,7 @@ std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const
 	catalog->attached_final = attached.copied_model ? attached.model : nullptr;
 	catalog->wants_schema = attached.wants_schema;
 	catalog->objects = attached.objects;
-	SayUnresolved(context, *catalog);
+	SayUnresolved(context, *catalog, fuzzy.empty() ? AttachedFuzzy(context, attached.name) : fuzzy);
 	return catalog;
 }
 
@@ -3416,7 +3416,7 @@ std::shared_ptr<const CatalogModel> WholeModel(const OpenedCatalog &catalog, con
 std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const std::vector<std::string> &paths_p,
 												 bool with_model, const CatalogScope &scope,
 												 const std::vector<std::string> &diff_p, const BackupAt &at,
-												 const LogSteps &logs_p) {
+												 const LogSteps &logs_p, const std::string &fuzzy) {
 	FileValidationScope validation(at.validate_cache);	// PR 3b: the call's, over an outer one
 	std::vector<std::string> paths = paths_p;
 	std::vector<std::string> diff = diff_p;
@@ -3430,7 +3430,7 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 			}
 			RequireSetPositions(diff, at, attached.get());
 			RequireAttachedLayout(context, *attached, paths.front(), at);
-			return OpenAttachedCatalog(context, *attached, at.validate_cache);
+			return OpenAttachedCatalog(context, *attached, at.validate_cache, fuzzy);
 		}
 	}
 	std::unique_ptr<OpenedCatalog> catalog(new OpenedCatalog());
@@ -3462,7 +3462,7 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 							  ": " + WithoutPrefix(e));
 		}
 	}
-	SayUnresolved(context, *catalog);
+	SayUnresolved(context, *catalog, fuzzy);
 	return catalog;
 }
 

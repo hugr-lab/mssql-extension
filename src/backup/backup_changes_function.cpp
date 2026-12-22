@@ -479,7 +479,8 @@ shared_ptr<CachedTruncates> TruncatesOf(ClientContext &context, const std::vecto
 TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &paths,
 						const std::vector<std::string> &diff_paths, const Value &start_value, const Value &end_value,
 						const char *function, bool open_same, bool recovery, int8_t strict_layout, uint32_t position,
-						uint32_t diff_position, bool position_given, bool diff_position_given, int8_t validate_cache) {
+						uint32_t diff_position, bool position_given, bool diff_position_given, int8_t validate_cache,
+						const std::string &fuzzy) {
 	TwoStates states;
 	// PR 3b: the call's, else an attached backup's ATTACH option -- every file of the pair opened under it.
 	states.validate_cache =
@@ -494,9 +495,10 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 		layout.position = position;
 		layout.position_given = position_given;
 		layout.diff_position_given = diff_position_given;
-		states.old_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), {}, layout);
+		states.old_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), {}, layout, LogSteps(), fuzzy);
 		layout.diff_position = diff_position;
-		states.new_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), diff_paths, layout);
+		states.new_catalog =
+			OpenBackupCatalog(context, paths, true, CatalogScope(), diff_paths, layout, LogSteps(), fuzzy);
 		// Spec 089 PR 1c (review of #823): the differential's tail -- from the oldest transaction open at its start, so
 		// a commit there whose BEGIN is earlier is no TRUNCATE read here (LoggedTruncates::Merge).
 		TwoStates::LoggedSet set;
@@ -626,7 +628,7 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 				}
 				RequireAttachedLayout(context, *backup, paths.front(), layout);
 				std::shared_ptr<OpenedCatalog> catalog(
-					OpenAttachedCatalog(context, *backup, layout.validate_cache).release());
+					OpenAttachedCatalog(context, *backup, layout.validate_cache, fuzzy).release());
 				// Every object's model: what rowset owners are found in, between two states only.
 				if (backup->objects && start != end) {
 					(number == start ? states.old_whole : states.new_whole) =
@@ -651,7 +653,7 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 				logs.push_back({history->backups[step].paths, history->backups[step].position});
 			}
 			std::shared_ptr<OpenedCatalog> catalog(
-				OpenBackupCatalog(context, full, true, CatalogScope(), diff, sets, logs).release());
+				OpenBackupCatalog(context, full, true, CatalogScope(), diff, sets, logs, fuzzy).release());
 			CheckVersionFiles(*catalog->opened.backup, *history, v, "the backups \"" + paths.front() + "\"", false);
 			return catalog;
 		};

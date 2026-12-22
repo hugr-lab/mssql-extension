@@ -37,21 +37,25 @@ whose last list is one short: a transaction aborted after that checkpoint. It is
 ## The row's version tag
 
 The 14 bytes statusA 0x40 announces: `u32 A, u16 F, u16 S, 6-byte xid`. It follows the record's body; in a version
-ghost (0x4E) it is at byte 1. The low 4 bits of F are the kind:
+ghost (0x4E) it is at byte 1. The low 5 bits of F are the kind, the
+11 above them the number of bytes after the tag that are the version before (not where A's top bit is set):
 
 | kind | the earlier version |
 |---|---|
 | any, A's top bit set | in `sys.persistent_version_store`: page `A & 0x7fffffff`, file F (the whole u16, no kind in it), slot S. The row there has the whole earlier record in `row_version`, with a tag of its own, and the nested id that changed it in `subid_push`. A long version goes on in the row `sec_version_rid` names. A PAGE table's stored versions are in ROW form |
-| 1 with S = 0xfffc | the record itself: a delete that changed no byte. A is the nested id |
-| 2 | a difference after the tag: u32 count (0, 1, 2 seen; 0: only the tag changed), per part u32 new length and u32 old length, then per part u16 new offset and u16 old offset, up to a multiple of 8, 4 bytes not understood, the old bytes of each part. A is the nested id |
+| 1 with S = 0xfffc | of length 0, the record itself: a delete that changed no byte. Of another length, the whole record before: a short row's, where a difference would be longer (18 tables of short rows, clustered and heaps, uncompressed, ROW and PAGE, on 2019, 2022 and 2025). A is the nested id |
+| 2 | a difference after the tag: u32 count (0 to 8 seen; 0: only the tag changed), per part u32 new length and u32 old length, then per part u16 new offset and u16 old offset, 4 bytes a part not understood, the old bytes of each part: they begin at 4 + 16 * count (1,000 rows of each count from 1 to 8 on 2019, 2022 and 2025). A is the nested id |
 | 3 | none, the row was inserted. A is the nested id |
 
-Bytes after a tag of kind 1 are leftovers. Only the kinds above were met.
+What lies beside a row of a PAGE page is of the row's ROW form, not of the page's bytes: the page may have been compressed
+after the change (found by session 090; k_late and w_late of the adr fixture). A row that had a tag already when it was
+changed keeps its version in the version store. Bytes past the length are leftovers. A CD record is padded to 9 bytes, and its difference is of the padded one. Only the
+kinds above were met.
 
 ## Reading a row
 
 1. No tag, or a transaction that did not abort: the row is as it stands (a ghost is no row).
-2. Aborted: kind 3, no row; kind 2, put the old bytes back; kind 1 in the row, the record as it is, a row again; kind 1, take the earlier record and start again from 1.
+2. Aborted: kind 3, no row; kind 2, put the old bytes back; kind 1 of length 0, the record as it is, a row again; kind 1 of another length, or the version store's, take the earlier record and start again from 1.
 
 A forwarding stub has no tag; the forwarded record is resolved. A ghost whose transaction aborted is a row again.
 
@@ -102,7 +106,7 @@ The tags, the lists and the version store row's columns the prototype uses are l
 ## Not measured
 
 A clustered columnstore's delete bitmaps and delta stores (097's prototype reads them); `persistent_version_store_long_term`;
-a difference of more than two parts; a list over several records; transactions open at the backup's end; what the version
+a list over several records; transactions open at the backup's end; what the version
 store's reads cost on a remote backup.
 
 The prototypes (`adr_*.py`) read their backups from `work/`, a directory of the generated fixtures' copies.

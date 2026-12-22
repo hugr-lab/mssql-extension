@@ -8,6 +8,7 @@
 
 #include "backup/backup_versions.hpp"
 
+#include "backup/backup_cd_writer.hpp"
 #include "backup/backup_page.hpp"
 #include "backup/backup_record.hpp"
 
@@ -37,8 +38,8 @@ constexpr size_t STORE_FIXED = 44;
 constexpr size_t STORE_TRANSACTION = 4;
 constexpr size_t STORE_NESTED = 20;
 constexpr size_t STORE_REST = 36;
-//! A difference with more parts than were met is not read.
-constexpr uint32_t MAX_PARTS = 2;
+//! A difference's bytes a part before the old ones: two lengths, two offsets, four not understood.
+constexpr size_t PART_BYTES = 16;
 //! A row's versions are walked this far: a crafted pointer could name its own row.
 constexpr size_t MAX_STEPS = 100000;
 constexpr size_t CD_MIN_RECORD = 9;
@@ -53,15 +54,15 @@ bool Missing(ResolvedRecord &out, VersionMissing missing, const std::string &why
 }
 
 //! The record before the difference that follows its tag: `record`'s `body` bytes with each part's old bytes put back.
-//! `rest` bytes follow the tag. A difference of no parts changed the tag alone.
+//! The difference is of `rest` bytes, all of them its own. A difference of no parts changed the tag alone.
 bool Undo(const uint8_t *record, size_t body, const uint8_t *diff, size_t rest, ResolvedRecord &out) {
 	const uint32_t n = rest >= 4 ? U32(diff) : 0;
-	if (rest < 4 || n > MAX_PARTS) {
-		return Missing(out, VersionMissing::Unknown, "a difference of " + std::to_string(n) + " parts");
+	if (rest < 4 || n > (rest - 4) / PART_BYTES) {
+		return Missing(out, VersionMissing::Unknown, "a difference that runs past its page");
 	}
 	const size_t offsets = 4 + 8u * n;
-	// The offsets, up to 8 bytes, four bytes not understood, then every part's old bytes.
-	size_t old_at = ((offsets + 4u * n + 7) & ~static_cast<size_t>(7)) + 4;
+	// The lengths of every part, their offsets, the bytes not understood, then every part's old bytes.
+	size_t old_at = 4 + PART_BYTES * n;
 	out.bytes.clear();
 	size_t from = 0;
 	for (uint32_t i = 0; i < n; i++) {
@@ -82,6 +83,9 @@ bool Undo(const uint8_t *record, size_t body, const uint8_t *diff, size_t rest, 
 		out.bytes.insert(out.bytes.end(), diff + old_at, diff + old_at + old_size);
 		old_at += old_size;
 		from = new_offset + new_size;
+	}
+	if (old_at != rest) {
+		return Missing(out, VersionMissing::Unknown, "a difference of another length than its tag says");
 	}
 	out.bytes.insert(out.bytes.end(), record + from, record + body);
 	return true;
@@ -117,7 +121,7 @@ VersionTag::Kind VersionTag::Which() const {
 	if ((slot | 0x2000) != 0xFFFC) {  // 0xFFFC and 0xDFFC are met, the same otherwise
 		return Kind::Other;			  // another database's row versioning, or a form not met
 	}
-	switch (form & 0x0F) {
+	switch (form & 0x1F) {	// the bits above are Length()
 	case 1:
 		return Kind::Same;
 	case 2:
@@ -358,7 +362,7 @@ bool VersionResolver::Follow(const VersionTag &tag, const char *what, uint32_t &
 }
 
 void VersionResolver::Resolve(const uint8_t *record, size_t limit, TaggedForm form, const char *what,
-							  ResolvedRecord &out, const RecordPlace *place) {
+							  ResolvedRecord &out, const RecordPlace *place, const PageCompression *ci) {
 	out.outcome = ResolvedRecord::Outcome::AsStored;
 	out.missing = VersionMissing::None;
 	out.row_form = false;
@@ -366,6 +370,7 @@ void VersionResolver::Resolve(const uint8_t *record, size_t limit, TaggedForm fo
 	const uint8_t *at = record;
 	bool followed = false;
 	VersionTag kept;
+	size_t stored = 0;	// the steps into the version store: a loop has one of them at least
 	for (size_t step = 0; step < MAX_STEPS; step++) {
 		Parts p;
 		try {
@@ -417,16 +422,33 @@ void VersionResolver::Resolve(const uint8_t *record, size_t limit, TaggedForm fo
 		}
 		if (kind == VersionTag::Kind::Stored) {
 			// A crafted version may name itself, or one before it: compared with one kept at every power of two.
-			if (step && p.tag.address == kept.address && p.tag.form == kept.form && p.tag.slot == kept.slot) {
+			if (stored && p.tag.address == kept.address && p.tag.form == kept.form && p.tag.slot == kept.slot) {
 				Missing(out, VersionMissing::Unknown, "versions that name one another");
 				return;
 			}
-			if ((step & (step - 1)) == 0) {
+			if ((stored & (stored - 1)) == 0) {
 				kept = p.tag;
 			}
+			stored++;
 			out.bytes.swap(step_);
 			at = out.bytes.data();
 			limit = out.bytes.size();
+			followed = true;
+			out.row_form = form == TaggedForm::Compressed;
+			continue;
+		}
+		const size_t after = p.body + VERSION_TAG_BYTES;
+		const size_t length = p.tag.Length();
+		if (length > limit - after) {
+			Missing(out, VersionMissing::Unknown, "a version beside its row that runs past its page");
+			return;
+		}
+		if (kind == VersionTag::Kind::Same && length) {
+			// The whole record before, where a difference would be no shorter: a short row's.
+			step_.assign(at + after, at + after + length);
+			out.bytes.swap(step_);
+			at = out.bytes.data();
+			limit = length;
 			followed = true;
 			out.row_form = form == TaggedForm::Compressed;
 			continue;
@@ -441,8 +463,22 @@ void VersionResolver::Resolve(const uint8_t *record, size_t limit, TaggedForm fo
 		if (kind == VersionTag::Kind::Same) {
 			out.bytes.assign(at, at + p.body);
 		} else {
-			const size_t after = p.body + VERSION_TAG_BYTES;
-			if (!Undo(at, p.body, at + after, limit - after, out)) {
+			const uint8_t *now = at;
+			size_t body = p.body;
+			if (form == TaggedForm::Compressed && ci && ci->present && !out.row_form) {
+				row_form_.clear();
+				body = CdRecordRowForm(cd_, ci, row_form_, values_, what) - VERSION_TAG_BYTES;	// cd_ is `at`, tagged
+				now = row_form_.data();
+				out.row_form = true;
+			}
+			// A CD record is padded to its least length, and the difference is of the padded one.
+			uint8_t padded[CD_MIN_RECORD] = {};
+			if (form == TaggedForm::Compressed && body < CD_MIN_RECORD) {
+				std::copy(now, now + body, padded);
+				now = padded;
+				body = CD_MIN_RECORD;
+			}
+			if (!Undo(now, body, at + after, length, out)) {
 				return;
 			}
 		}

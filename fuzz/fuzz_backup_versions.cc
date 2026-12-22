@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "backup/backup_bytes.hpp"
+#include "backup/backup_cd_record.hpp"
 #include "backup/backup_page.hpp"
 #include "backup/backup_versions.hpp"
 
@@ -73,6 +74,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		return 0;
 	}
 	const size_t slot_array = PAGE_SIZE - 2 * slots;
+	PageCompression ci;	 // a PAGE page's, where its header says there is one
+	if (form == TaggedForm::Compressed && (page[2] & 0x80)) {
+		try {
+			ReadPageCompression(page, PAGE_SIZE, slot_array, "fuzz", ci);
+		} catch (const FormatError &) {
+			return 0;
+		}
+	}
 	ResolvedRecord out;
 	for (size_t s = 0; s < slots; s++) {
 		const size_t offset = static_cast<size_t>(page[PAGE_SIZE - 2 - 2 * s] | (page[PAGE_SIZE - 1 - 2 * s] << 8));
@@ -84,7 +93,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		place.page = 1;
 		place.slot = static_cast<uint16_t>(s);
 		try {
-			resolver.Resolve(page + offset, slot_array - offset, form, "fuzz", out, flags & 4 ? &place : nullptr);
+			resolver.Resolve(page + offset, slot_array - offset, form, "fuzz", out, flags & 4 ? &place : nullptr, &ci);
 		} catch (const FormatError &) {
 			continue;
 		}

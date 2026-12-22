@@ -155,14 +155,14 @@ std::vector<uint16_t> SlotOffsets(const Page &page, const std::string &what, boo
 //! A record with a version tag (accelerated database recovery) as its row is without the aborted transactions: false
 //! for no row; `rebuilt` when it is in `out.bytes`. One whose version is not found is read as it lies, and noted.
 bool ResolveRow(const Page &page, PageVersions &versions, uint16_t offset, TaggedForm form, const std::string &what,
-				ResolvedRecord &out, bool &rebuilt) {
+				ResolvedRecord &out, bool &rebuilt, const PageCompression *ci = nullptr) {
 	rebuilt = false;
 	const uint8_t *record = page.bytes.data() + offset;
 	VersionResolver *resolver = PageVersions::Tagged(record, form) ? versions.Of(page) : nullptr;
 	if (!resolver) {
 		return true;
 	}
-	resolver->Resolve(record, PAGE_SIZE - 2u * page.header.slot_count - offset, form, what.c_str(), out);
+	resolver->Resolve(record, PAGE_SIZE - 2u * page.header.slot_count - offset, form, what.c_str(), out, nullptr, ci);
 	if (out.outcome == ResolvedRecord::Outcome::NotFound) {
 		page.versions->NoteUnresolved(what + ": " + out.why);
 	}
@@ -205,7 +205,7 @@ void CompressedPageRows(const Page &page, const RowsetLayout &layout, const std:
 							  " that runs past the next record's start (" + std::to_string(*next) + ")");
 		}
 		bool rebuilt = false;
-		if (!ResolveRow(page, versions, offset, TaggedForm::Compressed, what, resolved, rebuilt)) {
+		if (!ResolveRow(page, versions, offset, TaggedForm::Compressed, what, resolved, rebuilt, &ci)) {
 			continue;
 		}
 		if (rebuilt) {

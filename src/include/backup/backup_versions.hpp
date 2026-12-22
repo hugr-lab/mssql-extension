@@ -38,7 +38,7 @@ constexpr size_t VERSION_TAG_BYTES = 14;
 struct VersionTag {
 	enum class Kind : uint8_t {
 		Stored,		 // the version before is in the version store, at File() : Page() : slot
-		Same,		 // the record itself: a delete that changed no byte
+		Same,		 // the record itself (Length() 0: a delete that changed no byte), or whole after the tag
 		Difference,	 // the bytes it replaced follow the tag
 		Inserted,	 // none: the transaction inserted the row
 		Other,		 // a form not met: never taken for one of the others
@@ -55,6 +55,10 @@ struct VersionTag {
 	}
 	uint16_t File() const {
 		return form;
+	}
+	//! The bytes that follow the tag and are the version before: a whole record, or a difference. Not a Stored one's.
+	size_t Length() const {
+		return form >> 5;
 	}
 	//! The nested id that made the change; of a Stored one it is in the version store's row instead (subid_push).
 	uint32_t Nested() const {
@@ -131,8 +135,8 @@ struct ResolvedRecord {
 	};
 	Outcome outcome = Outcome::AsStored;
 	std::vector<uint8_t> bytes;	 // the caller's, reused from a record to the next
-	//! A Compressed record rebuilt from the version store: in ROW form whatever its page's (measured on PAGE tables),
-	//! so the page's anchor and dictionary are not to be applied to it.
+	//! A Compressed record rebuilt from the version store, or from what lies beside it on a PAGE page: in ROW form
+	//! whatever its page's (measured on PAGE tables), so the page's anchor and dictionary are not to be applied to it.
 	bool row_form = false;
 	//! The record is what a deleted moved row left (a ghost forwarded record): `home` is where the row was first, its
 	//! place whatever form the version is of (a version from before the move has no back pointer).
@@ -154,9 +158,10 @@ public:
 	//! forwarding stub, whose row is resolved where it lives. `place` is where it lies: a ghost forwarded record is
 	//! left both by a delete of a heap's moved row and by its move to a third place, and only the stub where the row
 	//! was first, naming this place or another, tells whose the row is (without `place` such a record is NotFound). A
-	//! malformed one is a FormatError naming `what`.
+	//! malformed one is a FormatError naming `what`. `ci`: a Compressed record's page's compression information,
+	//! against whose ROW form its difference is (the page may have been compressed after the change).
 	void Resolve(const uint8_t *record, size_t limit, TaggedForm form, const char *what, ResolvedRecord &out,
-				 const RecordPlace *place = nullptr);
+				 const RecordPlace *place = nullptr, const PageCompression *ci = nullptr);
 	//! Whether a record of the page (PAGE_SIZE bytes) has a tag naming one of the transactions, nothing resolved: what
 	//! a reader that passes over pages of the same bytes asks first.
 	bool PageHolds(const uint8_t *page, TaggedForm form, const char *what);
@@ -188,6 +193,8 @@ private:
 	VersionPages &pages_;
 	std::list<std::pair<uint64_t, std::vector<uint8_t>>> kept_;	 // the page read last first
 	std::vector<uint8_t> step_;
+	std::vector<uint8_t> row_form_;	 // a PAGE record put in ROW form, and its rebuilt values
+	std::vector<std::vector<uint8_t>> values_;
 	CdRecord cd_;
 };
 

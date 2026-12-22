@@ -185,10 +185,11 @@ void BindTable(ClientContext &context, ScanBindData &data, vector<Identifier> *n
 	}
 	try {
 		data.catalog = std::shared_ptr<OpenedCatalog>(
-			data.attached ? OpenAttachedCatalog(context, *data.attached, data.at.validate_cache).release()
+			data.attached ? OpenAttachedCatalog(context, *data.attached, data.at.validate_cache, data.fuzzy).release()
 						  : OpenBackupCatalog(context, std::vector<std::string>(data.paths.begin(), data.paths.end()),
 											  true, TableScope(data.schema, data.table),
-											  std::vector<std::string>(data.diff.begin(), data.diff.end()), data.at)
+											  std::vector<std::string>(data.diff.begin(), data.diff.end()), data.at,
+											  LogSteps(), data.fuzzy)
 								.release());
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", data.function.c_str(), e.what());
@@ -2274,7 +2275,7 @@ SlotStep NextSlot(ClientContext &context, const ScanBindData &data, ScanGlobalSt
 //! transactions: false for no row, `rebuilt` when it is in `local.resolved`. One whose version is not found is read as
 //! its page has it, counted for WarnUnresolved. `at` becomes a deleted moved row's first place.
 bool ResolveVersion(const ScanBindData &data, ScanLocalState &local, uint16_t slot, TaggedForm form, bool &rebuilt,
-					RowLocation &at) {
+					RowLocation &at, const PageCompression *ci = nullptr) {
 	const uint8_t *record = local.page.bytes.data() + local.offsets[slot];
 	VersionResolver *resolver = PageVersions::Tagged(record, form) ? local.versions.Of(local.page) : nullptr;
 	if (!resolver) {
@@ -2285,7 +2286,7 @@ bool ResolveVersion(const ScanBindData &data, ScanLocalState &local, uint16_t sl
 	place.page = local.page.header.page_id.page;
 	place.slot = slot;
 	resolver->Resolve(record, PAGE_SIZE - 2u * local.page.header.slot_count - local.offsets[slot], form,
-					  data.table.c_str(), local.resolved, &place);
+					  data.table.c_str(), local.resolved, &place, ci);
 	if (local.resolved.outcome == ResolvedRecord::Outcome::NotFound && local.unresolved.empty()) {
 		local.unresolved = "page " + local.page.header.page_id.ToString() + " slot " + std::to_string(slot) + ": " +
 						   local.resolved.why;
@@ -2320,7 +2321,8 @@ bool ReadScanRow(const ScanBindData &data, ScanLocalState &local, const RowsetLa
 			cd.BackPointer(at.page.page, at.page.file, at.slot);
 		}
 		bool rebuilt = false;
-		if (!ResolveVersion(data, local, slot, TaggedForm::Compressed, rebuilt, at)) {
+		if (!ResolveVersion(data, local, slot, TaggedForm::Compressed, rebuilt, at,
+							layout.compression == 2 ? &local.page_ci : nullptr)) {
 			return false;
 		}
 		if (rebuilt) {
@@ -2476,6 +2478,9 @@ void WarnUnresolved(ClientContext &context, const ScanBindData &data, ScanGlobal
 		return;
 	}
 	const FuzzyMode mode = FuzzyModeOf(context, data.fuzzy, data.function.c_str());
+	if (mode == FuzzyMode::Ignore) {
+		return;
+	}
 	if (mode == FuzzyMode::Error) {
 		throw InvalidInputException(
 			"%s: %s.%s: a row an aborted transaction changed (accelerated database recovery), its version before not "

@@ -74,6 +74,38 @@ SELECT count(*), count(DISTINCT id), count(*) FILTER (length(s) = 300), count(*)
 ----
 1500	1500	150	150
 
+# One to eight columns of a row changed at once: a difference of as many parts
+query II
+SELECT count(*), count(*) FILTER ((v1, v2, v3, v4, v5, v6, v7, v8) = (1, 2, 3, 4, 5, 6, 7, 8) AND octet_length(p8) = 24 AND hex(p8)[:2] = '08') FROM bk.dbo.p_parts;
+----
+1500	1500
+
+# Short rows, whose version before is whole beside them, not a difference: the aborted value was read for them
+foreach table w_key w_heap w_key_row w_key_page
+
+query III
+SELECT count(*), count(DISTINCT id), count(*) FILTER (v <> id % 5) FROM bk.dbo.{table};
+----
+1500	1500	0
+
+endloop
+
+query I
+SELECT count(*) FILTER (s IS DISTINCT FROM CASE WHEN id % 2 = 0 THEN 'abcabc' END) FROM bk.dbo.w_key_page;
+----
+0
+
+# A PAGE index's page compressed after the aborted transaction had changed it: the version beside a row is of its ROW form
+query II
+SELECT count(*), count(*) FILTER (v <> 1000000 + id // 8 % 5 OR s IS DISTINCT FROM repeat(chr((65 + id // 8 % 7)::INTEGER), 12)) FROM bk.dbo.k_late;
+----
+100	0
+
+query II
+SELECT count(*), count(*) FILTER (v <> 1000000 + id // 8 % 5) FROM bk.dbo.w_late;
+----
+100	0
+
 # DDL the transaction did, rolled back: the tables and their columns are the ones before it
 query TTT
 SELECT table_name, string_agg(column_name, ',' ORDER BY column_index), any_value(data_type) FILTER (column_name = 'v')

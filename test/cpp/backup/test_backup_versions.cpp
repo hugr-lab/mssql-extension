@@ -140,11 +140,35 @@ void Rows() {
 
 	// A string grown: two differences, the end offset and the bytes.
 	const auto grown =
-		Hex("70000c000100000001000000030000010019006f7269676162010000000203fcff1a0500000000"
+		Hex("70000c000100000001000000030000010019006f7269676162010000004205fcff1a0500000000"
 			"02000000020000000200000006000000040000001100110013001300000000000000000017006f726967");
 	r = Resolve(whole, pages, grown);
 	Check(r.outcome == Outcome::Rebuilt && r.bytes == Hex(BEFORE), "a difference of two parts");
+	// Three and five parts, a byte of the fixed columns each: their old bytes begin 16 bytes a part past the count.
+	for (uint32_t parts : {3u, 5u}) {
+		const auto before = Hex(BEFORE);
+		auto many = Hex(UPDATED);
+		const size_t at = before.size() + VERSION_TAG_BYTES;
+		std::copy(before.begin() + 4, before.end(), many.begin() + 4);
+		many.resize(at);
+		many.resize(at + 4 + 16 * parts, 0xEE);
+		Put(many, at, parts, 4);
+		for (uint32_t i = 0; i < parts; i++) {
+			const size_t offset = 4 + i;
+			Put(many, at + 4 + 8 * i, 1, 4);
+			Put(many, at + 8 + 8 * i, 1, 4);
+			Put(many, at + 4 + 8 * parts + 4 * i, offset, 2);
+			Put(many, at + 6 + 8 * parts + 4 * i, offset, 2);
+			many.push_back(before[offset]);
+			many[offset] = 0x5A;
+		}
+		Put(many, before.size() + 4, ((4 + 17 * parts) << 5) | 2, 2);
+		r = Resolve(whole, pages, many);
+		Check(r.outcome == Outcome::Rebuilt && r.bytes == before,
+			  "a difference of " + std::to_string(parts) + " parts");
+	}
 	auto same = Hex(UPDATED);
+	Put(same, Hex(BEFORE).size() + 4, (4 << 5) | 2, 2);
 	Put(same, Hex(BEFORE).size() + VERSION_TAG_BYTES, 0, 4);
 	Check(Resolve(whole, pages, same).bytes == first, "a difference of no parts: the tag alone changed");
 	auto damaged = Hex(UPDATED);
@@ -157,6 +181,10 @@ void Rows() {
 		tried++;
 	}
 	Check(bad == tried, "a damaged difference is not found, never read past");
+	auto longer = damaged;
+	longer.push_back(0);
+	Put(longer, Hex(BEFORE).size() + 4, (25 << 5) | 2, 2);
+	Check(Resolve(whole, pages, longer).outcome == Outcome::NotFound, "a difference of another length than its tag's");
 	auto cut = damaged;
 	cut.resize(diff + 3);
 	Check(Resolve(whole, pages, cut).outcome == Outcome::NotFound, "a difference cut off");
@@ -181,10 +209,62 @@ void Rows() {
 	r = Resolve(whole, pages, Hex(TWICE));
 	Check(r.outcome == Outcome::NotFound && pages.reads < 20, "versions that name each other end at once");
 
+	// So do versions with a whole record beside them between, which are steps as well.
+	auto beside = [&](const std::vector<uint8_t> &inner) {
+		auto row = Hex(BEFORE);
+		row[0] |= 0x40;
+		const auto tag = Hex("010000000100fcff1a0500000000");
+		row.insert(row.end(), tag.begin(), tag.end());
+		Put(row, Hex(BEFORE).size() + 4, (inner.size() << 5) | 1, 2);
+		row.insert(row.end(), inner.begin(), inner.end());
+		return row;
+	};
+	pages.Add(1, 0xc09, T, 2, beside(second));
+	pages.Add(1, 0xc0a, T, 2, beside(second));
+	pages.reads = 0;
+	r = Resolve(whole, pages, beside(Hex(TWICE)));
+	Check(r.outcome == Outcome::NotFound && r.why == "versions that name one another",
+		  "versions that loop through whole records end at once");
+
 	auto other = Hex(INSERTED);
 	other[other.size() - 10] = 0;
 	r = Resolve(whole, pages, other);
 	Check(r.outcome == Outcome::NotFound && r.missing == VersionMissing::Unknown, "a tag of a form not met is said");
+}
+
+void Short() {
+	// A short row's version before is whole after the tag, where a difference would be longer: taken for "a delete that
+	// changed no byte", the aborted value was the row's.
+	Pages pages;
+	UndoneTransactions none, whole;
+	whole.Add(0x54d);
+	const auto update =
+		Hex("500010000c0000000c00000000000000020000"
+			"010000006102fcff4d0500000000"
+			"100010000c0000000200000000000000020000");
+	auto r = Resolve(whole, pages, update);
+	Check(r.outcome == Outcome::Rebuilt && r.bytes == Hex("100010000c0000000200000000000000020000"),
+		  "a short row's version, whole beside it");
+	Check(Resolve(none, pages, update).outcome == Outcome::AsStored, "a committed one is as stored");
+	auto cut = update;
+	cut.pop_back();
+	Check(Resolve(whole, pages, cut).outcome == Outcome::NotFound, "one that runs past its page");
+	r = Resolve(whole, pages, Hex("0302228c8c3d0000002101fcff4d05000000000102228c8200000000"), TaggedForm::Compressed);
+	Check(r.outcome == Outcome::Rebuilt && r.bytes == Hex("0102228c8200000000"), "a short CD record's, whole");
+	// Its difference is of the record padded to nine bytes.
+	r = Resolve(whole, pages,
+				Hex("0302228b8c3d000000a203fcff4d0500000000"
+					"010000000900000009000000000000008a5576030102228b8701000000"),
+				TaggedForm::Compressed);
+	Check(r.outcome == Outcome::Rebuilt && r.bytes == Hex("0102228b8701000000"), "a short CD record's difference");
+	// The whole one has a tag of its own, of another aborted transaction that inserted the row.
+	whole.Add(0x54c);
+	auto two = update;
+	two.resize(33);
+	const auto inserted = Hex("500010000c0000000200000000000000020000010000000300fcff4c0500000000");
+	two.insert(two.end(), inserted.begin(), inserted.end());
+	Put(two, 19 + 4, (inserted.size() << 5) | 1, 2);
+	Check(Resolve(whole, pages, two).outcome == Outcome::NoRow, "a whole version's own tag is followed");
 }
 
 void Compressed() {
@@ -355,6 +435,11 @@ void Lists() {
 	cut.resize(24);
 	bare.Take(Log(0x98, 0x16, 0, cut));
 	Check(!bare.Doubt().empty(), "a list with no contents is doubted");
+	AbortedTransactions past;
+	auto beyond = List(0x16, {{1}});
+	Put(beyond, 26, 8000, 2);
+	past.Take(Log(0x98, 0x16, 0, beyond));
+	Check(!past.Doubt().empty(), "a list past its record is doubted, not an error");
 	auto odd = List(0x16, {{1}});
 	Put(odd, 26, 72, 2);
 	late.Take(Log(0x98, 0x16, 0, odd));
@@ -379,6 +464,7 @@ void Holds() {
 
 int main() {
 	Rows();
+	Short();
 	Compressed();
 	GhostForwarded();
 	Lobs();
