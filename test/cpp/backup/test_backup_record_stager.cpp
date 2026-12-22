@@ -1140,6 +1140,89 @@ int main() {
 			  "an Append with no BeginChunk, and a vector of another type, are refused");
 	}
 
+	// A delta store's (max) values (UseValuePrefix): 0x21 and the value, or 0x11 and a pointer to a container in the
+	// columnstore's LOB unit (LobUnits::columnstore), here one whose content is the value as it is.
+	{
+		CatalogTable t;
+		t.schema_name = "dbo";
+		t.name = "delta";
+		t.columns = {Col(1, "id", XTYPE_INT, "int", 4), Col(2, "b", XTYPE_VARBINARY, "varbinary", -1),
+					 Col(3, "n", XTYPE_NVARCHAR, "nvarchar", -1)};
+		RowsetLayout layout;
+		layout.table = "delta";
+		layout.columns = {Phys(1, XTYPE_INT, 4, 1, 4), Phys(2, XTYPE_VARBINARY, -1, 2), Phys(3, XTYPE_NVARCHAR, -2, 3)};
+		const Page lob = TextPageOf(17, {FragmentOf(0, {5, 0, 0, 0, 0, 0, 'h', 'e', 'l', 'l', 'o'}),
+										 FragmentOf(0, {4, 0, 0, 0, 0, 0, 'o', 0, 'k', 0})});
+		bool pending = false;
+		LobPageFetch fetch = [&](const PagePointer &at, Page &out) {
+			if (pending) {
+				throw PendingPageError("backup: the test's page is pending", nullptr);
+			}
+			if (at.page != 500) {
+				throw FormatError("backup: no page " + at.ToString() + " in the test");
+			}
+			out = lob;
+		};
+		auto entry = [](uint32_t length, uint16_t slot) {
+			std::vector<uint8_t> b = {0x11, 0x01};
+			Put(b, length, 4);
+			Put(b, 0x10000, 8);
+			Put(b, 500, 4);
+			Put(b, 1, 2);
+			Put(b, slot, 2);
+			return b;
+		};
+		const std::vector<uint8_t> id = {1, 0, 0, 0}, inline_b = {0x21, 'i', 'n'}, inline_n = {0x21, 'x', 0};
+		std::vector<uint8_t> cut = entry(5, 0);
+		cut.pop_back();
+		const Page rows =
+			PageOf({Record(id, 3, 0, {entry(5, 0), entry(4, 1)}), Record(id, 3, 0, {inline_b, inline_n}),
+					Record(id, 3, 0, {cut, inline_n}), Record(id, 3, 0, {entry(6, 0), inline_n}),
+					Record(id, 3, 0, {inline_b, entry(5, 0)}), Record(id, 3, 0, {entry(0xFFFFFFFFu, 0), inline_n})});
+		LobUnits units;
+		units.columnstore = static_cast<uint64_t>(17) << 16;
+		RecordStager stager(t, {2, 3}, TypeForms());
+		stager.UseLayout(layout);
+		stager.UseValuePrefix();
+		stager.UseOffRow(&fetch, units);
+		DataChunk c;
+		c.Initialize(Allocator::DefaultAllocator(), stager.Types());
+		auto append = [&](uint16_t slot) {
+			stager.Append(ReadSlot(rows.bytes.data(), PAGE_SIZE, rows.header.slot_count, slot, "the test"));
+		};
+		auto refused = [&](uint16_t slot) {
+			c.Reset();
+			stager.BeginChunk(c);
+			return ErrorOf([&]() { append(slot); });
+		};
+		stager.BeginChunk(c);
+		append(0);
+		append(1);
+		stager.FinalizeChunk(c);
+		Check(c.size() == 2 && c.GetValue(0, 0).ToString() == "hello" && c.GetValue(1, 0).ToString() == "ok" &&
+				  c.GetValue(0, 1).ToString() == "in" && c.GetValue(1, 1).ToString() == "x",
+			  "a delta store's (max) values: behind a pointer to the columnstore's LOB unit, and in the row");
+		Check(refused(2).find("dbo.delta.b") != std::string::npos,
+			  "a pointer of 21 bytes is refused, naming the column");
+		Check(refused(3).find("its pointer says 6") != std::string::npos,
+			  "a value of another length than its pointer's");
+		Check(refused(4).find("whole number of UTF-16 units") != std::string::npos, "an nvarchar(max) of odd length");
+		Check(refused(5).find("past a LOB's 2^31 - 1") != std::string::npos, "a pointer's length no value has");
+		pending = true;
+		Check(!refused(0).empty(), "a value on a Pending page is refused ...");
+		stager.PendingValuesAsNull(true);
+		c.Reset();
+		stager.BeginChunk(c);
+		append(0);
+		stager.FinalizeChunk(c);
+		Check(c.size() == 1 && c.GetValue(0, 0).IsNull() && c.GetValue(1, 0).IsNull() && stager.PendingValues() == 2,
+			  "... or NULL and counted, its row read");
+		pending = false;
+		units.columnstore = 0;
+		stager.UseOffRow(&fetch, units);
+		Check(!refused(0).empty(), "a columnstore of no LOB unit: refused");
+	}
+
 	// PR 3 S4: a value of a column the binary kernel publishes, past DIRECT_VALUE_BYTES, is written straight
 	// into its output vector (PrepareRow says so: direct bytes, nothing staged), beside a staged one.
 	{

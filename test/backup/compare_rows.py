@@ -473,29 +473,15 @@ def main():
                         " OR ".join(f"DATALENGTH({tsql_ident(c)}) > 8000" for c in readable)) if readable else None
             if t["shape"] == "columnstore":
                 # Spec 088 D3: a compressed row (_mssql_rid 0x02...) has no page and no map; a delta store's
-                # (0x03...) is a rowstore row, its off-row values mapped (review of #712). The server cannot say
-                # which rows are in a delta store, so a delta row's bound is its own values, equal to the server's
-                # above: one DATALENGTH puts past 8,000 bytes -- a binary's bytes, an n-string's characters past
-                # 4,000 (two bytes each at least), another string's past 8,000 (a byte each at least).
-                longs = []
-                for c in columns:
-                    if not c["decodable"]:
-                        continue
-                    kind, name = int(c["system_type_id"]), ident(c["name"])
-                    if kind in (34, 165, 173) and c.get("duckdb_type") == "BLOB":
-                        # Not a vector (system type 165 too, read as FLOAT[n]): it holds 7,992 bytes at most.
-                        longs.append(f"octet_length({name}) > 8000")
-                    elif kind in (99, 231, 239):
-                        longs.append(f"length({name}) > 4000")
-                    elif kind in (35, 167, 175):
-                        longs.append(f"length({name}) > 8000")
-                delta_long = " OR ".join(longs) or "false"
+                # (0x03...) is a rowstore row, its off-row values mapped (review of #712) -- but none past 8,000
+                # bytes: that one is a blob container of the columnstore's LOB unit, no tree of the value (measured,
+                # columnstore_more's cs_long), so the server's lengths give no least number of maps
+                # (mssql_backup_columnstore_more.test pins them by value).
                 ok, lob = session.query(
                     f"SELECT count(*) AS n, count(_mssql_lob) AS maps, "
-                    f"count(_mssql_lob) FILTER (WHERE starts_with(hex(_mssql_rid), '02')) AS compressed_maps, "
-                    f"count(*) FILTER (WHERE starts_with(hex(_mssql_rid), '03') AND ({delta_long})) AS delta_long "
+                    f"count(_mssql_lob) FILTER (WHERE starts_with(hex(_mssql_rid), '02')) AS compressed_maps "
                     f"FROM {scan}")
-                ok_long, long_rows = ok, ([{"n": lob[0]["delta_long"]}] if ok else lob)
+                ok_long, long_rows = ok, [{"n": 0}]
                 if ok and int(lob[0]["compressed_maps"]) > 0:
                     status = "DIFF"
                     failures.append(f"{where}: _mssql_lob in {lob[0]['compressed_maps']} compressed rows, which "

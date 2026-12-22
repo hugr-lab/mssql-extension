@@ -387,10 +387,12 @@ def check_fixture(binary, directory, prefix, files, anchor, modes, fewest, failu
 
 # Spec 089 PR 1d: a clustered columnstore's changes against its heap twin's, which columnstore_more_changes.sql changes
 # alike (088 task 8, A5) -- by their values, a row deleted (a delete or a preimage) or inserted (an insert or a
-# postimage): cs_pk's rows pair by its key (the tuple mover's no change), cs_addcol's columns added after compression.
+# postimage): cs_pk's rows pair by its key (the tuple mover's no change), cs_addcol's columns added after compression,
+# cs_long's (max) values too long for a delta store's rows.
 # moves.sql's columnstores likewise (k_add keyed, a column added and updated; k_trunc TRUNCATEd and compressed again),
 # their causes left to MOVES_CAUSES (a heap's reload may take back its page: no cause without the log).
-TWINS = (("columnstore_more", (("cs_pk", "cs_pk_rows"), ("cs_addcol", "cs_addcol_rows"))),
+TWINS = (("columnstore_more", (("cs_pk", "cs_pk_rows"), ("cs_addcol", "cs_addcol_rows"),
+                               ("cs_long", "cs_long_rows"))),
          ("moves", (("k_add", "k_add_rows"), ("k_trunc", "k_trunc_rows"))))
 
 

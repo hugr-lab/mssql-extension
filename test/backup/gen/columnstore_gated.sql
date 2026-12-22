@@ -5,7 +5,8 @@
 --   2025:    json and vector columns in a clustered columnstore (E5b: 2025 only): json documents and NULLs, float32
 --            and float16 vectors and NULLs, compressed. The json rows go in 100 a statement: 3,000 in one INSERT
 --            ... SELECT made 2025's server (the pinned image, under emulation on an arm64 host) end in an access
---            violation, 100 do not (measured 2026-12-17; vectors in one statement do not).
+--            violation, 100 do not (measured 2026-12-17; vectors in one statement do not). Then a few documents
+--            left in a delta store, up to 100,000 bytes: past 8,000 in the columnstore's LOB unit.
 -- No twins: the oracle lane compares each table with the RESTOREd database's (compare_rows.sh's QUIET_GATED /
 -- QUIET_2025, columnstore_gated_full). The tuple mover held (trace flag 634), as columnstore.sql's. Synthetic rows only
 -- (T4).
@@ -53,6 +54,10 @@ BEGIN
 	SET @b += 1;
 END;
 ALTER INDEX cci ON dbo.cs_json REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+INSERT INTO dbo.cs_json
+SELECT 100000 + value, CAST(N''{"id":'' + CAST(value AS nvarchar(10)) + N'',"long":"''
+	+ REPLICATE(CAST(N''q'' AS nvarchar(max)), value) + N''"}'' AS json)
+FROM (VALUES (1), (7000), (8100), (20000), (100000)) v(value) OPTION (MAXDOP 1);
 CREATE TABLE dbo.cs_vector (id int NOT NULL, v vector(3) NULL, h vector(4, float16) NULL,
 	INDEX cci CLUSTERED COLUMNSTORE);
 INSERT INTO dbo.cs_vector

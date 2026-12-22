@@ -339,7 +339,7 @@ void AddColumnstoreSide(ClientContext &context, ChangeSide &side) {
 				throw FormatError("backup: " + name + " partition " + std::to_string(ip.partition_number) +
 								  " rowgroup " + std::to_string(g.id) + ": the catalog does not list it");
 			}
-			side.cursors.push_back(BuildDeltaCursor(side.data, *partition, *rowgroup, ip.columnstore));
+			side.cursors.push_back(BuildDeltaCursor(side.data, *partition, *rowgroup, ip));
 		}
 	}
 	side.columnstore = std::move(cs);

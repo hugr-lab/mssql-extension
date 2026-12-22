@@ -196,10 +196,10 @@ size_t UnitPagesOf(int64_t rows, size_t pages, uint64_t off_row_pages, idx_t thr
 std::shared_ptr<const std::vector<PagePointer>> ListUnitPages(const ScanBindData &data, const SysAllocUnit &unit);
 
 //! Spec 088: the cursor of rowgroup `g`'s delta store (OPEN / CLOSED) of clustered columnstore partition `p`, whose
-//! columnstore rowset is `columnstore_rowset`: its in-row unit, pages, the layout the catalog model checked, and D3's
-//! _mssql_rid parts.
+//! rowsets are `columnstore`: its in-row unit, pages, the layout the catalog model checked, D3's _mssql_rid parts, and
+//! the columnstore's own LOB unit, where its rows' longer (max) values lie.
 PartitionCursor BuildDeltaCursor(const ScanBindData &data, const CatalogPartition &p, const CatalogRowgroup &g,
-								 uint64_t columnstore_rowset);
+								 const columnstore::ColumnstorePartition &columnstore);
 
 //! A row's _mssql_rid (D8).
 std::string RowId(const ScanBindData &data, const PartitionCursor &cursor, const RowRecord &row, const RowLocation &at);

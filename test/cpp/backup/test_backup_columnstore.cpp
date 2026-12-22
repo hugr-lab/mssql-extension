@@ -489,7 +489,7 @@ int main() {
 		const CatalogModel more_model = BuildCatalogModel(*more_pages->store, more_bootstrap);
 		const ColumnstoreMetadata more_metadata = ColumnstoreMetadata::Read(*more_pages->store, more_bootstrap, true);
 		std::map<std::string, ColumnstoreIndex> more_indexes;
-		against_server("columnstore_more_full", more_model, more_bootstrap, more_metadata, 4, more_indexes);
+		against_server("columnstore_more_full", more_model, more_bootstrap, more_metadata, 5, more_indexes);
 	}
 
 	std::cout << "Rowsets by role, the column mapping" << std::endl;

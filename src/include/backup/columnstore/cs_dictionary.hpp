@@ -72,9 +72,9 @@ private:
 	std::vector<uint64_t> offsets_;	 // N + 1
 };
 
-//! A (max) / json value as a dictionary or encoding 5 stores it: inline (0x21, `data` / `size` the value), or off row
-//! (0x11: `length` the value's bytes, `pointer` the LOB tree's root as data_ptr's 16-byte form -- an id, then the
-//! RID u32 page, u16 file, u16 slot).
+//! A (max) / json value as a dictionary, encoding 5 or a delta store's row stores it: inline (0x21, `data` / `size` the
+//! value), or off row (0x11: `length` the value's bytes, `pointer` the LOB tree's root as data_ptr's 16-byte form -- an
+//! id, then the RID u32 page, u16 file, u16 slot).
 struct MaxEntry {
 	bool off_row = false;
 	const uint8_t *data = nullptr;

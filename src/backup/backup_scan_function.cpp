@@ -775,7 +775,7 @@ std::shared_ptr<const std::vector<PagePointer>> ListUnitPages(const ScanBindData
 }
 
 PartitionCursor BuildDeltaCursor(const ScanBindData &data, const CatalogPartition &p, const CatalogRowgroup &g,
-								 uint64_t columnstore_rowset) {
+								 const columnstore::ColumnstorePartition &columnstore) {
 	const BootstrapTables &tables = *data.catalog->tables;
 	const std::string what = data.schema + "." + data.table + " partition " + std::to_string(p.partition_number) +
 							 " rowgroup " + std::to_string(g.id) + "'s delta store";
@@ -794,7 +794,8 @@ PartitionCursor BuildDeltaCursor(const ScanBindData &data, const CatalogPartitio
 		}
 	}
 	cursor.delta_store = true;
-	cursor.columnstore_rowset = columnstore_rowset;
+	cursor.columnstore_rowset = columnstore.columnstore;
+	cursor.off_row.columnstore = columnstore.lob_unit;
 	cursor.rowgroup = g.id;
 	bool found = false;
 	for (size_t k = 0; k < cursor.layout->columns.size(); k++) {
@@ -1696,7 +1697,7 @@ bool ClaimUnit(ClientContext &context, const ScanBindData &data, ScanGlobalState
 			const auto &ip = global.columnstore_index->partitions[piece.index_partition];
 			if (piece.delta) {
 				global.cutting = std::make_shared<const PartitionCursor>(
-					BuildDeltaCursor(data, data.entry->partitions[piece.partition], *piece.delta, ip.columnstore));
+					BuildDeltaCursor(data, data.entry->partitions[piece.partition], *piece.delta, ip));
 				global.cut_page = 0;
 				global.unit_pages = UNIT_PAGES;
 				continue;

@@ -1,7 +1,7 @@
 -- Spec 088 task 8, A5 (the review of #705): a differential over columnstore_more_full, after a CCI's changes as E11
 -- measured them (D7): compressed rows deleted (delete-bitmap entries) and updated (an entry and a delta insert), a
 -- trickle insert into a delta store, then REORGANIZE (a COMPRESSED rowgroup of the delta store's rows, the delta store
--- a TOMBSTONE), and a column added. Each heap twin gets the same rows, so the overlay's CCI must equal its twin.
+-- a TOMBSTONE), and a column added; cs_long's rows of long (max) values in its delta store changed, removed and added. Each heap twin gets the same rows, so the overlay's CCI must equal its twin.
 SET NOCOUNT ON;
 GO
 USE bak_cs_more;
@@ -22,6 +22,15 @@ ALTER TABLE dbo.cs_addcol_rows ADD late int NOT NULL CONSTRAINT df_cs_addcol_row
 GO
 INSERT INTO dbo.cs_addcol (id, v, n, d, s, u, late) VALUES (9001, 1, 2, 3, 'diff', N'diff', 8);
 INSERT INTO dbo.cs_addcol_rows (id, v, n, d, s, u, late) VALUES (9001, 1, 2, 3, 'diff', N'diff', 8);
+GO
+DELETE FROM dbo.cs_long WHERE id IN (5, 1009);
+UPDATE dbo.cs_long SET v = -1 WHERE id IN (6, 1010);
+UPDATE dbo.cs_long SET s = REPLICATE(CAST('changed' AS varchar(max)), 3000) WHERE id IN (7, 1002, 1011);
+INSERT INTO dbo.cs_long VALUES (3001, 1, REPLICATE(CAST('added' AS varchar(max)), 2500), N'n', 0x02);
+DELETE FROM dbo.cs_long_rows WHERE id IN (5, 1009);
+UPDATE dbo.cs_long_rows SET v = -1 WHERE id IN (6, 1010);
+UPDATE dbo.cs_long_rows SET s = REPLICATE(CAST('changed' AS varchar(max)), 3000) WHERE id IN (7, 1002, 1011);
+INSERT INTO dbo.cs_long_rows VALUES (3001, 1, REPLICATE(CAST('added' AS varchar(max)), 2500), N'n', 0x02);
 GO
 CHECKPOINT;
 GO

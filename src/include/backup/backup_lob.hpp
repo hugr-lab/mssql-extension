@@ -69,6 +69,9 @@ OffRowPointer ParseOffRowPointer(const uint8_t *bytes, size_t size, const std::s
 struct LobUnits {
 	uint64_t lob = 0;
 	uint64_t row_overflow = 0;
+	//! A delta store's: its clustered columnstore's LOB_DATA unit, where a (max) / json value too long for its row
+	//! lies as a blob container (RecordStager::UseValuePrefix). No tree of the rowset's own is there.
+	uint64_t columnstore = 0;
 };
 
 //! A fragment of a value's tree, as the walk reaches it.
