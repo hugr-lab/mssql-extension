@@ -44,7 +44,7 @@ Thumbs.db
 *.log
 *.bak
 # The committed backup samples (spec 085 task 10): synthetic, made on a clean instance by
-# test/data/backup/generate.sh (switch_in/, lob_changes/, open_tail/, history_break/, lake_identity/, lake_ddl/, lake_partitions/, lake_modes/, lake_history/, bulk_logged/, clr/, clr_types/, sparse/, tail_window/, ddl_window/, undo_window/, columnstore_window/, variant/, datetime2/, vector/, json/, xml/, columnstore/, undo_keys/, row_window/, page_window/, xml_window/, chain/, chain_open_ddl/, sets/, keys/, stripe_tail/, stripe_trunc/, init_over/, boot_change/, tde_tail/, moves/, chain_fulls/, chain_shapes/, chain_damaged/, vardecimal/, xml_compression/, table_kinds/, adr/, adr_on/, adr_columnstore/, in_memory/, in_memory_alter/, in_memory_cci/ and encryption/ too, databases of their own). No other .bak
+# test/data/backup/generate.sh (switch_in/, lob_changes/, open_tail/, history_break/, lake_identity/, lake_ddl/, lake_partitions/, lake_modes/, lake_history/, bulk_logged/, clr/, clr_types/, sparse/, tail_window/, ddl_window/, undo_window/, columnstore_window/, variant/, datetime2/, vector/, json/, xml/, columnstore/, undo_keys/, row_window/, page_window/, xml_window/, chain/, chain_open_ddl/, bulk_rows/, sets/, keys/, stripe_tail/, stripe_trunc/, init_over/, boot_change/, tde_tail/, moves/, chain_fulls/, chain_shapes/, chain_damaged/, vardecimal/, xml_compression/, table_kinds/, adr/, adr_on/, adr_columnstore/, in_memory/, in_memory_alter/, in_memory_cci/ and encryption/ too, databases of their own). No other .bak
 # is ever committed (spec 085 T4).
 !test/data/backup/*.bak
 !test/data/backup/switch_in/*.bak
@@ -79,6 +79,7 @@ Thumbs.db
 !test/data/backup/xml_window/*.bak
 !test/data/backup/chain/*.bak
 !test/data/backup/chain_open_ddl/*.bak
+!test/data/backup/bulk_rows/*.bak
 !test/data/backup/sets/*.bak
 !test/data/backup/keys/*.bak
 !test/data/backup/table_kinds/*.bak

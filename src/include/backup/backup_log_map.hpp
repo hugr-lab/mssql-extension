@@ -32,6 +32,9 @@ struct LogTransaction {
 	bool committed = false;
 	//! A page split's system transaction (BEGIN_XACT named SplitPage): its inserts move rows.
 	bool split = false;
+	//! One that moves a clustered index's rows to another page, a split's or another's (IsRowMoveBegin): its inserts
+	//! count no row.
+	bool moves_rows = false;
 	//! The undo-next LSN of its last compensation record (ARIES: what its rollback undoes next); zero when it wrote
 	//! none.
 	Lsn undo_next;
@@ -123,6 +126,10 @@ bool IsRowCountRecord(const LogRecord &r);
 
 //! Whether `r` is the BEGIN_XACT of a page split's system transaction (its name SplitPage, UTF-16).
 bool IsSplitBegin(const LogRecord &r);
+//! Spec 090 (row counts): whether `r` is the BEGIN_XACT of a transaction whose inserts only move rows: a split's, and
+//! SwapPage (DBCC SHRINKFILE's and REORGANIZE's: a page's rows put on another as one INSERT_ROWS) and MoveRowsLeft
+//! (REORGANIZE's), which log no delete for the page they leave (measured on 2017, 2019, 2022 and 2025).
+bool IsRowMoveBegin(const LogRecord &r);
 
 //! Spec 090 D11: records read again through a log map, one at a time in log order (a LogRecordSource's Next): the
 //! records of some allocation units along their spans joined (a block several of them share read once), and, when

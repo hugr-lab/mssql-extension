@@ -111,3 +111,49 @@ tr	55
 
 statement ok
 DETACH cod3
+
+# bulk_rows: loads by INSERT ... SELECT from 1,000 rows, whose rows past the first page the log holds one by one and in
+# a LOP_HOBT_DELTA (counted by it alone; they were counted twice, and taken back once too often from a load still open).
+# Version 2 ends with open_ckpt's and open_plain's transaction open, version 3 after its COMMIT. Each count is the
+# server's after RESTORE (2017, 2019, 2022 and 2025, the oracle lane) and the rows read. The fwd_* heaps: 200 rows, half
+# of them forwarded, some deleted, the delete rolled back or not.
+statement ok
+ATTACH 'test/data/backup/bulk_rows/br_*.[bt][ar][kn]' AS br (TYPE mssql_backup, history true, recovery true);
+
+query TII
+SELECT table_name, o.row_count, n.row_count
+FROM br.tables(version := 2) o JOIN br.tables(version := 3) n USING (schema_name, table_name)
+WHERE table_name NOT IN ('control', 'ready') AND schema_name = 'dbo' ORDER BY 1;
+----
+by_page	1000	1000
+by_page_rolled_back	0	0
+by_row	1000	1000
+ckpt_committed	1000	1000
+ckpt_rolled_back	0	0
+committed	1000	1000
+deleted	500	500
+failed	1	1
+fwd_deleted	100	100
+fwd_made	200	200
+fwd_rolled_back	200	200
+fwd_savepoint	190	190
+has_rows	1001	1001
+heap	1000	1000
+open_ckpt	0	1000
+open_plain	0	1000
+rolled_back	0	0
+savepoint	2	2
+src	1000	1000
+
+foreach t by_page by_page_rolled_back by_row fwd_deleted fwd_made fwd_rolled_back fwd_savepoint ckpt_committed ckpt_rolled_back committed deleted failed has_rows heap open_ckpt open_plain rolled_back savepoint src
+
+query II
+SELECT (SELECT count(*) FROM br.dbo.{t} AT (VERSION => 2)) = (SELECT row_count FROM br.tables(version := 2) WHERE table_name = '{t}'),
+       (SELECT count(*) FROM br.dbo.{t} AT (VERSION => 3)) = (SELECT row_count FROM br.tables(version := 3) WHERE table_name = '{t}');
+----
+true	true
+
+endloop
+
+statement ok
+DETACH br
