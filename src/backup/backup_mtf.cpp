@@ -203,13 +203,17 @@ static uint64_t ReadBlockStreams(const RandomAccess &file, MtfBlock &block) {
 // has no stream: the u32 at +60 gives where a file tree starts, records each beginning 01 64 and a u16 kind --
 // 1 a file's piece and 2 a directory (a header of +56 bytes, 4096, then the piece, +52 bytes long; a file in a
 // differential comes in pieces), 4 a gap of zeros (+56 bytes long), 8 the end, the next block +4 bytes from it.
-// Measured on 2022 and 2025. What the tree holds -- the checkpoint files -- backup_checkpoint reads.
+// A backup of a TDE database WITH COMPRESSION or CHECKSUM carries the checkpoint files decrypted by the server and
+// flags those it decrypted with 0x10 in the kind (0x11); one WITH neither carries them as they lie on disk, encrypted,
+// with no flag. Measured on 2022 and 2025. What the tree holds -- the checkpoint files --
+// backup_checkpoint reads.
 static constexpr size_t CONTAINER_TREE_AT = 60;
 static constexpr size_t TREE_RECORD_BYTES = 64;	 // a record's fields read
 static constexpr uint16_t TREE_FILE = 1;
 static constexpr uint16_t TREE_DIRECTORY = 2;
 static constexpr uint16_t TREE_GAP = 4;
 static constexpr uint16_t TREE_END = 8;
+static constexpr uint16_t TREE_DECRYPTED = 0x10;  // a flag beside TREE_FILE
 
 static constexpr size_t TREE_PATH_AT = 60;
 static constexpr uint32_t TREE_PATH_MAX_BYTES = 2048;
@@ -266,7 +270,8 @@ static uint64_t ReadContainerTree(const RandomAccess &file, MtfBlock &block) {
 			throw FormatError(Where(file, at) +
 							  ": no record of the PH6S block's tree (01 64) where the one before ended");
 		}
-		const uint16_t kind = r.U16(2);
+		const uint16_t raw_kind = r.U16(2);
+		const uint16_t kind = raw_kind == (TREE_FILE | TREE_DECRYPTED) ? TREE_FILE : raw_kind;
 		uint64_t next;
 		if (kind == TREE_FILE || kind == TREE_DIRECTORY) {
 			const uint32_t header = r.U32(56);

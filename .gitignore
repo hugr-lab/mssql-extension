@@ -90,6 +90,7 @@ Thumbs.db
 !test/data/backup/init_over/*.bak
 !test/data/backup/boot_change/*.bak
 !test/data/backup/tde_tail/*.bak
+!test/data/backup/in_memory_tde/*.bak
 !test/data/backup/moves/*.bak
 !test/data/backup/chain_fulls/*.bak
 !test/data/backup/chain_shapes/*.bak

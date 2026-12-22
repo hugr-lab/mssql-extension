@@ -690,6 +690,18 @@ std::shared_ptr<const columnstore::ColumnstoreMetadata> StatementColumnstore(Cli
 																			 const RecoveredBackup *stage = nullptr);
 //! `opened`'s memory-optimized tables (OpenedBackup::InMemory), weighed likewise.
 std::shared_ptr<const InMemoryTables> StatementInMemory(ClientContext &context, const OpenedForStatement &opened);
+//! Whether `opened`'s memory-optimized tables are not read since their checkpoint files are encrypted under TDE (spec
+//! 101 B-2 is to decrypt them): a TDE database's backup taken WITH neither COMPRESSION nor CHECKSUM.
+struct InMemorySealed {
+	bool sealed = false;
+	std::set<int32_t> schema_only;	// the tables with no rows to read, when the checkpoint's root is in clear
+
+	bool Unread(int32_t object_id) const {
+		return sealed && schema_only.count(object_id) == 0;
+	}
+};
+//! For a TDE database alone, the checkpoint's root and a live file's first segment header are read; never the log.
+InMemorySealed SealedInMemory(const OpenedForStatement &opened);
 //! Its log, for a reader of the memory-optimized tables' records, through `tail` (kept by the caller).
 InMemoryLog InMemoryLogOf(const OpenedHeaders &headers, const LogTailReader &tail);
 

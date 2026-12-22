@@ -83,8 +83,9 @@ Each of these is refused by name, before any value is returned:
   database): refused naming the container's flag word.
 - **A database file of a type other than data, log or a memory-optimized filegroup's container** in the file list
   (FILESTREAM, full-text): refused naming the file id.
-- **A memory-optimized table** (In-Memory OLTP) of a database under TDE, or in a version of a log backup: refused by
-  name. From a full or a differential it reads as `RESTORE` gives it, the changes in the backup's own log included,
+- **A memory-optimized table** (In-Memory OLTP) in a backup of a database under TDE taken `WITH` neither `COMPRESSION` nor
+  `CHECKSUM` (either makes the server decrypt it into the backup, which is read), or in a version of a log backup:
+  refused by name. From a full or a differential it reads as `RESTORE` gives it, the changes in the backup's own log included,
   with `recovery := true` or without. `mssql_backup_tables` marks it `is_memory_optimized`, its `row_count` NULL (the
   database's catalog holds none). Between two versions `mssql_backup_changed_tables` lists it as changed with its
   pages not listed (its changes are not in pages), never as unchanged.

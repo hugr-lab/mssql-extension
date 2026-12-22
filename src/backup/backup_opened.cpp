@@ -1687,24 +1687,31 @@ InMemoryLog InMemoryLogOf(const OpenedHeaders &headers, const LogTailReader &tai
 	return log;
 }
 
+//! The checkpoint files `headers`' backup carries, and the root its boot page names.
+static ContainerFiles CheckpointFilesOf(const OpenedHeaders &headers, const PageStore &store, std::string &root) {
+	Page boot;
+	store.ReadLive(1, 9, boot, "the boot page");
+	ContainerFiles files;
+	for (const auto &family : headers.families) {
+		for (const auto &block : family->layout.blocks) {
+			AddContainerFiles(family->Stream(), block.container_files, files);
+		}
+	}
+	root = CheckpointGuid(ReadBootPage(boot).in_memory_root.bytes.data());
+	return files;
+}
+
 std::shared_ptr<const InMemoryTables> OpenedBackup::InMemory(ClientContext &context, bool *built) const {
 	RequireLogKey(context);	 // before the lock, as Fuzzy asks it
 	return Kept<InMemoryTables>(
 		context, in_memory_, built, "its memory-optimized tables", [this, &context](ReservedBytes &memory) {
 			memory.Hold(LOG_CURSOR_BYTES);
-			Page boot;
-			pages_->store->ReadLive(1, 9, boot, "the boot page");
-			ContainerFiles files;
-			for (const auto &family : headers_->families) {
-				for (const auto &block : family->layout.blocks) {
-					AddContainerFiles(family->Stream(), block.container_files, files);
-				}
-			}
+			std::string root;
+			ContainerFiles files = CheckpointFilesOf(*headers_, *pages_->store, root);
 			const LogTailReader tail = headers_->LogTail();
-			const auto root = ReadBootPage(boot).in_memory_root;
 			try {
-				return std::make_shared<const InMemoryTables>(std::move(files), CheckpointGuid(root.bytes.data()),
-															  InMemoryLogOf(*headers_, tail), [&context]() {
+				return std::make_shared<const InMemoryTables>(std::move(files), root, InMemoryLogOf(*headers_, tail),
+															  [&context]() {
 																  if (context.IsInterrupted()) {
 																	  throw InterruptException();
 																  }
@@ -2572,6 +2579,41 @@ std::shared_ptr<const InMemoryTables> StatementInMemory(ClientContext &context, 
 		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
 	}
 	return tables;
+}
+
+InMemorySealed SealedInMemory(const OpenedForStatement &opened) {
+	InMemorySealed result;
+	const OpenedHeaders &headers = opened.backup->Headers();
+	if (!headers.Tde()) {
+		return result;
+	}
+	try {
+		std::string guid;
+		const ContainerFiles files = CheckpointFilesOf(headers, *opened.backup->Pages().store, guid);
+		const auto *file = FindCheckpointFile(files, guid);
+		if (!file) {
+			return result;
+		}
+		if (CheckpointSealed(*file)) {
+			result.sealed = true;
+			return result;
+		}
+		const CheckpointRoot root = ReadCheckpointRoot(files, guid);
+		for (const auto &entry : root.files) {
+			file = entry.to == CHECKPOINT_NONE ? FindCheckpointFile(files, entry.guid) : nullptr;
+			result.sealed = result.sealed || (file && CheckpointSealed(*file));
+		}
+		for (const auto &table : root.tables) {
+			if (!table.durable) {
+				result.schema_only.insert(table.object_id);
+			}
+		}
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &) {
+		return InMemorySealed();  // damage, not encryption: the scan says what
+	}
+	return result;
 }
 
 std::shared_ptr<const RecoveredBackup> StatementRecovered(ClientContext &context, const OpenedForStatement &opened,

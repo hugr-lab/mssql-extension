@@ -348,7 +348,7 @@ void TestSteps() {
 	Check(value(2, 2) == "05000000", "a column added since, its default dropped later: " + value(2, 2));
 	// A damaged slot, a day before the calendar: no value, not a month out of the table of them.
 	const auto day = Checkpoint("HkDateTime");
-	for (const int64_t ticks : {-700000LL * 25920000, INT64_MIN, INT64_MAX}) {
+	for (const int64_t ticks : {int64_t(-700000) * 25920000, int64_t(INT64_MIN), int64_t(INT64_MAX)}) {
 		std::vector<uint8_t> slot(8);
 		std::memcpy(slot.data(), &ticks, 8);
 		Check(Converted(day, Catalog(167, 0, 0, 30), slot) == "no value", "a day out of the calendar has no value");

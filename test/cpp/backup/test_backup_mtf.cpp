@@ -662,6 +662,9 @@ int main() {
 		};
 		Check(broken(1, 2, {3, 0}).find("a PH6S tree record of kind 3") != std::string::npos,
 			  "PH6S: a record of a kind not known is refused by name");
+		Check(broken(1, 2, {0x11, 0}).empty(), "PH6S: a file the server decrypted (0x11, a TDE database's) is a file");
+		Check(broken(1, 2, {0x14, 0}).find("a PH6S tree record of kind 20") != std::string::npos,
+			  "PH6S: that flag beside no file is not known");
 		Check(broken(2, 0, {0, 0}).find("no record of the PH6S block's tree") != std::string::npos,
 			  "PH6S: a record that is not one where the one before ended is refused");
 		Check(broken(1, 52, {0xFF, 0xFF, 0xFF, 0x7F}).find("not past itself within") != std::string::npos,

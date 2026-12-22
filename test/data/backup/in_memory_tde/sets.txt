@@ -1,0 +1,2 @@
+in_memory_tde_full|in_memory_tde_full.bak
+in_memory_tde_xpress|in_memory_tde_xpress.bak

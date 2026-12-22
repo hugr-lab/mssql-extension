@@ -107,6 +107,15 @@ CheckpointReader::CheckpointReader(const ContainerFile &file, CheckpointKind kin
 	}
 }
 
+bool CheckpointSealed(const ContainerFile &file) {
+	uint8_t head[SEGMENT_HEADER];
+	if (file.size < HEADER_BLOCK + sizeof(head)) {
+		return false;
+	}
+	ReadContainerFile(file, HEADER_BLOCK, head, sizeof(head));
+	return ByteReader(head, sizeof(head), "a checkpoint segment's header").U32(SEGMENT_SEALED_AT) != 0;
+}
+
 bool CheckpointReader::NextSegment() {
 	if (next_segment_ >= file_.size) {
 		return false;
@@ -217,6 +226,7 @@ void ForEachCheckpointPiece(const uint8_t *chunk, size_t size,
 	for (size_t at = 0; at < size;) {
 		r.Require(at, PIECE_HEADER);
 		piece.xtp_id = r.U32(at);
+		piece.begin_ts = r.U64(at + 4);
 		piece.value_offset = r.U32(at + 12);
 		piece.last = r.U16(at + 16) != 0;
 		if (r.U16(at + 18) != 8) {

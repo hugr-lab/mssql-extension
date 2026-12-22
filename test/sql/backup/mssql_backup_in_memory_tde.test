@@ -1,0 +1,66 @@
+# name: test/sql/backup/mssql_backup_in_memory_tde.test
+# description: a memory-optimized table of a TDE database (spec 101 part 2)
+# group: [mssql]
+#
+# test/data/backup/in_memory_tde (test/backup/gen/in_memory_tde.sql, SQL Server 2022), under the committed TEST-ONLY
+# sample certificate sample_tde_cert (test/data/backup/encryption, its password public by design). dbo.m: 200 rows in
+# the checkpoint, then in the log alone 10 deleted and one inserted. No SQL Server is needed.
+
+require mssql
+
+statement ok
+CREATE SECRET in_memory_tde_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/in_memory_tde/');
+
+# --- compressed: the server decrypted the checkpoint files into the container, and flagged them in the tree ---
+
+query TTT
+SELECT table_name, decodable, reason FROM mssql_backup_tables('test/data/backup/in_memory_tde/in_memory_tde_xpress.bak')
+WHERE schema_name = 'dbo' ORDER BY 1;
+----
+d	true	NULL
+m	true	NULL
+s_only	true	NULL
+
+query IIIII
+SELECT count(*), min(id), sum(id), sum(v), sum(length(s))
+FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_xpress.bak', 'dbo', 'm');
+----
+191	11	20246	202460	20246
+
+# --- neither COMPRESSION nor CHECKSUM: the files as on disk, encrypted: listed as not read, the rest of the backup read ---
+
+query TTT
+SELECT table_name, decodable, reason FROM mssql_backup_tables('test/data/backup/in_memory_tde/in_memory_tde_full.bak')
+WHERE schema_name = 'dbo' ORDER BY 1;
+----
+d	true	NULL
+m	false	its checkpoint files are encrypted under TDE: not read yet (a backup WITH COMPRESSION or CHECKSUM carries them decrypted)
+s_only	true	NULL
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_full.bak', 'dbo', 'm');
+----
+encrypted under TDE, not read yet
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_full.bak', 'dbo', 'd');
+----
+200	201000
+
+# A SCHEMA_ONLY table has no rows in a backup: read, whatever the files are.
+query I
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_full.bak', 'dbo', 's_only');
+----
+0
+
+# --- the applier's listing: recovered, the same answer ---
+
+query TT
+SELECT table_name, decodable FROM mssql_backup_tables('test/data/backup/in_memory_tde/in_memory_tde_full.bak', recovery := true)
+WHERE schema_name = 'dbo' ORDER BY 1;
+----
+d	true
+m	false
+s_only	true

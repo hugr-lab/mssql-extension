@@ -45,6 +45,8 @@
 # the committed sample certificate sample_tde_cert, across a full, a compressed full and a log backup whose log runs
 # from before TDE across its encryption scan (not run by default: the lane holds no key; committed under
 # test/data/backup/tde_tail, made by its generate.sh on 2025);
+# in_memory_tde.sql, a memory-optimized table of a TDE database, a plain and a compressed full under the same sample
+# certificate (not run by default; committed under test/data/backup/in_memory_tde);
 # open_tail.sql, one transaction held open across a full and a differential (PR 5: open_tail_base, _full,
 # _diff; not run by default; committed under test/data/backup/open_tail, made by its generate.sh); undo_keys.sql, tables
 # of every key form, then one transaction on each held open across a full (spec 090 PR 4a: undo_keys_base, _full; run by
@@ -444,7 +446,8 @@ for fixture in ${FIXTURES}; do
 		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no ${fixture} type (2025 on)"
 		continue
 	fi
-	if [ "${fixture}" = encrypted_blocksize ] || [ "${fixture}" = stripe_log_enc ] || [ "${fixture}" = tde_tail ]; then
+	if [ "${fixture}" = encrypted_blocksize ] || [ "${fixture}" = stripe_log_enc ] || [ "${fixture}" = tde_tail ] ||
+		[ "${fixture}" = in_memory_tde ]; then
 		for k in sample_enc_cert.cer sample_enc_cert.pvk sample_tde_cert.cer sample_tde_cert.pvk; do
 			docker cp "${HERE}/../../data/backup/encryption/${k}" "${CONTAINER}:/tmp/gen/${k}"
 		done
@@ -1818,6 +1821,13 @@ for fixture in ${FIXTURES}; do
 			"tde_tail_log|tde_tail_log.trn")
 		# The test-only certificate, its key and its password (public by design, tde_tail.sql) beside the backups, for
 		# compare_info.py --keys.
+		cp "${HERE}/../../data/backup/encryption/sample_tde_cert.cer" "${HERE}/../../data/backup/encryption/sample_tde_cert.pvk" \
+			"${OUT}/"
+		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"
+		;;
+	in_memory_tde)
+		# Spec 101 part 2: a memory-optimized table of a TDE database, plain and compressed (in_memory_tde.sql).
+		sets+=("in_memory_tde_full|in_memory_tde_full.bak" "in_memory_tde_xpress|in_memory_tde_xpress.bak")
 		cp "${HERE}/../../data/backup/encryption/sample_tde_cert.cer" "${HERE}/../../data/backup/encryption/sample_tde_cert.pvk" \
 			"${OUT}/"
 		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"

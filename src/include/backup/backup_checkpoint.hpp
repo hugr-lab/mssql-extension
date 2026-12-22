@@ -50,6 +50,7 @@ struct CheckpointDelta {
 //! A LARGE DATA record: a piece of a value stored off row.
 struct CheckpointPiece {
 	uint32_t xtp_id = 0;
+	uint64_t begin_ts = 0;
 	uint64_t handle = 0;
 	//! Where it starts in the value, and whether it is its last.
 	uint32_t value_offset = 0;
@@ -181,6 +182,8 @@ struct CheckpointRoot {
 std::string CheckpointGuid(const uint8_t *bytes);
 //! The file named by `guid` among `files`, or null.
 const ContainerFile *FindCheckpointFile(const ContainerFiles &files, const std::string &guid);
+//! Whether `file`'s segments are encrypted under TDE (its first says so; the server encrypts a file whole).
+bool CheckpointSealed(const ContainerFile &file);
 //! The root `guid` (the boot page's), read whole. A FormatError when the backup does not carry it.
 CheckpointRoot ReadCheckpointRoot(const ContainerFiles &files, const std::string &guid);
 //! `table` from its description: a user table's XML, an off-row table's fixed schema.

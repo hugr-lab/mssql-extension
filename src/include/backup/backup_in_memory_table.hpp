@@ -140,6 +140,10 @@ private:
 	};
 	void ReadTail(std::vector<InMemoryValueIndex::Block> &blocks);
 	void IndexFile(const CheckpointFileEntry &entry);
+	//! Whether a checkpoint file's row or piece is the checkpoint's: one past it is the tail's to give.
+	bool InCheckpoint(uint64_t begin_ts) const {
+		return begin_ts <= tables_->Root().upper_ts;
+	}
 	bool Ended(const RowVersion &version) const;
 
 	std::shared_ptr<const InMemoryTables> tables_;

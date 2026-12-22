@@ -387,13 +387,13 @@ void InMemoryScan::IndexFile(const CheckpointFileEntry &entry) {
 		block.size = static_cast<uint32_t>(end - block.offset);
 		if (block.pieces) {
 			ForEachCheckpointPiece(chunk, size, [&](const CheckpointPiece &piece) {
-				if (value_tables_.count(piece.xtp_id)) {
+				if (value_tables_.count(piece.xtp_id) && InCheckpoint(piece.begin_ts)) {
 					Count(block, piece.handle, piece.value_offset + piece.size, piece.last);
 				}
 			});
 		} else {
 			ForEachCheckpointRow(chunk, size, [&](const CheckpointRow &row) {
-				if (value_tables_.count(row.xtp_id)) {
+				if (value_tables_.count(row.xtp_id) && InCheckpoint(row.begin_ts)) {
 					uint64_t handle = 0;
 					const auto value = OffRowRow(row.row, row.size, handle);
 					Count(block, handle, value.Size(), true);
@@ -473,11 +473,16 @@ const InMemoryValueReader::Held &InMemoryValueReader::Load(const InMemoryValueIn
 			const uint8_t *chunk = r.Bytes(at + CHECKPOINT_CHUNK_HEADER, length);
 			if (block.pieces) {
 				ForEachCheckpointPiece(chunk, length, [&](const CheckpointPiece &p) {
-					keep(p.xtp_id, p.handle, p.value_offset, p.last, p.data, p.size);
+					if (scan_.InCheckpoint(p.begin_ts)) {
+						keep(p.xtp_id, p.handle, p.value_offset, p.last, p.data, p.size);
+					}
 				});
 			} else {
-				ForEachCheckpointRow(chunk, length,
-									 [&](const CheckpointRow &row) { keep_row(row.xtp_id, row.row, row.size); });
+				ForEachCheckpointRow(chunk, length, [&](const CheckpointRow &row) {
+					if (scan_.InCheckpoint(row.begin_ts)) {
+						keep_row(row.xtp_id, row.row, row.size);
+					}
+				});
 			}
 			at += total;
 		}
@@ -599,8 +604,7 @@ bool InMemoryUnitReader::NextOfFile(size_t most, std::vector<InMemoryRow> &rows)
 			}
 			const auto layout = scan_.layouts_.find(row.xtp_id);
 			const RowVersion version(row.begin_ts, row.seq);
-			// One past the checkpoint is the tail's to give.
-			if (layout == scan_.layouts_.end() || row.begin_ts > scan_.tables_->Root().upper_ts ||
+			if (layout == scan_.layouts_.end() || !scan_.InCheckpoint(row.begin_ts) ||
 				std::binary_search(ended_.begin(), ended_.end(), version) || scan_.Ended(version)) {
 				continue;
 			}
