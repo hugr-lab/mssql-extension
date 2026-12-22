@@ -26,6 +26,7 @@
 
 #pragma once
 
+#include "backup/backup_aborted.hpp"
 #include "backup/backup_log_map.hpp"
 #include "backup/backup_log_tail.hpp"
 #include "backup/backup_lsn.hpp"
@@ -146,6 +147,8 @@ struct FuzzySummary {
 	};
 	//! By transaction id; the id 0 (records of no transaction) is not one.
 	std::unordered_map<uint64_t, Transaction> transactions;
+	//! The transactions the tail says were aborted with their rows left on the pages (accelerated database recovery).
+	AbortedTransactions aborted;
 
 	//! D11's database level: no open transaction, no finished row operation after CheckpointLSN (a
 	//! rolled-back one too: whether a copy holds what it undid is per page, the tables' status).

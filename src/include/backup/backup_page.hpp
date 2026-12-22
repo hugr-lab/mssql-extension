@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -92,10 +93,16 @@ struct PageHeader {
 //! The header of the 8 KB page at `page` (PAGE_SIZE bytes).
 PageHeader ReadPageHeader(const uint8_t *page);
 
+class PageStore;
+class UndoneTransactions;
+
 //! A live page's latest copy, with its header.
 struct Page {
 	std::vector<uint8_t> bytes;	 // PAGE_SIZE
 	PageHeader header;
+	//! The store it was read from, when that store's state undoes transactions whose rows are still on its pages
+	//! (PageStore::UseUndone): what its records are resolved by (backup_versions.hpp's PageVersions). Null otherwise.
+	const PageStore *versions = nullptr;
 };
 
 //! What the backup holds of a page.
@@ -294,6 +301,17 @@ public:
 		return log_version_copy_ && !recovered_;
 	}
 
+	//! Accelerated database recovery: the transactions whose rows are on the pages and not the database's
+	//! (backup_versions.hpp), kept by reference; none when `undone` is null or empty. Set before the store is shared.
+	void UseUndone(const UndoneTransactions *undone);
+	const UndoneTransactions *Undone() const {
+		return undone_;
+	}
+	//! A row read as its page has it because its version was not found, or every row so because the aborted
+	//! transactions are not known: the first reason is kept, for the reader to say. Thread-safe.
+	void NoteUnresolved(const std::string &why) const;
+	std::string Unresolved() const;
+
 private:
 	//! Whether the backup has a data pass after the first (one that ran under changes, 2019 and later).
 	bool HasLaterPass() const;
@@ -318,6 +336,9 @@ private:
 	const AllocationMap &allocation_;
 	const RecoveredPages *recovered_;
 	bool log_version_copy_ = false;
+	const UndoneTransactions *undone_ = nullptr;
+	mutable std::mutex unresolved_lock_;
+	mutable std::string unresolved_;
 };
 
 }  // namespace backup

@@ -157,7 +157,7 @@ TARGETS="${TARGETS:-browser_response tds_tokens utf16 envchange_txn login_respon
 # whole space-separated words, so a stray separator or a typo would otherwise build fewer harnesses
 # than asked, green.
 TARGETS="$(printf '%s %s' "${TARGETS}" "${TARGETS_EXTRA:-}" | tr ',\n\r\t' '    ')"
-KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml "
+KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_versions backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml "
 for t in ${TARGETS}; do
 	if [[ "${KNOWN_TARGETS}" != *" ${t} "* ]]; then
 		echo "ERROR: unknown fuzz target '${t}' in TARGETS / TARGETS_EXTRA (known:${KNOWN_TARGETS})" >&2
@@ -323,6 +323,7 @@ BACKUP_CATALOG_SRCS=(
 	"${REPO}/src/codec/code_page/code_page_tables.cpp"
 	"${BACKUP}/backup_iam.cpp"
 	"${BACKUP}/backup_system_tables.cpp"
+	"${BACKUP}/backup_versions.cpp"
 	"${BACKUP}/backup_sql_variant.cpp"
 	"${BACKUP}/backup_lob.cpp"
 	"${BACKUP}/backup_catalog_model.cpp"
@@ -332,11 +333,12 @@ BACKUP_CATALOG_SRCS=(
 # Values stored off row (PR 3): the walker above and the `_mssql_lob` map.
 BACKUP_LOB_SRCS=("${BACKUP}/backup_lob_map.cpp")
 # The log tail (spec 085 PR 5): its blocks and records, and D11's summary of them.
-BACKUP_LOG_SRCS=("${BACKUP}/backup_log_tail.cpp" "${BACKUP}/backup_log_map.cpp" "${BACKUP}/backup_fuzzy.cpp")
+BACKUP_LOG_SRCS=("${BACKUP}/backup_log_tail.cpp" "${BACKUP}/backup_log_map.cpp" "${BACKUP}/backup_fuzzy.cpp"
+	"${BACKUP}/backup_aborted.cpp")
 BACKUP_OBJS=""
 if want backup_mtf || want backup_container || want backup_xpress || want backup_page || want backup_catalog ||
 	want backup_record || want backup_lob || want backup_cd || want backup_log || want backup_recovery ||
-	want backup_page_ci || want backup_pvk || want backup_keyblob || want backup_enc_chain || want backup_cs_container; then
+	want backup_page_ci || want backup_versions || want backup_pvk || want backup_keyblob || want backup_enc_chain || want backup_cs_container; then
 	ensure_openssl
 	BACKUP_OBJS="$(compile_objs backup "${BACKUP_SRCS[@]}")"
 fi
@@ -349,7 +351,7 @@ want backup_page && build_harness fuzz_backup_page fuzz_backup_page.cc ${BACKUP_
 want backup_pvk && build_harness fuzz_backup_pvk fuzz_backup_pvk.cc ${BACKUP_OBJS}
 want backup_keyblob && build_harness fuzz_backup_keyblob fuzz_backup_keyblob.cc ${BACKUP_OBJS}
 want backup_enc_chain && build_harness fuzz_backup_enc_chain fuzz_backup_enc_chain.cc ${BACKUP_OBJS}
-if want backup_catalog || want backup_record || want backup_lob || want backup_cd || want backup_log || want backup_page_ci ||
+if want backup_catalog || want backup_record || want backup_lob || want backup_cd || want backup_log || want backup_page_ci || want backup_versions ||
 	want backup_cs_container || want backup_recovery; then
 	BACKUP_CATALOG_OBJS="$(compile_objs backup_catalog "${BACKUP_CATALOG_SRCS[@]}")"
 fi
@@ -389,6 +391,8 @@ fi
 
 # PAGE compression (spec 086 PR 2): ReadPageCompression, and CdRow::Read with a page's compression information.
 want backup_page_ci && build_harness fuzz_backup_page_ci fuzz_backup_page_ci.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS}
+# A row's versions under accelerated database recovery: VersionResolver::Resolve and PageHolds.
+want backup_versions && build_harness fuzz_backup_versions fuzz_backup_versions.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS}
 
 # 6. The STAGED read path (spec 059 D4): parser in raw-row mode feeding
 #    codec::staging::RowStager. Deliberately NOT in the default TARGETS — it is
@@ -504,7 +508,7 @@ fi
 
 # --- seed corpora + dictionary (OSS-Fuzz packages these next to the binary) ---
 for t in browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode \
-	backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci \
+	backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_versions \
 	backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml; do
 	# Only the corpora of the targets this build makes: OSS-Fuzz pairs a zip with its binary.
 	want "${t}" || continue

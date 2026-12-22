@@ -176,7 +176,8 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 						const std::vector<std::string> &diff_paths, const Value &start_value, const Value &end_value,
 						const char *function, bool open_same, bool recovery, int8_t strict_layout = -1,
 						uint32_t position = 1, uint32_t diff_position = 1, bool position_given = false,
-						bool diff_position_given = false, int8_t validate_cache = -1);
+						bool diff_position_given = false, int8_t validate_cache = -1,
+						const std::string &fuzzy = std::string());
 //! Spec 089 PR 1c (review of #823): the TRUNCATEs committed between the two states that `states.logged_sets` hold
 //! (LoggedTruncates), each backup's log streamed once (its records, a cursor's blocks and what the scan holds reserved
 //! with DuckDB) and its result kept beside its entry in the opened-file cache -- an unreadable log's too (a TDE log,

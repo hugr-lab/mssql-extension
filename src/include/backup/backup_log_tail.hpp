@@ -47,11 +47,18 @@ constexpr uint8_t HOBT_DDL = 0x89;
 constexpr uint8_t BEGIN_XACT = 0x80;
 constexpr uint8_t COMMIT_XACT = 0x81;
 constexpr uint8_t ABORT_XACT = 0x82;
+//! A checkpoint's lists of transactions, and a rollback to a savepoint left to ADR's version store (fn_dblog's
+//! LOP_CTR_NEST_ABORT): its first and last nested ids u32 @24 and @28 (specs/085-backup-reader-core/research/adr).
+constexpr uint8_t XACT_CKPT = 0x98;
+constexpr uint8_t ABORT_NESTED = 0xF4;
 }  // namespace log_op
 
 //! The contexts the fuzzy status reads beside the row contexts (fn_dump_dblog's LCX_ codes).
 namespace log_context {
 constexpr uint8_t IAM = 0x0a;
+//! ADR's aborted transactions, whole (a checkpoint's list, an ABORT_XACT not undone on the pages) and in part.
+constexpr uint8_t ABORTED = 0x16;
+constexpr uint8_t ABORTED_NESTED = 0x26;
 }  // namespace log_context
 
 //! An operation that changes a row a reader sees (D11: what flags (iii) and (iv) count): INSERT_ROWS,

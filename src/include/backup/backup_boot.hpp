@@ -33,6 +33,9 @@ struct BootPage {
 	int32_t collation_id = 0;  // a CollationId (codec::code_page::FindCollationById)
 	Guid family_guid;
 	PagePointer first_sys_indexes;	// dbi_firstSysIndexes: sysallocunits' first page
+	//! Accelerated database recovery is on (bit 1), or was (bit 2; measured on 2019, 2022 and 2025, byte 1752 of the
+	//! record): rows of aborted transactions may be on the pages. False on a version with no such byte.
+	bool row_versions = false;
 };
 
 //! The boot page `page` (1:9, of type 13) read.

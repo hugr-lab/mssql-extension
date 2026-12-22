@@ -1729,6 +1729,17 @@ flowchart BT
   store2 --> scan
 ```
 
+- **Rows of aborted transactions** (accelerated database recovery, ADR): a large rollback there leaves the aborted
+  transaction's rows on the pages, and the server finds each row's version before it as it reads. So does the reader,
+  below everything that reads a column. Where the boot page says the database has or had ADR (`BootPage::row_versions`),
+  opening its tables reads the log tail first for the aborted transactions (`AbortedTransactions`: the checkpoints'
+  lists and the rollbacks after them, whole or to a savepoint) and hands them to the `PageStore` (`UseUndone`), before a
+  row of the catalog is read. A page the store gives then names it (`Page::versions`), and the system tables' reader, the
+  scan and the LOB reader ask `PageVersions` for a record with a version tag: as stored, no row, or rebuilt -- from the
+  record itself, the difference after it, or a row of `sys.persistent_version_store`, at a physical address, so no
+  catalog is needed. No transaction's rows are held: a thread keeps the ids and at most 64 pages. A version not found is
+  never silent: the row is read as stored with a WARNING, and refused under `fuzzy := 'error'`. A database without ADR
+  pays one test of a pointer a page.
 - **The log tail read ahead** (spec 097 task 5): `LogTailCursor` reads the tail in 4 MiB chunks, one after another,
   and asks its stream once to read it in order (`RandomAccess::ReadInOrder`, DuckDB-free; null by default), telling
   it where before each chunk (`InOrderReads::Before`). A container maps the chunk to the file bytes its chain's reads

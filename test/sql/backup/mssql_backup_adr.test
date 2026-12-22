@@ -1,0 +1,158 @@
+# name: test/sql/backup/mssql_backup_adr.test
+# description: a database under accelerated database recovery, whose aborted transactions' rows are still on the backup's pages, read as RESTORE gives it: rows of every form, values off row, savepoints and DDL rolled back
+# group: [mssql]
+#
+# test/backup/gen/adr.sql and adr_changes.sql (the committed adr sample, SQL Server 2025; compared with RESTORE on 2019,
+# 2022 and 2025 in the oracle lane, compare_rows.sh's QUIET_ADR). What the rows are is the scripts': ids 1 - 1500, v 1
+# and s by the id, but for what committed. fuzzy := 'error' refuses a row whose version before is not found, so every one
+# is. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '16GB';
+
+statement ok
+ATTACH 'test/data/backup/adr/adr_full.bak' AS bk (TYPE mssql_backup, fuzzy 'error');
+
+statement ok
+CREATE MACRO first_s(id) AS repeat(chr((65 + id % 26)::INTEGER), 40);
+
+statement ok
+CREATE MACRO grown_s(id) AS CASE WHEN id % 3 = 0 THEN repeat((id * 7919)::VARCHAR, 80) ELSE first_s(id) END;
+
+# The version store holds rows: transactions did abort with their rows left on the pages
+query I
+SELECT count(*) > 10000 FROM mssql_backup_scan('test/data/backup/adr/adr_full.bak', 'sys', 'persistent_version_store');
+----
+true
+
+# Rows updated in place, grown, shrunk, set to NULL, deleted, deleted and inserted again, inserted -- in one aborted
+# transaction, on a clustered index, heaps (uncompressed, ROW, PAGE) and a PAGE clustered index: none of it is there
+foreach table a_key a_key_page
+
+query IIII
+SELECT count(*), count(DISTINCT id), min(v) + max(v), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM bk.dbo.{table};
+----
+1500	1500	2	0
+
+endloop
+
+foreach table a_heap a_heap_row a_heap_page
+
+query IIII
+SELECT count(*), count(DISTINCT id), min(v) + max(v), count(*) FILTER (s IS DISTINCT FROM grown_s(id)) FROM bk.dbo.{table};
+----
+1500	1500	2	0
+
+endloop
+
+# Values off row, rewritten, changed in place and deleted by it
+query IIII
+SELECT count(*), count(DISTINCT id), min(v) + max(v),
+       count(*) FILTER (s IS DISTINCT FROM CASE WHEN id % 3 = 0 OR id % 9 = 8 THEN repeat((id * 7919)::VARCHAR || '.', 1500) ELSE first_s(id) END)
+FROM bk.dbo.a_lob;
+----
+1500	1500	2	0
+
+# Two aborted transactions over the same rows, a committed one between them
+query II
+SELECT count(*), count(*) FILTER (v <> CASE WHEN id % 2 = 0 THEN 10 ELSE 1 END OR s IS DISTINCT FROM first_s(id)) FROM bk.dbo.a_twice;
+----
+1500	0
+
+# A committed transaction that rolled back to a savepoint twice
+query II
+SELECT count(*), count(*) FILTER (v <> CASE id % 5 WHEN 0 THEN 20 WHEN 1 THEN 22 WHEN 2 THEN 23 ELSE 1 END OR s IS DISTINCT FROM first_s(id)) FROM bk.dbo.a_save;
+----
+1500	0
+
+# A heap's rows moved twice by committed statements: each left a ghost forwarded record between (62 01), which made the
+# table unreadable
+query IIII
+SELECT count(*), count(DISTINCT id), count(*) FILTER (length(s) = 300), count(*) FILTER (length(s) = 2500) FROM bk.dbo.m_heap;
+----
+1500	1500	150	150
+
+# One to eight columns of a row changed at once: a difference of as many parts
+query II
+SELECT count(*), count(*) FILTER ((v1, v2, v3, v4, v5, v6, v7, v8) = (1, 2, 3, 4, 5, 6, 7, 8) AND octet_length(p8) = 24 AND hex(p8)[:2] = '08') FROM bk.dbo.p_parts;
+----
+1500	1500
+
+# Short rows, whose version before is whole beside them, not a difference: the aborted value was read for them
+foreach table w_key w_heap w_key_row w_key_page
+
+query III
+SELECT count(*), count(DISTINCT id), count(*) FILTER (v <> id % 5) FROM bk.dbo.{table};
+----
+1500	1500	0
+
+endloop
+
+query I
+SELECT count(*) FILTER (s IS DISTINCT FROM CASE WHEN id % 2 = 0 THEN 'abcabc' END) FROM bk.dbo.w_key_page;
+----
+0
+
+# A PAGE index's page compressed after the aborted transaction had changed it: the version beside a row is of its ROW form
+query II
+SELECT count(*), count(*) FILTER (v <> 1000000 + id // 8 % 5 OR s IS DISTINCT FROM repeat(chr((65 + id // 8 % 7)::INTEGER), 12)) FROM bk.dbo.k_late;
+----
+100	0
+
+query II
+SELECT count(*), count(*) FILTER (v <> 1000000 + id // 8 % 5) FROM bk.dbo.w_late;
+----
+100	0
+
+# DDL the transaction did, rolled back: the tables and their columns are the ones before it
+query TTT
+SELECT table_name, string_agg(column_name, ',' ORDER BY column_index), any_value(data_type) FILTER (column_name = 'v')
+FROM duckdb_columns() WHERE database_name = 'bk' AND schema_name = 'dbo' AND table_name LIKE 'd\_%' ESCAPE '\' GROUP BY 1 ORDER BY 1;
+----
+d_add	id,v,s	INTEGER
+d_alter	id,v,s	INTEGER
+d_drop	id,v,s	INTEGER
+d_gone	id,v,s	INTEGER
+d_name	id,v,s	INTEGER
+d_rebuild	id,v,s	INTEGER
+d_trunc	id,v,s	INTEGER
+
+foreach table d_add d_alter d_drop d_gone d_name d_rebuild d_trunc
+
+query III
+SELECT count(*), sum(v), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM bk.dbo.{table};
+----
+1500	1500	0
+
+endloop
+
+query I
+SELECT DISTINCT fuzzy_status FROM mssql_backup_tables('test/data/backup/adr/adr_full.bak') WHERE schema_name = 'dbo';
+----
+consistent
+
+# The differential: a committed change and an aborted one over the same rows, over the full's aborted ones
+statement ok
+ATTACH 'test/data/backup/adr/adr_full.bak' AS bd (TYPE mssql_backup, diff 'test/data/backup/adr/adr_diff.bak', fuzzy 'error');
+
+query II
+SELECT count(*), count(*) FILTER (v <> CASE WHEN id % 4 = 0 THEN 30 ELSE 1 END OR s IS DISTINCT FROM first_s(id)) FROM bd.dbo.a_key;
+----
+1500	0
+
+query III
+SELECT count(*), count(*) FILTER (id % 50 = 0), count(*) FILTER (v <> 1 OR s IS DISTINCT FROM grown_s(id)) FROM bd.dbo.a_heap;
+----
+1470	0	0
+
+query III
+SELECT count(*), count(DISTINCT id), count(*) FILTER (CASE WHEN id % 9 = 0 THEN v <> 31 OR s <> 'committed' ELSE v <> 1 OR s IS DISTINCT FROM grown_s(id) END) FROM bd.dbo.a_heap_row;
+----
+1500	1500	0
+
+query II
+SELECT count(*), count(*) FILTER (v <> 1 OR s IS DISTINCT FROM first_s(id)) FROM bd.dbo.a_key_page;
+----
+1500	0

@@ -86,6 +86,7 @@ public:
 			return;	 // LastLSN is the next record after the backup's (HEADERONLY): not the backup's
 		}
 		NoteRecord(r);
+		summary_.aborted.Take(r);
 		if (r.transaction == 0) {
 			// A record of no transaction (id 0) is the system's own work on the page, which no transaction of
 			// the database commits or undoes: not a row change of the flags.
@@ -255,7 +256,8 @@ PageState CopyOf(const PageStore &pages, uint64_t key, Page &copy) {
 }  // namespace
 
 size_t FuzzySummary::FixedBytes(const FuzzySummary &summary) {
-	return sizeof(summary) + summary.transactions.size() * (sizeof(Transaction) + 48) +
+	return sizeof(summary) + summary.aborted.Undone().MemoryBytes() +
+		   summary.transactions.size() * (sizeof(Transaction) + 48) +
 		   summary.formatted.size() * (sizeof(uint64_t) + 2 * sizeof(void *)) +
 		   summary.formatted.bucket_count() * sizeof(void *);
 }

@@ -429,7 +429,7 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 	Value open(LogicalType::INTEGER), stale(LogicalType::INTEGER);
 	if (tail && !t.memory_optimized) {
 		const TableFuzziness fuzzy = memo.Of(*tail, BaseUnitsOf(t), pages, records, page_budget, hold);
-		raw = Text(fuzzy.Status());
+		raw = Text(pages.Unresolved().empty() ? fuzzy.Status() : "unknown");
 		open = Value::INTEGER(static_cast<int32_t>(fuzzy.open_transactions));
 		stale = Value::INTEGER(static_cast<int32_t>(fuzzy.stale_transactions));
 	}

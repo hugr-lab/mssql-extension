@@ -64,8 +64,14 @@ struct RecordView {
 
 	//! (statusA >> 1) & 7: 0 primary, 1 forwarded, 2 forwarding stub, 3 index, 4 blob fragment, 5 ghost
 	//! index, 6 ghost data, 7 ghost version.
+	//! A forwarded record that is a ghost (GhostForwarded) is 6, ghost data: no reader takes it for a row.
 	uint8_t Type() const {
-		return (status_a >> 1) & 7;
+		return GhostForwarded() ? RECORD_GHOST_DATA : (status_a >> 1) & 7;
+	}
+	//! What a heap's moved row leaves under row versioning when it is deleted or moves again (0x62 0x01; the CD
+	//! records' type 5): no column's value, its back pointer and a version tag.
+	bool GhostForwarded() const {
+		return ((status_a >> 1) & 7) == RECORD_FORWARDED && (status_b & 1) != 0;
 	}
 	bool HasNullBitmap() const {
 		return (status_a & 0x10) != 0;
@@ -102,6 +108,10 @@ struct RecordView {
 //! `slot_array` (page_size - 2 * slot count): every part checked to lie before the slot array, the
 //! variable columns' ends ascending. `what` names the record in errors.
 RecordView ReadRecord(const uint8_t *page, size_t page_size, size_t slot_array, uint16_t offset, const char *what);
+
+//! A record not on a page (a version of a row, backup_versions): `limit` bytes at `data`, read as ReadRecord reads one;
+//! `offset` is where errors say it lies.
+RecordView ReadRecordBytes(const uint8_t *data, size_t limit, uint16_t offset, const char *what);
 
 //! The record slot `slot` of an 8 KB page points to (u16 at page_size - 2 - 2 * slot); a slot
 //! offset below 96 (a freed slot) is a FormatError here: the callers that skip freed slots check it.

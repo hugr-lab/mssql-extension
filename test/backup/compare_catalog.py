@@ -422,6 +422,7 @@ def compare_set(c, db, name, arg, texts):
         f"SELECT {sql_string(r['schema_name'])} AS s, {sql_string(r['table_name'])} AS t, count(*)::VARCHAR AS n "
         f"FROM mssql_backup_scan({arg}, {sql_string(r['schema_name'])}, {sql_string(r['table_name'])})"
         for r in readable))} if readable else {}
+    version_store = int(served.get(("sys", "persistent_version_store")) or 0) > 0
     for r in readable:
         where = f"{name}: {r['schema_name']}.{r['table_name']}"
         n = served.get((r["schema_name"], r["table_name"]))
@@ -430,6 +431,12 @@ def compare_set(c, db, name, arg, texts):
             # sum past int64 lists it NULL. The table must still read whole; there is no count to compare.
             c.check(where, "read", n is not None, True)
             c.skip(f"{where} rows (row_count unknown: a negative partition count or a sum past int64)")
+            continue
+        if version_store:
+            # Accelerated database recovery: the count kept with a rowset is not put back by a rollback that leaves
+            # its rows on the pages (the server's own sys.partitions says it too), and the scan's is.
+            c.check(where, "read", n is not None, True)
+            c.skip(f"{where} rows (accelerated database recovery: the stored count keeps an aborted transaction's)")
             continue
         c.check(where, "rows", n, r["row_count"])
     # main() requires <set>.modules.txt beside .tables.txt.

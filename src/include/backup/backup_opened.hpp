@@ -525,9 +525,21 @@ public:
 		return optional_idx(estimate_.load(std::memory_order_relaxed));
 	}
 
+	//! Accelerated database recovery: the stages were built with the aborted transactions not known for want of a key,
+	//! its full's or an earlier version's included: such an entry is not taken from the cache again (KeysStillHeld).
+	bool AbortedKeyMissing() const {
+		return aborted_key_missing_.load(std::memory_order_acquire) || (base_ && base_->AbortedKeyMissing());
+	}
+
 private:
 	//! Spec 097 task 6: built stages swept as EnsureTables says, its full's first.
 	void SweepBuilt(ClientContext &context, bool sweep);
+	//! Accelerated database recovery: the aborted transactions whose rows the pages may hold, from the backup's log
+	//! tail (Fuzzy, read here for such a database alone), given to `store` before a row is read through it, the
+	//! catalog's among them. A tail not read is noted (PageStore::NoteUnresolved): the rows are then as copied.
+	void TakeAborted(ClientContext &context, PageStore &store) const;
+	//! No secret held the key of the log TakeAborted read (a TDE database's, its certificate rotated along the log).
+	mutable std::atomic<bool> aborted_key_missing_{false};
 
 	std::unique_ptr<OpenedHeaders> headers_;
 	shared_ptr<OpenedBackup> base_;
@@ -866,16 +878,19 @@ struct OpenedCatalog {
 //! `with_model` false stops after the bootstrap tables (the model left empty): what a reader of the
 //! base tables needs. `scope`: the tables and views the model is built for (task 16e). An attached
 //! backup's is its own model, built at its ATTACH (`with_model` and `scope` do not apply). Spec 090 C3: `logs`, a log
-//! version's path after its full and differential, from a history the caller read (not with `at`'s version).
+//! version's path after its full and differential, from a history the caller read (not with `at`'s version). `fuzzy`:
+//! the call's own policy, under whose 'ignore' the open says nothing of aborted transactions' rows ("": the ATTACH's,
+//! else the setting's).
 std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const std::vector<std::string> &paths,
 												 bool with_model = true, const CatalogScope &scope = CatalogScope(),
 												 const std::vector<std::string> &diff = std::vector<std::string>(),
-												 const BackupAt &at = BackupAt(), const LogSteps &logs = LogSteps());
-//! The catalog of `attached` for one statement: its files opened again and checked, its model.
+												 const BackupAt &at = BackupAt(), const LogSteps &logs = LogSteps(),
+												 const std::string &fuzzy = std::string());
+//! The catalog of `attached` for one statement: its files opened again and checked, its model. `fuzzy` as above.
 //! Spec 090 C3's speed-ups, PR 3b: its files validated as `call_validate` says (a call's validate_external_file_cache
 //! :=), else as its ATTACH said.
 std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const AttachedBackup &attached,
-												   int8_t call_validate = -1);
+												   int8_t call_validate = -1, const std::string &fuzzy = std::string());
 //! Spec 097 D2: an attached backup -- `name` as the call names it -- whose layout is `strict` (`given`: its ATTACH
 //! named strict_layout, else it took the setting then), read by a call `at`: a call's strict_layout := asking for the
 //! other layout is refused by name; with none asked, a backup whose ATTACH took the setting's false is refused by name

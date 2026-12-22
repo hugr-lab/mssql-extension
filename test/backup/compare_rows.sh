@@ -70,12 +70,21 @@ whole_of() {	# $1 = a set or an overlay pair: its tables to compare whole on thi
 	[ "${VERSION}" != 2025 ] || lists="${lists} ${WHOLE_2025}"
 	of_set "$1" "${lists}" | paste -sd, -
 }
+# Accelerated database recovery (adr) from 2019: every table whole, the rows of aborted transactions resolved.
+QUIET_ADR="${QUIET_ADR-adr_full}"
+OVERLAYS_ADR="${OVERLAYS_ADR-adr_over}"
+WHOLE_ADR="${WHOLE_ADR-adr_full=dbo.a_key,dbo.a_heap,dbo.a_heap_row,dbo.a_heap_page,dbo.a_key_page,dbo.a_lob,dbo.a_twice,dbo.a_save,dbo.d_add,dbo.d_drop,dbo.d_alter,dbo.d_gone,dbo.d_name,dbo.d_trunc,dbo.d_rebuild,dbo.m_heap,dbo.p_parts,dbo.w_key,dbo.w_heap,dbo.w_key_row,dbo.w_key_page,dbo.k_late,dbo.w_late adr_over=dbo.a_key,dbo.a_heap,dbo.a_heap_row,dbo.a_heap_page,dbo.a_key_page,dbo.a_lob,dbo.a_twice,dbo.a_save,dbo.d_add,dbo.d_drop,dbo.d_alter,dbo.d_gone,dbo.d_name,dbo.d_trunc,dbo.d_rebuild,dbo.m_heap,dbo.p_parts,dbo.w_key,dbo.w_heap,dbo.w_key_row,dbo.w_key_page,dbo.k_late,dbo.w_late}"
 QUIET_REQUIRED=""
 [ -z "${QUIET}" ] || {
 	QUIET="${QUIET} ${QUIET_CS} ${QUIET_SETS} ${QUIET_KINDS}"
 	QUIET_REQUIRED="${QUIET_CS} ${QUIET_SETS} ${QUIET_KINDS}"
 }
 [ -z "${OVERLAYS}" ] || OVERLAYS="${OVERLAYS} ${OVERLAYS_CS} ${OVERLAYS_SETS}"
+if [ "${VERSION}" != 2017 ]; then
+	[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_ADR}"; QUIET_REQUIRED="${QUIET_REQUIRED} ${QUIET_ADR}"; }
+	[ -z "${OVERLAYS}" ] || OVERLAYS="${OVERLAYS} ${OVERLAYS_ADR}"
+	WHOLE="${WHOLE} ${WHOLE_ADR}"
+fi
 if [ "${VERSION}" = 2022 ] || [ "${VERSION}" = 2025 ]; then
 	[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_GATED}"; QUIET_REQUIRED="${QUIET_REQUIRED} ${QUIET_GATED}"; }
 	[ -z "${OVERLAYS}" ] || OVERLAYS="${OVERLAYS} ${OVERLAYS_GATED}"

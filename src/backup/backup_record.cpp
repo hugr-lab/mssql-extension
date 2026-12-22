@@ -57,10 +57,17 @@ RecordView ReadRecord(const uint8_t *page, size_t page_size, size_t slot_array, 
 		throw FormatError(std::string("backup: ") + what + " at page offset " + std::to_string(offset) +
 						  " lies outside the page's records");
 	}
+	return ReadRecordBytes(page + offset, slot_array - offset, offset, what);
+}
+
+RecordView ReadRecordBytes(const uint8_t *data, size_t limit, uint16_t offset, const char *what) {
+	if (limit < 4 || limit > 0xFFFF) {
+		throw FormatError(std::string("backup: ") + what + " of " + std::to_string(limit) + " bytes is no record");
+	}
 	RecordView r;
-	r.data = page + offset;
+	r.data = data;
 	r.offset = offset;
-	r.limit = static_cast<uint16_t>(slot_array - offset);
+	r.limit = static_cast<uint16_t>(limit);
 	ByteReader b(r.data, r.limit, what, offset);
 	r.status_a = b.U8(0);
 	r.status_b = b.U8(1);
