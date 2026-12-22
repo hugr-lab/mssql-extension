@@ -2199,7 +2199,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		const auto lake_name = LakeTableName(bind.lake, r.lake_schema, r.lake_table);
 		const auto name = QualifiedName(r.schema_name, r.table_name);
 		if (!m.at_q && m.mode.Archives()) {
-			// Gone at the source: an archive mode keeps its lake table as it is.
+			// Gone at the source: an archive mode keeps its lake table, every row of it deleted by the step.
 			auto gone = r;
 			if (r.status == "live") {
 				body.push_back({SetTableStateSql(bind.lake, r.object_id, "", "inactive"), ""});
@@ -2214,6 +2214,12 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 				if (!r.mode.Archives()) {
 					work.warnings.push_back(ModeWarning(name, gone.mode, each));
 				}
+			}
+			if (r.status == "live") {
+				// Whatever their age, as a TRUNCATE's: back under its name, it is compared with no row of them.
+				body.push_back({"UPDATE " + lake_name + " SET " + DELETED_AT + " = " + archived_at + " WHERE " +
+									DELETED_AT + " IS NULL",
+								""});
 			}
 			work.after.push_back(std::move(gone));
 			continue;

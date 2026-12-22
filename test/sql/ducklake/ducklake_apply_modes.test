@@ -273,8 +273,9 @@ acc	6	1	50	50
 ages	2	3	1	21
 ages	5	3	2	22
 ages	6	3	3	23
-back	5	1	1	1
+back	4	3	1	3
 back	6	1	4	4
+gone	4	3	1	3
 instants	2	3	1	3
 mover	5	1	1	1
 part	3	30	1	30
@@ -351,7 +352,7 @@ other	mover	dbo	mover	live	id ASC	NULL
 query II
 SELECT count(*), count(_mssql_deleted_at) FROM lake.dbo.gone;
 ----
-3	0
+3	3
 
 statement ok
 DETACH lake;
@@ -1168,7 +1169,7 @@ rot	4	C	NULL
 rot_old	1	A	2
 rot_old	2	A	3
 rot_old	3	A	4
-rot_old	4	A	NULL
+rot_old	4	A	5
 rot_old__v2	1	B	4
 rot_old__v2	2	B	5
 rot_old__v2	3	B	6
@@ -1205,10 +1206,10 @@ query TITI
 SELECT t, id, v, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM (SELECT 1 AS t, * FROM lake.dbo.rr UNION ALL SELECT 2, * FROM lake.dbo.rr__v2 UNION ALL SELECT 3, * FROM lake.dbo.rr__v3) ORDER BY 1, 2;
 ----
 1	1	first	2
-1	2	first	NULL
+1	2	first	3
 2	1	second	3
 2	2	second	4
-2	3	second	NULL
+2	3	second	5
 3	1	third	6
 3	2	third	6
 3	3	fourth	NULL
@@ -1447,10 +1448,12 @@ back	accumulate	live	3
 gone	accumulate	inactive	3
 
 query ITI
-SELECT id, v, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM lake.dbo.back ORDER BY 1;
+SELECT id, v, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM lake.dbo.back ORDER BY ALL;
 ----
-1	a	5
+1	a	4
+2	b	4
 2	b	NULL
+3	c	4
 3	changed	NULL
 4	d	6
 
@@ -1561,7 +1564,7 @@ acc	2	20	1	20
 acc	3	5	31	35
 acc	5	5	41	45
 acc	6	1	50	50
-back	5	1	1	1
+back	4	3	1	3
 back	6	1	4	4
 dated	2	1	1	1
 trunc	3	50	1	50
@@ -1602,8 +1605,10 @@ SELECT count(*), sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake',
 query TITI
 SELECT t, id, v, (SELECT version FROM v WHERE taken = _mssql_deleted_at) FROM (SELECT 'sw' AS t, * FROM lake.dbo.sw UNION ALL SELECT 'back', * FROM lake.dbo.back UNION ALL SELECT 'cased', * FROM lake.dbo.cased) ORDER BY ALL;
 ----
-back	1	a	5
+back	1	a	4
+back	2	b	4
 back	2	b	NULL
+back	3	c	4
 back	3	changed	NULL
 back	4	d	6
 cased	1	a	3
