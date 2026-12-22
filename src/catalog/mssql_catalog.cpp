@@ -10,6 +10,7 @@
 #include "codec/target_string_type.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
+#include "azure/azure_catalog_token.hpp"
 #include "azure/azure_fedauth.hpp"
 #include "azure/azure_token.hpp"
 #include "azure/jwt_parser.hpp"
@@ -185,22 +186,21 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 	switch (connection_info_->auth_method) {
 	case AuthMethod::AZURE_AD: {
 		// Issue #302 / spec 073: the token is resolved when a CONNECTION is
-		// created, not when the catalog was. ATTACH still acquires one -- that
-		// is what makes a wrong secret fail at ATTACH -- but the factory does
-		// not keep it: an Azure AD token lives 60 minutes, and a pool refill
-		// hours later that presented the ATTACH-time bytes was dropped by the
-		// gateway without a word, then reported as "(timeout)".
+		// created, not when the catalog was: an Azure AD token lives 60 minutes,
+		// and a pool refill hours later that presented the ATTACH-time bytes was
+		// dropped by the gateway without a word, then reported as "(timeout)".
 		//
-		// What the factory holds is the secret's NAME, the tenant override and
-		// the DatabaseInstance -- never the token and never the client secret.
-		// TokenCache answers while the token is good (spec 047 FR-012 keys it
-		// by DatabaseInstance); past the refresh margin it re-reads the secret
-		// and mints a new one. Interactive chains cannot mint from here (no
-		// user, no terminal, a worker thread mid-query) and say so by name.
-		//
-		// A DatabaseInstance and not a ClientContext: the ATTACH context is gone
-		// long before the pool stops refilling (issue #178's constraint), and
-		// the DatabaseInstance owns the AttachedDatabase that owns this catalog.
+		// Spec 096 § D0b: every login asks the catalog's own CatalogToken, which
+		// ATTACH made. It hands out the held token until five minutes before its
+		// expiry, refills it one acquisition at a time from the secret as it is
+		// now, absorbs a failed refresh while the held token has more than a
+		// minute left, and holds the catalog to the step and principal its first
+		// token came from. Nothing is shared with another catalog. Interactive
+		// chains cannot acquire from here (no user, no terminal, a worker thread
+		// mid-query) and say so by name.
+		if (!catalog_token_) {
+			throw InternalException("MSSQLCatalog: Azure AD catalog has no CatalogToken");
+		}
 		auto host = connection_info_->host;
 		auto port = connection_info_->port;
 		auto database = connection_info_->database;
@@ -209,15 +209,13 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 		auto vector_support = connection_info_->vector_support;
 		auto security = connection_info_->GetSecurity();
 		auto secret_name = connection_info_->azure_secret_name;
-		auto tenant = connection_info_->azure_tenant_id;
 		auto connect_timeout = connect_timeout_;
-		DatabaseInstance *db = &GetDatabase();
-		factory = [db, host, port, database, app_name, tds_packet_size, utf8_support, vector_support, security,
-				   secret_name, tenant, connect_timeout]() -> std::shared_ptr<tds::TdsConnection> {
+		auto catalog_token = catalog_token_;
+		factory = [catalog_token, host, port, database, app_name, tds_packet_size, utf8_support, vector_support,
+				   security, secret_name, connect_timeout]() -> std::shared_ptr<tds::TdsConnection> {
 			// Spec 096 § D1: the token's budget is the login's timeout, normalised
 			// and floored at 10 s; the login after it keeps its whole timeout.
-			auto token_result = mssql::azure::AcquireToken(*db, secret_name, tenant, /*allow_interactive=*/false,
-														   mssql::azure::TokenBudget(connect_timeout->load()));
+			auto token_result = catalog_token->Get(mssql::azure::TokenBudget(connect_timeout->load()));
 			if (!token_result.success) {
 				throw ConnectionException("Azure AD token for secret '%s': %s", secret_name,
 										  token_result.error_message);
@@ -1072,17 +1070,8 @@ string MSSQLCatalog::GetDBPath() {
 //===----------------------------------------------------------------------===//
 
 void MSSQLCatalog::OnDetach(ClientContext &context) {
-	// T023 (FR-005): Invalidate cached Azure token on detach
-	// This ensures re-attach will acquire a fresh token, not use a stale cached one.
-	// Spec 047 T046b (FR-012): invalidate only this DatabaseInstance's namespace
-	// so a sibling instance sharing the same secret name keeps its token.
-	// PR #118 review M3: also evict tenant-suffixed variants
-	// (`secret_name:tenant_a`, `secret_name:tenant_b`, ...) that the
-	// interactive-auth path in AcquireToken builds — bare-name Invalidate
-	// would otherwise leave those rows behind.
-	if (connection_info_ && connection_info_->use_azure_auth && !connection_info_->azure_secret_name.empty()) {
-		mssql::azure::TokenCache::Instance().InvalidateByPrefix(*context.db, connection_info_->azure_secret_name);
-	}
+	// Spec 096 § D0b: an Azure catalog's token is its own CatalogToken's and goes
+	// with the catalog; nothing is shared to invalidate.
 
 	// Spec 047 T012+T020: pool teardown is implicit via ~MSSQLCatalog → unique_ptr
 	// destruction; the MssqlPoolManager / MSSQLContextManager singletons that

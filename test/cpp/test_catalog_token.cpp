@@ -1,0 +1,403 @@
+// test/cpp/test_catalog_token.cpp
+// Spec 096 PR 1b: a catalog's own token (§ D0b) and its binding (§ D6).
+//
+// No network: CatalogToken is built with a callable that returns stub sources,
+// and a clock the test moves.
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <ctime>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "azure/azure_catalog_token.hpp"
+
+using namespace duckdb::mssql::azure;
+using std::chrono::seconds;
+using std::chrono::system_clock;
+
+#define ASSERT_TRUE(cond)                                                                    \
+	do {                                                                                     \
+		if (!(cond)) {                                                                       \
+			std::cerr << "ASSERTION FAILED at " << __FILE__ << ":" << __LINE__ << std::endl; \
+			std::cerr << "  Condition is false: " #cond << std::endl;                        \
+			std::abort();                                                                    \
+		}                                                                                    \
+	} while (0)
+
+#define ASSERT_EQ(actual, expected)                                                          \
+	do {                                                                                     \
+		if (!((actual) == (expected))) {                                                     \
+			std::cerr << "ASSERTION FAILED at " << __FILE__ << ":" << __LINE__ << std::endl; \
+			std::cerr << "  Expected: " << (expected) << std::endl;                          \
+			std::cerr << "  Actual:   " << (actual) << std::endl;                            \
+			std::abort();                                                                    \
+		}                                                                                    \
+	} while (0)
+
+static bool Contains(const std::string &haystack, const std::string &needle) {
+	return haystack.find(needle) != std::string::npos;
+}
+
+static std::string Base64UrlEncode(const std::string &input) {
+	static const char *const CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+	std::string out;
+	size_t i = 0;
+	for (; i + 2 < input.size(); i += 3) {
+		unsigned n = (static_cast<unsigned char>(input[i]) << 16) | (static_cast<unsigned char>(input[i + 1]) << 8) |
+					 static_cast<unsigned char>(input[i + 2]);
+		out += CHARS[(n >> 18) & 63];
+		out += CHARS[(n >> 12) & 63];
+		out += CHARS[(n >> 6) & 63];
+		out += CHARS[n & 63];
+	}
+	if (i + 1 == input.size()) {
+		unsigned n = static_cast<unsigned char>(input[i]) << 16;
+		out += CHARS[(n >> 18) & 63];
+		out += CHARS[(n >> 12) & 63];
+	} else if (i + 2 == input.size()) {
+		unsigned n = (static_cast<unsigned char>(input[i]) << 16) | (static_cast<unsigned char>(input[i + 1]) << 8);
+		out += CHARS[(n >> 18) & 63];
+		out += CHARS[(n >> 12) & 63];
+		out += CHARS[(n >> 6) & 63];
+	}
+	return out;
+}
+
+//! A JWT whose exp is `exp`, for principal `oid` in tenant `tid`; `nonce` makes two tokens differ.
+static std::string Jwt(int64_t exp, const std::string &oid, const std::string &tid, int nonce = 0) {
+	return Base64UrlEncode("{\"alg\":\"RS256\"}") + "." +
+		   Base64UrlEncode("{\"aud\":\"https://database.windows.net/\",\"exp\":" + std::to_string(exp) + ",\"oid\":\"" +
+						   oid + "\",\"tid\":\"" + tid + "\",\"n\":" + std::to_string(nonce) + "}") +
+		   ".sig";
+}
+
+//! The test's clock and the token server: what the next acquisition answers.
+struct World {
+	system_clock::time_point now = system_clock::from_time_t(std::time(nullptr));
+	std::string step = "service_principal";
+	TokenOutcome next = TokenOutcome::Failed("not set");
+	std::atomic<int> calls{0};
+	int sleep_ms = 0;
+	std::vector<std::string> warnings;
+
+	int64_t In(int s) const {
+		return static_cast<int64_t>(system_clock::to_time_t(now)) + s;
+	}
+	void Answer(const std::string &token) {
+		next = TokenOutcome::Token(token, system_clock::time_point());
+	}
+};
+
+class StubSource : public TokenSource {
+public:
+	explicit StubSource(World *world) : world_(world) {}
+	const char *Name() const override {
+		return world_->step.c_str();
+	}
+	TokenOutcome Acquire(const SourceCall &call) override {
+		ASSERT_TRUE(!call.allow_interactive);  // only Get calls in these tests but the ATTACH ones say so
+		world_->calls++;
+		if (world_->sleep_ms > 0) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(world_->sleep_ms));
+		}
+		return world_->next;
+	}
+
+private:
+	World *world_;
+};
+
+static std::shared_ptr<CatalogToken> Make(World &world) {
+	return std::make_shared<CatalogToken>(
+		"s",
+		[&world]() {
+			TokenSourceList list;
+			list.emplace_back(new StubSource(&world));
+			return list;
+		},
+		[&world](const std::string &message) { world.warnings.push_back(message); }, [&world]() { return world.now; });
+}
+
+static const std::chrono::milliseconds BUDGET = std::chrono::seconds(10);
+
+//==============================================================================
+// Get's table
+//==============================================================================
+
+static void test_outside_margin_returns_held() {
+	World w;
+	auto token = Make(w);
+	w.Answer(Jwt(w.In(3600), "o1", "t1"));
+	auto first = token->Get(BUDGET);  // none held: acquires
+	ASSERT_TRUE(first.success);
+	ASSERT_EQ(w.calls.load(), 1);
+	w.now += seconds(600);
+	auto second = token->Get(BUDGET);
+	ASSERT_TRUE(second.success);
+	ASSERT_EQ(second.access_token, first.access_token);
+	ASSERT_EQ(w.calls.load(), 1);
+	ASSERT_TRUE(token->IsBound());
+	ASSERT_EQ(token->BoundStep(), std::string("service_principal"));
+	std::cout << "  get: outside the margin, the held token, no acquisition" << std::endl;
+}
+
+static void test_inside_margin_refreshes() {
+	World w;
+	auto token = Make(w);
+	w.Answer(Jwt(w.In(600), "o1", "t1", 1));
+	auto first = token->Get(BUDGET);
+	w.now += seconds(400);	// 200 s left: inside the margin
+	w.Answer(Jwt(w.In(3600), "o1", "t1", 2));
+	auto second = token->Get(BUDGET);
+	ASSERT_TRUE(second.success);
+	ASSERT_TRUE(second.access_token != first.access_token);
+	ASSERT_EQ(w.calls.load(), 2);
+	std::cout << "  get: inside the margin, refreshed" << std::endl;
+}
+
+static void test_absorbed_failure_and_pause() {
+	World w;
+	auto token = Make(w);
+	w.Answer(Jwt(w.In(600), "o1", "t1"));
+	auto held = token->Get(BUDGET);
+	w.now += seconds(400);	// 200 s left
+	w.next = TokenOutcome::Failed("Azure AD error: throttled");
+	auto absorbed = token->Get(BUDGET);
+	ASSERT_TRUE(absorbed.success);
+	ASSERT_EQ(absorbed.access_token, held.access_token);
+	ASSERT_EQ(w.calls.load(), 2);
+	ASSERT_EQ(w.warnings.size(), static_cast<size_t>(1));
+	ASSERT_TRUE(Contains(w.warnings[0], "throttled"));
+
+	// within 30 s: the source is not asked
+	w.now += seconds(20);
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	ASSERT_EQ(w.calls.load(), 2);
+	// after 30 s: asked again, absorbed again
+	w.now += seconds(15);
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	ASSERT_EQ(w.calls.load(), 3);
+	ASSERT_EQ(w.warnings.size(), static_cast<size_t>(2));
+
+	// in the last minute the pause does not hold Get back, and a failure is the login's
+	w.now += seconds(110);	// 55 s left, 10 s after the last attempt
+	auto last = token->Get(BUDGET);
+	ASSERT_TRUE(!last.success);
+	ASSERT_TRUE(Contains(last.error_message, "throttled"));
+	ASSERT_EQ(w.calls.load(), 4);
+	std::cout << "  get: a failed refresh absorbed, 30 s pause, not in the last minute" << std::endl;
+}
+
+static void test_none_held_failure_is_the_login_s() {
+	World w;
+	auto token = Make(w);
+	w.next = TokenOutcome::Failed("invalid client secret");
+	auto first = token->Get(BUDGET);
+	ASSERT_TRUE(!first.success);
+	ASSERT_EQ(first.error_message, std::string("invalid client secret"));
+	ASSERT_TRUE(!token->IsBound());
+	// the next login tries again: no pause without a held token
+	auto second = token->Get(BUDGET);
+	ASSERT_TRUE(!second.success);
+	ASSERT_EQ(w.calls.load(), 2);
+	ASSERT_TRUE(w.warnings.empty());
+	std::cout << "  get: none held, a failure is the login's, the next one tries again" << std::endl;
+}
+
+//==============================================================================
+// One refill at a time
+//==============================================================================
+
+static void test_first_logins_share_one_acquisition() {
+	World w;
+	auto token = Make(w);
+	w.Answer(Jwt(w.In(3600), "o1", "t1"));
+	w.sleep_ms = 100;
+	std::vector<std::thread> logins;
+	std::atomic<int> ok{0};
+	for (int i = 0; i < 8; i++) {
+		logins.emplace_back([&]() {
+			if (token->Get(BUDGET).success) {
+				ok++;
+			}
+		});
+	}
+	for (auto &t : logins) {
+		t.join();
+	}
+	ASSERT_EQ(ok.load(), 8);
+	ASSERT_EQ(w.calls.load(), 1);
+	std::cout << "  refill: eight first logins, one acquisition" << std::endl;
+}
+
+static void test_login_beside_working_token_never_waits() {
+	World w;
+	auto token = Make(w);
+	w.Answer(Jwt(w.In(600), "o1", "t1", 1));
+	auto held = token->Get(BUDGET);
+	w.now += seconds(400);	// 200 s left: the next Get leads a refill
+	w.Answer(Jwt(w.In(3600), "o1", "t1", 2));
+	w.sleep_ms = 300;
+	std::thread leader([&]() { token->Get(BUDGET); });
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	auto start = std::chrono::steady_clock::now();
+	auto beside = token->Get(BUDGET);
+	auto waited = std::chrono::steady_clock::now() - start;
+	leader.join();
+	ASSERT_TRUE(beside.success);
+	ASSERT_EQ(beside.access_token, held.access_token);
+	ASSERT_TRUE(waited < std::chrono::milliseconds(200));
+	ASSERT_EQ(w.calls.load(), 2);
+	std::cout << "  refill: a login beside a working token takes it at once" << std::endl;
+}
+
+//==============================================================================
+// The binding (§ D6)
+//==============================================================================
+
+static void test_principal_change_refused() {
+	World w;
+	auto token = Make(w);
+	w.Answer(Jwt(w.In(600), "o1", "t1"));
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	w.now += seconds(400);
+	// another oid: refused, not absorbed beside the held token, not kept
+	w.Answer(Jwt(w.In(3600), "o2", "t1"));
+	auto changed = token->Get(BUDGET);
+	ASSERT_TRUE(!changed.success);
+	ASSERT_TRUE(Contains(changed.error_message, "another principal"));
+	ASSERT_TRUE(Contains(changed.error_message, "'oid'"));
+	ASSERT_TRUE(w.warnings.empty());
+	// the next login fails the same way
+	auto again = token->Get(BUDGET);
+	ASSERT_TRUE(!again.success);
+	ASSERT_TRUE(Contains(again.error_message, "another principal"));
+	// another tid
+	w.Answer(Jwt(w.In(3600), "o1", "t2"));
+	ASSERT_TRUE(Contains(token->Get(BUDGET).error_message, "'tid'"));
+	// a token that is not a JWT after one that carried the claims: refused
+	w.Answer("opaque");
+	ASSERT_TRUE(Contains(token->Get(BUDGET).error_message, "another principal"));
+	// the same principal with new credentials: accepted
+	w.Answer(Jwt(w.In(3600), "o1", "t1", 9));
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	std::cout << "  binding: another oid / tid / no JWT refused and not kept; the same principal passes" << std::endl;
+}
+
+static void test_first_token_not_a_jwt_has_no_principal() {
+	World w;
+	auto token = Make(w);
+	w.next = TokenOutcome::Token("opaque-1", w.now + seconds(600));
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	w.now += seconds(400);
+	w.Answer(Jwt(w.In(3600), "o2", "t2"));
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	std::cout << "  binding: a first token that is not a JWT binds no principal" << std::endl;
+}
+
+static void test_step_change_refused_without_calling() {
+	World w;
+	auto token = Make(w);
+	w.Answer(Jwt(w.In(600), "o1", "t1"));
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	w.now += seconds(400);
+	w.step = "cli";	 // the secret was replaced: its one entry is another step now
+	auto changed = token->Get(BUDGET);
+	ASSERT_TRUE(!changed.success);
+	ASSERT_TRUE(Contains(changed.error_message, "the secret changed"));
+	ASSERT_TRUE(Contains(changed.error_message, "DETACH and ATTACH"));
+	ASSERT_EQ(w.calls.load(), 1);  // not run
+	std::cout << "  binding: another step refused by name, its source not called" << std::endl;
+}
+
+static void test_attach_acquire_binds_and_prompts() {
+	World w;
+	int prompts = 0;
+	class PromptSource : public TokenSource {
+	public:
+		PromptSource(World *w, int *p) : w_(w), p_(p) {}
+		const char *Name() const override {
+			return "interactive";
+		}
+		TokenOutcome Acquire(const SourceCall &call) override {
+			(*p_) += call.allow_interactive ? 1 : 0;
+			return w_->next;
+		}
+		World *w_;
+		int *p_;
+	};
+	auto token = std::make_shared<CatalogToken>(
+		"s",
+		[&]() {
+			TokenSourceList list;
+			list.emplace_back(new PromptSource(&w, &prompts));
+			return list;
+		},
+		nullptr, [&w]() { return w.now; });
+	w.Answer(Jwt(w.In(3600), "o1", "t1"));
+	AcquireRequest request;
+	request.budget = BUDGET;
+	request.allow_interactive = true;
+	ASSERT_TRUE(token->Acquire(request).success);
+	ASSERT_EQ(prompts, 1);
+	ASSERT_EQ(token->BoundStep(), std::string("interactive"));
+	// a pool login past the margin may not prompt
+	w.now += seconds(3400);
+	token->Get(BUDGET);
+	ASSERT_EQ(prompts, 1);
+	std::cout << "  attach: Acquire may prompt and binds; a pool login may not" << std::endl;
+}
+
+static void test_two_catalogs_never_share() {
+	World a, b;
+	auto ta = Make(a);
+	auto tb = Make(b);
+	a.Answer(Jwt(a.In(3600), "o1", "t1"));
+	b.Answer(Jwt(b.In(3600), "o2", "t2"));
+	ASSERT_TRUE(ta->Get(BUDGET).access_token != tb->Get(BUDGET).access_token);
+	ASSERT_EQ(a.calls.load(), 1);
+	ASSERT_EQ(b.calls.load(), 1);
+	std::cout << "  two catalogs on one secret: each acquires its own" << std::endl;
+}
+
+static void test_secret_can_prompt() {
+	AzureSecretInfo s;
+	s.provider = "credential_chain";
+	s.chain = "cli;interactive";
+	ASSERT_TRUE(SecretCanPrompt(s));
+	s.chain = "interactive";
+	ASSERT_TRUE(SecretCanPrompt(s));
+	s.chain = "cli;env";
+	ASSERT_TRUE(!SecretCanPrompt(s));
+	s.chain = "";
+	ASSERT_TRUE(!SecretCanPrompt(s));
+	s.provider = "service_principal";
+	s.chain = "interactive";
+	ASSERT_TRUE(!SecretCanPrompt(s));
+	s.provider = "access_token";
+	ASSERT_TRUE(!SecretCanPrompt(s));
+	std::cout << "  lazy_validation: 'can prompt' read from the secret as written" << std::endl;
+}
+
+int main() {
+	std::cout << "Spec 096 PR 1b: CatalogToken" << std::endl;
+	test_outside_margin_returns_held();
+	test_inside_margin_refreshes();
+	test_absorbed_failure_and_pause();
+	test_none_held_failure_is_the_login_s();
+	test_first_logins_share_one_acquisition();
+	test_login_beside_working_token_never_waits();
+	test_principal_change_refused();
+	test_first_token_not_a_jwt_has_no_principal();
+	test_step_change_refused_without_calling();
+	test_attach_acquire_binds_and_prompts();
+	test_two_catalogs_never_share();
+	test_secret_can_prompt();
+	std::cout << "ALL CATALOG TOKEN TESTS PASSED" << std::endl;
+	return 0;
+}

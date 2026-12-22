@@ -165,8 +165,8 @@ ATTACH 'Server=myserver.database.windows.net;Database=mydb' AS db (
 );
 ```
 
-The tenant is part of the token cache key, so two ATTACHes of the same secret
-against different tenants do not share a token.
+Each attached catalog holds its own token, so two ATTACHes of the same secret,
+against one tenant or two, never share one.
 
 **Example Session:**
 
@@ -379,9 +379,24 @@ extension handles both (issue #302):
   one whenever a query needs more connections than it has, or after an idle
   connection was closed (`mssql_idle_timeout`). The pool resolves the token
   **when it creates the connection**, not when the catalog was attached: the
-  cached token is used while it is good, and past the refresh margin the
-  secret is read again and a new token minted. `service_principal`, `cli` and
-  `env` refresh silently.
+  catalog's own token is used while it is good, and past the refresh margin the
+  secret is read again and a new token minted, one acquisition at a time for the
+  catalog. `service_principal`, `cli` and `env` refresh silently. A refresh that
+  fails while the held token has more than a minute left does not fail the
+  connection: the held token is used, the failure is logged as a WARNING, and the
+  secret is asked again after 30 seconds. Every token of a catalog must come from
+  the same step and the same principal (`oid`, `tid`) as its first one; a secret
+  replaced with another identity, or an `az` logged in as another account, fails
+  by name until the catalog is detached and attached again. Each catalog keeps its
+  own token: a second ATTACH of the same secret acquires its own, and
+  `mssql_azure_auth_test` keeps nothing for a later ATTACH.
+
+  Under `lazy_validation true` a secret that cannot prompt (`service_principal`,
+  `access_token`, `credential_chain` without `interactive`) acquires no token at
+  ATTACH: the catalog's first login does. With the catalog enabled that is
+  usually the ATTACH's own collation query, whose failure is silent, so a wrong
+  client secret is then reported by the first query. A chain that holds
+  `interactive` still signs in at ATTACH.
 
 Two kinds of secret cannot refresh, and they say so **by name** rather than
 timing out — Azure SQL does not answer an expired token with an error, it

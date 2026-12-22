@@ -1,5 +1,7 @@
 #include "mssql_storage.hpp"
+#include "azure/azure_catalog_token.hpp"
 #include "azure/azure_fedauth.hpp"
+#include "azure/azure_secret_reader.hpp"
 #include "azure/azure_token.hpp"
 #include "catalog/mssql_catalog.hpp"
 #include "catalog/mssql_catalog_filter.hpp"
@@ -8,6 +10,7 @@
 #include "connection/mssql_login_retry.hpp"
 #include "connection/mssql_settings.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -465,7 +468,8 @@ static void ApplyLoginSettings(const MSSQLPoolConfig &pool_config, MSSQLConnecti
 //! Under lazy_validation the token is still built -- it does not touch SQL Server -- and only the
 //! TCP+LOGIN7 round trip is skipped.
 static std::vector<uint8_t> BuildFedAuthToken(ClientContext &context, const MSSQLConnectionInfo &connection_info,
-											  int attach_validation_timeout, bool lazy_validation) {
+											  int attach_validation_timeout, bool lazy_validation,
+											  std::shared_ptr<mssql::azure::CatalogToken> &catalog_token) {
 	if (!connection_info.access_token.empty()) {
 		// Spec 032: Manual token authentication - validate token format and audience at ATTACH time
 		MSSQL_STORAGE_DEBUG_LOG(
@@ -487,29 +491,41 @@ static std::vector<uint8_t> BuildFedAuthToken(ClientContext &context, const MSSQ
 		return auth_strategy->GetFedAuthToken(dummy_info);
 	}
 	if (connection_info.use_azure_auth) {
-		// Validate FEDAUTH connections at ATTACH time (fail-fast).
-		// Always acquire the token (it's needed by the pool factory anyway);
-		// only the TCP+LOGIN7 verification step is governed by lazy_validation.
+		// Spec 096 § D0b: the catalog holds its own token, in a CatalogToken made
+		// here and handed to the catalog; nothing is cached between catalogs.
+		// ATTACH makes the one acquisition through it, with this context (its
+		// interrupt, and the one moment besides a renewal that may prompt).
+		// Under lazy_validation a secret that cannot prompt acquires nothing
+		// here: its first pool login does, so an identity endpoint not ready at
+		// boot does not fail the ATTACH (Q11, Q13). A chain that holds
+		// `interactive` still acquires now, since a pool login cannot prompt.
+		bool can_prompt = false;
+		try {
+			can_prompt = mssql::azure::SecretCanPrompt(
+				mssql::azure::ReadAzureSecret(context, connection_info.azure_secret_name));
+		} catch (const std::exception &e) {
+			throw InvalidInputException("MSSQL Azure AD authentication failed: %s", ErrorData(e).RawMessage());
+		}
+		DatabaseInstance &db = *context.db;
+		catalog_token = std::make_shared<mssql::azure::CatalogToken>(
+			connection_info.azure_secret_name,
+			mssql::azure::SecretSources(db, connection_info.azure_secret_name, connection_info.azure_tenant_id),
+			[&db](const std::string &message) { DUCKDB_LOG_WARNING(db, "%s", message); });
+		const bool acquire_now = !lazy_validation || can_prompt;
 		MSSQL_STORAGE_DEBUG_LOG(
 			1, "Azure auth: %s at ATTACH time",
-			lazy_validation ? "skipping network validation (lazy_validation=true)" : "validating connection");
-		// With a ClientContext here and nowhere later: an interactive chain
-		// (device code) can prompt only now, and the token it yields is what
-		// the pool factory -- which never prompts -- finds in TokenCache.
-		if (!lazy_validation) {
-			auto token_result =
-				mssql::azure::AcquireToken(context, connection_info.azure_secret_name, connection_info.azure_tenant_id,
-										   mssql::azure::TokenBudget(attach_validation_timeout));
+			acquire_now ? "acquiring the token" : "token deferred to the first login (lazy_validation)");
+		if (acquire_now) {
+			mssql::azure::AcquireRequest request;
+			request.budget = mssql::azure::TokenBudget(attach_validation_timeout);
+			request.interrupted = [&context]() { return context.IsInterrupted(); };
+			request.allow_interactive = true;
+			auto token_result = catalog_token->Acquire(request);
 			if (!token_result.success) {
 				throw InvalidInputException("MSSQL Azure AD authentication failed: %s", token_result.error_message);
 			}
 		}
-		// Build FEDAUTH token for pool factory (uses validated credentials when
-		// not lazy; on lazy path the token still has to exist for pool fills).
-		auto fedauth_data = mssql::azure::BuildFedAuthExtension(context, connection_info.azure_secret_name,
-																connection_info.azure_tenant_id,
-																mssql::azure::TokenBudget(attach_validation_timeout));
-		return std::move(fedauth_data.token_utf16le);
+		return {};
 	}
 	if (connection_info.auth_method == AuthMethod::KRB5 || connection_info.auth_method == AuthMethod::WINSSPI) {
 		// Spec 042 Phase 3 / 4: validate the integrated-auth connection at ATTACH
@@ -629,8 +645,9 @@ unique_ptr<Catalog> MSSQLAttach(optional_ptr<StorageExtensionInfo> storage_info,
 	MSSQL_STORAGE_DEBUG_LOG(1, "ATTACH %s: lazy_validation=%s, attach_validation_timeout=%ds", name.c_str(),
 							attach.lazy_validation ? "true" : "false", attach_validation_timeout);
 
+	std::shared_ptr<mssql::azure::CatalogToken> catalog_token;
 	std::vector<uint8_t> fedauth_token_utf16le =
-		BuildFedAuthToken(context, *connection_info, attach_validation_timeout, attach.lazy_validation);
+		BuildFedAuthToken(context, *connection_info, attach_validation_timeout, attach.lazy_validation, catalog_token);
 	tds::PoolConfiguration tds_pool_config = ToTdsPoolConfiguration(pool_config, attach.min_connections);
 
 	// Create MSSQLCatalog with connection info, pool config, FEDAUTH token,
@@ -643,6 +660,8 @@ unique_ptr<Catalog> MSSQLAttach(optional_ptr<StorageExtensionInfo> storage_info,
 	auto catalog =
 		make_uniq<MSSQLCatalog>(db, name, std::move(connection_info), std::move(tds_pool_config),
 								std::move(fedauth_token_utf16le), options.access_mode, catalog_enabled, startup);
+	// Spec 096 § D0b: before Initialize, whose pool factory asks it for every login's token.
+	catalog->SetCatalogToken(catalog_token);
 	{
 		// Issue #481: the ATTACH's own logins (the validation, the collation query) retry a
 		// refusal Azure SQL calls transient; Ctrl-C ends the wait, and each retry is logged

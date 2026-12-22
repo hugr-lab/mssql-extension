@@ -98,7 +98,8 @@ src/
 ├── mssql_connection_error.cpp    # Connection error translation
 │
 ├── azure/                        # Azure AD authentication infrastructure
-│   ├── azure_token.cpp           # AcquireToken and the token cache
+│   ├── azure_token.cpp           # AcquireToken (one acquisition, kept nowhere)
+│   ├── azure_catalog_token.cpp   # Spec 096 § D0b: CatalogToken, a catalog's own token
 │   ├── azure_token_source.cpp    # Spec 096 § D0: one TokenSource per way of getting a token
 │   ├── azure_device_code.cpp     # Interactive device code flow (RFC 8628)
 │   └── azure_secret_reader.cpp   # Azure secret parsing from DuckDB SecretManager
@@ -586,14 +587,16 @@ The extension includes Azure AD token acquisition infrastructure in `src/azure/`
 
 ```
 src/azure/
-├── azure_token.cpp           # AcquireToken and the token cache
+├── azure_token.cpp           # AcquireToken (one acquisition, kept nowhere: mssql_azure_auth_test)
+├── azure_catalog_token.cpp   # Spec 096 § D0b: CatalogToken, a catalog's own token
 ├── azure_token_source.cpp    # Spec 096 § D0: TokenSource per way of getting a token; MakeTokenSources, RunTokenSources
 ├── azure_device_code.cpp     # Interactive device code flow (RFC 8628)
 ├── azure_secret_reader.cpp   # Azure secret parsing from DuckDB SecretManager
 ├── azure_fedauth.cpp         # FEDAUTH data structures and endpoint detection
 ├── jwt_parser.cpp            # JWT token validation (Spec 032)
 └── include/azure/
-    ├── azure_token.hpp       # TokenCache, TokenResult, acquisition functions
+    ├── azure_token.hpp       # TokenResult, AcquireToken
+    ├── azure_catalog_token.hpp # CatalogToken, SecretSources, SecretCanPrompt
     ├── azure_token_source.hpp # TokenOutcome, TokenSource, Environment, the factory and the loop
     ├── azure_device_code.hpp # Device code flow constants and functions
     ├── azure_secret_reader.hpp # AzureSecretInfo struct
@@ -650,12 +653,13 @@ Token sizes vary by authentication method:
 
 When tokens exceed TDS packet size, `BuildFedAuthTokenMultiPacket()` splits them across multiple packets. See [TDS Protocol - FEDAUTH Token Packet Fragmentation](tds-protocol.md#fedauth-token-packet-fragmentation).
 
-### Token Caching
+### A catalog's token
 
-Tokens are cached globally in `TokenCache` (singleton) with:
-- Thread-safe access via mutex
-- 5-minute refresh margin before expiration (`TOKEN_REFRESH_MARGIN_SECONDS`)
-- Cache key includes secret name and optional tenant override
+Each catalog holds its own token in a `CatalogToken` (spec 096 § D0b; the process-wide `TokenCache` is gone):
+- one per `MSSQLCatalog`, shared with its pool factory; nothing is shared between catalogs
+- the held token is handed out until 5 minutes before its expiry, then refilled one acquisition at a time
+- a failed refresh beside a token with more than a minute left is absorbed (WARNING, 30 s pause)
+- every token must come from the step and principal (`oid`, `tid`) of the catalog's first one
 
 ### Endpoint Detection
 

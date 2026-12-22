@@ -409,7 +409,7 @@ private:
 // The factory and the loop
 //===----------------------------------------------------------------------===//
 
-static std::vector<std::string> ParseChain(const std::string &chain) {
+std::vector<std::string> ParseChain(const std::string &chain) {
 	std::vector<std::string> items;
 	if (chain.empty()) {
 		// Today's default: of these only `env` is ever run (§ Problem).
