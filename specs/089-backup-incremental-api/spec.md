@@ -1291,7 +1291,8 @@ is applied by D7's comparison at each step that lists it: correct, slower)
    - A table of an archive mode moved to another schema keeps its lake table where it is.
    - A comparison's unmatched rows (D7) are archived under `retain` whatever their age, as D7 says. A table
      dropped at the source has every live row archived in that step, as a TRUNCATE's, whatever their age: back under its
-     name later, it is compared with none of them and its rows are added (DQ-49; review of #873). A table no column of which tells rows apart (D7's reload) archives every live row at each
+     name in a later step, it is compared with none of them and its rows are added (DQ-49; review of #873). Dropped and
+     made again within one step, it is D3's limit: compared by key, a row of the same key overwritten. A table no column of which tells rows apart (D7's reload) archives every live row at each
      comparison.
    - A table loaded ahead of its step (D11, a call cut short after its loads) holds rows of the source's future and no archive
      of its own: it is dropped and loaded again at Q, not compared, one whose name another object has at Q too.
