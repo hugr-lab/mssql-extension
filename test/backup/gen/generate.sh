@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -84,7 +84,10 @@
 # committed under test/data/backup/moves); table_kinds.sql, kinds of table no other fixture holds -- ledger tables (2022 on)
 # with a history, change tracking's and a Service Broker queue's internal tables holding rows, change data capture's
 # tables (table_kinds_full), then table_kinds_changes.sql's change-tracked rows set to themselves and a differential
-# (table_kinds_diff, paired as table_kinds_over; 2025's committed under test/data/backup/table_kinds); in_memory.sql, a database with a memory-optimized filegroup beside
+# (table_kinds_diff, paired as table_kinds_over; 2025's committed under test/data/backup/table_kinds); adr.sql, a
+# database under accelerated database recovery (2019 on): aborted transactions whose rows stay on the pages, rows,
+# values off row and DDL (adr_full), then adr_changes.sql's and a differential (adr_diff, paired as adr_over; 2025's
+# committed under test/data/backup/adr); in_memory.sql, a database with a memory-optimized filegroup beside
 # disk-based tables, then in_memory_changes.sql's changes, a log backup and a differential (spec 101 part 2:
 # in_memory_full plain, in_memory_xpress compressed, in_memory_log, in_memory_diff paired as in_memory_over; every
 # version; 2025's committed under test/data/backup/in_memory); in_memory_cci.sql, a memory-optimized table with a
@@ -192,7 +195,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds in_memory in_memory_cci}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr in_memory in_memory_cci}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -413,6 +416,10 @@ for fixture in ${FIXTURES}; do
 		hex="$(tr -d ' \n' <"${HERE}/../../data/clr/mssql_test_udt.dll.hex")"
 		printf "DECLARE @b varbinary(max) = 0x%s;\nDECLARE @h varbinary(64) = HASHBYTES('SHA2_512', @b);\nIF NOT EXISTS (SELECT 1 FROM sys.trusted_assemblies WHERE hash = @h) EXEC sys.sp_add_trusted_assembly @h, N'mssql_test_udt';\nCREATE ASSEMBLY MssqlTestUdt FROM @b WITH PERMISSION_SET = SAFE;\n" \
 			"${hex}" | docker exec -i -u 0 "${CONTAINER}" sh -c 'cat >/tmp/gen/clr_assembly.sql && chmod 644 /tmp/gen/clr_assembly.sql'
+	fi
+	if [ "${major}" -lt 15 ] && [ "${fixture}" = adr ]; then
+		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no accelerated database recovery (2019 on)"
+		continue
 	fi
 	if [ "${major}" -lt 16 ] && [ "${fixture}" = columnstore_gated ]; then
 		# Spec 088 task 8's leftover: the version matrix's gated cells -- an ordered columnstore (2022 on), json and
@@ -813,6 +820,14 @@ for fixture in ${FIXTURES}; do
 		run_sql datetime2_changes.sql
 		sets+=("datetime2_full|datetime2_full.bak" "datetime2_diff|datetime2_diff.bak")
 		overlays+=("datetime2_over|datetime2_full|datetime2_diff")
+		;;
+	adr)
+		# Rows of aborted transactions under accelerated database recovery, resolved through their versions; then
+		# adr_changes.sql and a differential.
+		golden bak_adr adr_full
+		run_sql adr_changes.sql
+		sets+=("adr_full|adr_full.bak" "adr_diff|adr_diff.bak")
+		overlays+=("adr_over|adr_full|adr_diff")
 		;;
 	table_kinds)
 		# Kinds of table no other fixture holds (owner, 2026-12-21; PR 1a): ledger tables (2022 on), the internal tables of

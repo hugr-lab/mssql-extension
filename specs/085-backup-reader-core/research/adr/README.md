@@ -1,0 +1,108 @@
+# Backups of a database under accelerated database recovery (ADR)
+
+Measured 2026-12-22 on SQL Server 2019, 2022 and 2025 (docker images of `test/backup/gen/images.txt`).
+`adr_measure.sql` made the backups (run in place of `table_kinds.sql` by a scratch copy of `generate.sh`), `adr_proto.py`
+is the prototype that reads them. Its paths are those of the session that wrote it.
+
+## The bug
+
+Under ADR a large rollback is logical: the pages keep the aborted transaction's rows and the server finds each row's
+earlier version as it reads. The backup reader returns the pages' rows. No WARNING, `fuzzy_status` is `consistent`.
+`recovery := true` answers the same (measured by session 090).
+
+- A rollback of 100 rows was undone on the pages; one of 1,000 rows was not.
+- `ROLLBACK TRANSACTION <savepoint>` in a transaction that commits leaves aborted rows as well.
+- It lasts until the server's cleaner has gone over the pages.
+
+## Which transactions aborted
+
+`LOP_XACT_CKPT`, written by a checkpoint; found in the log of a full, a differential and a log backup.
+
+| context | holds |
+|---|---|
+| 0x16 | transactions aborted whole: the fixed part is 24 bytes, then the elements of a row record (u16 count at 24, u16 lengths from 26, data from 28): one element of 80-byte entries, the xid first (6 bytes). 8 and 9 entries seen |
+| 0x26 | transactions with an aborted part (a savepoint): the same head; the entry holds the xid and, at bytes 32 and 36, the first and last nested id (3, 6 seen). One entry seen |
+
+The two lists together had as many entries as `current_aborted_transaction_count`, except 2019's and 2022's log backup,
+whose last list is one short: a transaction aborted after that checkpoint. It is in the log's own records:
+
+- `LOP_ABORT_XACT` in context 0x16 (`LCX_CTR_ABORTED`): a rollback left to the version store; one undone on the pages has
+  no context.
+- op 0xF4 (`LOP_CTR_NEST_ABORT`): a rollback to a savepoint, the first and last nested id u32 at bytes 24 and 28.
+
+0x26 is `LCX_CTR_NEST_ABORTED`, 0x23 `LCX_OFF_ROW_PVS` (names by `fn_dblog`, 2022).
+
+**The boot page says whether to look**: byte 1752 of its record (page offset 1848): bit 1 ADR on, 2 it was on, 0 never.
+
+## The row's version tag
+
+The 14 bytes statusA 0x40 announces: `u32 A, u16 F, u16 S, 6-byte xid`. It follows the record's body; in a version
+ghost (0x4E) it is at byte 1. The low 4 bits of F are the kind:
+
+| kind | the earlier version |
+|---|---|
+| any, A's top bit set | in `sys.persistent_version_store`: page `A & 0x7fffffff`, file F (the whole u16, no kind in it), slot S. The row there has the whole earlier record in `row_version`, with a tag of its own, and the nested id that changed it in `subid_push`. A long version goes on in the row `sec_version_rid` names. A PAGE table's stored versions are in ROW form |
+| 1 with S = 0xfffc | the record itself: a delete that changed no byte. A is the nested id |
+| 2 | a difference after the tag: u32 count (0, 1, 2 seen; 0: only the tag changed), per part u32 new length and u32 old length, then per part u16 new offset and u16 old offset, up to a multiple of 8, 4 bytes not understood, the old bytes of each part. A is the nested id |
+| 3 | none, the row was inserted. A is the nested id |
+
+Bytes after a tag of kind 1 are leftovers. Only the kinds above were met.
+
+## Reading a row
+
+1. No tag, or a transaction that did not abort: the row is as it stands (a ghost is no row).
+2. Aborted: kind 3, no row; kind 2, put the old bytes back; kind 1 in the row, the record as it is, a row again; kind 1, take the earlier record and start again from 1.
+
+A forwarding stub has no tag; the forwarded record is resolved. A ghost whose transaction aborted is a row again.
+
+**A ghost forwarded record** (FixedVar `62 01`: type 1 with bit 0 of statusB; CD type 5) has a back pointer and a tag and
+no column. A heap's moved row leaves one when it is deleted, and also when it moves to a third place. The stub at the
+back pointer tells them apart: it names this place, the row was deleted here, and an aborted delete is followed to its
+version; it names another, the row is read there and this record is none. Under RCSI alone a committed one lies on the
+pages too.
+
+**LOB fragments** have the same tag after their length (u16 at 2). A deleted one is of type 7 (the header and the tag) or
+type 6, whole.
+
+**Row counts**: a logical rollback does not put back the count of `sysrowsets` (5,334 kept for a table of 6,000 rows);
+the server's `sys.partitions` says the same number. After a RESTORE on 2025 some counts change again.
+
+**No tag means as stored**: from 2022 the server puts committed rows back on the pages by itself (ops 0x7B, 0x7D; session
+090), and drops the tags.
+
+The prototype gives the server's row count and its sums of `id`, `v` and `LEN(s)` for 7 tables on each version: updates,
+deletes, inserts, several changes of a row in one transaction, a heap's forwarded rows, a savepoint, values of 3,500 bytes.
+
+Memory: the lists and a bounded cache of version store pages. No transaction's rows are held.
+
+## DDL rolled back: the system tables keep it too
+
+`adr_ddl_measure.py` writes the script: each statement rolled back alone, and beside an update of 5,000 rows, whose
+transaction then stays aborted. The reader's answers are the same on 2019, 2022 and 2025:
+
+| rolled back | beside the update | alone |
+|---|---|---|
+| `ADD` a column | the column is listed | right |
+| `DROP COLUMN` | the column is gone, the table is not read | right |
+| `ALTER COLUMN` int to bigint (rewrites the rows) | listed as bigint, the table is not read | the same |
+| `DROP TABLE` | the table is missing | right |
+| `sp_rename` | listed under the new name only | right |
+| `CREATE TABLE` | the table is listed | not made |
+| `TRUNCATE`, `TRUNCATE` and a load, `REBUILD` as PAGE, `CREATE CLUSTERED COLUMNSTORE INDEX` | rows right | rows right |
+
+So the system tables' rows have to be resolved before a table's shape is known. The version store is not in the way: a
+tag of kind 1 is a physical address, and the prototype follows it without the catalog. `adr_sys_proto.py` checked it on
+all three versions: rows of `sysschobjs`, `syscolpars`, `sysidxstats`, `sysiscols` and `sysobjvalues` carry the same tags,
+and resolved they give every table's name and columns as the server does, none missing and none extra. The rows of
+`sysrowsets`, `sysallocunits` and `sysrscols` carried no tag at all; the rolled-back TRUNCATE, REBUILD and columnstore index
+read right, so these tables seem to be undone on their pages.
+
+The tags, the lists and the version store row's columns the prototype uses are laid out alike on the three versions.
+
+## Not measured
+
+A clustered columnstore's delete bitmaps and delta stores (097's prototype reads them); `persistent_version_store_long_term`;
+a difference of more than two parts; a list over several records; transactions open at the backup's end; what the version
+store's reads cost on a remote backup.
+
+The prototypes (`adr_*.py`) read their backups from `work/`, a directory of the generated fixtures' copies.

@@ -127,6 +127,7 @@ const CodeName OPERATION_NAMES[] = {
 	{0xdf, "LOP_CSI_ROWGROUP"},			// met on 2019 - 2025 (columnstore_window: a rowgroup's state changed)
 	{0xe6, "LOP_HK"},					// spec 101 part 2 (E4): a memory-optimized table's changes, 2022 / 2025
 	{0xe9, "LOP_HK_DEPLOYED"},			// spec 101 part 2 (E4): In-Memory OLTP set up in the database
+	{0xf4, "LOP_CTR_NEST_ABORT"},		// accelerated database recovery: a rollback to a savepoint (fn_dblog, 2022)
 };
 
 const CodeName CONTEXT_NAMES[] = {
@@ -146,14 +147,17 @@ const CodeName CONTEXT_NAMES[] = {
 	{0x11, "LCX_FILE_HEADER"},
 	{0x12, "LCX_SCHEMA_VERSION"},
 	{0x13, "LCX_MARK_AS_GHOST"},
-	{0x14, "LCX_BOOT_PAGE"},  // met on 2025 (bulk_logged: fn_dump_dblog names it)
+	{0x14, "LCX_BOOT_PAGE"},	// met on 2025 (bulk_logged: fn_dump_dblog names it)
+	{0x16, "LCX_CTR_ABORTED"},	// accelerated database recovery's, with the two below (fn_dblog, 2022; fixture adr)
 	{0x17, "LCX_BOOT_PAGE_CKPT"},
 	{0x18, "LCX_DIFF_MAP"},
 	{0x19, "LCX_ML_MAP"},				 // met on 2025 (bulk_logged: the bulk-changed map, fn_dump_dblog names it)
 	{0x1c, "LCX_UNLINKED_REORG_PAGE"},	 // met on 2017 - 2025 (chain_c05: DBCC SHRINKFILE's LOP_INSYSXACT records)
 	{0x1d, "LCX_BULK_OPERATION_PAGE"},	 // met on 2017, 2022, 2025 (tail_window: rollback_grown)
 	{0x1f, "LCX_ENCRYPT_UNALLOC_PAGE"},	 // spec 101 part 5: TDE's encryption scan (fn_dump_dblog names it, 2025)
-	{0x28, "LCX_LEDGER_TRANSACTIONS"},	 // met on 2022, 2025 (table_kinds: a ledger database's LOP_XACT_CKPT)
+	{0x23, "LCX_OFF_ROW_PVS"},			 // a row of the persistent version store
+	{0x26, "LCX_CTR_NEST_ABORTED"},
+	{0x28, "LCX_LEDGER_TRANSACTIONS"},	// met on 2022, 2025 (table_kinds: a ledger database's LOP_XACT_CKPT)
 };
 
 //! `code`'s name among `names`, or `prefix` and the code in hex (LOP_0x9B) for one not met.

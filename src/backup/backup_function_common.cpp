@@ -442,6 +442,15 @@ void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, c
 	if (mode == FuzzyMode::Ignore) {
 		return;
 	}
+	// Accelerated database recovery: which rows are an aborted transaction's is not known, or a row of the catalog that
+	// describes the table is read as one left it. Under 'warn' the statement's open said so (SayUnresolved).
+	const std::string unresolved = catalog.pages->store->Unresolved();
+	if (mode == FuzzyMode::Error && !unresolved.empty()) {
+		throw InvalidInputException(
+			"%s: %s: rows of aborted transactions (accelerated database recovery) may be read "
+			"(fuzzy := 'error'): %s",
+			function, given, unresolved);
+	}
 	BindFiles bound(catalog.Binding());
 	const FuzzySummary *tail = nullptr;
 	try {

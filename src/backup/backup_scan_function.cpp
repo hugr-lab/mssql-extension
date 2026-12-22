@@ -21,6 +21,7 @@
 #include "backup/backup_iam.hpp"
 #include "backup/backup_pass_search.hpp"
 #include "backup/backup_scan_internal.hpp"
+#include "backup/backup_versions.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
 #include "duckdb/parallel/scan_read_ahead.hpp"
@@ -595,6 +596,7 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	mutable std::atomic<bool> unreadable_warned{false};	 // a TDE page that did not verify said once (#670)
 	//! A value stored off row on a Pending page, read as NULL, said once a scan too (its own WARNING).
 	mutable std::atomic<bool> pending_values_warned{false};
+	mutable std::atomic<bool> unresolved_warned{false};			// a row whose earlier version was not found
 	mutable std::atomic<bool> unreadable_values_warned{false};	// a value on a page that did not decrypt (#670)
 	int64_t row_count = -1;
 
@@ -665,6 +667,9 @@ struct ScanLocalState : public LocalTableFunctionState {
 	CdRow cd_row;
 	PageCompression page_ci;		// a PAGE page's compression information (spec 086 PR 2); not present on a ROW page
 	std::vector<bool> cd_needed;	// the layout's columns this scan reads: the stager's, the key's
+	PageVersions versions;			// the rows' earlier versions, under accelerated database recovery
+	ResolvedRecord resolved;		// the one the current row is read from
+	std::string unresolved;			// the first row whose version was not found
 	std::vector<uint16_t> offsets;	// the current page's slot offsets, a freed slot as 0
 	std::vector<uint16_t> bounds;	// where each slot's record must end (the next record's start)
 
@@ -2265,6 +2270,35 @@ SlotStep NextSlot(ClientContext &context, const ScanBindData &data, ScanGlobalSt
 	return local.offsets[slot] == 0 ? SlotStep::Again : SlotStep::Row;	// 0: a freed slot
 }
 
+//! Accelerated database recovery: the record of `slot`, when it has a version tag, as its row is without the aborted
+//! transactions: false for no row, `rebuilt` when it is in `local.resolved`. One whose version is not found is read as
+//! its page has it, counted for WarnUnresolved. `at` becomes a deleted moved row's first place.
+bool ResolveVersion(const ScanBindData &data, ScanLocalState &local, uint16_t slot, TaggedForm form, bool &rebuilt,
+					RowLocation &at) {
+	const uint8_t *record = local.page.bytes.data() + local.offsets[slot];
+	VersionResolver *resolver = PageVersions::Tagged(record, form) ? local.versions.Of(local.page) : nullptr;
+	if (!resolver) {
+		return true;
+	}
+	RecordPlace place;
+	place.file = local.page.header.page_id.file;
+	place.page = local.page.header.page_id.page;
+	place.slot = slot;
+	resolver->Resolve(record, PAGE_SIZE - 2u * local.page.header.slot_count - local.offsets[slot], form,
+					  data.table.c_str(), local.resolved, &place);
+	if (local.resolved.outcome == ResolvedRecord::Outcome::NotFound && local.unresolved.empty()) {
+		local.unresolved = "page " + local.page.header.page_id.ToString() + " slot " + std::to_string(slot) + ": " +
+						   local.resolved.why;
+	}
+	rebuilt = local.resolved.outcome == ResolvedRecord::Outcome::Rebuilt;
+	if (rebuilt && local.resolved.moved) {
+		at.page.file = local.resolved.home.file;
+		at.page.page = local.resolved.home.page;
+		at.slot = local.resolved.home.slot;
+	}
+	return local.resolved.outcome != ResolvedRecord::Outcome::NoRow;
+}
+
 //! The record of `slot` as a row (`row` points into `fixed` or the local state's CD row): false for one
 //! that is no live row. `at` is where the row is, or was before it was forwarded.
 bool ReadScanRow(const ScanBindData &data, ScanLocalState &local, const RowsetLayout &layout, uint16_t slot,
@@ -2281,25 +2315,40 @@ bool ReadScanRow(const ScanBindData &data, ScanLocalState &local, const RowsetLa
 		if (CdRoundTripChecked()) {	 // test-only (spec 090 PR 4c): the writer and the PAGE encoder against the server's
 			CheckCdRoundTrip(cd, layout.compression == 2 ? &local.page_ci : nullptr, data.table.c_str());
 		}
-		if (cd.kind == CdRecord::Kind::Ghost || cd.kind == CdRecord::Kind::Stub) {
-			return false;  // ghosts, stubs (the row is read where it lives)
-		}
+		record_end = cd.end;
 		if (cd.kind == CdRecord::Kind::Forwarded) {
 			cd.BackPointer(at.page.page, at.page.file, at.slot);
 		}
-		local.cd_row.Read(cd, layout, &local.cd_needed, layout.compression == 2 ? &local.page_ci : nullptr);
+		bool rebuilt = false;
+		if (!ResolveVersion(data, local, slot, TaggedForm::Compressed, rebuilt, at)) {
+			return false;
+		}
+		if (rebuilt) {
+			ReadCdBytes(local.resolved.bytes.data(), local.resolved.bytes.size(), data.table.c_str(), cd);
+		}
+		if (cd.kind == CdRecord::Kind::Ghost || cd.kind == CdRecord::Kind::Stub) {
+			return false;  // ghosts, stubs (the row is read where it lives)
+		}
+		const bool page_form = layout.compression == 2 && !(rebuilt && local.resolved.row_form);
+		local.cd_row.Read(cd, layout, &local.cd_needed, page_form ? &local.page_ci : nullptr);
 		row = RowRecord::Compressed(cd, local.cd_row);
-		record_end = cd.end;
 	} else {
 		fixed = ReadSlot(local.page.bytes.data(), PAGE_SIZE, local.page.header.slot_count, slot, data.table.c_str());
-		if (fixed.Type() != RECORD_PRIMARY && fixed.Type() != RECORD_FORWARDED) {
-			return false;  // ghosts, stubs (the row is read where it lives), index and LOB records
-		}
+		record_end = fixed.End();
 		if (fixed.Type() == RECORD_FORWARDED) {
 			at = ForwardedFrom(fixed, layout.table);
 		}
+		bool rebuilt = false;
+		if (!ResolveVersion(data, local, slot, TaggedForm::FixedVar, rebuilt, at)) {
+			return false;
+		}
+		if (rebuilt) {
+			fixed = ReadRecordBytes(local.resolved.bytes.data(), local.resolved.bytes.size(), 0, data.table.c_str());
+		}
+		if (fixed.Type() != RECORD_PRIMARY && fixed.Type() != RECORD_FORWARDED) {
+			return false;  // ghosts, stubs (the row is read where it lives), index and LOB records
+		}
 		row = RowRecord::Fixed(fixed, layout);
-		record_end = fixed.End();
 	}
 	if (static_cast<uint32_t>(local.offsets[slot]) + record_end > local.bounds[slot]) {
 		throw FormatError("backup: page " + local.page.header.page_id.ToString() + " has a record at offset " +
@@ -2416,6 +2465,29 @@ void WarnPendingValues(ClientContext &context, const ScanBindData &data, ScanGlo
 			"recovery := true replays the tail; further such values of the table are NULL without another "
 			"WARNING; fuzzy := 'error' refuses the table)",
 			data.function.c_str(), data.schema, data.table, local.stager->FirstPending().c_str());
+	}
+}
+
+//! Once a scan: a row an aborted transaction changed was read as its page has it, its version before not found; the
+//! scan refused under fuzzy := 'error'.
+void WarnUnresolved(ClientContext &context, const ScanBindData &data, ScanGlobalState &global,
+					const ScanLocalState &local) {
+	if (local.unresolved.empty()) {
+		return;
+	}
+	const FuzzyMode mode = FuzzyModeOf(context, data.fuzzy, data.function.c_str());
+	if (mode == FuzzyMode::Error) {
+		throw InvalidInputException(
+			"%s: %s.%s: a row an aborted transaction changed (accelerated database recovery), its version before not "
+			"found: %s (fuzzy := 'error'; under 'warn' it is read as its page has it)",
+			data.function, data.schema, data.table, local.unresolved);
+	}
+	if (!global.unresolved_warned.exchange(true)) {
+		DUCKDB_LOG_WARNING(context,
+						   "%s: %s.%s: a row an aborted transaction changed (accelerated database recovery) is read as "
+						   "its page has it, its version before not found: %s (further such rows of the table without "
+						   "another WARNING; fuzzy := 'error' refuses the table)",
+						   data.function.c_str(), data.schema, data.table, local.unresolved.c_str());
 	}
 }
 
@@ -2689,6 +2761,7 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 			const idx_t count = local.stager->Count();
 			global.rows_read += count;
 			WarnPendingValues(context, data, global, local);
+			WarnUnresolved(context, data, global, local);
 			local.stager->FinalizeChunk();
 			global.type_warnings.Say(context, data.function.c_str(), local.stager->TypeNotes());
 			if (count == 0 && local.compressed) {

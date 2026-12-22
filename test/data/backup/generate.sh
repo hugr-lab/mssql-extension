@@ -80,6 +80,8 @@ OUT="${HERE}/xml_compression" VERSION="${VERSION}" FIXTURES=xml_compression "${H
 # Kinds of table no other fixture holds: ledger tables with a history, change tracking's and a Service Broker queue's
 # internal tables holding rows, change data capture's tables (table_kinds PR 1a).
 OUT="${HERE}/table_kinds" VERSION="${VERSION}" FIXTURES=table_kinds "${HERE}/../../backup/gen/generate.sh"
+# A database under accelerated database recovery, aborted transactions' rows left on its pages, a full and a differential.
+OUT="${HERE}/adr" VERSION="${VERSION}" FIXTURES=adr "${HERE}/../../backup/gen/generate.sh"
 # Rows that move between two states and rowsets a TRUNCATE empties or a SWITCH OUT takes, a full and a differential
 # (spec 089 PR 1c).
 OUT="${HERE}/moves" VERSION="${VERSION}" FIXTURES=moves "${HERE}/../../backup/gen/generate.sh"

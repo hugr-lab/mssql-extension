@@ -2,6 +2,7 @@
 
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_record.hpp"
+#include "backup/backup_versions.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -50,6 +51,8 @@ struct Reader {
 		: fetch(fetch_p), mode(mode_p), what(what_p), sink(sink_p) {}
 
 	const LobPageFetch &fetch;
+	mutable PageVersions versions;
+	mutable ResolvedRecord resolved;
 	LobWalk mode;
 	const std::string &what;
 	LobSink &sink;
@@ -134,6 +137,34 @@ struct Reader {
 			Fail(at, slot, "names a freed slot");
 		}
 		const RecordView record = ReadSlot(page.bytes.data(), PAGE_SIZE, page.header.slot_count, slot, what.c_str());
+		if (VersionResolver *resolver =
+				PageVersions::Tagged(record.data, TaggedForm::Lob) ? versions.Of(page) : nullptr) {
+			// Accelerated database recovery: an update of an aborted transaction changed the fragment in place.
+			resolver->Resolve(record.data, record.limit, TaggedForm::Lob, what.c_str(), resolved);
+			const bool gone = resolved.outcome == ResolvedRecord::Outcome::NoRow;
+			if (gone || resolved.outcome == ResolvedRecord::Outcome::NotFound) {
+				// The value is not known, its row is: read as one on a page that does not read (NULL, or refused). A
+				// fragment that is not the database's is reached from a row read as its page has it (NotFound).
+				throw UnreadablePageError("backup: " + what + ": the fragment at page " + at.ToString() + " slot " +
+											  std::to_string(slot) +
+											  (gone ? " was written by an aborted transaction, or is deleted"
+													: " was changed by an aborted transaction, and the version before "
+													  "is not found: " +
+														  resolved.why),
+										  page.versions);
+			}
+			if (resolved.outcome == ResolvedRecord::Outcome::Rebuilt) {
+				// `page` holds what the caller reads: the version in the page's place.
+				page.bytes = resolved.bytes;
+				page.versions = nullptr;
+				const ByteReader version(page.bytes.data(), page.bytes.size(), what.c_str());
+				const uint16_t size = version.U16(2);
+				if (size < 14 || size > page.bytes.size()) {
+					Fail(at, slot, "has a version of a length of " + std::to_string(size));
+				}
+				return ByteReader(page.bytes.data(), size, what.c_str());
+			}
+		}
 		if (record.Type() != 4) {
 			Fail(at, slot, "is a record of type " + std::to_string(record.Type()) + ", not a LOB fragment");
 		}

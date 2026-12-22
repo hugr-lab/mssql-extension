@@ -1019,6 +1019,37 @@ void OpenedBackup::SweepBuilt(ClientContext &context, bool sweep) {
 	}
 }
 
+void OpenedBackup::TakeAborted(ClientContext &context, PageStore &store) const {
+	if (IsLogVersion()) {
+		// Its pages are its base's, as they were then: so are the transactions aborted by then. Those of its path are
+		// recovery's to tell.
+		const PageStore &base = *base_->Pages().store;
+		store.UseUndone(base.Undone());
+		if (!base.Unresolved().empty()) {
+			store.NoteUnresolved(base.Unresolved());
+		}
+		return;
+	}
+	std::string why;
+	try {
+		const AbortedTransactions &aborted = Fuzzy(context).aborted;
+		store.UseUndone(&aborted.Undone());
+		why = aborted.Doubt();
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &e) {
+		why = e.what();
+	} catch (HeldKeyMovedError &) {
+		throw;
+	} catch (MissingBackupKey &e) {
+		why = ErrorData(e).RawMessage();
+		aborted_key_missing_.store(true, std::memory_order_release);
+	}
+	if (!why.empty()) {
+		store.NoteUnresolved("the aborted transactions are not known: " + why);
+	}
+}
+
 bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 	std::unique_lock<std::mutex> guard(lock_);
 	while (building_) {
@@ -1099,6 +1130,9 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 				// older than its own set when an ALTER DATABASE between them changed a field: checked once recovery
 				// redid it (Recovered).
 				CheckBootAgainstSet(boot, headers_->Set());
+			}
+			if (boot.row_versions) {
+				TakeAborted(context, *pages->store);
 			}
 			*tables = ReadBootstrapTables(*pages->store, boot);
 		} catch (FormatError &e) {
@@ -1880,6 +1914,7 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 							 static_cast<unsigned long long>(state.undone),
 							 static_cast<unsigned long long>(out->unrecoverable.size()));
 			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
+			out->store->UseUndone(pages_->store->Undone());
 		} catch (FileChangedError &e) {
 			throw FileChangedError(what + ": " + WithoutPrefix(e));
 		} catch (FormatError &e) {
@@ -1898,6 +1933,7 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 				out->unrecoverable.emplace(u, why);
 			}
 			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
+			out->store->UseUndone(pages_->store->Undone());
 		}
 		// The table's heap reserved while it lives (its own: let go with it, step 1.5b); its verdict kept with the
 		// entry, in the verdicts' one reservation, at their exact sum.
@@ -2205,6 +2241,7 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			memory->Hold(LOG_CURSOR_BYTES + held);
 			// The final catalog, read through the recovered pages.
 			PageStore over_catalog(pages_->index, *pages_->allocation, &out->pages);
+			over_catalog.UseUndone(pages_->store->Undone());
 			Page boot_page;
 			over_catalog.ReadLive(1, 9, boot_page, "the boot page");
 			const BootPage boot = ReadBootPage(boot_page);
@@ -2294,6 +2331,7 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 				}
 			}
 			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
+			out->store->UseUndone(pages_->store->Undone());
 		} catch (FileChangedError &e) {
 			throw FileChangedError("backup file \"" + path + "\": its log tail: " + WithoutPrefix(e));
 		} catch (FormatError &e) {
@@ -3121,6 +3159,11 @@ void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
 //! again through the secret selected now. An attached backup refuses instead (OpenHeld).
 static bool KeysStillHeld(ClientContext &context, ObjectCache &cache, const std::string &key,
 						  const OpenedBackup &backup) {
+	if (backup.AbortedKeyMissing()) {
+		// Its stages were built without the aborted transactions: opened again, the key may be there now.
+		cache.Delete(key);
+		return false;
+	}
 	try {
 		backup.RequireKeysHeld(context);
 		return true;
@@ -3311,6 +3354,18 @@ static void TakeStages(ClientContext &context, OpenedCatalog &catalog) {
 	catalog.unit_pages = &opened.backup->UnitPages();
 }
 
+//! Accelerated database recovery: a catalog row whose earlier version was not found, or an aborted transactions' list
+//! not known, said once a statement: the tables may then be described, and read, as an aborted transaction left them.
+static void SayUnresolved(ClientContext &context, const OpenedCatalog &catalog) {
+	const std::string why = catalog.pages->store->Unresolved();
+	if (!why.empty()) {
+		DUCKDB_LOG_WARNING(context,
+						   "backup file \"%s\": rows of aborted transactions (accelerated database recovery) may be "
+						   "read as the pages have them: %s",
+						   catalog.headers->Path(catalog.headers->families.front()->file).c_str(), why.c_str());
+	}
+}
+
 std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const AttachedBackup &attached,
 												   int8_t call_validate) {
 	std::unique_ptr<OpenedCatalog> catalog(new OpenedCatalog());
@@ -3321,6 +3376,7 @@ std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const
 	catalog->attached_final = attached.copied_model ? attached.model : nullptr;
 	catalog->wants_schema = attached.wants_schema;
 	catalog->objects = attached.objects;
+	SayUnresolved(context, *catalog);
 	return catalog;
 }
 
@@ -3406,6 +3462,7 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 							  ": " + WithoutPrefix(e));
 		}
 	}
+	SayUnresolved(context, *catalog);
 	return catalog;
 }
 

@@ -1896,7 +1896,8 @@ cost.
   differs). D10 makes that a named error, not wrong data.
 - **Legacy LOB types** (`text`, `ntext`, `image`) are unverified.
 - **RCSI / snapshot version tags** (statusA 0x40) are handled by length only; no experiment ran with
-  row versioning (E2§10, E3§8). ADR's in-row versions are unknown.
+  row versioning (E2§10, E3§8). *Amended 2026-12-22*: ADR's versions are measured and read
+  (`research/adr/README.md`; fixture `adr`): a tag of an aborted transaction is followed to the version before it.
 - **Header fields located on 2025 only**: the backup dates, the recovery model and the recovery
   fork are in the trailer SCIN (§ Rules), and the fork rule rests on one case. The importer tags
   snapshots with `backup_finish_date` (R§6.2) and refuses every apply by LSN until the fork id is

@@ -1,5 +1,7 @@
 #include "backup/backup_page.hpp"
 
+#include "backup/backup_versions.hpp"
+
 #include <algorithm>
 
 namespace duckdb {
@@ -75,6 +77,22 @@ static std::string DescribeCopy(const PageIndex &index, const Page &copy) {
 
 PageStore::PageStore(const PageIndex &index, const AllocationMap &allocation, const RecoveredPages *recovered)
 	: index_(index), allocation_(allocation), recovered_(recovered) {}
+
+void PageStore::UseUndone(const UndoneTransactions *undone) {
+	undone_ = undone && !undone->Empty() ? undone : nullptr;
+}
+
+void PageStore::NoteUnresolved(const std::string &why) const {
+	std::lock_guard<std::mutex> guard(unresolved_lock_);
+	if (unresolved_.empty()) {
+		unresolved_ = why;
+	}
+}
+
+std::string PageStore::Unresolved() const {
+	std::lock_guard<std::mutex> guard(unresolved_lock_);
+	return unresolved_;
+}
 
 bool PageStore::IsLive(uint16_t file, uint32_t page) const {
 	if (recovered_) {
@@ -164,6 +182,7 @@ PageState PageStore::Fetch(uint16_t file, uint32_t page, Page &out) const {
 }
 
 PageState PageStore::FetchAsCopied(uint16_t file, uint32_t page, Page &out) const {
+	out.versions = undone_ ? this : nullptr;
 	if (FromRecovered(file, page, out)) {
 		return PageState::Present;
 	}
@@ -207,6 +226,7 @@ bool PageStore::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cur
 }
 
 PageState PageStore::FetchIn(const ExtentCopy &extent, uint32_t page, Page &out) const {
+	out.versions = undone_ ? this : nullptr;
 	if (page - page % PAGES_PER_EXTENT != extent.first) {
 		throw FormatError("backup: page " + std::to_string(extent.file) + ":" + std::to_string(page) +
 						  " is not of the extent read (" + std::to_string(extent.file) + ":" +

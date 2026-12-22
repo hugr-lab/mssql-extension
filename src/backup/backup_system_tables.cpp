@@ -3,6 +3,7 @@
 #include "backup/backup_cd_record.hpp"
 #include "backup/backup_cd_writer.hpp"
 #include "backup/backup_iam.hpp"
+#include "backup/backup_versions.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -151,6 +152,24 @@ std::vector<uint16_t> SlotOffsets(const Page &page, const std::string &what, boo
 	return by_slot;
 }
 
+//! A record with a version tag (accelerated database recovery) as its row is without the aborted transactions: false
+//! for no row; `rebuilt` when it is in `out.bytes`. One whose version is not found is read as it lies, and noted.
+bool ResolveRow(const Page &page, PageVersions &versions, uint16_t offset, TaggedForm form, const std::string &what,
+				ResolvedRecord &out, bool &rebuilt) {
+	rebuilt = false;
+	const uint8_t *record = page.bytes.data() + offset;
+	VersionResolver *resolver = PageVersions::Tagged(record, form) ? versions.Of(page) : nullptr;
+	if (!resolver) {
+		return true;
+	}
+	resolver->Resolve(record, PAGE_SIZE - 2u * page.header.slot_count - offset, form, what.c_str(), out);
+	if (out.outcome == ResolvedRecord::Outcome::NotFound) {
+		page.versions->NoteUnresolved(what + ": " + out.why);
+	}
+	rebuilt = out.outcome == ResolvedRecord::Outcome::Rebuilt;
+	return out.outcome != ResolvedRecord::Outcome::NoRow;
+}
+
 //! The rows of a ROW- or PAGE-compressed rowset's page (spec 086): CD records, each value put in its uncompressed
 //! form by CdRow -- the scan's reading -- a PAGE page's symbols and prefixes through its compression information
 //! (header flag 0x80). Ghosts and stubs skipped, as the FixedVar path skips them; `offsets` the live records'
@@ -168,6 +187,8 @@ void CompressedPageRows(const Page &page, const RowsetLayout &layout, const std:
 	}
 	CdRecord cd;
 	CdRow values;
+	PageVersions versions;
+	ResolvedRecord resolved;
 	SystemRow out;
 	for (uint16_t s = 0; s < page.header.slot_count; s++) {
 		const uint16_t offset = SlotOffset(page, s);
@@ -183,10 +204,18 @@ void CompressedPageRows(const Page &page, const RowsetLayout &layout, const std:
 			throw FormatError("backup: " + what + " has a record at offset " + std::to_string(offset) +
 							  " that runs past the next record's start (" + std::to_string(*next) + ")");
 		}
+		bool rebuilt = false;
+		if (!ResolveRow(page, versions, offset, TaggedForm::Compressed, what, resolved, rebuilt)) {
+			continue;
+		}
+		if (rebuilt) {
+			ReadCdBytes(resolved.bytes.data(), resolved.bytes.size(), what.c_str(), cd);
+		}
 		if (cd.kind == CdRecord::Kind::Ghost || cd.kind == CdRecord::Kind::Stub) {
 			continue;  // ghosts, stubs (the row is read where it lives)
 		}
-		values.Read(cd, layout, nullptr, ci.present ? &ci : nullptr);
+		const bool page_form = ci.present && !(rebuilt && resolved.row_form);
+		values.Read(cd, layout, nullptr, page_form ? &ci : nullptr);
 		out.values = DecodeRow(RowRecord::Compressed(cd, values), layout);
 		out.page = page.header.page_id;
 		out.slot = s;
@@ -211,12 +240,21 @@ void PageRows(const Page &page, const RowsetLayout &layout, const std::function<
 		CompressedPageRows(page, layout, offsets, what, row);
 		return;
 	}
+	PageVersions versions;
+	ResolvedRecord resolved;
 	SystemRow out;
 	for (uint16_t s = 0; s < page.header.slot_count; s++) {
 		if (by_slot[s] == 0) {
 			continue;  // a freed slot
 		}
-		const RecordView record = ReadSlot(page.bytes.data(), PAGE_SIZE, page.header.slot_count, s, what.c_str());
+		RecordView record = ReadSlot(page.bytes.data(), PAGE_SIZE, page.header.slot_count, s, what.c_str());
+		bool rebuilt = false;
+		if (!ResolveRow(page, versions, by_slot[s], TaggedForm::FixedVar, what, resolved, rebuilt)) {
+			continue;
+		}
+		if (rebuilt) {
+			record = ReadRecordBytes(resolved.bytes.data(), resolved.bytes.size(), 0, what.c_str());
+		}
 		if (record.Type() != 0 && record.Type() != 1) {
 			continue;  // ghosts, stubs, index and LOB records
 		}

@@ -525,9 +525,21 @@ public:
 		return optional_idx(estimate_.load(std::memory_order_relaxed));
 	}
 
+	//! Accelerated database recovery: the stages were built with the aborted transactions not known for want of a key,
+	//! its full's or an earlier version's included: such an entry is not taken from the cache again (KeysStillHeld).
+	bool AbortedKeyMissing() const {
+		return aborted_key_missing_.load(std::memory_order_acquire) || (base_ && base_->AbortedKeyMissing());
+	}
+
 private:
 	//! Spec 097 task 6: built stages swept as EnsureTables says, its full's first.
 	void SweepBuilt(ClientContext &context, bool sweep);
+	//! Accelerated database recovery: the aborted transactions whose rows the pages may hold, from the backup's log
+	//! tail (Fuzzy, read here for such a database alone), given to `store` before a row is read through it, the
+	//! catalog's among them. A tail not read is noted (PageStore::NoteUnresolved): the rows are then as copied.
+	void TakeAborted(ClientContext &context, PageStore &store) const;
+	//! No secret held the key of the log TakeAborted read (a TDE database's, its certificate rotated along the log).
+	mutable std::atomic<bool> aborted_key_missing_{false};
 
 	std::unique_ptr<OpenedHeaders> headers_;
 	shared_ptr<OpenedBackup> base_;
