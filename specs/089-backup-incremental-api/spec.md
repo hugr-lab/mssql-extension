@@ -1233,6 +1233,27 @@ is applied by D7's comparison at each step that lists it: correct, slower)
    - Checked: `lake_ddl` (six versions, a kind or several of DDL each), each with rows inlined and in Parquet; every
      committed fixture history the applier reads, by steps and by `latest` from its first version, against the source.
    - Not in it: D12's partition proposal, a PR of its own (it needs nothing of this one).
+
+   **D12's partition proposal as built (2026-12-22, its own PR).** 022 D5's rule, `PartitionTransforms`, checked against
+   E7's functions (`test_backup_apply_partitions.cpp`). What differs, and why:
+   - The size check counts: a DuckLake file holds one partition value, and the first and last partitions are open, so
+     they may hold any number of values (integers 1, 2, 3 and then every id). `ProposePartitions` counts the distinct
+     values the rows hold under each transform (one pass over the partition column, for a table whose listed row count
+     times its row width is a quarter of `target_file_size` or more, or is not known) and takes the finest whose values average that quarter; when even the coarsest does
+     not, none -- so a small partitioned table is not partitioned.
+   - The size is the rows' as read, from a sample of 10,000: the listing has no page counts (`live_pages` is the scan's).
+     Parquet's files are smaller, by a factor not known before they are written. A columnstore's row count is counted, not
+     the listing's, which recovery does not bring up to date.
+   - Boundaries the listing does not read (a `datetimeoffset(7)` with a 100 ns digit) propose nothing, and the reason says so.
+   - A daily `date` is `epoch_day`, not the column itself: the same values, and still days should the column become a
+     timestamp later.
+   - The table made while small stays unpartitioned as it grows: DuckLake's `ALTER TABLE ... SET PARTITIONED BY` is the
+     user's, as after creation.
+
+   **A version whose aborted transactions are not known** (`fuzzy_status` / `status` 'unknown', accelerated database
+   recovery, spec 090's PR): its tables lag as unrecoverable ones do, `unrecoverable := 'strict'` refusing the step. The doubt
+   is the version's, not a table's, and the reason says so; the next full or differential whose log reads ends it. No
+   fixture has such a version yet: spec 090's PR adds the state.
 9. DDL planner: events → DDL by mode (D5), the DuckLake profile's types (D6), the layout proposal (D12),
    the registry's columns and views — 6 d
 10. Rows: the change set classified by key, equal updates dropped, TRUNCATE / SWITCH OUT first (by

@@ -2307,6 +2307,9 @@ the caller's transaction. The steps come from `PlanSteps` (`backup_apply_steps`,
   another key, a break, a lost P -- the rows are compared with Q's, by the key both sides were matched by or by pairs of
   equal rows, and only those that differ are written: a row the source did not change keeps its DuckLake `rowid`. Only a
   table moved to another schema is made again.
+- **A lake table's layout is proposed when it is made** (D12): the clustered key's sort, and the partitions of the
+  source's partition function where their files would be large enough. Later versions change it only when the column it
+  names goes.
 - **What 2d adds**: `accumulate` / `retain`, `keep_history`, `as_read`.
 
 ```mermaid

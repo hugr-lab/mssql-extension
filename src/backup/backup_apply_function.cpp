@@ -14,6 +14,7 @@
 #include "backup/backup_apply_evolve.hpp"
 #include "backup/backup_apply_registry.hpp"
 #include "backup/backup_apply_session.hpp"
+#include "backup/backup_apply_sql.hpp"
 #include "backup/backup_apply_steps.hpp"
 #include "catalog/backup/mssql_backup_catalog.hpp"
 #include "mssql_function_docs.hpp"
@@ -904,8 +905,8 @@ bool LayoutAtQ(const RegisteredTable &registered, const SourceTable &table, bool
 
 //! D12's layout of a table made, or made again: the call's `sorting` / `partitioning` for it, else what a call gave it
 //! before (`registered`'s) while its columns are there (LayoutAtQ), else the proposal (ReadSourceTables: the clustered
-//! key's sort). Its reason composed of these parts, so a later remake reads what was given whatever the calls in
-//! between gave.
+//! key's sort; ProposePartitions, after this). Its reason composed of these parts, so a later remake reads what was
+//! given whatever the calls in between gave.
 void SettleLayout(const ApplyBindData &bind, const RegisteredTable *registered, SourceTable &table,
 				  bool overrides = true) {
 	const auto name = StringUtil::Lower(QualifiedName(table.schema_name, table.table_name));
@@ -954,6 +955,110 @@ std::vector<std::string> TableLoadStatements(const ApplyBindData &bind, int64_t 
 		sql.push_back(std::move(s));
 	}
 	return sql;
+}
+
+//! DuckLake's target_file_size for a table of `schema` made now, as DuckLake reads it (GetTargetFileSize): the setting,
+//! else the lake's option, else its default.
+idx_t TargetFileSize(ApplySession &session, const std::string &lake, const std::string &schema) {
+	constexpr idx_t DUCKLAKE_DEFAULT = 1ULL << 29;
+	// Not current_setting: with extension autoloading off it refuses a setting that has no value.
+	const auto rows = session.Query(
+		"SELECT coalesce((SELECT nullif(nullif(value, ''), 'NULL') FROM duckdb_settings() WHERE name = "
+		"'ducklake_target_file_size'), (SELECT value FROM "
+		"ducklake_options(" +
+		SQLString::ToString(lake) +
+		") WHERE option_name = 'target_file_size' AND (scope = 'GLOBAL' OR (scope = 'SCHEMA' " +
+		"AND lower(scope_entry) = lower(" + SQLString::ToString(schema) +
+		"))) ORDER BY scope = 'SCHEMA' DESC LIMIT 1))");
+	if (rows[0][0].IsNull()) {
+		return DUCKLAKE_DEFAULT;
+	}
+	// The lake keeps its option in bytes, with no unit; the setting is what the user wrote ('128MB').
+	const auto text = rows[0][0].ToString();
+	const auto bytes = Value(text).DefaultTryCastAs(LogicalType::UBIGINT);
+	return bytes ? bytes->GetValue<idx_t>() : DBConfig::ParseMemoryLimitOrMaximum(text);
+}
+
+//! D12's partitions for a table made at `version` that no call gave any: the finest of its partition function's
+//! transforms whose values hold, on average, a quarter of DuckLake's target_file_size or more -- a file a value, so a
+//! finer one would leave the lake small files; none when even the coarsest does not. The size is the rows' as they are
+//! read, on a sample (Parquet's is smaller), the number of values counted: the first and last partitions are open, and
+//! may hold any number.
+void ProposePartitions(ApplySession &session, const ApplyBindData &bind, int64_t version, SourceTable &table) {
+	if (!table.partitioned || table.layout_reason.find("partitioning given") != std::string::npos) {
+		return;
+	}
+	auto reason = [&](const std::string &text) {
+		table.layout_reason += (table.layout_reason.empty() ? "" : "; ") + text;
+	};
+	const SourceColumn *column = nullptr;
+	for (const auto &c : table.columns) {
+		column = c.column_id == table.partition_column_id ? &c : column;
+	}
+	if (!column || table.partition_transforms.empty()) {
+		reason(table.partitions_unread.empty() ? "not partitioned: no DuckLake transform fits its partition function"
+											   : "not partitioned: its partition function's boundaries are not read (" +
+													 table.partitions_unread + ")");
+		return;
+	}
+	const auto from =
+		" FROM " + SourceTableName(bind.source, table) + " AS s AT (VERSION => " + std::to_string(version) + ")";
+	// The columns of a fixed width added up here, the others a list's sum: a term a column would pass the parser's
+	// expression depth on a table of a thousand.
+	int64_t fixed = 0;
+	std::string varying;
+	for (const auto &c : table.columns) {
+		const auto name = "s." + SQLIdentifier::ToString(c.duckdb_name);
+		std::string length;
+		if (c.sql_type == "json") {
+			auto text = c;
+			text.lake_type = "VARCHAR";
+			length = "strlen(" + LakeValueExpression(text, "s") + ")";
+		} else if (c.duckdb_type == "BLOB") {
+			length = "octet_length(" + name + ")";
+		} else if (c.max_length <= 0 || c.duckdb_type == "VARCHAR" || c.lake_type == "VARIANT" ||
+				   StringUtil::StartsWith(c.duckdb_type, "GEOMETRY")) {
+			length = "strlen(CAST(" + name + " AS VARCHAR))";
+		} else {
+			fixed += c.max_length;
+			continue;
+		}
+		varying += (varying.empty() ? "" : ", ") + length;
+	}
+	const auto sampled =
+		session.Query("SELECT avg(w) FROM (SELECT " + std::to_string(fixed) +
+					  (varying.empty() ? std::string() : " + coalesce(list_sum([" + varying + "]), 0)") + " AS w" +
+					  from + " LIMIT 10000)");
+	const double row_bytes = sampled[0][0].IsNull() ? 0 : sampled[0][0].GetValue<double>();
+	const double enough = static_cast<double>(TargetFileSize(session, bind.lake, table.schema_name)) / 4;
+	const std::string small =
+		"not partitioned: by its partition function its files would be under a quarter of target_file_size";
+	if (row_bytes <= 0 || (table.row_count >= 0 && row_bytes * static_cast<double>(table.row_count) < enough)) {
+		reason(small);
+		return;
+	}
+	const auto name = SQLIdentifier::ToString(column->duckdb_name);
+	std::string counts = "count(*)";
+	for (const auto &transform : table.partition_transforms) {
+		// The instant, whatever the session's TimeZone, as DuckLake's epoch_* takes it.
+		counts += ", count(DISTINCT " +
+				  (transform.empty() ? name
+									 : "date_diff('" + transform.substr(6) +
+										   "', DATE '1970-01-01', make_timestamp(epoch_us(" + name + ")))") +
+				  ")";
+	}
+	const auto held = session.Query("SELECT " + counts + from);
+	const double total = row_bytes * static_cast<double>(held[0][0].GetValue<int64_t>());
+	for (size_t i = 0; i < table.partition_transforms.size(); i++) {
+		const auto values = held[0][i + 1].GetValue<int64_t>();
+		if (values > 0 && total / static_cast<double>(values) >= enough) {
+			const auto &transform = table.partition_transforms[i];
+			table.partitioning = transform.empty() ? name : transform + "(" + name + ")";
+			reason("partitioned as its partition function (spec 089 D12)");
+			return;
+		}
+	}
+	reason(small);
 }
 
 //! A json column the registry keeps as text (its note says why) stays text whatever json_type now says: the decision of
@@ -1069,8 +1174,8 @@ bool NamesDropped(const std::string &layout, bool sorting, const std::vector<std
 //! The layout a table evolved in place has after it (D12): what it has, following its renamed columns, untouched in the
 //! lake; one naming a column dropped is reset, and set as a table made at Q would have it -- a given one while its
 //! columns are there in their types, else the proposal.
-void EvolveLayout(const ApplyBindData &bind, const RegisteredTable &registered, const TableEvolution &evolution,
-				  SourceTable &table, bool &reset_sorting, bool &reset_partitioning) {
+void EvolveLayout(ApplySession &session, const ApplyBindData &bind, int64_t version, const RegisteredTable &registered,
+				  const TableEvolution &evolution, SourceTable &table, bool &reset_sorting, bool &reset_partitioning) {
 	auto sorting_at_q = registered.sorting;
 	auto partitioning_at_q = registered.partitioning;
 	reset_sorting =
@@ -1080,6 +1185,18 @@ void EvolveLayout(const ApplyBindData &bind, const RegisteredTable &registered, 
 	auto anew = table;
 	if (reset_sorting || reset_partitioning) {
 		SettleLayout(bind, &registered, anew, false);
+	}
+	if (reset_partitioning) {
+		ProposePartitions(session, bind, version, anew);
+	} else if (reset_sorting) {
+		// The partitions stay, and why with them (the call's own "partitioning given" is SettleLayout's).
+		for (const auto *part : {"partitioned as ", "not partitioned: "}) {
+			const auto at = registered.layout_reason.find(part);
+			if (at != std::string::npos) {
+				anew.layout_reason += (anew.layout_reason.empty() ? "" : "; ") + registered.layout_reason.substr(at);
+				break;
+			}
+		}
 	}
 	table.sorting = reset_sorting ? anew.sorting : sorting_at_q;
 	table.partitioning = reset_partitioning ? anew.partitioning : partitioning_at_q;
@@ -1345,6 +1462,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 			// given. Written whole, so its json columns are probed as at a table's making.
 			ProbeJsonColumns(session, bind, q.number, table);
 			SettleLayout(bind, &r, table);
+			ProposePartitions(session, bind, q.number, table);
 			drops.push_back({"DROP TABLE " + lake_name, ""});
 			names_freed.insert(lower_name(r.lake_schema, r.lake_table));
 			for (auto &s : TableLoadStatements(bind, q.number, table, "")) {
@@ -1363,7 +1481,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 		const auto evolution = EvolveTable(name_after, r, table);
 		bool reset_sorting = false;
 		bool reset_partitioning = false;
-		EvolveLayout(bind, r, evolution, table, reset_sorting, reset_partitioning);
+		EvolveLayout(session, bind, q.number, r, evolution, table, reset_sorting, reset_partitioning);
 		auto next = RegisteredFrom(table);
 		next.lake_schema = r.lake_schema;
 		next.lake_table = m.lake_table;
@@ -1475,6 +1593,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 			}
 		}
 		ProbeJsonColumns(session, bind, q.number, t);
+		ProposePartitions(session, bind, q.number, t);
 		auto c = head_changes.find(t.object_id);
 		const bool created_in_step = c != head_changes.end() && HasEvent(&c->second, "table_created");
 		// A name another table gives up in this step is free only once the step's statements ran.

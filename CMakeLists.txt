@@ -238,6 +238,7 @@ set(EXTENSION_SOURCES
     src/backup/backup_snapshots_function.cpp
     src/backup/backup_apply_evolve.cpp
     src/backup/backup_apply_function.cpp
+    src/backup/backup_apply_partitions.cpp
     src/backup/backup_apply_registry.cpp
     src/backup/backup_apply_session.cpp
     src/backup/backup_apply_steps.cpp

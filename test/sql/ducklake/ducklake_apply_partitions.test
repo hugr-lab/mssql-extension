@@ -1,0 +1,177 @@
+# name: test/sql/ducklake/ducklake_apply_partitions.test
+# description: Spec 089 D12: the partitioning mssql_backup_apply proposes for a lake table from its source's partition function -- the finest of the column, epoch_day, epoch_month and epoch_year that keeps each partition in one value, coarser or none where a value's rows would be files under a quarter of target_file_size --, a call's over it, and what later versions do to it. Every snapshot equals the source's version
+# group: [ducklake]
+#
+# test/data/backup/lake_partitions (test/backup/gen/lake_partitions.sql). The rule over E7's other functions:
+# test/cpp/backup/test_backup_apply_partitions.cpp.
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+# A datetimeoffset's boundaries are taken as instants, whatever the session's zone
+statement ok
+SET TimeZone = 'America/New_York';
+
+# t_json's documents repeat a key, which no STRUCT holds: json_as 'variant' reads them, and the applier sizes them as text
+statement ok
+ATTACH 'test/data/backup/lake_partitions/lp_*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true, json_as 'variant');
+
+statement ok
+SET VARIABLE v1 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 1);
+
+# By DuckLake's default target_file_size (512 MB) these tables are too small for any partition
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/lp_default.ducklake' AS big (DATA_PATH '{TEST_DIR}/lp_default/');
+
+statement ok
+FROM mssql_backup_apply('src', 'big', until := getvariable('v1'));
+
+query II
+SELECT layout_reason LIKE '%not partitioned: by its partition function its files would be under a quarter of target_file_size' AS small, list(table_name ORDER BY table_name) FROM big.__mssql_backup.tables WHERE partitioning IS NULL GROUP BY ALL ORDER BY 1;
+----
+false	[t_code, t_off, t_one]
+true	[t_cci, t_day, t_dt2, t_dto, t_end, t_ident, t_json, t_month, t_open, t_quarter, t_wide]
+
+# The lake's option, at 4 KB: a value needs 1,000 bytes of rows. t_open's last partition holds 2,000 values of its own.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/lp.ducklake' AS lake (DATA_PATH '{TEST_DIR}/lp/');
+
+statement ok
+CALL lake.set_option('data_inlining_row_limit', 0);
+
+statement ok
+CALL lake.set_option('target_file_size', '4KB');
+
+query I
+SELECT count(*) FROM mssql_backup_apply_plan('src', 'lake', until := getvariable('v1')) WHERE statement LIKE '%SET PARTITIONED BY (epoch_month(d))%';
+----
+4
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'));
+----
+1
+
+query TTT
+SELECT table_name, partitioning, layout_reason FROM lake.__mssql_backup.tables ORDER BY 1;
+----
+t_cci	epoch_month(d)	partitioned as its partition function (spec 089 D12)
+t_code	NULL	not partitioned: no DuckLake transform fits its partition function
+t_day	epoch_day(d)	sorted by the clustered key (spec 089 D12); partitioned as its partition function (spec 089 D12)
+t_dt2	epoch_month(ts)	partitioned as its partition function (spec 089 D12)
+t_dto	epoch_year(ts)	partitioned as its partition function (spec 089 D12)
+t_end	epoch_month(ts)	partitioned as its partition function (spec 089 D12)
+t_ident	k	sorted by the clustered key (spec 089 D12); partitioned as its partition function (spec 089 D12)
+t_json	epoch_month(d)	partitioned as its partition function (spec 089 D12)
+t_month	epoch_month(d)	sorted by the clustered key (spec 089 D12); partitioned as its partition function (spec 089 D12)
+t_off	NULL	not partitioned: no DuckLake transform fits its partition function
+t_one	NULL	not partitioned: no DuckLake transform fits its partition function
+t_open	NULL	not partitioned: by its partition function its files would be under a quarter of target_file_size
+t_quarter	epoch_year(ts)	partitioned as its partition function (spec 089 D12)
+t_wide	epoch_month(d)	partitioned as its partition function (spec 089 D12)
+
+# The files are DuckLake's, a partition value each: t_ident's four, t_day's four
+query II
+SELECT len(list_distinct(list(regexp_extract(data_file, 'k=\d+')))), count(*) >= 4 FROM ducklake_list_files('lake', 't_ident', schema => 'dbo');
+----
+4	true
+
+# A larger file size coarsens a daily partitioning: t_day's days are some 1,900 bytes, its months twice that
+foreach size,want 8KB,epoch_month(d) 16KB,epoch_year(d) 64KB,NULL
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/lp_{size}.ducklake' AS sized (DATA_PATH '{TEST_DIR}/lp_{size}/');
+
+statement ok
+CALL sized.set_option('target_file_size', '{size}');
+
+statement ok
+FROM mssql_backup_apply('src', 'sized', until := getvariable('v1'), tables := ['dbo.t_day']);
+
+query I
+SELECT coalesce(partitioning, 'NULL') = '{want}' FROM sized.__mssql_backup.tables;
+----
+true
+
+statement ok
+DETACH sized;
+
+endloop
+
+# The setting is over the lake's option, and a call's partitioning over the proposal, none among them
+statement ok
+SET GLOBAL ducklake_target_file_size = '1GB';
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/lp_given.ducklake' AS given (DATA_PATH '{TEST_DIR}/lp_given/');
+
+statement ok
+CALL given.set_option('target_file_size', '4KB');
+
+statement ok
+FROM mssql_backup_apply('src', 'given', until := getvariable('v1'), tables := ['dbo.t_day', 'dbo.t_dt2', 'dbo.t_month'], partitioning := MAP {'dbo.t_day': 'bucket(2, id)', 'dbo.t_dt2': ''});
+
+statement ok
+RESET GLOBAL ducklake_target_file_size;
+
+query TTT
+SELECT table_name, partitioning, layout_reason FROM given.__mssql_backup.tables ORDER BY 1;
+----
+t_day	bucket(2, id)	sorted by the clustered key (spec 089 D12); partitioning given
+t_dt2	NULL	partitioning given
+t_month	NULL	sorted by the clustered key (spec 089 D12); not partitioned: by its partition function its files would be under a quarter of target_file_size
+
+# Later versions: rows in a new month, the partition column renamed (its partitions follow), a table made (t_new), and
+# t_month built anew under its name with a datetime2(0) column: the lake table and its partitions stay
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('src', 'lake') ORDER BY 1;
+----
+2	0
+3	0
+
+query TT
+SELECT table_name, partitioning FROM lake.__mssql_backup.tables WHERE table_name IN ('t_day', 't_ident', 't_month', 't_new') ORDER BY 1;
+----
+t_day	epoch_day(day_of)
+t_ident	k
+t_month	epoch_month(d)
+t_new	epoch_month(d)
+
+statement ok
+CREATE TABLE applied AS SELECT v.snapshot_id AS version, s.snapshot_id AS sid FROM lake.__mssql_backup.imports i
+JOIN mssql_backup_snapshots('src') v USING (backup_set_guid)
+JOIN ducklake_snapshots('lake') s ON s.author = 'mssql_backup_apply'
+ AND starts_with(s.commit_extra_info, '{"backup_set_guid":"' || i.backup_set_guid::VARCHAR || '"')
+WHERE i.role = 'snapshot';
+
+# Every version: the same tables, their rows both ways, a keyless table's rids among them
+loop n 1 4
+
+statement ok
+SET VARIABLE sid = (SELECT sid FROM applied WHERE version = {n});
+
+statement ok
+SET VARIABLE cmp = (SELECT string_agg(format('SELECT {} AS t, (SELECT count(*) FROM (SELECT {} FROM lake.{} AT (VERSION => {}) EXCEPT ALL SELECT {} FROM src.{} AT (VERSION => {}))) + (SELECT count(*) FROM (SELECT {} FROM src.{} AT (VERSION => {}) EXCEPT ALL SELECT {} FROM lake.{} AT (VERSION => {}))) AS differ',
+    '''' || n || '''', c, n, getvariable('sid'), c, n, {n}, c, n, {n}, c, n, getvariable('sid')), ' UNION ALL ')
+  FROM (SELECT t.schema_name || '.' || t.table_name AS n,
+          array_to_string(list_transform(t.columns, lambda c: '"' || c.duckdb_name || '"') || CASE WHEN r.key_columns = [] THEN ['_mssql_rid'] ELSE [] END, ', ') AS c
+        FROM mssql_backup_tables('src', version := {n}, recovery := true) t
+        JOIN (FROM lake.__mssql_backup.tables AT (VERSION => getvariable('sid'))) r USING (object_id)
+        WHERE t.type = 'U' AND NOT t.is_ms_shipped AND r.status = 'live'));
+
+query II
+SELECT count(*) = CASE {n} WHEN 1 THEN 14 ELSE 15 END, sum(differ) FROM query(getvariable('cmp'));
+----
+true	0
+
+endloop

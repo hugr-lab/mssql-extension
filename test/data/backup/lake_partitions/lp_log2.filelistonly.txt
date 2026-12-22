@@ -1,0 +1,4 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+bak_lake_partitions|/var/opt/mssql/data/bak_lake_partitions.mdf|D|PRIMARY|75497472|35184372080640|1|0|0|30C43502-CB31-4DA2-AB2E-B6CC872B20C6|0|0|0|4096|1|NULL|47000000015200001|2C8E3E68-E889-4217-A21B-C8515153E7DC|0|1|NULL|NULL
+bak_lake_partitions_log|/var/opt/mssql/data/bak_lake_partitions_log.ldf|L|NULL|8388608|2199023255552|2|0|0|EFB3A205-6BA7-4466-B5F7-440330715C23|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

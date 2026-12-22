@@ -75,6 +75,15 @@ struct SourceTable {
 	std::string sorting;
 	std::string partitioning;
 	std::string layout_reason;
+	//! Partitioned at the source: the partition column and the transforms its function proposes, finest first
+	//! (PartitionTransforms); which one, if any, the table's size says when it is made (ProposePartitions).
+	bool partitioned = false;
+	int32_t partition_column_id = 0;
+	std::vector<std::string> partition_transforms;
+	//! Why its boundaries are not read (the listing's reason), else empty.
+	std::string partitions_unread;
+	//! The listing's row count at Q; -1: not known, or a columnstore's, which recovery does not bring up to date.
+	int64_t row_count = -1;
 };
 
 //! A table the registry follows (its `tables` row).
