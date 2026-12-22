@@ -470,7 +470,8 @@ static void ApplyLoginSettings(const MSSQLPoolConfig &pool_config, MSSQLConnecti
 //! lazy_validation for a secret that cannot prompt by the catalog's first login.
 static std::vector<uint8_t> BuildFedAuthToken(ClientContext &context, const MSSQLConnectionInfo &connection_info,
 											  int attach_validation_timeout, bool lazy_validation,
-											  std::shared_ptr<mssql::azure::CatalogToken> &catalog_token) {
+											  std::shared_ptr<mssql::azure::CatalogToken> &catalog_token,
+											  const string &catalog_name) {
 	if (!connection_info.access_token.empty()) {
 		// Spec 032: Manual token authentication - validate token format and audience at ATTACH time
 		MSSQL_STORAGE_DEBUG_LOG(
@@ -511,7 +512,7 @@ static std::vector<uint8_t> BuildFedAuthToken(ClientContext &context, const MSSQ
 		catalog_token = std::make_shared<mssql::azure::CatalogToken>(
 			connection_info.azure_secret_name,
 			mssql::azure::SecretSources(db, connection_info.azure_secret_name, connection_info.azure_tenant_id),
-			[&db](const std::string &message) { DUCKDB_LOG_WARNING(db, "%s", message); });
+			[&db](const std::string &message) { DUCKDB_LOG_WARNING(db, "%s", message); }, nullptr, catalog_name);
 		const bool acquire_now = !lazy_validation || can_prompt;
 		MSSQL_STORAGE_DEBUG_LOG(
 			1, "Azure auth: %s at ATTACH time",
@@ -647,8 +648,8 @@ unique_ptr<Catalog> MSSQLAttach(optional_ptr<StorageExtensionInfo> storage_info,
 							attach.lazy_validation ? "true" : "false", attach_validation_timeout);
 
 	std::shared_ptr<mssql::azure::CatalogToken> catalog_token;
-	std::vector<uint8_t> fedauth_token_utf16le =
-		BuildFedAuthToken(context, *connection_info, attach_validation_timeout, attach.lazy_validation, catalog_token);
+	std::vector<uint8_t> fedauth_token_utf16le = BuildFedAuthToken(context, *connection_info, attach_validation_timeout,
+																   attach.lazy_validation, catalog_token, name);
 	tds::PoolConfiguration tds_pool_config = ToTdsPoolConfiguration(pool_config, attach.min_connections);
 
 	// Create MSSQLCatalog with connection info, pool config, FEDAUTH token,

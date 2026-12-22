@@ -360,6 +360,7 @@ Details on the auth pages: [Azure AD](../connection/azure.md), [Kerberos / SSPI]
 | Function | Description |
 |---|---|
 | `mssql_azure_auth_test(secret [, tenant])` | Test Azure AD token acquisition |
+| `mssql_azure_renew_token(context)` | Renew an attached catalog's Azure AD token now (an `interactive` catalog signs in again); returns `step`, `oid`, `tenant`, `expires_at` |
 | `mssql_kerberos_auth_test(host [, port])` | POSIX Kerberos: returns OK + SPN / principal / token size, or the verbatim GSSAPI error |
 | `mssql_kerberos_auth_test_secret(secret_name)` | Same, reading keytab / SPN override from an MSSQL secret |
 | `mssql_winsspi_auth_test(host [, port])` | Windows SSPI peer; `mssql_winsspi_auth_test_spn(spn)` takes an explicit SPN |
