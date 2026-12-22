@@ -3,11 +3,14 @@
 // built by hand: [MS-BINXML]'s own examples, a nested document, and every refusal (a malformed stream, a form the
 // fixtures did not show, the limits).
 #include "codec/xml/binxml.hpp"
+#include "codec/xml/xml_compressed.hpp"
 
+#include <algorithm>
 #include <clocale>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -338,6 +341,51 @@ int main() {
 			  Render(Element(Float(static_cast<float>(inf)))));
 		Check(Render(Element(Float(static_cast<float>(-inf)))) == "<a>-INF</a>",
 			  Render(Element(Float(static_cast<float>(-inf)))));
+	}
+
+	// XML_COMPRESSION: a value SQL Server 2025 stored (fixture xml_compression, one frame), and crafted ones.
+	{
+		const std::string hex =
+			"e8e801003b010000ac0200002f010000ac02000018000000425405006000000050000000000000000600000000000000"
+			"600000000000000060000000000000000000000000000000606056006000606000660600000000000000000000000000"
+			"000000000000000000000000000000000600000000000000000000000000000000000000000000600000000000000060"
+			"050060560500006006000000000000000000000000000000000000000000000000006000000000006500000000000000"
+			"060000000000006000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+			"00000000000000000000000000000000000000000000000000000000000000000000000000000000a4dbb0d58d4c24c1"
+			"6d9083e63dcc9205b6c19798a64ce50c5a8e8eca461d9f65e5158a275f321ec100c0ff5b020000";
+		Bytes wrapped;
+		for (size_t i = 0; i < hex.size(); i += 2) {
+			wrapped.push_back(static_cast<uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+		}
+		std::string expected = "<r>", why;
+		for (int i = 0; i < 20; i++) {
+			expected += "<item code=\"A1\">same same</item>";
+		}
+		expected += "</r>";
+		Bytes plain;
+		Check(IsCompressedXml(wrapped.data(), wrapped.size()) &&
+				  UnwrapCompressedXml(wrapped.data(), wrapped.size(), plain, why) && plain.size() == 684 &&
+				  Render(plain) == expected,
+			  "a compressed value: " + why);
+		Check(!IsCompressedXml(plain.data(), plain.size()), "its MS-BINXML is not wrapped");
+		auto refused = [&](const std::string &what, const std::string &because,
+						   const std::function<void(Bytes &)> &change) {
+			Bytes b = wrapped, out;
+			change(b);
+			std::string said;
+			Check(!UnwrapCompressedXml(b.data(), b.size(), out, said) && said.find(because) != std::string::npos,
+				  what + ": " + said);
+		};
+		refused("another version", "header", [](Bytes &b) { b[2] = 2; });
+		refused("cut short", "header says", [](Bytes &b) { b.pop_back(); });
+		refused("a header alone", "header", [](Bytes &b) { b.resize(12); });
+		refused("a first frame inside the header", "first frame", [](Bytes &b) { b[20] = 12; });
+		refused("a first frame past the value", "first frame", [](Bytes &b) { b[21] = 0xFF; });
+		refused("a frame past the value", "a frame of", [](Bytes &b) { b[13] = 0x7F; });
+		refused("a frame longer than the value holds", "a frame of", [](Bytes &b) { b[17] = 0x7F; });
+		refused("more in the header than in the frames", "frames hold", [](Bytes &b) { b[9] = 0x7F; });
+		refused("a stream that is not one", "does not decode",
+				[](Bytes &b) { std::fill(b.begin() + 24, b.begin() + 280, uint8_t(0)); });
 	}
 
 	std::cout << (failures ? "FAILED" : "PASSED") << std::endl;

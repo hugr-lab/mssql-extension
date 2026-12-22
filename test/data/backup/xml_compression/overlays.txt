@@ -1,0 +1,1 @@
+xml_compression_over|xml_compression_full|xml_compression_diff

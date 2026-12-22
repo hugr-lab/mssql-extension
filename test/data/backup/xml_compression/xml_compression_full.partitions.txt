@@ -1,0 +1,11 @@
+schema_name|table_name|partition_number|filegroup|rows|compression
+-----------|----------|----------------|---------|----|-----------
+dbo|src|1|PRIMARY|13|NONE
+dbo|xc_after|1|PRIMARY|13|NONE
+dbo|xc_heap|1|PRIMARY|13|NONE
+dbo|xc_key|1|PRIMARY|13|NONE
+dbo|xc_off|1|PRIMARY|13|NONE
+dbo|xc_page|1|PRIMARY|13|PAGE
+dbo|xc_part|1|PRIMARY|5|NONE
+dbo|xc_part|2|PRIMARY|8|NONE
+dbo|xc_row|1|PRIMARY|13|ROW

@@ -1,0 +1,39 @@
+# name: test/sql/backup/mssql_backup_xml_compression.test
+# description: xml values under XML_COMPRESSION = ON (SQL Server 2022 on), read from the committed xml_compression sample (SQL Server 2025)
+# group: [mssql]
+#
+# test/backup/gen/xml_compression.sql, compared with RESTORE on 2022 and 2025 in the oracle lane. dbo.src holds the
+# values uncompressed, every other table the same ones. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '16GB';
+
+query IIII
+SELECT id, length(x), x[1:20], x[-6:] FROM mssql_backup_scan('test/data/backup/xml_compression/xml_compression_full.bak', 'dbo', 'src') WHERE id IN (2, 3, 6, 8) ORDER BY id;
+----
+2	0	(empty)	(empty)
+3	4	<a/>	<a/>
+6	647	<r><item code="A1">s	m></r>
+8	160007	<r><item code="A1">s	m></r>
+
+foreach t xc_heap xc_key xc_row xc_page xc_after xc_off xc_part
+
+query III
+SELECT count(*), count(t.x), count(*) FILTER (WHERE t.x IS DISTINCT FROM s.x) FROM mssql_backup_scan('test/data/backup/xml_compression/xml_compression_full.bak', 'dbo', 'src') s JOIN mssql_backup_scan('test/data/backup/xml_compression/xml_compression_full.bak', 'dbo', '${t}') t USING (id);
+----
+13	12	0
+
+endloop
+
+# A compressed value changed, another column beside one, a row deleted and one added
+query TIII
+SELECT change_type, id, length(x), contains(x, '<new/>') FROM mssql_backup_table_changes('test/data/backup/xml_compression/xml_compression_full.bak', 'dbo', 'xc_key', diff := 'test/data/backup/xml_compression/xml_compression_diff.bak') ORDER BY id, change_type;
+----
+update_postimage	6	653	true
+update_preimage	6	647	false
+delete	7	3847	false
+update_postimage	8	160007	false
+update_preimage	8	160007	false
+insert	20	342044	false
