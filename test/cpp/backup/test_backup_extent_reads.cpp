@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -143,6 +144,78 @@ bool Covered(const std::vector<std::pair<uint64_t, uint64_t>> &reads, uint64_t f
 		}
 	}
 	return covered >= to;
+}
+
+// Spec 090 C3: the pages of an extent read alone, one after another, decode its block once (`decoded`, most of an
+// extent), and an extent whose live pages are all recovered is not read (over a store with one page of it missing, it
+// is); every answer as with the copies. Over the extents of `tables`' first units with four live pages or more.
+struct GroupTally {
+	size_t extents = 0, wrong = 0;
+	uint64_t most = 0, total = 0;
+	std::string first;
+};
+
+GroupTally CheckGroups(const OpenedPages &pages, const BootstrapTables &tables) {
+	GroupTally tally;
+	std::set<std::pair<uint16_t, uint32_t>> seen;
+	const auto wrong = [&tally](const std::string &what) {
+		tally.wrong++;
+		tally.first = tally.first.empty() ? what : tally.first;
+	};
+	for (const auto &unit : tables.allocation_units) {
+		if (unit.first_iam.page == 0 || tally.extents >= 20) {
+			continue;
+		}
+		for (const auto &at : UnitPages(*pages.store, unit)) {
+			const uint32_t first = at.page - at.page % PAGES_PER_EXTENT;
+			if (!seen.insert(std::make_pair(at.file, first)).second) {
+				continue;
+			}
+			const uint64_t before = pages.index.PageGroupsDecoded();
+			RecoveredPages all;
+			std::vector<uint32_t> live;
+			for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
+				Page page;
+				const PageState state = pages.store->Fetch(at.file, first + k, page);
+				if (state == PageState::Present) {
+					page.bytes[PAGE_SIZE / 2] ^= 0xFF;	// told from its copy
+					all.pages[RecoveredPages::Key(at.file, first + k)] = page.bytes;
+					live.push_back(first + k);
+				} else if (state == PageState::Pending) {
+					live.clear();
+					break;
+				}
+			}
+			const uint64_t decoded = pages.index.PageGroupsDecoded() - before;
+			if (live.size() < 4) {
+				continue;
+			}
+			tally.extents++;
+			tally.most = std::max(tally.most, decoded);
+			tally.total += decoded;
+			const std::string name = std::to_string(at.file) + ":" + std::to_string(first);
+			const PageStore whole(pages.index, *pages.allocation, &all);
+			ExtentCopy extent;
+			if (!whole.LoadExtent(at.file, live[0], extent) || extent.copied || extent.first != first) {
+				wrong(name + ": all its pages recovered, read all the same");
+			}
+			for (uint32_t p : live) {
+				Page out;
+				if (whole.FetchIn(extent, p, out) != PageState::Present ||
+					out.bytes != all.pages[RecoveredPages::Key(at.file, p)]) {
+					wrong(name + ": page " + std::to_string(p) + " not the recovered one");
+				}
+			}
+			all.pages.erase(RecoveredPages::Key(at.file, live[1]));
+			Page copy, out;
+			if (!whole.LoadExtent(at.file, live[0], extent) || !extent.copied ||
+				whole.FetchIn(extent, live[1], out) != PageState::Present ||
+				pages.store->Fetch(at.file, live[1], copy) != PageState::Present || out.bytes != copy.bytes) {
+				wrong(name + ": one page not recovered, its copy not read");
+			}
+		}
+	}
+	return tally;
 }
 
 struct AheadTally {
@@ -281,6 +354,14 @@ int main() {
 				pages->store->ReadLive(1, 9, boot, "the test");
 				const BootstrapTables tables = ReadBootstrapTables(*pages->store, ReadBootPage(boot));
 				Compare(*pages->store, tables, tally);
+				if (sample.diff.empty()) {
+					const GroupTally groups = CheckGroups(*pages, tables);
+					const bool by_block = sample.container && resync;
+					Check(groups.extents > 3 && groups.wrong == 0 && groups.most <= 1 && (groups.total > 0) == by_block,
+						  sample.full + " (" + mode + "): " + std::to_string(groups.extents) +
+							  " extents page by page, each block decoded once at most (" +
+							  std::to_string(groups.total) + "); recovered whole, not read " + groups.first);
+				}
 				if (!sample.diff.empty()) {
 					// The differential's pages over the full's (blocksize/overlays.txt: bs_diff_64k is bs_full_4k's):
 					// its own passes win, the rest the base's -- read from the chain's next block too (review of

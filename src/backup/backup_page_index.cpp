@@ -1750,7 +1750,7 @@ static uint64_t NextIndexId() {
 	return next.fetch_add(1);
 }
 
-PageIndex::PageIndex() : id_(NextIndexId()), fallback_lock_(new std::mutex()) {}
+PageIndex::PageIndex() : recent_(new RecentGroups()), id_(NextIndexId()), fallback_lock_(new std::mutex()) {}
 PageIndex::PageIndex(PageIndex &&) = default;
 PageIndex &PageIndex::operator=(PageIndex &&) = default;
 PageIndex::~PageIndex() = default;
@@ -1946,6 +1946,41 @@ bool PageIndex::BlockOfFallenPass(const PageLocation &location) const {
 	return false;
 }
 
+std::shared_ptr<const std::vector<uint8_t>> PageIndex::RecentGroups::Find(uint32_t family, uint64_t block) const {
+	std::lock_guard<std::mutex> guard(lock);
+	for (const auto &g : groups) {
+		if (g.block == block && g.family == family) {
+			return g.units;
+		}
+	}
+	return nullptr;
+}
+
+void PageIndex::RecentGroups::Keep(uint32_t family, uint64_t block, std::shared_ptr<const std::vector<uint8_t>> units) {
+	std::lock_guard<std::mutex> guard(lock);
+	decoded++;
+	for (const auto &g : groups) {
+		if (g.block == block && g.family == family) {
+			return;	 // another reader kept it meanwhile
+		}
+	}
+	Group kept;
+	kept.family = family;
+	kept.block = block;
+	kept.units = std::move(units);
+	if (groups.size() < SLOTS) {
+		groups.push_back(std::move(kept));
+		return;
+	}
+	groups[next] = std::move(kept);
+	next = (next + 1) % SLOTS;
+}
+
+uint64_t PageIndex::PageGroupsDecoded() const {
+	std::lock_guard<std::mutex> guard(recent_->lock);
+	return recent_->decoded + (base_ ? base_->PageGroupsDecoded() : 0);
+}
+
 bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out, bool expected) const {
 	PageLocation at;
 	if (base_ && !LocateOnce(file, page, at)) {
@@ -1967,12 +2002,17 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 		return true;
 	}
 	// A block a resync found (trust_layout): decode its group, take the page's unit.
-	std::vector<uint8_t> group;
-	size_t pass_index = 0;
-	if (!DecodeLocatedGroup(at, file, page - page % PAGES_PER_EXTENT, group, nullptr, pass_index)) {
-		return ReadPage(file, page, out, expected);	 // the pass mapped by its headers: located again from the map
+	auto group = recent_->Find(at.family, at.block);
+	if (!group) {
+		auto units = std::make_shared<std::vector<uint8_t>>();
+		size_t pass_index = 0;
+		if (!DecodeLocatedGroup(at, file, page - page % PAGES_PER_EXTENT, *units, nullptr, pass_index)) {
+			return ReadPage(file, page, out, expected);	 // the pass mapped by its headers: located again from the map
+		}
+		group = std::move(units);
+		recent_->Keep(at.family, at.block, group);
 	}
-	std::memcpy(out.data(), group.data() + static_cast<size_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE, PAGE_SIZE);
+	std::memcpy(out.data(), group->data() + static_cast<size_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE, PAGE_SIZE);
 	DecryptPage(out.data(), file, page);
 	return true;
 }
@@ -2269,7 +2309,7 @@ bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool e
 		families_[at.family].stream->ReadAt(at.offset, out.units.data(), out.units.size());
 	} else {
 		// A block a resync found: its group decoded once for every page of the extent (D8; ReadPage decodes it for
-		// the one page it reads).
+		// the page it reads, unless it is among the last it decoded).
 		size_t pass_index = 0;
 		uint64_t next = ExtentCopy::NO_NEXT;
 		if (!DecodeLocatedGroup(at, file, first, out.units, &next, pass_index)) {
@@ -2426,6 +2466,10 @@ size_t PageIndex::MemoryBytes() const {
 			bytes += p.dcm->MemoryBytes();	// shared by the families' passes: once
 			counted = p.dcm.get();
 		}
+	}
+	std::lock_guard<std::mutex> groups(recent_->lock);
+	for (const auto &g : recent_->groups) {
+		bytes += g.units->size();
 	}
 	return bytes;
 }

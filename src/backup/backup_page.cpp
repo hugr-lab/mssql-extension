@@ -205,11 +205,30 @@ PageState PageStore::FetchAsCopied(uint16_t file, uint32_t page, Page &out) cons
 	return CheckCopy(want, copied, out);
 }
 
+bool PageStore::AllRecovered(uint16_t file, uint32_t first) const {
+	for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
+		if (!recovered_->Holds(RecoveredPages::Key(file, first + k)) && IsLive(file, first + k)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool PageStore::LoadExtent(uint16_t file, uint32_t page, ExtentCopy &out) const {
 	if (!IsLive(file, page)) {
 		// Read only for a live page, as Fetch reads a page: another object's live pages in the extent (a mixed
 		// extent) never make a reader of this one read it, nor search for it.
 		return false;
+	}
+	if (recovered_ && AllRecovered(file, page - page % PAGES_PER_EXTENT)) {
+		// Spec 090 C3: every page a reader can ask of it is recovery's (FetchIn asks it first): its copy, which
+		// recovery read, is not read again. What `out` knows of the chain's next block stays as it was: checked against
+		// the extent asked for before it is used, as ever.
+		out.file = file;
+		out.first = page - page % PAGES_PER_EXTENT;
+		out.copied = false;
+		out.by_next_block = false;
+		return true;
 	}
 	// `out` still names the extent it held: ReadExtent tries the chain's next block after it first (spec 097 D8).
 	index_.ReadExtent(file, page, out, true);
@@ -218,8 +237,11 @@ bool PageStore::LoadExtent(uint16_t file, uint32_t page, ExtentCopy &out) const 
 
 bool PageStore::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cursor) const {
 	DirectReads direct;	 // for the file layer's cache, not for a window of this thread's
-	if (!allocation_.IsLive(file, page)) {
+	if (!IsLive(file, page)) {
 		return false;  // as LoadExtent: never read for a page that is not live
+	}
+	if (recovered_ && AllRecovered(file, page - page % PAGES_PER_EXTENT)) {
+		return true;  // as LoadExtent: its copy is read by nobody
 	}
 	index_.PrefetchExtent(file, page, cursor);
 	return true;

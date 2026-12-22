@@ -1706,8 +1706,10 @@ private:
 	static constexpr size_t ENTRY_HEADER = 8 + sizeof(LogRecord);
 	static_assert(std::is_trivially_copyable<LogRecord>::value, "a deferred record is copied as its bytes");
 
+	// By the page's extent: its pages redone in one bucket, so a compressed backup's block, which holds an extent, is
+	// mostly decoded once for them (while it is among the last PageIndex keeps: a bucket is redone in log order).
 	static size_t BucketOf(uint64_t key, size_t buckets) {
-		return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 32) % buckets;
+		return static_cast<size_t>(((key / PAGES_PER_EXTENT) * 0x9E3779B97F4A7C15ull) >> 32) % buckets;
 	}
 
 	// A record redo needs, kept in its page's bucket: the non-page part of Redo done now (a unit given up, a page laid

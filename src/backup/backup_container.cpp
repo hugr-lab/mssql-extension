@@ -671,9 +671,10 @@ ContainerStream::ContainerStream(const RandomAccess &file, BlockChain chain, Blo
 
 //! The bytes of `file` a thread read last, by the stream's id (§ Scan: a thread keeps what it read):
 //! READ_WINDOW bytes read at once, so the headers a walk reads and the payloads of the blocks that
-//! follow one another are read in a few reads, not one a header and one a block. At most READ_WINDOW
-//! a thread (a block is at most 64 KiB): its bytes the stream's until the thread reads another's,
-//! its capacity the thread's for its life (spec 085 § Resources).
+//! follow one another are read in a few reads, not one a header and one a block. Two of them a thread, of two streams:
+//! a recovery reads a log backup's records and another file's pages by turns, and each threw the other's window out
+//! (spec 090 C3: a 20 MB log read as 175 MB). At most twice READ_WINDOW a thread (a block is at most 64 KiB): its bytes
+//! the stream's until the thread reads another's, its capacity the thread's for its life (spec 085 § Resources).
 static constexpr size_t READ_WINDOW = 256 << 10;
 
 const uint8_t *ContainerStream::Window(uint64_t at, size_t count) const {
@@ -682,7 +683,15 @@ const uint8_t *ContainerStream::Window(uint64_t at, size_t count) const {
 		uint64_t base = 0;
 		std::vector<uint8_t> bytes;
 	};
-	static thread_local ThreadWindow window;
+	struct ThreadWindows {
+		ThreadWindow windows[2];
+		size_t last = 0;  // the one used last
+	};
+	static thread_local ThreadWindows mine;
+	if (mine.windows[mine.last].stream != id_) {
+		mine.last = 1 - mine.last;	// this stream's, or the one used longest ago
+	}
+	ThreadWindow &window = mine.windows[mine.last];
 	if (window.stream == id_ && at >= window.base && count <= window.bytes.size() &&
 		at - window.base <= window.bytes.size() - count) {
 		return window.bytes.data() + (at - window.base);

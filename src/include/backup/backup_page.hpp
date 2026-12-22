@@ -289,11 +289,13 @@ public:
 	//! Read, with a page that is not live a FormatError too, naming `what` (the reader that needed it).
 	void ReadLive(uint16_t file, uint32_t page, Page &out, const char *what) const;
 	//! Spec 097 D8: the extent holding page `page` of `file`, read once (PageIndex::ReadExtent) into `out` when the
-	//! page is live; false, nothing read and `out` as it was, when it is not (it answers NotLive).
+	//! page is live; false, nothing read and `out` as it was, when it is not (it answers NotLive). Over a recovered
+	//! store an extent whose live pages are all recovered is not read: `out` names it and holds no copy.
 	bool LoadExtent(uint16_t file, uint32_t page, ExtentCopy &out) const;
 	//! Spec 097 task 4 part 2: what LoadExtent would read for page `page`, read ahead of it through the file layer and
 	//! not decoded (PageIndex::PrefetchExtent), when the page is live; false, nothing read, when it is not. Its reads
-	//! are direct (DirectReads): no read-ahead window of the calling thread's is filled.
+	//! are direct (DirectReads): no read-ahead window of the calling thread's is filled. An extent LoadExtent does not
+	//! read (all its live pages recovered) is not read ahead either: true.
 	bool PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cursor) const;
 	//! Fetch and Read of page `page` of the extent `extent` holds (LoadExtent): the same checks, the same answers,
 	//! with no read.
@@ -346,6 +348,8 @@ private:
 
 	//! Live as the recovered PFS bytes say, else as the allocation map does.
 	bool IsLive(uint16_t file, uint32_t page) const;
+	//! Whether every live page of the extent at `first` is among the recovered pages (over a recovered store).
+	bool AllRecovered(uint16_t file, uint32_t first) const;
 	//! The recovered page `file`:`page` into `out` (its header read); false when recovery did not rebuild it.
 	bool FromRecovered(uint16_t file, uint32_t page, Page &out) const;
 

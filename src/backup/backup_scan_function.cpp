@@ -1859,20 +1859,23 @@ bool ClaimUnit(ClientContext &context, const ScanBindData &data, ScanGlobalState
 //! Spec 097 task 4 part 2: the blocks of `unit`'s extents read ahead of its decode, on DuckDB's ASYNC pool, into the
 //! file layer's cache (ReadAheadPays: kept there for the decode that follows), located as the decode locates them and
 //! not decoded (PageStore::PrefetchExtent): each extent once, for its first live page the unit lists, as NextPage
-//! reads it. Under recovery := true by the copies' allocation (spec 090): a page the tail laid out is read as it is
-//! decoded, one it freed may be read ahead for nothing.
+//! reads it. Under recovery := true through the recovered store (spec 090 C3): an extent whose live pages are all
+//! recovery's, which the scan does not read, is not read ahead.
 unique_ptr<AsyncTask> UnitReads(ClientContext &context, const ScanBindData &data, const ScanGlobalState &global,
 								const UnitAhead &unit) {
 	constexpr idx_t EXTENT_BYTES = static_cast<idx_t>(PAGES_PER_EXTENT) * PAGE_SIZE;
 	const idx_t bytes = (unit.end_page - unit.next_page + PAGES_PER_EXTENT - 1) / PAGES_PER_EXTENT * EXTENT_BYTES;
 	std::shared_ptr<OpenedCatalog> catalog = data.catalog;
+	const PageStore *store_read = &data.Store();
+	const auto table_recovery = data.table_recovery;  // the store's owners, alive while it is read
+	const auto stage = data.stage;
 	std::shared_ptr<std::atomic<bool>> stop = global.read_ahead_stop;
 	ClientContext *asked = &context;  // outlives the reads: the scan's drain waits for them
 	const UnitAhead pages = unit;
 	return make_uniq<CallbackAsyncTask>(
-		[catalog, stop, asked, pages]() {
+		[catalog, store_read, table_recovery, stage, stop, asked, pages]() {
 			BindFiles bound(catalog->Binding());
-			const PageStore &store = *catalog->pages->store;
+			const PageStore &store = *store_read;
 			PrefetchCursor cursor;
 			bool have = false;
 			PagePointer last;
