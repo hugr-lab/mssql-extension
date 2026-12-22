@@ -1932,7 +1932,11 @@ class RedoReadAhead {
 public:
 	RedoReadAhead(ClientContext &context, const PageStore &store, const TailBounds &bounds,
 				  const std::vector<uint64_t> &units)
-		: ahead_(LeavesAheadFor(context, store)), last_(bounds.last), units_(units), window_(context) {}
+		: context_(context),
+		  ahead_(LeavesAheadFor(context, store)),
+		  last_(bounds.last),
+		  units_(units),
+		  window_(context) {}
 
 	void Follow(std::unique_ptr<ChainRecordCursor> cursor) {
 		cursor_ = std::move(cursor);
@@ -1956,26 +1960,38 @@ public:
 							 ? 1
 							 : 0;
 		}
-		if (stretches <= window_.most_at_once) {
+		if (stretches > window_.most_at_once) {
+			return;
+		}
+		try {
 			ahead_.read(pages);
+		} catch (...) {	 // dropped: redo reads them itself, and asks whether it was interrupted
 		}
 	}
 
 private:
-	// The records after those redo was given, until the pages they name first fill a window (or for RECORDS_MOST of
-	// them: a table changed over and over on few pages, its log not to leave the cache before redo reads it).
+	// The records after those redo was given, until the pages they name first fill a window, or the log they lie in
+	// does (a table changed over and over on few pages: its log is not to leave the cache before redo reads it).
 	void Window() {
-		constexpr uint64_t RECORDS_MOST = 1ull << 17;
+		const uint64_t log_stretch =
+			std::max<uint64_t>(1, window_.stretch_pages * static_cast<uint64_t>(PAGE_SIZE) / 512);
+		size_t log_stretches = 0;
+		uint64_t last_log = UINT64_MAX;
 		std::vector<PagePointer> pages;
 		std::unordered_set<uint64_t> stretches;
 		try {
 			LogRecord r;
-			for (uint64_t n = 0; n < RECORDS_MOST && stretches.size() < window_.stretches; n++) {
-				if (!cursor_->Next(r) || (!last_.IsZero() && last_ <= r.lsn)) {
+			for (uint64_t n = 1; stretches.size() < window_.stretches && log_stretches <= window_.stretches; n++) {
+				if ((n % 1024 == 0 && context_.IsInterrupted()) || !cursor_->Next(r) ||
+					(!last_.IsZero() && last_ <= r.lsn)) {
 					cursor_.reset();
 					break;
 				}
 				seen_++;
+				// A log block's number is its offset in the VLF, in sectors.
+				const uint64_t log = (static_cast<uint64_t>(r.lsn.vlf) << 32) | (r.lsn.block / log_stretch);
+				log_stretches += log != last_log ? 1 : 0;
+				last_log = log;
 				if ((r.page == 0 && r.file == 0) ||
 					!std::binary_search(units_.begin(), units_.end(), r.allocation_unit)) {
 					continue;
@@ -1993,6 +2009,7 @@ private:
 		Read(std::move(pages));
 	}
 
+	ClientContext &context_;
 	const LobLeavesAhead ahead_;
 	const Lsn last_;
 	const std::vector<uint64_t> &units_;  // sorted

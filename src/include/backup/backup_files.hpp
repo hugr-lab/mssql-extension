@@ -122,7 +122,8 @@ bool StatementWarmUpsPay();
 bool StatementReadsAheadPay();
 //! What such a window fetches at most: 16 ranges of 8 MiB, a sixteenth of the operator budget (as a sweep's), counted
 //! in blocks of DuckDB's external file cache, which reads a whole one (2 MiB) for an extent: by the stretches of a data
-//! file, each a block's worth of pages, that the window's pages lie in (a compressed backup holds one in less).
+//! file, each a block's worth of pages, that the window's pages lie in (a compressed backup holds one in less; a
+//! striped one, or a differential over its full, may hold one in a block of each file). Two blocks at least.
 struct ReadAheadWindow {
 	explicit ReadAheadWindow(ClientContext &context);
 	uint64_t StretchOf(uint16_t file, uint32_t page) const {
