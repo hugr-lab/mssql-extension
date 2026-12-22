@@ -464,9 +464,10 @@ static void ApplyLoginSettings(const MSSQLPoolConfig &pool_config, MSSQLConnecti
 	connection_info.vector_support = pool_config.vector_support;
 }
 
-//! The FEDAUTH token the pool's logins send, pre-encoded; empty for SQL and integrated authentication.
-//! Under lazy_validation the token is still built -- it does not touch SQL Server -- and only the
-//! TCP+LOGIN7 round trip is skipped.
+//! The FEDAUTH token the pool's logins send, pre-encoded, for a manual ACCESS_TOKEN only (validated
+//! locally, under lazy_validation too); empty for SQL and integrated authentication. An Azure secret's
+//! token lives in the CatalogToken made here (`catalog_token`, spec 096 § D0b): acquired now, or under
+//! lazy_validation for a secret that cannot prompt by the catalog's first login.
 static std::vector<uint8_t> BuildFedAuthToken(ClientContext &context, const MSSQLConnectionInfo &connection_info,
 											  int attach_validation_timeout, bool lazy_validation,
 											  std::shared_ptr<mssql::azure::CatalogToken> &catalog_token) {
