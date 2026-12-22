@@ -305,6 +305,10 @@ static void test_interactive_refused_without_prompt() {
 											  "chain needs interactive authentication, which cannot run from a "
 											  "pooled connection; DETACH and ATTACH to authenticate again"));
 	ASSERT_EQ(run.step, std::string("interactive"));
+	// a catalog replaces this tail with mssql_azure_renew_token (PR 1c): it must stay the constant
+	const std::string tail = INTERACTIVE_POOL_REFUSAL_TAIL;
+	ASSERT_TRUE(run.outcome.reason.size() > tail.size() &&
+				run.outcome.reason.compare(run.outcome.reason.size() - tail.size(), tail.size(), tail) == 0);
 	std::cout << "  interactive: refused from a pooled connection" << std::endl;
 }
 

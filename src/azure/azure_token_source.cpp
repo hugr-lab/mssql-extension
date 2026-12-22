@@ -377,8 +377,8 @@ public:
 		if (!call.allow_interactive) {
 			return TokenOutcome::Failed("Azure AD token for secret '" + secret_.secret_name +
 										"' has expired and its credential chain needs interactive "
-										"authentication, which cannot run from a pooled connection; DETACH "
-										"and ATTACH to authenticate again");
+										"authentication, which cannot run from a pooled connection" +
+										std::string(INTERACTIVE_POOL_REFUSAL_TAIL));
 		}
 		return FromTokenResult(AcquireInteractiveToken(secret_, call.interrupted));
 	}
