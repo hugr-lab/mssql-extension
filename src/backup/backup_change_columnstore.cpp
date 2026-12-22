@@ -236,13 +236,14 @@ private:
 
 //! Page `at` of a bitmap's unit read, false when it holds no row of it: as the collector reads a state's page
 //! (ReadSidePage) -- under recovery a page the tail laid out for no rows (a split's interior page) holds none, a zero
-//! copy is the tail's question.
+//! copy is the tail's question. `compression` is the bitmap's layout's. Put in its state's rows the page still fits 8
+//! KB, which its reader takes alone (ForEachPageRow): a bitmap's row is its key, two ints, the same in every version.
 bool ReadBitmapPage(ClientContext &context, const ChangeSide &side, const SysAllocUnit &unit, const PagePointer &at,
-					const std::string &what, Page &out) {
+					int compression, const std::string &what, Page &out) {
 	const PageStore &store = side.data.Store();
 	try {
 		try {
-			return ReadUnitDataPage(store, unit, at, what, out) && PutInState(out, 2, what);
+			return ReadUnitDataPage(store, unit, at, what, out) && PutInState(out, compression, what);
 		} catch (ZeroCopyError &e) {
 			if (!side.data.recovered) {
 				throw;
@@ -399,7 +400,8 @@ CompressedChanges::CompressedChanges(ClientContext &context, const ChangeSide &n
 				const ChangeSide &side = *sides[at.newer ? 1 : 0];
 				const auto &ip = side.columnstore->index.partitions[at.index_partition];
 				const auto &bitmap = side.columnstore->bitmaps[at.index_partition];
-				if (!ReadBitmapPage(context, side, *bitmap.unit, at.page, bitmap.layout.table, page)) {
+				if (!ReadBitmapPage(context, side, *bitmap.unit, at.page, bitmap.layout.compression,
+									bitmap.layout.table, page)) {
 					continue;
 				}
 				ForEachPageRow(page, bitmap.layout, [&](const SystemRow &row) {

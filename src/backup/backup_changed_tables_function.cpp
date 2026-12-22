@@ -423,11 +423,11 @@ void Judge(ClientContext &context, ChangedTablesState &state, TableWork &t) {
 	} else if (!not_recovered.empty()) {
 		t.status = "not_recovered";
 		t.reason = std::move(not_recovered);
-	} else if (!unresolved.empty()) {
-		t.status = "unknown";
-		t.reason = "rows of aborted transactions (accelerated database recovery) may be read: " + unresolved;
 	} else {
-		t.status = "recovered";
+		t.status = StatusUnderDoubt("recovered", unresolved);
+		if (!unresolved.empty()) {
+			t.reason = "rows of aborted transactions (accelerated database recovery) may be read: " + unresolved;
+		}
 	}
 	t.judged = true;
 }

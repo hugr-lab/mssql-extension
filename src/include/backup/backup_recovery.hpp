@@ -77,10 +77,11 @@ struct RecoveredPage {
 	//! bytes Render hands again, so the heap path that renders the page once more does not encode its records twice
 	//! (D8 as amended for 4c).
 	std::vector<uint8_t> rendered;
-	//! The database is under accelerated database recovery: a ghost whose version tag names a transaction may be a row
-	//! yet, and is kept where the page must be made to fit. Under READ_COMMITTED_SNAPSHOT alone a ghost with a tag is
-	//! as gone as one without.
-	bool keep_versions = false;
+	//! Under accelerated database recovery, the transactions the state is without (TailBounds::undone): a ghost whose
+	//! version tag names one of them may be a row yet -- its delete undone as it is read --, and is kept where the page
+	//! must be made to fit. Any other ghost is gone, a tag or none: a committed delete's the server has not cleaned
+	//! yet, READ_COMMITTED_SNAPSHOT's.
+	const UndoneTransactions *undone = nullptr;
 
 	//! The page as `copy` holds it: each slot's record cut at its stored length (StoredRecordLength); a version ghost
 	//! an empty slot, and a slot whose record does not read a FormatError. `cd`: a ROW-compressed rowset's data page;
@@ -312,6 +313,8 @@ struct TailBounds {
 	//! The database is under accelerated database recovery (BootPage::row_versions): a row that carries its versions is
 	//! not undone here but resolved as it is read, without the transactions open at LastLSN (UndoneTransactions).
 	bool row_versions = false;
+	//! Those transactions, and the ones aborted before: null without `row_versions`.
+	std::shared_ptr<const UndoneTransactions> undone;
 	//! It is on at LastLSN: only then do the rows of the transactions open there carry their versions. It is turned on
 	//! or off with no transaction open (the ALTER DATABASE takes the database alone), so with it off they are all
 	//! undone as ever, whatever a row's bytes look like.

@@ -697,9 +697,9 @@ std::string ListedStatus(ClientContext &context, CatalogListState &state, const 
 		return std::string();
 	}
 	if (state.wants_status || (state.wants_counts && !RecoveryStatusIsSet(*state.stage, t))) {
-		const std::string status = RecoveryStatus(context, state.catalog->opened, state.stage, t, state.copy);
 		// Accelerated database recovery: not known to be what RESTORE gives.
-		return status == "recovered" && !state.catalog->recovered_unresolved.empty() ? "unknown" : status;
+		return StatusUnderDoubt(RecoveryStatus(context, state.catalog->opened, state.stage, t, state.copy),
+								state.catalog->recovered_unresolved);
 	}
 	return "not asked";
 }

@@ -185,6 +185,10 @@ TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail,
 //! may resolve a row the copy does not. Under 'warn' the open, or RecoverCatalog, said so.
 void RequireResolved(const OpenedCatalog &catalog, const std::string &given, FuzzyMode mode, const char *function,
 					 bool recovered);
+//! A table's status under recovery, `status`, once rows of aborted transactions may be read (`unresolved`, why; empty
+//! when not): "unknown" in the place of "recovered", any other as it is -- "unrecoverable" and "not_recovered" say
+//! more.
+std::string StatusUnderDoubt(const std::string &status, const std::string &unresolved);
 //! CheckFuzzyUnits with the tail of `catalog`'s backup read for the statement (stage 5), through its files:
 //! what every function that reads a table's pages does before it reads them. A tail that cannot be read
 //! leaves the status unknown: refused under 'error', said under 'warn' (naming `given`, the table as the

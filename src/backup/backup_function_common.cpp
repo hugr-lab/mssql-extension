@@ -446,6 +446,10 @@ static void TailNotRead(ClientContext &context, const std::string &given, FuzzyM
 					   given, why);
 }
 
+std::string StatusUnderDoubt(const std::string &status, const std::string &unresolved) {
+	return status == "recovered" && !unresolved.empty() ? "unknown" : status;
+}
+
 void RequireResolved(const OpenedCatalog &catalog, const std::string &given, FuzzyMode mode, const char *function,
 					 bool recovered) {
 	const std::string unresolved = recovered ? catalog.recovered_unresolved : catalog.pages->store->Unresolved();

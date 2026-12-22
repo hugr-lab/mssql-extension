@@ -2999,6 +2999,12 @@ static void RowCompressionChecks() {
 								static_cast<uint16_t>(row.size()));
 		whole.bytes[61] = 0x40;
 		Check(Redo(p, whole, u).empty() && p.slots[0] == CdRowOf(1, 1001), "a whole record takes a ghost's place");
+		BuiltRecord longer = Row(log_op::MODIFY_ROW, CLUSTERED, 0,
+								 {AsBytes(row), AsBytes(CdRowOf(1, 1001) + std::string(9000, '\0')), Bytes()}, 0,
+								 static_cast<uint16_t>(row.size()));
+		longer.bytes[61] = 0x40;
+		Check(!Redo(p, longer, u).empty() && p.slots[0] == CdRowOf(1, 1001),
+			  "a whole record longer than a page: refused");
 	}
 
 	std::cout << "Rows put back and cleaned of their versions (accelerated database recovery)" << std::endl;
@@ -3054,8 +3060,17 @@ static void RowCompressionChecks() {
 				   .empty(),
 			  "a delete's version tag of a form not known: refused");
 
-		// A page that does not fit with its ghosts: one whose tag names a transaction is kept only under accelerated
-		// database recovery, one whose tag names none never.
+		// What a delete leaves is no longer than a page's record.
+		std::string left(9000, 'x');
+		left[0] = 0x5c;	 // a ghost with a version tag
+		RecoveredPage lh = DataPage({IntRow(1)});
+		Check(
+			!Redo(lh, Row(log_op::DELETE_ROWS, HEAP, 0, {AsBytes(IntRow(1)), AsBytes(left), Bytes()}), heap).empty() &&
+				Ints(lh) == "1",
+			"a delete that leaves a record longer than a page: refused");
+
+		// A page that does not fit with its ghosts: one is kept only where its tag names a transaction the state is
+		// without, a committed delete's (or no transaction's) never.
 		auto big = [&](uint8_t type, const std::string &t) {
 			std::string r(4003, 'x');
 			r[0] = static_cast<char>((t.empty() ? 0x10 : 0x50) | (type << 1));
@@ -3070,13 +3085,19 @@ static void RowCompressionChecks() {
 		RecoveredPage full = DataPage({big(RECORD_GHOST_DATA, tag), big(0, ""), big(0, "")});
 		Bytes out;
 		const bool snapshot = full.Render(out);
-		full.keep_versions = true;
+		UndoneTransactions others, its_own;
+		const uint64_t deleter = ReadVersionTag(reinterpret_cast<const uint8_t *>(tag.data())).transaction;
+		others.Add(deleter + 1);
+		its_own.Add(deleter);
+		full.undone = &others;
+		const bool committed = full.Render(out);
+		full.undone = &its_own;
 		const bool kept = full.Render(out);
 		const bool wide = full.Render(out, nullptr, 65536) && out.size() == 65536 && out[22] == 3;
 		full.slots[0] = big(RECORD_GHOST_DATA, tag.substr(0, 8) + std::string(6, '\0'));
 		const bool final_delete = full.Render(out);
 		Check(
-			snapshot && !kept && wide && final_delete,
+			snapshot && committed && !kept && wide && final_delete,
 			"a ghost with a version tag gives its room up unless its transaction may be undone; a wide page holds all");
 	}
 
