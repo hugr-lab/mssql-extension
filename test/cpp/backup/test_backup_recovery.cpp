@@ -21,6 +21,7 @@
 #include "backup/backup_catalog_model.hpp"
 #include "backup/backup_cd_record.hpp"
 #include "backup/backup_fuzzy.hpp"
+#include "backup/backup_iam.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_page_spill.hpp"
 #include "backup/backup_record.hpp"
@@ -34,6 +35,8 @@ using namespace duckdb;
 using namespace duckdb::mssql::backup;
 
 static int failures = 0;
+
+static constexpr uint8_t MODIFY_HEADER = 0x05;
 
 static void Check(bool ok, const std::string &what) {
 	std::cout << (ok ? "  ok   " : "  FAIL ") << what << std::endl;
@@ -307,7 +310,6 @@ static void RecordChecks() {
 	{
 		// MODIFY_HEADER (op 0x05): the bytes after (its second element) at the header offset @56 -- a type (1), a next
 		// page (16) --, the page's rows untouched; a pair that does not match, or bytes past the header, refused.
-		constexpr uint8_t MODIFY_HEADER = 0x05;
 		RecoveredPage p = DataPage({IntRow(1)});
 		Check(Redo(p, Row(MODIFY_HEADER, HEAP, 0, {Bytes{0x01}, Bytes{0x13}}, 1), heap).empty() && p.header[1] == 0x13,
 			  "a page's type set (a shrink's old place, 0x13)");
@@ -336,6 +338,63 @@ static void RecordChecks() {
 		Check(Redo(b, Row(log_op::INSERT_ROWS, HEAP, 0, {AsBytes(IntRow(5))}), heap).empty() &&
 				  Redo(b, Row(MODIFY_HEADER, 0x1d, 0, {Bytes{0x01}, Bytes{0x01}}, 1), heap).empty() && Ints(b) == "5",
 			  "its rows inserted, its type set: " + Ints(b));
+
+		// REORGANIZE's page (LCX_UNLINKED_REORG_PAGE, 0x1c): laid out as one of no table's rows (type 0x13), made a
+		// data page, a page's rows moved to it.
+		RecoveredPage m = DataPage({IntRow(9)});
+		Check(
+			Redo(m, Row(log_op::FORMAT_PAGE, 0x1c, 0, {}), clustered).empty() && m.slots.empty() && m.header[1] == 0x13,
+			"a REORGANIZE's page laid out empty, no data page");
+		Check(Redo(m, Row(MODIFY_HEADER, 0x1c, 0, {Bytes{0x13}, Bytes{0x01}}, 1), clustered).empty() &&
+				  Redo(m, Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(IntRow(5))}), clustered).empty() &&
+				  m.header[1] == 1 && Ints(m) == "5",
+			  "made a data page, its rows inserted: " + Ints(m));
+		Check(Undo(m, Row(MODIFY_HEADER, HEAP, 0, {Bytes{0x13}, Bytes{0x01}}, 1)).empty() && m.header[1] == 0x13,
+			  "the change of its type undone");
+	}
+
+	std::cout << "Redo under row versioning: a heap's delete leaves a version ghost" << std::endl;
+	{
+		auto leaves = [&](BuiltRecord b) {
+			b.bytes[59] = 0x04;
+			return b;
+		};
+		// What the ghost cleanup's own delete logs: the 15-byte ghost.
+		Bytes ghost_row(15, 0);
+		ghost_row[0] = 0x4E;
+		for (const bool cd : {false, true}) {
+			RecoveryUnit unit;
+			unit.cd = cd;
+			RecoveredPage p = DataPage({IntRow(1), IntRow(2)});
+			p.cd = cd;
+			Bytes taken = ghost_row;
+			taken[0] = cd ? 0x07 : 0x4E;
+			const std::string form = cd ? " (ROW)" : "";
+			Check(Redo(p, leaves(Row(log_op::DELETE_ROWS, HEAP, 0, {AsBytes(IntRow(1)), lock})), unit).empty() &&
+					  p.slots[0].size() == 15 && static_cast<uint8_t>(p.slots[0][0]) == (cd ? 0x07 : 0x4E),
+				  "a delete that leaves its ghost" + form);
+			std::vector<uint8_t> rendered;
+			Check(p.Render(rendered), "the page with it is laid out" + form);
+			Check(Redo(p, Row(log_op::DELETE_ROWS, HEAP, 0, {taken, lock}), unit).empty() && p.slots[0].empty(),
+				  "the ghost cleanup's delete takes it" + form);
+			Check(!Redo(p, Row(log_op::DELETE_ROWS, HEAP, 0, {taken, lock}), unit).empty(),
+				  "a delete of an empty slot is refused still" + form);
+		}
+		RecoveredPage p = DataPage({IntRow(1), IntRow(2)});
+		Check(Redo(p, leaves(Row(log_op::DELETE_ROWS, HEAP, 1, {AsBytes(IntRow(2)), lock})), heap).empty() &&
+				  Undo(p, leaves(Row(log_op::DELETE_ROWS, HEAP, 1, {AsBytes(IntRow(2)), lock}))).empty() &&
+				  Ints(p) == "1,2",
+			  "such a delete undone: " + Ints(p));
+
+		// A PAGE heap's MODIFY_ROW of byte 61 0x00 is a rollback's compensation, no other record's.
+		RecoveryUnit paged;
+		paged.cd = paged.paged = true;
+		RecoveredPage q = DataPage({IntRow(1)});
+		BuiltRecord put_back = Row(log_op::MODIFY_ROW, HEAP, 0, {Bytes(), AsBytes(IntRow(3))}, 0, 0);
+		Put16(put_back.bytes, 58, static_cast<uint16_t>(IntRow(1).size()));
+		Check(!Redo(q, put_back, paged).empty() && Ints(q) == "1", "a PAGE heap's modify of byte 61 0x00 refused");
+		put_back.record.flags = LogRecord::COMPENSATION;
+		Check(Redo(q, put_back, paged).empty() && Ints(q) == "3", "a compensation's taken: " + Ints(q));
 	}
 }
 
@@ -868,6 +927,40 @@ static void RecoveryChecks() {
 		Check(PageInts(e) == "1,3", "an EXPUNGE_ROWS removes the ghost: " + PageInts(e));
 	}
 
+	std::cout << "Recovery of a built tail: a REORGANIZE's page move open at LastLSN" << std::endl;
+	for (const bool open : {false, true}) {
+		RecoveryPlan plan;
+		RecoveryUnit unit;
+		unit.kind = RecoveryUnit::Kind::Clustered;
+		unit.key = {FixedKey(4, 4, 's')};
+		plan.units[UNIT] = unit;
+		RecoveredPage from = DataPage({IntRow(1), IntRow(2)});
+		std::map<uint64_t, Page> copies = {{RecoveredState::PageKey(1, 100), CopyOf(from, 1)}};
+		auto type_of = [](const RecoveredState &st, uint32_t page) {
+			auto it = st.pages.find(RecoveredState::PageKey(1, page));
+			return it == st.pages.end() ? -1 : static_cast<int>(it->second.header[1]);
+		};
+		auto on = [](BuiltRecord b, uint32_t page) {
+			b.record.page = page;
+			return b;
+		};
+		BuiltTail t;
+		t.Mark(2, log_op::BEGIN_XACT, 36);
+		t.Add(3, on(Row(log_op::FORMAT_PAGE, 0x1c, 0, {}), 101), 36);
+		t.Add(4, on(Row(MODIFY_HEADER, 0x1c, 0, {Bytes{0x13}, Bytes{0x01}}, 1), 101), 36);
+		t.Add(5, on(Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(IntRow(1)), Bytes(), Bytes(4, 0)}), 101), 36);
+		t.Add(6, on(Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(IntRow(2)), Bytes(), Bytes(4, 0)}), 101), 36);
+		t.Add(7, Row(MODIFY_HEADER, CLUSTERED, 0, {Bytes{0x01}, Bytes{0x13}}, 1), 36);
+		if (!open) {
+			t.Mark(8, log_op::COMMIT_XACT, 36);
+		}
+		const RecoveredState st = RecoverBuilt(t, copies, plan);
+		Check(st.unrecoverable.empty() && type_of(st, 100) == (open ? 1 : 0x13) &&
+				  type_of(st, 101) == (open ? 0x13 : 1) && PageInts(st, open ? 100 : 101) == "1,2",
+			  std::string(open ? "undone" : "committed") + ": the old page's type " + std::to_string(type_of(st, 100)) +
+				  ", the new one's " + std::to_string(type_of(st, 101)) + ", rows " + PageInts(st, open ? 100 : 101));
+	}
+
 	std::cout << "Recovery of a built tail: an IAM page's bits (pass 1)" << std::endl;
 	{
 		constexpr uint8_t IAM = 0x0a;
@@ -917,7 +1010,120 @@ static void RecoveryChecks() {
 			  "a committed SET_BITS redone over the IAM page's copy, an open one undone: " +
 				  std::to_string(bitmap(s, 200)));
 		Check(s.laid_out_iam.count(RecoveredState::PageKey(1, 201)) && bitmap(s, 201) == -1,
-			  "an IAM page laid out after its copy is not redone over (laid_out_iam)");
+			  "an IAM page laid out by a record that does not say what it maps is not redone over (laid_out_iam)");
+
+		// One whose FORMAT_PAGE says what it maps (as the server's do) is made from it: its chain's page before it, the
+		// first page it maps, its number. What it lists is set by the records after it: bits, single pages (a chain's
+		// new first page is given the ones of the page that leaves it), or its rows whole (a page SHRINKFILE moves).
+		auto pointer = [](uint32_t to_page, uint16_t file) {
+			Bytes b = Four(to_page);
+			b.push_back(static_cast<uint8_t>(file));
+			b.push_back(0);
+			return b;
+		};
+		auto lay = [&](uint32_t page, uint32_t prev, uint32_t start, uint32_t sequence) {
+			BuiltRecord b = Row(log_op::FORMAT_PAGE, IAM, 0, {});
+			b.bytes.assign(88, 0);
+			b.record.page = page;
+			auto put = [&b](size_t at, const Bytes &v) { std::copy(v.begin(), v.end(), b.bytes.begin() + at); };
+			put(52, pointer(prev, prev ? 1 : 0));
+			put(68, pointer(start, 3));
+			put(76, Four(sequence));
+			return b;
+		};
+		auto change = [&](uint32_t page, uint16_t slot, uint16_t at, const Bytes &from, const Bytes &to) {
+			BuiltRecord b = Row(log_op::MODIFY_ROW, IAM, slot, {from, to}, at, static_cast<uint16_t>(to.size()));
+			b.record.page = page;
+			return b;
+		};
+		auto link = [&](uint32_t page, uint16_t at, uint32_t from, uint32_t to) {
+			BuiltRecord b = Row(MODIFY_HEADER, IAM, 0, {pointer(from, from ? 1 : 0), pointer(to, to ? 1 : 0)}, at);
+			b.record.page = page;
+			return b;
+		};
+		// The page as the reader of IAM pages has it: its links, number, first page mapped, single pages, first
+		// extents.
+		auto told = [](const RecoveredState &st, uint32_t page) {
+			auto it = st.pages.find(RecoveredState::PageKey(1, page));
+			if (it == st.pages.end()) {
+				return std::string("none");
+			}
+			Page out;
+			it->second.Render(out.bytes);
+			out.header = ReadPageHeader(out.bytes.data());
+			const IamPage iam = ReadIamPage(out);
+			return out.header.prev.ToString() + " " + out.header.next.ToString() + " #" + std::to_string(iam.sequence) +
+				   " from " + iam.start.ToString() + " single " + iam.single[0].ToString() + " bits " +
+				   std::to_string(iam.extents[0]);
+		};
+		auto tail_of = [&](std::vector<BuiltRecord> records, bool commit) {
+			BuiltTail t;
+			t.Mark(2, log_op::BEGIN_XACT, 34);
+			uint32_t at = 3;
+			for (auto &r : records) {
+				t.Add(at++, std::move(r), 34);
+			}
+			if (commit) {
+				t.Mark(at, log_op::COMMIT_XACT, 34);
+			}
+			return RecoverBuilt(t, copies, plan);
+		};
+		Bytes singles(48, 0);
+		const Bytes single = pointer(77, 1);
+		std::copy(single.begin(), single.end(), singles.begin());
+		const RecoveredState added =
+			tail_of({lay(201, 200, 511232, 1), link(200, 16, 0, 201), set_bits(201, 32, 1, true), link(201, 8, 200, 0),
+					 change(201, 0, 46, Bytes(48, 0), singles)},
+					true);
+		Check(added.unrecoverable.empty() && added.laid_out_iam.empty() &&
+				  told(added, 201) == "0:0 0:0 #1 from 3:511232 single 1:77 bits 1",
+			  "an IAM page added, then its chain's first, given a single page: " + told(added, 201));
+		std::string header(94, '\0');
+		header[2] = 94;
+		header[4] = 1;
+		header[44] = 3;
+		std::string bits(7992, '\0');
+		bits[2] = 0x38;
+		bits[3] = 0x1F;
+		bits[4] = 0x10;
+		for (const bool open : {false, true}) {
+			const RecoveredState mv = tail_of(
+				{lay(201, 0, 0, 0), link(201, 8, 0, 200), link(201, 16, 0, 202),
+				 change(201, 0, 0, Bytes(94, 0), AsBytes(header)), change(201, 1, 0, Bytes(7992, 0), AsBytes(bits)),
+				 set_bits(201, 32, 1, true), link(200, 16, 0, 201)},
+				!open);
+			auto it = mv.pages.find(RecoveredState::PageKey(1, 200));
+			const std::string next =
+				it == mv.pages.end() ? "none" : std::to_string(static_cast<uint8_t>(it->second.header[16]));
+			Check(mv.unrecoverable.empty() && next == (open ? "0" : "201") &&
+					  told(mv, 201) == std::string(open ? "0:0 0:0" : "1:200 1:202") + " #1 from 3:0 single 0:0 bits " +
+										   (open ? "16" : "17"),
+				  std::string("an IAM page moved, its rows written whole") + (open ? ", open at LastLSN: " : ": ") +
+					  told(mv, 201) + "; the page before it links to " + next);
+		}
+		Check(tail_of({lay(201, 0, 0, 0), change(201, 1, 7990, Bytes(4, 0), Bytes(4, 1))}, true)
+					  .unrecoverable.count(UNIT) == 1,
+			  "a change past an IAM page's row refused");
+		Check(tail_of({lay(201, 0, 0, 0), link(201, 4, 0, 1)}, true).unrecoverable.count(UNIT) == 1,
+			  "a change of its links and more refused");
+
+		// A page of the table's rows freed and laid out again as its IAM page: the catalog's state of it is the page,
+		// the table's of the earlier use.
+		RecoveredPages base;
+		RecoveredPages table;
+		const uint64_t both = RecoveredState::PageKey(1, 201);
+		base.pages[both] = std::vector<uint8_t>(PAGE_SIZE, 10);
+		table.pages[both] = std::vector<uint8_t>(PAGE_SIZE, 1);
+		table.base = &base;
+		std::vector<uint8_t> read;
+		const bool own = table.PageBytes(both, read) && read[0] == 1;
+		base.rowless.insert(both);
+		Check(own && table.PageBytes(both, read) && read[0] == 10,
+			  "a page laid out again for no rows is the catalog's");
+		base.pages.clear();
+		base.laid_out.insert(both);
+		Check(!table.PageBytes(both, read) && !table.Holds(both), "and none's where the catalog could not make it");
+
 		BuiltTail past;
 		past.Mark(2, log_op::BEGIN_XACT, 32);
 		past.Add(3, set_bits(200, 90, 8, true), 32);  // bits 90-97: past the 12-byte record
@@ -3482,20 +3688,25 @@ static void PageCompressionChecks() {
 	Check(Redo(p, columns, u).empty() && p.slots[0] == CdRowOf(1, 1001), "a MODIFY_COLUMNS of 0x20 on the ROW form");
 
 	// The refusals: 0x10 on a page with no CI, a MODIFY_ROW of a clustered PAGE rowset, a COMPRESSION_INFO of another
-	// kind or on a heap's page.
+	// kind or on a page of a rowset that is not PAGE-compressed.
 	RecoveredPage bare = paged_page({CdRowOf(1, 1000)});
 	const std::string no_ci = Redo(bare, moved, u);
 	BuiltRecord modify = Row(log_op::MODIFY_ROW, CLUSTERED, 0, {AsBytes(Hex("83e8")), AsBytes(Hex("83e9"))}, 4, 2);
 	const std::string row_modify = Redo(bare, modify, u);
 	const std::string kind2 = Redo(bare, CompressionInfoRecord(2, ci), u);
+	RecoveryUnit row = u;
+	row.paged = false;
+	const std::string on_row = Redo(bare, CompressionInfoRecord(1, ci), row);
+	Check(no_ci.find("no CI") != std::string::npos && row_modify.find("byte 61") != std::string::npos &&
+			  kind2.find("kind 2") != std::string::npos && on_row.find("not PAGE-compressed") != std::string::npos &&
+			  bare.slots[0] == CdRowOf(1, 1000) && bare.ci.empty(),
+		  "refused, the page unchanged: " + no_ci + "; " + row_modify + "; " + kind2 + "; " + on_row);
+	// A heap's page the rows SHRINKFILE moves fill gets its CI as a clustered one's does.
 	RecoveryUnit heap = u;
 	heap.kind = RecoveryUnit::Kind::Heap;
-	const std::string on_heap = Redo(bare, CompressionInfoRecord(1, ci, HEAP), heap);
-	Check(no_ci.find("no CI") != std::string::npos && row_modify.find("byte 61") != std::string::npos &&
-			  kind2.find("kind 2") != std::string::npos &&
-			  on_heap.find("not a PAGE-compressed clustered") != std::string::npos &&
-			  bare.slots[0] == CdRowOf(1, 1000) && bare.ci.empty(),
-		  "refused, the page unchanged: " + no_ci + "; " + row_modify + "; " + kind2 + "; " + on_heap);
+	Check(Redo(bare, CompressionInfoRecord(1, ci, HEAP), heap).empty() && !bare.ci.empty() &&
+			  bare.slots[0] == CdRowOf(1, 1000),
+		  "a COMPRESSION_INFO on a heap's page");
 	// A PAGE heap's MODIFY_ROW of 0x20, on a page with no CI (page_window: the review of #771's first point).
 	RecoveredPage heap_page = paged_page({CdRowOf(1, 1000)});
 	BuiltRecord heap_modify = Row(log_op::MODIFY_ROW, HEAP, 0, {AsBytes(Hex("83e8")), AsBytes(Hex("83e9"))}, 4, 2);

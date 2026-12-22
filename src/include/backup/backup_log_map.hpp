@@ -112,7 +112,8 @@ private:
 };
 
 //! Whether `r` is one of the allocation pages' records recovery redoes beside any unit's rows (LogMap::allocation): a
-//! PFS byte (MODIFY_ROW in context 0x0b), an IAM page's bits (SET_BITS in context 0x0a) or its layout (FORMAT_PAGE).
+//! PFS byte (MODIFY_ROW in context 0x0b), an IAM page's bits (SET_BITS in context 0x0a), its layout (FORMAT_PAGE) its
+//! rows (MODIFY_ROW) or its links (MODIFY_HEADER).
 bool IsAllocationRecord(const LogRecord &r);
 //! Spec 090 C4 (D12): whether `r` changes the boot page's row -- a MODIFY_ROW on 1:9, of its one slot, in whatever
 //! context (measured: 0x14 LCX_BOOT_PAGE, an ALTER DATABASE's and a checkpoint's; 0x17 LCX_BOOT_PAGE_CKPT; 0x0d

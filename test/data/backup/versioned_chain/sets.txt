@@ -1,0 +1,7 @@
+vc_full|vc_full.bak
+vc_log1|vc_log1.trn
+vc_log2|vc_log2.trn
+vc_log3|vc_log3.trn
+vc_log4|vc_log4.trn
+vc_log5|vc_log5.trn
+vc_log6|vc_log6.trn

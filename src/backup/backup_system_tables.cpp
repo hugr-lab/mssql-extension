@@ -1355,10 +1355,9 @@ std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &u
 	if (!recovered) {
 		return out;
 	}
-	// Spec 090: an IAM page the tail laid out has no copy to redo its bits over (RecoveredPages::laid_out), so a
-	// recovered unit's pages are its chain's, up to such a page, with the pages the tail laid out for it, less those it
-	// freed (their PFS byte) or gave to another unit (the last FORMAT_PAGE's), in page order, each once. A unit made in
-	// the tail (a REBUILD, a table created) has all its pages laid out there.
+	// Spec 090: a recovered unit's pages are its chain's -- the IAM pages the tail laid out among them; up to one that
+	// is pending (RecoveredPages::laid_out) -- with the pages the tail laid out for it, less those it freed (their PFS
+	// byte) or gave to another unit (the last FORMAT_PAGE's), in page order, each once.
 	const std::vector<PagePointer> *formatted = recovered->Formatted(unit.auid);
 	if (formatted) {
 		out.insert(out.end(), formatted->begin(), formatted->end());

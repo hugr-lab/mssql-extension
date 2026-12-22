@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page adr adr_chain adr_on adr_columnstore in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -96,7 +96,11 @@
 # database under PAGE_VERIFY TORN_PAGE_DETECTION, some pages written before it was set (torn_plain, uncompressed, and torn_full), then
 # torn_page_changes.sql's log backups and differential (torn_log1, torn_diff, paired as torn_over, torn_log2; 2025's
 # committed under test/data/backup/torn_page); torn_page_tde.sql, such a database under TDE, under the same sample
-# certificate (not run by default; committed under test/data/backup/torn_page_tde); adr.sql, a
+# certificate (not run by default; committed under test/data/backup/torn_page_tde); versioned_chain.sql,
+# a log chain under READ_COMMITTED_SNAPSHOT: deletes from heaps, a rollback, REORGANIZE, SHRINKFILE, a transaction open at
+# a log backup's end (vc_full, vc_log1 to vc_log6; 2025's committed under test/data/backup/versioned_chain); iam_moves.sql,
+# a log chain in which SHRINKFILE moves the IAM pages of tables on two data files (im_full, im_log1 to im_log4; 2025's
+# committed under test/data/backup/iam_moves); adr.sql, a
 # database under accelerated database recovery (2019 on): aborted transactions whose rows stay on the pages, rows,
 # values off row and DDL (adr_full), then adr_changes.sql's and a differential (adr_diff, paired as adr_over; 2025's
 # committed under test/data/backup/adr); adr_columnstore.sql, clustered columnstores of such a database (delete
@@ -223,7 +227,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -664,6 +668,26 @@ for fixture in ${FIXTURES}; do
 			members="${members},chain_${point}_log"
 		done
 		chains+=("chain|${members}")
+		;;
+	versioned_chain)
+		# A log chain under row versioning, its last transaction T in the background (versioned_chain_t.sql).
+		vc_failed() {	# $1 = the step
+			echo "ERROR: the versioned_chain fixture failed at $1; T's log:" >&2
+			docker exec "${CONTAINER}" cat /tmp/versioned_chain_t.log >&2 || true
+			exit 1
+		}
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/versioned_chain_t.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/versioned_chain_t.sql
+		run_sql versioned_chain_l5.sql || vc_failed "vc_log5 and vc_log6"
+		sets+=("vc_full|vc_full.bak")
+		for i in 1 2 3 4 5 6; do sets+=("vc_log${i}|vc_log${i}.trn"); done
+		chains+=("versioned_chain|vc_full,vc_log1,vc_log2,vc_log3,vc_log4,vc_log5,vc_log6")
+		;;
+	iam_moves)
+		run_sql iam_moves.sql
+		sets+=("im_full|im_full.bak")
+		for i in 1 2 3 4; do sets+=("im_log${i}|im_log${i}.trn"); done
+		chains+=("iam_moves|im_full,im_log1,im_log2,im_log3,im_log4")
 		;;
 	chain_open_ddl)
 		# Spec 090 (row counts, roborev job 3045 on #827): a transaction that changes sysrowsets (two REBUILDs, a

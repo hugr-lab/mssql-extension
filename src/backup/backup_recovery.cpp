@@ -67,9 +67,28 @@ bool IsRedone(uint8_t op) {
 // render sets the slot count, the free counts and the LSN after.
 constexpr uint8_t MODIFY_HEADER = 0x05;
 constexpr uint16_t MODIFY_HEADER_OFFSET_AT = 56;
+// The page header's links to the pages before and after it (a page id, u32 and u16, and two bytes no link's).
+constexpr size_t HEADER_LINKS_AT = 8;
+constexpr size_t HEADER_LINKS_END = 22;
+// An IAM page's FORMAT_PAGE (measured on 2017 - 2025, against the rows SHRINKFILE writes whole and the pages of later
+// backups): the page before it in its chain, the first page it maps, its number in the chain. The page's two records:
+// the header row, of 94 bytes with that number, that page and the single pages, and the bitmap.
+constexpr size_t FORMAT_IAM_PREV_AT = 52;
+constexpr size_t FORMAT_IAM_START_AT = 68;
+constexpr size_t FORMAT_IAM_SEQUENCE_AT = 76;
+constexpr size_t FORMAT_IAM_BYTES = 80;
+constexpr size_t PAGE_ID_BYTES = 6;
+constexpr size_t IAM_HEADER_ROW_BYTES = 94;
+constexpr size_t IAM_BITMAP_ROW_BYTES = 7992;
+constexpr uint32_t IAM_INTERVAL_PAGES = 511232;
 // A bulk operation's page (LCX_BULK_OPERATION_PAGE): laid out by a FORMAT_PAGE of no image (88 bytes), its rows then
 // inserted in its unit's own context and its type set by a MODIFY_HEADER (E25 §5 as corrected by D12).
 constexpr uint8_t CONTEXT_BULK_OPERATION_PAGE = 0x1d;
+// A page REORGANIZE moves another's rows to (LCX_UNLINKED_REORG_PAGE; measured on 2017 - 2025): laid out by a
+// FORMAT_PAGE of no image as a page of type 0x13, of no table's rows; made a data page by a MODIFY_HEADER, the rows
+// inserted in their own context, the page they were on made one of 0x13 (SHRINKFILE's page move ends so too).
+constexpr uint8_t CONTEXT_UNLINKED_REORG_PAGE = 0x1c;
+constexpr uint8_t PAGE_TYPE_UNLINKED_REORG = 0x13;
 // Accelerated database recovery: a page's rows cleaned of their versions (log_op::STRIP_VERSIONS), a row of the version
 // store inserted (its pages are followed by address, so redone as any other's).
 constexpr uint8_t CONTEXT_VERSION_CLEANUP = 0x1a;
@@ -87,7 +106,15 @@ bool IsRedoneRecord(const LogRecord &r) {
 	if (r.context == CONTEXT_VERSION_STORE) {
 		return r.op == log_op::INSERT_ROWS;
 	}
-	return r.context == CONTEXT_BULK_OPERATION_PAGE && (r.op == log_op::FORMAT_PAGE || r.op == MODIFY_HEADER);
+	return (r.context == CONTEXT_BULK_OPERATION_PAGE || r.context == CONTEXT_UNLINKED_REORG_PAGE) &&
+		   (r.op == log_op::FORMAT_PAGE || r.op == MODIFY_HEADER);
+}
+
+// A MODIFY_HEADER of a page's type alone: what a page move (SwapPage) under way at LastLSN is undone by, with its
+// inserts -- the page the rows left is a data page again.
+bool ChangesPageType(const LogRecord &r) {
+	return r.op == MODIFY_HEADER && IsRedoneRecord(r) && r.fixed_length >= MODIFY_HEADER_OFFSET_AT + 2 &&
+		   r.bytes[MODIFY_HEADER_OFFSET_AT] == 1 && r.bytes[MODIFY_HEADER_OFFSET_AT + 1] == 0;
 }
 
 bool IsUndone(uint8_t op) {
@@ -125,7 +152,7 @@ RecordKind RecordKindByContext(const LogRecord &r) {
 	if (r.op == log_op::MODIFY_ROW && r.context == CONTEXT_PFS) {
 		return RecordKind::Pfs;
 	}
-	if (r.op == log_op::SET_BITS && r.context == CONTEXT_IAM) {
+	if ((r.op == log_op::SET_BITS || r.op == log_op::MODIFY_ROW || r.op == MODIFY_HEADER) && r.context == CONTEXT_IAM) {
 		return RecordKind::Iam;
 	}
 	if (IsRedoneRecord(r)) {
@@ -1411,9 +1438,10 @@ private:
 			}
 		} else if (IsUndone(r.op) && IsDataContext(r.context) && Planned(r) && Unbegun(r.transaction)) {
 			unbegun_[r.transaction].emplace(r.allocation_unit, r.lsn);
-		} else if (((IsUndone(r.op) && IsDataContext(r.context) && r.has_slot && Planned(r)) ||
+		} else if (((((IsUndone(r.op) && IsDataContext(r.context)) || ChangesPageType(r)) && r.has_slot &&
+					 Planned(r)) ||
 					(r.op == log_op::MODIFY_ROW && r.context == CONTEXT_PFS) ||
-					(allocation_ && r.op == log_op::SET_BITS && r.context == CONTEXT_IAM && r.has_slot)) &&
+					(allocation_ && r.context == CONTEXT_IAM && r.has_slot && ChangesIamPage(r))) &&
 				   r.has_page && BegunOpen(r.transaction)) {
 			HeldRecord h = Hold(r);
 			held_bytes_ += h.bytes.size() + sizeof(HeldRecord);
@@ -2423,7 +2451,11 @@ private:
 			// 0x40: a whole record in the place of the whole one -- a delete that leaves its ghost, a row put in a
 			// ghost's place --, in ROW form on PAGE (0x60) too (measured on 2022 under accelerated database recovery).
 			const bool whole = b == (u.paged ? 0x60 : 0x40) && U16(r.bytes + 56) == 0;
-			if (!whole && (u.paged ? b != 0x20 : b != 0)) {
+			// On PAGE, a rollback's compensation has 0x00 (measured on 2017 - 2025): what it puts back in ROW form all
+			// the same, at the offset of the modify it undoes.
+			const bool put_back =
+				b == 0 && u.paged && u.kind == RecoveryUnit::Kind::Heap && (r.flags & LogRecord::COMPENSATION);
+			if (!whole && !put_back && (u.paged ? b != 0x20 : b != 0)) {
 				refuse(b);
 			}
 			break;
@@ -2443,12 +2475,11 @@ private:
 
 	// Spec 090 PR 4c (§ Rules, COMPRESSION_INFO; E26): Compress_Page (kind 1) and Copy_CompressionInfo (3) give the
 	// page the CI they carry after the fixed part (u16 1, u16 length, the CI), which becomes its CI and sets its
-	// header's 0x80; Reset_PageModCnt (0) changes nothing a reader reads. Another kind or payload, or one on a page of
-	// a unit that is not a PAGE-compressed clustered rowset's (not seen: a heap's CI comes from a rebuild or a bulk
-	// load), is refused.
+	// header's 0x80; Reset_PageModCnt (0) changes nothing a reader reads. A heap's page gets one too, when the rows
+	// SHRINKFILE moves fill it (kind 1; measured on 2017 - 2025). Another kind or payload is refused.
 	static void SetCompressionInfo(RecoveredPage &p, const LogRecord &r, const RecoveryUnit &u) {
-		if (!u.paged || u.kind != RecoveryUnit::Kind::Clustered) {
-			throw FormatError("a COMPRESSION_INFO on a page of a rowset that is not a PAGE-compressed clustered one");
+		if (!u.paged) {
+			throw FormatError("a COMPRESSION_INFO on a page of a rowset that is not PAGE-compressed");
 		}
 		if (r.fixed_length < 52 || r.length < 52) {
 			throw FormatError("a COMPRESSION_INFO with a fixed part of " + std::to_string(r.fixed_length) + " bytes");
@@ -2491,9 +2522,16 @@ private:
 	// A heap's delete under row versioning logs, after the row, what it leaves in the slot (measured on 2022 under
 	// ADR): the deleting transaction's tag alone -- the row stays, a ghost with that tag --, or the record in its
 	// place, a version ghost or a moved row's ghost with its back pointer, each with the tag.
-	// A LOB fragment's the same.
+	// A LOB fragment's the same. Under READ_COMMITTED_SNAPSHOT or ALLOW_SNAPSHOT_ISOLATION alone the record says that
+	// it leaves one (bit 0x04 of its byte 59) and not what (measured on 2017 - 2025): a version ghost here, no row.
 	static bool LeavesGhost(std::string &slot, const LogRecord &r, bool cd) {
 		const auto els = RowLogElements(r, "a row record of the log tail");
+		if (els.size() == 2 && r.fixed_length >= 60 && (r.bytes[59] & 0x04)) {
+			slot.assign(1 + VERSION_TAG_SIZE, '\0');
+			slot[0] = static_cast<char>(VersionFlag(cd) |
+										(cd ? 0x01 | (CD_TYPE_GHOST_VERSION << 2) : RECORD_GHOST_VERSION << 1));
+			return true;
+		}
 		if (els.size() < 3 || els[1].length < VERSION_TAG_SIZE) {
 			return false;
 		}
@@ -2565,7 +2603,10 @@ private:
 				// page out empty and drop its rows: refused (review of #724). A page laid out empty logs none.
 				// Measured on 2019 - 2025 over every fixture: one with no image carries no element.
 				need(els.empty(), "a FORMAT_PAGE image of a form not known");
-				const uint8_t type = r.context == CONTEXT_TEXT_MIX ? 3 : r.context == CONTEXT_TEXT_TREE ? 4 : 1;
+				const uint8_t type = r.context == CONTEXT_TEXT_MIX				? 3
+									 : r.context == CONTEXT_TEXT_TREE			? 4
+									 : r.context == CONTEXT_UNLINKED_REORG_PAGE ? PAGE_TYPE_UNLINKED_REORG
+																				: 1;
 				p = RecoveredPage::Formatted(id, r.allocation_unit, type, r.lsn);  // no CI: its 0x80 flag clear
 				p.cd = u.cd;
 				p.paged = u.paged;
@@ -2871,7 +2912,7 @@ private:
 					"a split's moves in PAGE form (byte 61 0x10) to undo, which no tail was seen to need");
 			}
 			const auto els = RowLogElements(r, "a row record of the log tail");
-			if (h.context == CONTEXT_CLUSTERED || h.context == CONTEXT_MARK_AS_GHOST) {
+			if (h.op != MODIFY_HEADER && (h.context == CONTEXT_CLUSTERED || h.context == CONTEXT_MARK_AS_GHOST)) {
 				UndoClustered(h, u, els);
 			} else {
 				bool carried = false;
@@ -2917,13 +2958,12 @@ private:
 	// An IAM page's bits set or cleared by the tail (an extent taken or freed: a TRUNCATE, a REBUILD's old unit, a
 	// bulk load), redone over the page's copy when the copy is older, so the chain lists the extents RESTORE's does --
 	// and undone for a transaction open at LastLSN (an open TRUNCATE's extents back on its unit). An IAM page the tail
-	// laid out has no copy of its own: the chain stops before it (ReadIamChain), its unit's pages there laid out in
-	// the tail too.
+	// laid out is made from its FORMAT_PAGE (NoteLaidOutIam).
 	void RedoIam(const LogRecord &r) {
 		const uint64_t key = RecoveredState::PageKey(r.file, r.page);
 		try {
 			if (state_.laid_out_iam.count(key)) {
-				return;	 // laid out in the tail after its copy: the chain stops before it
+				return;	 // not made (NoteLaidOutIam): the chain stops before it
 			}
 			RecoveredPage *p = nullptr;
 			auto it = state_.pages.find(key);
@@ -2933,7 +2973,7 @@ private:
 				Page copy;
 				// Whatever its allocation as copied: an IAM page a TRUNCATE frees is given back by its rollback.
 				if (CopyOf(r.file, r.page, copy, true) != PageState::Present || !Less(copy.header.lsn, r.lsn)) {
-					return;	 // laid out in the tail (the chain stops before it), or already in the copy
+					return;	 // no page to change, or already in the copy
 				}
 				// Parsed before it is kept: a copy that does not parse leaves no empty page served in its place
 				// (review of #738).
@@ -2949,7 +2989,7 @@ private:
 			if (!Less(p->lsn, r.lsn)) {
 				return;
 			}
-			SetIamBits(*p, r, false);
+			ChangeIam(*p, r, false);
 			p->lsn = r.lsn;
 			state_.redone++;
 		} catch (FormatError &e) {
@@ -2989,7 +3029,7 @@ private:
 				// Whatever its allocation as copied: an open TRUNCATE frees the IAM page whose bits it undoes.
 				Page copy;
 				if (CopyOf(h.file, h.page, copy, true) != PageState::Present) {
-					return;	 // laid out in the tail: its chain stops before it
+					return;	 // no page to change
 				}
 				RecoveredPage parsed = RecoveredPage::FromCopy(copy);
 				if (parsed.header[1] != 10) {
@@ -3000,27 +3040,90 @@ private:
 				*p = std::move(parsed);
 				pages_bytes_ += p->MemoryBytes();
 			}
-			SetIamBits(*p, r, true);
+			ChangeIam(*p, r, true);
 			state_.undone++;
 		} catch (FormatError &e) {
 			FailIam(r, e);
 		}
 	}
 
-	// An IAM page's FORMAT_PAGE: laid out after its copy (or with none), the copy is an earlier use's page
-	// (RecoveredState::laid_out_iam); one the copy holds already is redone over as any other.
+	// An IAM page's FORMAT_PAGE: laid out after its copy (or with none), the copy is an earlier use's page; one the
+	// copy holds already is redone over as any other. The page is made from the record, listing nothing yet: what it
+	// lists is set by the records after it -- its bits, the single pages a chain's new first page is given, the rows of
+	// a page SHRINKFILE moves, written whole --, pages the tail does not touch among them, which a chain that ended
+	// before the page would lose with no error. One whose record does not say what it maps is Pending (laid_out_iam).
 	void NoteLaidOutIam(const LogRecord &r) {
 		const uint64_t key = RecoveredState::PageKey(r.file, r.page);
 		Page copy;
 		if (CopyOf(r.file, r.page, copy, true) == PageState::Present && !Less(copy.header.lsn, r.lsn)) {
 			return;
 		}
-		state_.laid_out_iam.insert(key);
 		auto it = state_.pages.find(key);
-		if (it != state_.pages.end()) {	 // bits set over an earlier use's copy (a page freed and taken again)
+		if (it != state_.pages.end()) {	 // an earlier use's (a page freed and taken again)
 			pages_bytes_ -= std::min<uint64_t>(pages_bytes_, it->second.MemoryBytes());
 			state_.pages.erase(it);
 		}
+		const uint8_t *start = r.bytes + FORMAT_IAM_START_AT;
+		if (!r.has_allocation_unit || r.length < FORMAT_IAM_BYTES || U16(start + 4) == 0 ||
+			U32(start) % IAM_INTERVAL_PAGES != 0) {
+			state_.laid_out_iam.insert(key);
+			return;
+		}
+		state_.laid_out_iam.erase(key);
+		RecoveredPage p = RecoveredPage::Formatted(PagePointer{r.page, r.file}, r.allocation_unit, 10, r.lsn);
+		std::memcpy(p.header.data() + HEADER_LINKS_AT, r.bytes + FORMAT_IAM_PREV_AT, PAGE_ID_BYTES);
+		std::string row(IAM_HEADER_ROW_BYTES, '\0');
+		row[2] = static_cast<char>(IAM_HEADER_ROW_BYTES);
+		row.replace(4, 4, reinterpret_cast<const char *>(r.bytes) + FORMAT_IAM_SEQUENCE_AT, 4);
+		row.replace(40, PAGE_ID_BYTES, reinterpret_cast<const char *>(start), PAGE_ID_BYTES);
+		std::string bitmap(IAM_BITMAP_ROW_BYTES, '\0');
+		bitmap[2] = static_cast<char>(IAM_BITMAP_ROW_BYTES & 0xff);
+		bitmap[3] = static_cast<char>(IAM_BITMAP_ROW_BYTES >> 8);
+		p.slots = {std::move(row), std::move(bitmap)};
+		pages_bytes_ += p.MemoryBytes();
+		state_.pages[key] = std::move(p);
+		state_.redone++;
+	}
+
+	// What an IAM page's records change of it: the extents' bits, its header (links), the single pages of its header
+	// row. A row written whole is a page SHRINKFILE moves, under way at LastLSN: not undone, for no page links to it
+	// then.
+	static bool ChangesIamPage(const LogRecord &r) {
+		return r.op == log_op::SET_BITS || r.op == MODIFY_HEADER ||
+			   (r.op == log_op::MODIFY_ROW && r.fixed_length >= 60 && U16(r.bytes + 56) != 0);
+	}
+
+	// Such a change on the page, or `undo` it from its images.
+	static void ChangeIam(RecoveredPage &p, const LogRecord &r, bool undo) {
+		if (r.op == log_op::SET_BITS) {
+			SetIamBits(p, r, undo);
+			return;
+		}
+		if (p.header[1] != 10) {
+			throw FormatError("a change in the IAM context on a page that is not an IAM page (type " +
+							  std::to_string(p.header[1]) + ")");
+		}
+		const auto els = RowLogElements(r, "an IAM page's change");
+		if (els.size() < 2 || r.fixed_length < 60) {
+			throw FormatError("an IAM page's change without its images");
+		}
+		const LogElement &to = els[undo ? 0 : 1];
+		const size_t at = U16(r.bytes + 56);
+		const size_t end = at + to.length;
+		if (r.op == MODIFY_HEADER) {
+			// The links of its chain; no other field of the header says what the page lists.
+			if (at < HEADER_LINKS_END && end > HEADER_LINKS_AT) {
+				if (at < HEADER_LINKS_AT || end > HEADER_LINKS_END) {
+					throw FormatError("a change of an IAM page's links and more");
+				}
+				std::memcpy(p.header.data() + at, to.data, to.length);
+			}
+			return;
+		}
+		if (r.slot >= p.slots.size() || to.length != U16(r.bytes + 58) || end > p.slots[r.slot].size()) {
+			throw FormatError("a change of an IAM page's row that does not fit it");
+		}
+		p.slots[r.slot].replace(at, to.length, reinterpret_cast<const char *>(to.data), to.length);
 	}
 
 	// The bits of a SET_BITS (SET_BITS_FIXED's layout) on its record; `undo` sets them to the other value.
@@ -3100,6 +3203,12 @@ private:
 				throw FormatError("a modify to undo on an empty slot");
 			}
 			p.slots[s] = RevertColumns(p.slots[s], els);
+			break;
+		case MODIFY_HEADER:	 // of the page's type (ChangesPageType)
+			if (els.size() != 2 || els[0].length != 1) {
+				throw FormatError("a page's type to undo without its before image");
+			}
+			p.header[1] = els[0].data[0];
 			break;
 		default:
 			break;

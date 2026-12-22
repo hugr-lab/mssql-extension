@@ -69,7 +69,7 @@ FROM mssql_backup_apply_plan('src', 'lake') WHERE step = 1;
 query IIII
 SELECT count(*), sum(tables_changed), bool_and(len(tables_skipped) = 0), max(retries) FROM mssql_backup_apply('src', 'lake');
 ----
-21	74	true	0
+21	75	true	0
 
 query II
 SELECT count(*) FILTER (WHERE starts_with(commit_extra_info, '{"loading"')), count(*) FILTER (WHERE starts_with(commit_extra_info, '{"backup_set_guid"'))

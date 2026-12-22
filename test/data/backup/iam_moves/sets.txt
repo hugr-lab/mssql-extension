@@ -1,0 +1,5 @@
+im_full|im_full.bak
+im_log1|im_log1.trn
+im_log2|im_log2.trn
+im_log3|im_log3.trn
+im_log4|im_log4.trn

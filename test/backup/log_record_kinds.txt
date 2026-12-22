@@ -67,9 +67,12 @@ LOP_REVERT_ROW|LCX_TEXT_MIX|redone|the same of a LOB fragment
 LOP_STRIP_VERSION_INFO|LCX_REMOVE_VERSION_INFO|redone|a page's rows cleaned of their versions (accelerated database recovery)
 LOP_INSERT_ROWS|LCX_OFF_ROW_PVS|redone|a row of the persistent version store (accelerated database recovery)
 LOP_COMPRESSION_INFO|LCX_CLUSTERED|redone|a PAGE page's compression information (spec 090 PR 4c)
+LOP_COMPRESSION_INFO|LCX_HEAP|redone|the same of a heap's page SHRINKFILE's moves fill
 LOP_MODIFY_HEADER|LCX_HEAP|redone|D12 (C2a): a page header field at its offset (links, pminlen, type)
 LOP_FORMAT_PAGE|LCX_BULK_OPERATION_PAGE|redone|D12: a bulk operation's page laid out empty, its rows its unit's
 LOP_MODIFY_HEADER|LCX_BULK_OPERATION_PAGE|redone|D12: a bulk operation's page made a data or index page
+LOP_FORMAT_PAGE|LCX_UNLINKED_REORG_PAGE|redone|REORGANIZE's page, laid out empty and of no table's rows (type 0x13)
+LOP_MODIFY_HEADER|LCX_UNLINKED_REORG_PAGE|redone|REORGANIZE's page made a data page, a page's rows then moved to it
 #
 # On a data page, changing no row (D2's ignored list, measured on 2019 - 2025).
 LOP_COUNT_DELTA|LCX_CLUSTERED|ignored|a rowset's counts in sysrowsets (no row of a user table)
@@ -92,14 +95,15 @@ LOP_MODIFY_HEADER|LCX_INDEX_LEAF|ignored|a nonclustered index page's header
 LOP_MODIFY_HEADER|LCX_INDEX_INTERIOR|ignored|an index interior page's header
 LOP_INSYSXACT|LCX_INDEX_LEAF|ignored|a system transaction's marker
 LOP_INSYSXACT|LCX_INDEX_INTERIOR|ignored|a system transaction's marker
-LOP_INSYSXACT|LCX_UNLINKED_REORG_PAGE|ignored|DBCC SHRINKFILE's page moves (chain_c05; the moved page's own records come with it)
+LOP_INSYSXACT|LCX_UNLINKED_REORG_PAGE|ignored|DBCC SHRINKFILE's and REORGANIZE's page moves (chain_c05; the moved page's own records come with it)
 LOP_MODIFY_ROW|LCX_SCHEMA_VERSION|ignored|a rowset's schema version on a page of its unit, no row of the table (D2's ignored contexts; the lane's load and fuzzy fixtures, 2017 - 2025)
 #
 # Allocation: a PFS byte and an IAM page's bits redone for every unit (liveness, a unit's extents); the rest not read.
 LOP_MODIFY_ROW|LCX_PFS|pfs|a page allocated or freed: its PFS byte (PageStore::IsLive)
 LOP_SET_BITS|LCX_IAM|iam|an extent allocated to a unit or freed (its IAM page's bit)
-LOP_FORMAT_PAGE|LCX_IAM|ignored|an IAM page laid out (NoteLaidOutIam: its chain cut there)
-LOP_MODIFY_ROW|LCX_IAM|ignored|an IAM page's header row or bitmap rewritten whole (DBCC SHRINKFILE, chain_c05; ALTER DATABASE COLLATE, boot_change): not redone, compared with RESTORE in the lane
+LOP_FORMAT_PAGE|LCX_IAM|ignored|an IAM page laid out (made from the record in pass 1, NoteLaidOutIam)
+LOP_MODIFY_ROW|LCX_IAM|iam|an IAM page moved: its header row and bitmap written whole (DBCC SHRINKFILE, chain_c05); the single pages of its header row, a chain's new first page given them (iam_moves); a part of the header row (ALTER DATABASE COLLATE, boot_change)
+LOP_MODIFY_HEADER|LCX_IAM|iam|an IAM page's link to the page before or after it (DBCC SHRINKFILE of a filegroup of two files)
 LOP_SET_BITS|LCX_PFS|ignored|a PFS byte's ghost bit (bit 3, measured on chain_c05): not the allocated bit liveness reads
 LOP_SET_FREE_SPACE|LCX_PFS|ignored|a PFS byte's free space (not read)
 LOP_MODIFY_HEADER|LCX_PFS|ignored|a PFS page's header (not read)

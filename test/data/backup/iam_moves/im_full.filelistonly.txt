@@ -1,0 +1,5 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+f1|/var/opt/mssql/data/bak_iam_moves_1.mdf|D|PRIMARY|16777216|35184372080640|1|0|0|A7629BED-4EE6-4D3A-9B70-629BEF25FBA5|0|0|16777216|4096|1|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+f2|/var/opt/mssql/data/bak_iam_moves_2.ndf|D|PRIMARY|16777216|35184372080640|3|44000000019200001|0|143E0595-97CE-444F-81BF-85256D276844|0|0|14352384|4096|1|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+l1|/var/opt/mssql/data/bak_iam_moves_log.ldf|L|NULL|83886080|2199023255552|2|0|0|E62E25BE-C2B4-4FD8-B2C1-BB517BE3A6F9|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
