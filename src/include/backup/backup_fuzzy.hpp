@@ -11,17 +11,16 @@
 //   (iv)  a committed transaction's row operation in the tail is newer than its page's copy, or the page
 //         has no copy: the change is missing (stale).
 // Not "page LSN > CheckpointLSN": a page copied before it changed keeps its old LSN (recall 0.42).
-// A rolled-back transaction is stale on a page only when the copy is between its oldest change there
-// and its newest (the rollback's compensation after the copy): the copy holds what it undid. A copy
-// before all of them, or after all of them, is what a RESTORE has (review of #591: counted as committed
-// before, a table equal to the RESTORE read stale). It takes the undo to land on the page of the change
-// it undoes; a logical undo moved to another page by a split between them (a clustered index) can be
-// missed -- the copy of either page judged alone. Not measured: the fuzzy fixture's rolled_only is updated
-// in place. A transaction whose BEGIN is not in the tail counts
+// A rollback's changes are judged with their compensations, each by the record it undoes (its undo-next LSN is that
+// record's previous one): the copies hold both or neither, or the transaction shows -- a finished rollback's as stale,
+// one under way at LastLSN as dirty. The pairs are matched over the unit, not page by page: a split between a change
+// and its undo puts them on two pages. A rollback left to the version store (accelerated database recovery) logs no
+// compensation: stale on a page copied between its records there. A transaction whose BEGIN is not in the tail counts
 // as committed: in a data backup's tail (FirstLSN covers the oldest open one's BEGIN) that is the
 // system's work. A record of no transaction (id 0) is no row change of the flags. LastLSN is exclusive:
-// the next record after the backup's (HEADERONLY). The rules are ChangeShows's, the one place both the
-// tables' status and mssql_backup_transactions' effects ask. DuckDB-free (D15).
+// the next record after the backup's (HEADERONLY). The rules are ShowingOf's, the one place both the
+// tables' status and mssql_backup_transactions' effects ask (ChangeShows, one change's, for the IAM pages').
+// DuckDB-free (D15).
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -158,6 +157,12 @@ struct FuzzySummary {
 		// A row operation after CheckpointLSN, or extents set after it by the transaction once it changed rows (a
 		// rolled-back TRUNCATE's compensation; review of #748: any row of its, not one on the same page).
 		bool after_checkpoint = false;
+		//! The unit a ShrinkD system transaction unlinks an emptied index page of (its key deleted from the page
+		//! above), 0 for none: an extent it frees there held no row (measured on 2019: a table equal to the RESTORE
+		//! read stale by 29 of them). The deletes that emptied the page are records of their own.
+		uint64_t unlinks = 0;
+		//! It logged a compensation record: its rollback, whole or in part, is undone on the pages.
+		bool compensated = false;
 	};
 	//! By transaction id; the id 0 (records of no transaction) is not one.
 	std::unordered_map<uint64_t, Transaction> transactions;
@@ -224,11 +229,12 @@ struct UnitShowing {
 	std::unordered_set<uint64_t> stale;
 	std::unordered_set<uint64_t> touched;
 };
-//! Spec 090 D11 (2026-12-08): D11's rules (ChangeShows) over the records `records` gives -- of `units`, or of
+//! Spec 090 D11 (2026-12-08): D11's rules over the records `records` gives -- of `units`, or of
 //! every unit when null -- judged record by record against their pages' copies, no change kept per page and
 //! transaction: a committed transaction shows on a page when one of its records there is newer than the copy
 //! (or, the page not live, newer than CheckpointLSN; or the page Pending), an open one when one is no newer than
-//! the copy (or the page Pending), a rolled-back one when it has records on either side of the copy; an IAM
+//! the copy (or the page Pending) and no compensation of it is in a copy too, a rolled-back one when the copies hold
+//! a change without its compensation, or the reverse; an IAM
 //! page's changes (extents freed and set again, a page another transaction's rows are on) made whole as the
 //! summary once kept them, judged once every page has said its rows. Each page's copy is looked up once a pass;
 //! past `page_budget` pages (estimated, 0: no bound) the records are read again in passes, each over a share of

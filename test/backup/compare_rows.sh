@@ -333,7 +333,7 @@ fi
 # the copy caught is the server's timing, so no table is required to differ (its scenarios are checked on the
 # committed test/data/backup/tail_window). Per set (set=schema.table,...): FUZZY_FLAGGED_EQUAL the tables that
 # may read stale while equal (an index rebuilt in the tail).
-FUZZY="${FUZZY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full}"
+FUZZY="${FUZZY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full undo_window_full undo_window_whole}"
 FUZZY_OVERLAYS="${FUZZY_OVERLAYS-fuzzy_over}"
 FUZZY_FLAGGED_EQUAL="${FUZZY_FLAGGED_EQUAL-tail_window_full=dbo.rebuilt}"
 fuzzy_compare() {	# $1 = what, then compare_rows.py's arguments
@@ -392,7 +392,7 @@ done
 # three), a transaction open across them. Issue #813: xml_window_full, a primary XML index REBUILT in the tail (its
 # LOP_ROOT_CHANGEs on sysallocunits of fields 6-8), its user tables recovered beside the nodes read as copied.
 # Spec 101 part 2 step A: in_memory_full, LOP_HK in its tail, its disk-based tables recovered.
-RECOVERY="${RECOVERY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full ddl_window_full undo_keys_full row_window_full page_window_full xml_window_full columnstore_window_full chain_c00_full stripe_tail stripe_tail_x in_memory_full}"
+RECOVERY="${RECOVERY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full ddl_window_full undo_window_full undo_window_whole undo_keys_full row_window_full page_window_full xml_window_full columnstore_window_full chain_c00_full stripe_tail stripe_tail_x in_memory_full}"
 RECOVERY_UNRECOVERABLE="${RECOVERY_UNRECOVERABLE-}"
 for name in ${RECOVERY}; do
 	if [ -z "$(set_files "${name}")" ]; then

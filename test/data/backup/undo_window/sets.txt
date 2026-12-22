@@ -1,0 +1,2 @@
+undo_window_full|undo_window_full.bak
+undo_window_whole|undo_window_whole.bak

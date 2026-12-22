@@ -63,6 +63,7 @@ constexpr uint8_t ABORT_NESTED = 0xF4;
 
 //! The contexts the fuzzy status reads beside the row contexts (fn_dump_dblog's LCX_ codes).
 namespace log_context {
+constexpr uint8_t INDEX_INTERIOR = 0x04;
 constexpr uint8_t IAM = 0x0a;
 //! ADR's version store: a row of it inserted (LCX_OFF_ROW_PVS).
 constexpr uint8_t VERSION_STORE = 0x23;

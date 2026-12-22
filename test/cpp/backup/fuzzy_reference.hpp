@@ -25,7 +25,20 @@ struct Pairs {
 		std::map<uint64_t, std::vector<FuzzySummary::Change>> open;
 	};
 	std::map<uint64_t, Unit> units;
+	//! The row changes of open and rolled-back transactions off the IAM pages, for matching each with its undo.
+	struct Row {
+		uint64_t unit, page, transaction;
+		Lsn lsn, previous;
+		bool compensation, image;
+	};
+	std::vector<Row> rows;
 };
+
+//! Extents freed with an emptied index page (ShrinkD), as the summary tells them: no change of rows.
+inline bool Unlinked(const FuzzySummary &summary, const LogRecord &r) {
+	auto t = summary.transactions.find(r.transaction);
+	return r.op == log_op::SET_BITS && t != summary.transactions.end() && t->second.unlinks == r.allocation_unit;
+}
 
 inline bool Newer(const Lsn &a, const Lsn &b) {
 	return !(a <= b);
@@ -47,11 +60,19 @@ inline Pairs PairsOf(const std::vector<LogRecord> &records, const FuzzySummary &
 	typedef std::tuple<uint64_t, uint64_t, uint64_t> Key;  // unit, page, transaction
 	std::map<uint64_t, std::map<uint64_t, std::vector<FuzzySummary::Change>>> changes;
 	std::map<Key, size_t> index;
+	Pairs out;
 	for (const auto &r : records) {
 		if ((!summary.last.IsZero() && summary.last <= r.lsn) || r.transaction == 0) {
 			continue;
 		}
 		const bool row = IsTailRowChange(r);
+		if (row && Unlinked(summary, r)) {
+			continue;
+		}
+		if (row && !summary.IsIamPage(r.allocation_unit, (static_cast<uint64_t>(r.file) << 32) | r.page)) {
+			out.rows.push_back({r.allocation_unit, (static_cast<uint64_t>(r.file) << 32) | r.page, r.transaction, r.lsn,
+								r.previous, (r.flags & LogRecord::COMPENSATION) != 0, r.op == log_op::FORMAT_PAGE});
+		}
 		if (!row && !IsTailIamSet(r)) {
 			continue;
 		}
@@ -80,7 +101,6 @@ inline Pairs PairsOf(const std::vector<LogRecord> &records, const FuzzySummary &
 		auto it = summary.transactions.find(transaction);
 		return it == summary.transactions.end() ? FuzzySummary::State::NoBegin : it->second.state;
 	};
-	Pairs out;
 	for (auto &unit : changes) {
 		std::set<uint64_t> committed_rows;
 		for (const auto &page : unit.second) {
@@ -111,7 +131,79 @@ inline Pairs PairsOf(const std::vector<LogRecord> &records, const FuzzySummary &
 	return out;
 }
 
-//! ChangeShows over every change, its page's copy looked up once: dirty, stale and touched by unit.
+//! Whether a transaction's row changes are matched with their undos (backup_fuzzy's PairedInto), not judged by page:
+//! an open one's, and a finished rollback's that logged compensations.
+inline bool Matched(const FuzzySummary &summary, uint64_t transaction) {
+	auto t = summary.transactions.find(transaction);
+	return t != summary.transactions.end() && (t->second.state == FuzzySummary::State::Open ||
+											   (t->second.state == FuzzySummary::State::RolledBack &&
+												t->second.compensated && !summary.aborted.Undone().Names(transaction)));
+}
+
+//! The matched ones: every change listed by the record before it, every compensation by its undo-next record, those
+//! the copies hold (an open transaction's) or lack (a rollback's); the two lists differ, the transaction shows.
+inline void ShowMatched(const Pairs &pairs, const FuzzySummary &summary, const CopyLookup &copies,
+						std::unordered_map<uint64_t, UnitShowing> &out) {
+	typedef std::multiset<std::tuple<uint32_t, uint32_t, uint32_t>> Records;
+	std::map<std::pair<uint64_t, uint64_t>, std::pair<Records, Records>> lists;
+	std::set<std::tuple<uint64_t, uint64_t, uint64_t>> images;
+	std::map<std::tuple<uint64_t, uint64_t, uint64_t>, int> sides;
+	for (const auto &r : pairs.rows) {
+		if (!Matched(summary, r.transaction)) {
+			continue;
+		}
+		const bool open = summary.transactions.at(r.transaction).state == FuzzySummary::State::Open;
+		Lsn copy;
+		const PageState s = copies(r.page, copy);
+		const auto place = std::make_tuple(r.unit, r.page, r.transaction);
+		if (open && s == PageState::Pending) {
+			out[r.unit].dirty.insert(r.transaction);
+			continue;
+		}
+		if (!open && s == PageState::Present) {
+			sides[place] |= Newer(r.lsn, copy) ? 2 : 1;
+			if (r.image) {
+				images.insert(place);
+			}
+		}
+		if (!open && r.image) {
+			continue;
+		}
+		const bool counts = open ? s == PageState::Present && !Newer(r.lsn, copy)
+								 : Newer(r.lsn, s == PageState::Present ? copy : summary.checkpoint);
+		if (counts) {
+			auto &list = lists[std::make_pair(r.unit, r.transaction)];
+			(r.compensation ? list.second : list.first)
+				.insert(std::make_tuple(r.previous.vlf, r.previous.block, static_cast<uint32_t>(r.previous.slot)));
+		}
+	}
+	for (const auto &l : lists) {
+		if (l.second.first != l.second.second) {
+			const bool open = summary.transactions.at(l.first.second).state == FuzzySummary::State::Open;
+			(open ? out[l.first.first].dirty : out[l.first.first].stale).insert(l.first.second);
+		}
+	}
+	for (const auto &p : images) {
+		// The page's own records on both sides, or its extent freed after the copy of an IAM page it is held under.
+		bool freed = false;
+		if (sides[p] & 1) {
+			auto unit = pairs.units.find(std::get<0>(p));
+			for (const auto &page : unit->second.finished) {
+				for (const auto &c : page.second) {
+					Lsn copy;
+					freed = freed || (c.iam && c.transaction == std::get<2>(p) &&
+									  copies(page.first, copy) == PageState::Present && Newer(c.newest, copy));
+				}
+			}
+		}
+		if (sides[p] == 3 || freed) {
+			out[std::get<0>(p)].stale.insert(std::get<2>(p));
+		}
+	}
+}
+
+//! ChangeShows over every change but the matched ones' (ShowMatched), its page's copy looked up once: dirty, stale and
+//! touched by unit.
 inline std::unordered_map<uint64_t, UnitShowing> ShowingOfPairs(const Pairs &pairs, const FuzzySummary &summary,
 																const CopyLookup &copies) {
 	std::unordered_map<uint64_t, UnitShowing> out;
@@ -123,6 +215,9 @@ inline std::unordered_map<uint64_t, UnitShowing> ShowingOfPairs(const Pairs &pai
 				const PageState s = copies(page.first, lsn);
 				for (const auto &c : page.second) {
 					shows.touched.insert(c.transaction);
+					if (Matched(summary, c.transaction) && !summary.IsIamPage(unit.first, page.first)) {
+						continue;
+					}
 					if (ChangeShows(open != 0, c, s, lsn, summary.checkpoint)) {
 						(open ? shows.dirty : shows.stale).insert(c.transaction);
 					}
@@ -130,6 +225,7 @@ inline std::unordered_map<uint64_t, UnitShowing> ShowingOfPairs(const Pairs &pai
 			}
 		}
 	}
+	ShowMatched(pairs, summary, copies, out);
 	return out;
 }
 
@@ -183,6 +279,9 @@ inline std::map<uint64_t, TransactionFacts> TransactionsOf(const std::vector<Log
 		}
 		const uint64_t page = (static_cast<uint64_t>(r.file) << 32) | r.page;
 		const auto key = std::make_tuple(r.allocation_unit, page, r.transaction);
+		if (IsTailRowChange(r) && Unlinked(summary, r)) {
+			continue;
+		}
 		if (IsTailRowChange(r)) {
 			auto &t = out[r.transaction];
 			t.row_operations++;

@@ -723,6 +723,139 @@ int main() {
 		Check(summary.units.at(au).row_changes == 2 && summary.ChangedPages(au) <= summary.units.at(au).row_changes,
 			  "a unit's row changes counted, the estimate never past them");
 	}
+	std::cout << "a rollback's changes matched with their undos, a page unlinked from an index" << std::endl;
+	{
+		const uint64_t au = 72057594054377472ULL;
+		std::vector<std::vector<uint8_t>> keep;
+		keep.reserve(64);
+		const auto at = [](uint32_t block) {
+			Lsn l;
+			l.vlf = 1;
+			l.block = block;
+			l.slot = 1;
+			return l;
+		};
+		// A record of transaction 7 at `block`, after the one at `previous`; `undo`: a compensation, which undoes the
+		// record after it.
+		const auto record = [&](uint32_t block, uint8_t op, uint8_t context, uint32_t page, uint32_t previous,
+								bool undo = false) {
+			LogRecord r;
+			r.lsn = at(block);
+			r.op = op;
+			r.context = context;
+			r.transaction = 7;
+			r.has_page = r.has_allocation_unit = page != 0;
+			r.file = 1;
+			r.page = page;
+			r.allocation_unit = page ? au : 0;
+			r.previous = previous ? at(previous) : Lsn();
+			r.flags = undo ? LogRecord::COMPENSATION : 0;
+			return r;
+		};
+		const auto begin = [&](const char *name) {
+			// A BEGIN_XACT's elements: their count, their lengths, the first one the name in UTF-16.
+			std::vector<uint8_t> b(48, 0);
+			const std::string n(name);
+			b.push_back(1);
+			b.push_back(0);
+			b.push_back(static_cast<uint8_t>(2 * n.size()));
+			b.push_back(0);
+			for (char c : n) {
+				b.push_back(static_cast<uint8_t>(c));
+				b.push_back(0);
+			}
+			keep.push_back(std::move(b));
+			LogRecord r = record(2, log_op::BEGIN_XACT, 0, 0, 0);
+			r.bytes = keep.back().data();
+			r.length = static_cast<uint16_t>(keep.back().size());
+			r.fixed_length = 48;
+			return r;
+		};
+		Lsn first = at(1), last = at(99), checkpoint = at(1);
+		// The status with pages 300 and 301 copied at those blocks (0: not live), and that the reference agrees.
+		const auto status = [&](const std::vector<LogRecord> &records, uint32_t copy300, uint32_t copy301) {
+			const FuzzySummary summary = SummarizeLogRecords(records, first, last, checkpoint);
+			const RecordStream stream = [&records](const std::function<void(const LogRecord &)> &each) {
+				for (const auto &r : records) {
+					each(r);
+				}
+			};
+			const CopyLookup copies = [&](uint64_t page, Lsn &lsn) {
+				const uint32_t block = static_cast<uint32_t>(page) == 300 ? copy300 : copy301;
+				lsn = at(block);
+				return block ? PageState::Present : PageState::NotLive;
+			};
+			const auto shows = ShowingOf(summary, nullptr, stream, copies, 0, true);
+			const auto pairs = fuzzy_reference::PairsOf(records, summary);
+			if (!fuzzy_reference::ShowingDiffers(shows, fuzzy_reference::ShowingOfPairs(pairs, summary, copies), true)
+					 .empty() ||
+				!fuzzy_reference::ShowingDiffers(ShowingOf(summary, nullptr, stream, copies, 1, true), shows, true)
+					 .empty()) {
+				return std::string("the reference differs");
+			}
+			auto u = shows.find(au);
+			return std::string(u == shows.end()			? ""
+							   : u->second.dirty.size() ? "dirty"
+														: "") +
+				   (u != shows.end() && u->second.stale.size() ? "stale" : "");
+		};
+		// Two changes of page 300, undone; a third record tells the rollback under way from the finished one.
+		std::vector<LogRecord> undone = {
+			begin("t"), record(3, log_op::MODIFY_ROW, 0x02, 300, 2), record(4, log_op::MODIFY_ROW, 0x02, 300, 3),
+			record(5, log_op::MODIFY_ROW, 0x02, 300, 3, true), record(6, log_op::MODIFY_ROW, 0x02, 300, 2, true)};
+		Check(status(undone, 2, 0).empty() && status(undone, 3, 0) == "dirty" && status(undone, 4, 0) == "dirty" &&
+				  status(undone, 5, 0) == "dirty" && status(undone, 6, 0).empty(),
+			  "a rollback under way at LastLSN: dirty between a change and its undo, not after every undo");
+		undone.push_back(record(7, log_op::ABORT_XACT, 0, 0, 0));
+		Check(status(undone, 2, 0).empty() && status(undone, 3, 0) == "stale" && status(undone, 5, 0) == "stale" &&
+				  status(undone, 6, 0).empty(),
+			  "a finished rollback: stale between a change and its undo, not before or after");
+		// The log read begins inside the rollback: the changes, before it, are in every copy.
+		const std::vector<LogRecord> tail_of_it = {record(5, log_op::MODIFY_ROW, 0x02, 300, 3, true),
+												   record(6, log_op::MODIFY_ROW, 0x02, 300, 2, true),
+												   record(7, log_op::ABORT_XACT, 0, 0, 0)};
+		Check(status(tail_of_it, 6, 0).empty() && status(tail_of_it, 5, 0) == "stale",
+			  "a rollback begun before the log read: stale only where an undo is missing");
+		// A split moved the row between the change (page 300) and its undo (page 301): each page alone looks whole.
+		std::vector<LogRecord> moved = {begin("t"), record(3, log_op::MODIFY_ROW, 0x02, 300, 2),
+										record(6, log_op::MODIFY_ROW, 0x02, 301, 2, true)};
+		Check(status(moved, 6, 6).empty() && status(moved, 3, 5) == "dirty" && status(moved, 3, 0) == "dirty",
+			  "a row moved by a split, its rollback under way: dirty unless the undo is in the copy too");
+		moved.push_back(record(7, log_op::ABORT_XACT, 0, 0, 0));
+		Check(status(moved, 6, 6).empty() && status(moved, 3, 5) == "stale" && status(moved, 3, 0) == "stale" &&
+				  status(moved, 2, 0).empty(),
+			  "a row moved by a split, its rollback finished: stale when a copy holds the change without its undo");
+		// A bulk load undone (its page logged as an image, undone by its extent's free alone): 300 the page, 301 the
+		// IAM.
+		std::vector<LogRecord> loaded = {begin("t"), record(3, log_op::FORMAT_PAGE, 0x01, 300, 2),
+										 record(6, log_op::SET_BITS, log_context::IAM, 301, 2, true),
+										 record(7, log_op::ABORT_XACT, 0, 0, 0)};
+		std::vector<uint8_t> image(48, 0);	// a FORMAT_PAGE's elements: one, of 4 bytes
+		image.insert(image.end(), {1, 0, 4, 0, 1, 2, 3, 4});
+		keep.push_back(image);
+		loaded[1].bytes = keep.back().data();
+		loaded[1].length = static_cast<uint16_t>(keep.back().size());
+		loaded[1].fixed_length = 48;
+		Check(status(loaded, 4, 5) == "stale" && status(loaded, 4, 6).empty() && status(loaded, 2, 5).empty(),
+			  "a load rolled back: stale when its page is in the copy and the free is not");
+		// ShrinkD: an emptied page's key deleted from the page above, its extent freed (no SET_BITS value: a clear).
+		const auto shrink = [&](const char *name, bool key) {
+			std::vector<LogRecord> r = {begin(name)};
+			if (key) {
+				r.push_back(record(3, log_op::DELETE_ROWS, log_context::INDEX_INTERIOR, 310, 2));
+			}
+			r.push_back(record(4, log_op::SET_BITS, log_context::IAM, 300, 3));
+			r.push_back(record(5, log_op::COMMIT_XACT, 0, 0, 4));
+			return r;
+		};
+		Check(status(shrink("ShrinkD", true), 2, 0).empty(),
+			  "an emptied index page unlinked, its extent freed: no flag");
+		Check(status(shrink("ShrinkD", false), 2, 0) == "stale" && status(shrink("t", true), 2, 0) == "stale",
+			  "extents freed by another transaction, or by a user's of that name: stale");
+		const FuzzySummary unlinked = SummarizeLogRecords(shrink("ShrinkD", true), first, last, checkpoint);
+		Check(unlinked.committed_after_checkpoint == 0 && unlinked.units.count(au) == 1,
+			  "the database not called changed by it, the unit still one the tail names");
+	}
 	std::cout << "each log block follows the one before it, across the streams (review of #591)" << std::endl;
 	{
 		// Two MQTL streams (each a 2-byte lead-in, then 512-byte blocks); the first ends in a header of zeros.
