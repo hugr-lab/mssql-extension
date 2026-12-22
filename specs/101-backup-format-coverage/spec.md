@@ -1134,6 +1134,8 @@ lane; the lane's stored 2017, 2019 and 2022 backups of `in_memory` read here to 
   `mssql_backup_tables` says `decodable` false, with the reason, only where a live file is encrypted (its first
   segment's u32 @28), and `mssql_backup_apply` gives that reason. Fixture `in_memory_tde`.
 - **A conversion the reader does not have** reads as NULL with a warning naming the column, its rows read.
+- **A two-digit year** in a text made a date is of 1950 to 2049, the server's default `two digit year cutoff`. The
+  instance's setting is not in the backup: with another one, a row written before the `ALTER` can differ from RESTORE's.
 
 Checked against the server, both ways: the fixtures `in_memory`, `in_memory_cci` and `in_memory_alter`; backups taken
 under four writers (371,561 and 373,200 rows); a striped set; 1,739 conversions, each byte the server's
