@@ -3549,6 +3549,23 @@ int CompareSigned(const uint8_t *x, const uint8_t *y, size_t n) {
 	return CompareUnsigned(x, y, n - 1);
 }
 
+// Two vardecimals (E22: no byte for zero; else a sign bit, set when positive, over a 7-bit exponent, and the digits
+// from the first that is not 0, ten bits a group of three, trailing zero bits not stored) by their values.
+int CompareVardecimals(const uint8_t *x, size_t n, const uint8_t *y, size_t m) {
+	const auto side = [](const uint8_t *v, size_t size) { return size == 0 ? 0 : (v[0] & 0x80) ? 1 : -1; };
+	const int xs = side(x, n), ys = side(y, m);
+	if (xs != ys || xs == 0) {
+		return Sign(xs - ys);
+	}
+	for (size_t i = 0; i < std::max(n, m); i++) {
+		const int a = i < n ? x[i] : 0, b = i < m ? y[i] : 0;
+		if (a != b) {
+			return a < b ? -xs : xs;  // a negative's magnitudes ordered in reverse
+		}
+	}
+	return 0;
+}
+
 // Two values of key column `c`, not NULL, in its type's order (RecoveryKeyColumn::order; E27). `x` / `y` are the
 // values as a key holds them, `n` / `m` their widths (a variable one's length prefix included).
 int CompareKeyValues(const RecoveryKeyColumn &c, const uint8_t *x, size_t n, const uint8_t *y, size_t m) {
@@ -3557,6 +3574,7 @@ int CompareKeyValues(const RecoveryKeyColumn &c, const uint8_t *x, size_t n, con
 	switch (c.order) {
 	case 'p':
 	case 'h':
+	case 'v':
 		least = 2;	// the length before the bytes
 		break;
 	case 'g':
@@ -3580,8 +3598,9 @@ int CompareKeyValues(const RecoveryKeyColumn &c, const uint8_t *x, size_t n, con
 	default:
 		break;
 	}
-	// Variable (a length before the bytes): varbinary, hierarchyid, and a string's, which only equal bytes compare.
-	const bool variable = c.order == 'p' || c.order == 'h' || c.order == '?';
+	// Variable (a length before the bytes): varbinary, hierarchyid, a vardecimal, and a string's, which only equal
+	// bytes compare.
+	const bool variable = c.order == 'p' || c.order == 'h' || c.order == 'v' || c.order == '?';
 	if (n < least || m < least || (!variable && n != m)) {
 		throw FormatError("a key value of another width than its column's type");
 	}
@@ -3611,6 +3630,8 @@ int CompareKeyValues(const RecoveryKeyColumn &c, const uint8_t *x, size_t n, con
 		}
 		return 0;
 	}
+	case 'v':
+		return CompareVardecimals(x + 2, n - 2, y + 2, m - 2);
 	case 'g': {
 		// The server's byte groups: 10-15, 8-9, 6-7, 4-5, 0-3, each in stored order.
 		static const uint8_t GROUPS[16] = {10, 11, 12, 13, 14, 15, 8, 9, 6, 7, 4, 5, 0, 1, 2, 3};
@@ -3728,7 +3749,7 @@ char KeyOrder(const PhysicalColumn &c, bool fixed) {
 		return 'g';
 	case XTYPE_DECIMAL:
 	case XTYPE_NUMERIC:
-		return 'd';
+		return fixed ? 'd' : 'v';  // variable: the vardecimal storage format
 	case XTYPE_FLOAT:
 	case XTYPE_REAL:
 		return 'f';

@@ -2128,8 +2128,9 @@ flowchart LR
   parameter type, boundaries (sql_variants, as VARIANTs of D6's types in the function), scheme,
   destinations, NEXT USED, column -- checked to agree with its fanout, and each partition its own layout (the
   scan decodes rows per rowset). Each live physical column is checked against its `syscolpars` row
-  (xtype, precision, scale from `sysrscols.ti`, PR 2d) and a fixed type stored as a variable column
-  (vardecimal) refuses the table by name.
+  (xtype, precision, scale from `sysrscols.ti`, PR 2d) and a fixed type stored as a variable column refuses the
+  table by name, but a decimal: the vardecimal storage format, its value put in the uncompressed form as it is
+  located (`RowRecord::Locate`).
 - **How a column is read** (`ReadingOf`, PR 2d): never refused for its type (owner, 2026-11-11). A type
   the reader converts takes D6's DuckDB type -- every collation, the double-byte code pages included,
   through spec 091's kernels on the client --, the CLR system types and `sql_variant` the TDS path's

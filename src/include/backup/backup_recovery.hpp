@@ -129,9 +129,9 @@ struct RecoveryKeyColumn {
 	//! 's' a signed little-endian integer (smallint, int, bigint, money, smallmoney); 'u' an unsigned one (tinyint,
 	//! bit, date, time, the uniquifier); 'b' bytes as they are (binary, timestamp); 'p' bytes, the shorter value
 	//! padded with zero bytes (varbinary); 'h' bytes, a prefix first (hierarchyid and the CLR types); 'g' a
-	//! uniqueidentifier's byte groups; 'd' decimal / numeric; 'f' float / real; 't' datetime; 'm' smalldatetime;
-	//! '2' datetime2; 'o' datetimeoffset, by its UTC instant; '?' not ordered -- a string type, whose collation's
-	//! order undo does not reproduce, or sql_variant: the re-insert refused by name.
+	//! uniqueidentifier's byte groups; 'd' decimal / numeric; 'v' one in the vardecimal format; 'f' float / real; 't'
+	//! datetime; 'm' smalldatetime; '2' datetime2; 'o' datetimeoffset, by its UTC instant; '?' not ordered -- a string
+	//! type, whose collation's order undo does not reproduce, or sql_variant: the re-insert refused by name.
 	char order = '?';
 };
 

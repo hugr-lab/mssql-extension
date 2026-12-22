@@ -1079,8 +1079,9 @@ RowsetLayout BootstrapTables::LayoutOf(int32_t object_id, const SysRowset &base)
 		c.rscolid = r.rscolid;
 		c.hbcolid = r.hbcolid;
 		SetTypeInfo(c, static_cast<uint32_t>(r.ti));
-		if (cd && (c.xtype == XTYPE_DECIMAL || c.xtype == XTYPE_NUMERIC)) {
-			// A compressed rowset's ti carries 0x80 in a decimal's precision above 18 (E22: 19 -> 147, 38 -> 166).
+		if ((cd || r.offset < 0) && (c.xtype == XTYPE_DECIMAL || c.xtype == XTYPE_NUMERIC)) {
+			// A compressed rowset's ti, and a vardecimal's, carries 0x80 in a decimal's precision above 18 (E22: 19 ->
+			// 147, 38 -> 166).
 			c.precision &= 0x7F;
 		}
 		c.collation = r.collation;

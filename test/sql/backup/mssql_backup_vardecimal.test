@@ -1,0 +1,95 @@
+# name: test/sql/backup/mssql_backup_vardecimal.test
+# description: decimals in the vardecimal storage format, and decimal defaults added over rows, read from the committed vardecimal sample (SQL Server 2025)
+# group: [mssql]
+#
+# test/backup/gen/vardecimal.sql, compared with RESTORE on every version in the oracle lane, each state of its log chain
+# too. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '16GB';
+
+query I
+SELECT count(*) FROM mssql_backup_tables('test/data/backup/vardecimal/vardecimal_full.bak') WHERE NOT decodable;
+----
+0
+
+# Zero (stored in no byte), the limits, negative values, NULL, a power of ten, the smallest step; g added over the rows
+query IIIIIII
+SELECT id, a, b, c, d, e, g FROM mssql_backup_scan('test/data/backup/vardecimal/vardecimal_full.bak', 'dbo', 'vd_heap') ORDER BY id;
+----
+1	0.00	0.0000	0.0000000000	0	.00000000000000000000000000000000000000	7.25
+2	1.50	-1.5000	123456789012345678.0123456789	99999999999999999999999999999999999999	.12345678901234567890123456789012345678	7.25
+3	-999.99	99999999999999.9999	-0.0000000001	-99999999999999999999999999999999999999	-.99999999999999999999999999999999999999	7.25
+4	NULL	NULL	NULL	NULL	NULL	7.25
+5	100.00	1000.0000	10000.0000000000	1000000000000	.50000000000000000000000000000000000000	7.25
+6	0.01	0.0001	0.0000000001	1	.00000000000000000000000000000000000001	7.25
+7	NULL	12.0000	NULL	34	NULL	7.25
+8	8.00	NULL	NULL	NULL	NULL	-8.08
+
+# A decimal key: the rid holds it in the uncompressed form, whatever the storage
+query IIT
+SELECT k, id, hex(_mssql_rid) FROM mssql_backup_scan('test/data/backup/vardecimal/vardecimal_full.bak', 'dbo', 'vd_key') WHERE id = 1;
+----
+-5.125	1	010D0000051400000000000000000000
+
+# A table converted when it held rows
+query IIII
+SELECT count(*), sum(a), sum(c), count(c) FROM mssql_backup_scan('test/data/backup/vardecimal/vardecimal_full.bak', 'dbo', 'vd_after');
+----
+500	154621.1250	-9876543210.0000000000	400
+
+# Decimal defaults added over rows, kept in as many words as each value needs: an uncompressed and a ROW table
+foreach t def_plain def_cd
+
+query IIIII
+SELECT * FROM mssql_backup_scan('test/data/backup/vardecimal/vardecimal_full.bak', 'dbo', '${t}');
+----
+1	7.25	-5.000	12345678901234567890123	0.00
+
+endloop
+
+# The change feed: the changes under the format; none for a keyed table the format was turned on or off for
+query TIIIT
+SELECT change_type, k, id, a, t FROM mssql_backup_table_changes('test/data/backup/vardecimal/vardecimal_full.bak', 'dbo', 'vd_key', diff := 'test/data/backup/vardecimal/vardecimal_diff.bak') ORDER BY k;
+----
+delete	1.000	4	10	d
+insert	2.500	5	-3	e
+
+foreach t vd_plain vd_off
+
+query I
+SELECT count(*) FROM mssql_backup_table_changes('test/data/backup/vardecimal/vardecimal_full.bak', 'dbo', '${t}', diff := 'test/data/backup/vardecimal/vardecimal_diff.bak');
+----
+0
+
+query II
+SELECT * FROM mssql_backup_scan('test/data/backup/vardecimal/vardecimal_full.bak', 'dbo', '${t}', diff := 'test/data/backup/vardecimal/vardecimal_diff.bak') ORDER BY id;
+----
+1	1.5000
+2	NULL
+3	-2.2500
+
+endloop
+
+# The log chain: at the first log backup the transaction open across it is undone, so its rows are the full's
+statement ok
+ATTACH 'test/data/backup/vardecimal/*.[bt][ar][kn]' AS vd (TYPE mssql_backup, history true, recovery true);
+
+foreach t vd_many vd_dup vd_heap
+
+query I
+SELECT count(*) FROM ((SELECT * FROM vd.dbo.${t} AT (VERSION => 2) EXCEPT ALL SELECT * FROM vd.dbo.${t} AT (VERSION => 1)) UNION ALL (SELECT * FROM vd.dbo.${t} AT (VERSION => 1) EXCEPT ALL SELECT * FROM vd.dbo.${t} AT (VERSION => 2)));
+----
+0
+
+endloop
+
+query II
+SELECT count(*), count(*) FILTER (WHERE v IS NULL) FROM vd.dbo.vd_many AT (VERSION => 1);
+----
+2000	222
+
+statement ok
+DETACH vd;

@@ -1,0 +1,13 @@
+schema_name|table_name|index_id|index_name|type|is_unique|is_primary_key|is_unique_constraint|has_filter|is_disabled|is_hypothetical|key_columns|included_columns
+-----------|----------|--------|----------|----|---------|--------------|--------------------|----------|-----------|---------------|-----------|----------------
+dbo|control|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|def_cd|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|def_plain|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|vd_after|1|PK__vd_after__3213E83F1DBFDB95|1|1|1|0|0|0|0|1|NULL
+dbo|vd_dup|1|cx|1|0|0|0|0|0|0|1 desc|NULL
+dbo|vd_heap|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|vd_key|1|PK__vd_key__3BD01990B1CCE8B7|1|1|1|0|0|0|0|1|NULL
+dbo|vd_many|1|PK__vd_many__3BD01990952E46E3|1|1|1|0|0|0|0|1|NULL
+dbo|vd_none|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|vd_off|1|PK__vd_off__3213E83FD2481815|1|1|1|0|0|0|0|1|NULL
+dbo|vd_plain|1|PK__vd_plain__3213E83F4019677D|1|1|1|0|0|0|0|1|NULL

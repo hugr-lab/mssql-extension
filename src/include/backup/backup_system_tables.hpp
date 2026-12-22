@@ -132,6 +132,14 @@ struct PhysicalColumn {
 	//! Bytes the column takes in the fixed part: its type's width, or for a type the reader does not
 	//! know the length sysrscols gives it (read as its bytes); a FormatError when neither says.
 	uint16_t FixedLength(const std::string &table) const;
+	//! A decimal stored as a variable column of an uncompressed rowset: the vardecimal storage format
+	//! (sp_tableoption, sysrowsets.status 0x1000; measured on 2017 and 2025). Its value is in the form a ROW-compressed
+	//! one is in (E22), empty for zero; RowRecord::Locate gives it in the uncompressed form.
+	//! True for a compressed rowset's decimals too, which are stored variable whatever the table option: the
+	//! compression is the rowset's, not the column's. A caller to whom it matters asks RowsetLayout::compression.
+	bool Vardecimal() const {
+		return offset < 0 && (xtype == 106 || xtype == 108);
+	}
 };
 
 //! `xtype` is a fixed-width type the reader knows (FixedLength computes its width from the type).

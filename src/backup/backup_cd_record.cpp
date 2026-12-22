@@ -1092,6 +1092,18 @@ void CdRow::Read(const CdRecord &record, const RowsetLayout &layout, const std::
 #undef CD_COLD
 #undef CD_INLINE
 
+ValueRef RowRecord::Decimal(const ValueRef &v, const RowsetLayout &layout, size_t k) const {
+	const PhysicalColumn &c = layout.columns[k];
+	static thread_local std::vector<uint8_t> value;	 // its capacity kept: a decode a value
+	value.clear();
+	DecodeVardecimal(v.data, v.size, c.precision, c.scale, value, layout.table, c.name);
+	std::copy(value.begin(), value.end(), decimal.begin());
+	ValueRef out = v;
+	out.data = decimal.data();
+	out.size = static_cast<uint32_t>(value.size());
+	return out;
+}
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb

@@ -2568,11 +2568,24 @@ static void KeyChecks() {
 			{"hierarchyid", 'h', "-", "2dea93e02110"},
 			{"hierarchyid", 'h', "bb71e0", "bb793ec939"},
 			{"hierarchyid", 'h', "c9fc3c68", "c9fc3c84"},
-			{"hierarchyid", 'h', "-", "2dea93e02110"}};
+			{"hierarchyid", 'h', "-", "2dea93e02110"},
+			// Values the server stored (fixture vardecimal): -1.5, 0, 1E-38, 0.5, 1, 1.5, 12, 34, 100, 1E12.
+			{"vardecimal", 'v', "402580", "-"},
+			{"vardecimal", 'v', "-", "9a19"},
+			{"vardecimal", 'v', "9a19", "bf7d"},
+			{"vardecimal", 'v', "bf7d", "c019"},
+			{"vardecimal", 'v', "c019", "c02580"},
+			{"vardecimal", 'v', "c02580", "c11e"},
+			{"vardecimal", 'v', "c11e", "c155"},
+			{"vardecimal", 'v', "c155", "c219"},
+			{"vardecimal", 'v', "c219", "cc19"},
+			{"vardecimal", 'v', "4219", "4155"},	// -100, -34
+			{"vardecimal", 'v', "402580", "4019"},	// -1.5, -1
+			{"vardecimal", 'v', "4019", "3f7d"}};	// -1, -0.5
 		size_t ordered = 0, equal = 0, vectors = 0;
 		for (const auto &v : VECTORS) {
 			vectors++;
-			const bool variable = v.order == 'p' || v.order == 'h';
+			const bool variable = v.order == 'p' || v.order == 'h' || v.order == 'v';
 			const std::string a = Hex(v.a), b = Hex(v.b);
 			RecoveryUnit u;
 			u.key = {variable ? VarKey(1, v.order) : FixedKey(4, static_cast<uint16_t>(a.size()), v.order)};
