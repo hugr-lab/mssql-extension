@@ -1,0 +1,1 @@
+torn_page|torn_full,torn_log1,torn_diff,torn_log2

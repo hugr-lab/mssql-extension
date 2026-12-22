@@ -1,0 +1,8 @@
+schema_name|table_name|index_id|index_name|type|is_unique|is_primary_key|is_unique_constraint|has_filter|is_disabled|is_hypothetical|key_columns|included_columns
+-----------|----------|--------|----------|----|---------|--------------|--------------------|----------|-----------|---------------|-----------|----------------
+dbo|torn_before|1|PK__torn_bef__3213E83F394E99FF|1|1|1|0|0|0|0|1|NULL
+dbo|torn_cs|1|cci|5|0|0|0|0|0|0|NULL|1,2,3
+dbo|torn_heap|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|torn_key|1|PK__torn_key__3213E83F0F4DA2EC|1|1|1|0|0|0|0|1|NULL
+dbo|torn_lob|1|PK__torn_lob__3213E83F5E8F6343|1|1|1|0|0|0|0|1|NULL
+dbo|torn_page|1|PK__torn_pag__3213E83F43AFB5CA|1|1|1|0|0|0|0|1|NULL

@@ -1,0 +1,5 @@
+torn_plain|torn_plain.bak
+torn_full|torn_full.bak
+torn_log1|torn_log1.trn
+torn_diff|torn_diff.bak
+torn_log2|torn_log2.trn
