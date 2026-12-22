@@ -170,6 +170,9 @@ struct BackupSetHeader {
 
 	//! This file's share of HEADERONLY's BackupSize: the MSLS block's offset less one soft filemark.
 	uint64_t backup_size = 0;
+	//! The media's head filemark as counted in `backup_size`: the first set's, 0 for a later one. A backup made WITH
+	//! INIT over a file that is there keeps the media's header, and its BackupSize leaves this one out.
+	uint64_t head_filemark = 0;
 	//! The bytes of the log tail (the MQTL streams' data).
 	uint64_t log_tail_bytes = 0;
 	//! HEADERONLY's CompressedBackupSize: a u64 at trailer SCIN +344 (task 9: on every truth,

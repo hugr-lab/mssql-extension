@@ -473,6 +473,7 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 	}
 
 	const auto &msls = Require(file, layout, "MSLS");
+	set.head_filemark = set.position == 1 ? layout.soft_filemark_bytes : 0;
 	if (!layout.has_tape) {
 		// A compressed container's soft filemark is its block size (its media label's, which the caller puts in the
 		// data set's layout: its plain SFMB one block in, the chain at two): BackupSize is the MSLS offset in the
@@ -483,14 +484,14 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 		}
 		// Spec 101 (E1): the media's head filemark is the first set's alone -- a later set's BackupSize is its MSLS
 		// offset in its own data set, with no filemark added.
-		set.backup_size = msls.offset + (set.position == 1 ? layout.soft_filemark_bytes : 0);
+		set.backup_size = msls.offset + set.head_filemark;
 	} else {
 		// MSLS - SSET, and the media's head filemark for the first set (MSLS - SSET + filemark, SSET at two
 		// filemarks: MSLS less the head's). Spec 101 (E1): a later set's from its own SSET, equal to HEADERONLY's.
 		if (msls.offset < sset.offset) {
 			throw FormatError("backup file \"" + file.Name() + "\": its MSLS block lies before its SSET");
 		}
-		set.backup_size = msls.offset - sset.offset + (set.position == 1 ? layout.soft_filemark_bytes : 0);
+		set.backup_size = msls.offset - sset.offset + set.head_filemark;
 	}
 	ReadTrailer(file, msls, set);
 	if (!streams_tell && !(set.kind_recorded && set.kind == BackupKind::Log)) {

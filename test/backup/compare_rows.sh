@@ -31,13 +31,13 @@ case " ${PARTS} " in *" rows "*) ;; *)
 esac
 case " ${PARTS} " in *" log "*) ;; *) LOG_SETS="" ;; esac
 case " ${PARTS} " in *" chain "*) ;; *) RECOVERY_CHAIN="" ;; esac
-QUIET="${QUIET-full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full undo_keys_base row_window_after page_window_after xml_window_after keys_full moves_full in_memory_full in_memory_xpress}"
+QUIET="${QUIET-full init_over_full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full undo_keys_base row_window_after page_window_after xml_window_after keys_full moves_full in_memory_full in_memory_xpress}"
 # Spec 085 PR 4c: the full + differential pairs of overlays.txt (name|full set|differential set) compared
 # too: the full restored WITH NORECOVERY, the differential WITH RECOVERY, against
 # mssql_backup_scan(full, diff := differential).
 # Spec 101 part 2 step A: in_memory's sets and pair, their disk-based tables compared, the memory-optimized ones
 # listed and skipped by name until step B reads them.
-OVERLAYS="${OVERLAYS-diffs_over diffs_over_xpress page_over sparse_over clr_types_over variant_over datetime2_over xml_over keys_over moves_over in_memory_over table_kinds_over}"
+OVERLAYS="${OVERLAYS-diffs_over init_over_over diffs_over_xpress page_over sparse_over clr_types_over variant_over datetime2_over xml_over keys_over moves_over in_memory_over table_kinds_over}"
 # Sets and pairs of fixtures expected, a missing one a failure, as an overlay is (review of #712: a set that stopped
 # being made would have gone uncompared): the columnstore ones (spec 088) on every version -- below 2022 their scripts
 # rewritten by gen/before_2022.py (GENERATE_SERIES, a UTF-8 collation), task 8 --, vector (spec 093 T8d) and json
