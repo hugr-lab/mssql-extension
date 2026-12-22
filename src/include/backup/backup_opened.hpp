@@ -302,6 +302,12 @@ struct RecoveredBackup {
 	//! C2a: a log version's over its path's merged map -- its own LastLSN, and with no BEGIN on the path its base's
 	//! tail's start.
 	Lsn watermark;
+	//! Under accelerated database recovery: the transactions this state is without -- those aborted on its path, its
+	//! data backup's log and each log backup's, and those open at its LastLSN --, by which its stores resolve a row
+	//! (PageStore::UseUndone). Null otherwise.
+	std::unique_ptr<UndoneTransactions> undone_transactions;
+	//! The version store's pages recovery changed (`pages.source`), in DuckDB's buffer-managed memory. Null when none.
+	std::shared_ptr<const SpilledPages> versions;
 	std::unique_ptr<PageStore> store;
 
 	uint64_t MemoryBytes() const;
@@ -539,6 +545,9 @@ private:
 	//! catalog's among them. A tail not read is noted (PageStore::NoteUnresolved): the rows are then as copied.
 	void TakeAborted(ClientContext &context, PageStore &store) const;
 	//! No secret held the key of the log TakeAborted read (a TDE database's, its certificate rotated along the log).
+	//! BootPage::row_versions of the boot page as copied (a log version's: its base's).
+	std::atomic<bool> row_versions_{false};
+	std::atomic<bool> versions_on_{false};	// BootPage::versions_on, as it
 	mutable std::atomic<bool> aborted_key_missing_{false};
 
 	std::unique_ptr<OpenedHeaders> headers_;
@@ -860,6 +869,12 @@ struct OpenedCatalog {
 	std::shared_ptr<const CatalogModel> attached_final;
 	std::function<bool(const std::string &schema)> wants_schema;
 	std::shared_ptr<const std::function<bool(const std::string &schema, const std::string &object)>> objects;
+	//! Under recovery (RecoverCatalog): why rows of aborted transactions may be in the recovered state
+	//! (PageStore::Unresolved of its stage: a log backup's list not known, the version store not recovered); empty when
+	//! none may.
+	std::string recovered_unresolved;
+	//! The policy the open said its own under (the call's `fuzzy`, else the ATTACH's; "": the setting's).
+	std::string fuzzy;
 	//! Whether `model` leaves objects out by an attached backup's filters (its schema and table filters and
 	//! exclusions: both set, or neither), whatever the statement's scope (review of #840).
 	bool FilteredByAttach() const {
@@ -886,6 +901,9 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 												 const std::vector<std::string> &diff = std::vector<std::string>(),
 												 const BackupAt &at = BackupAt(), const LogSteps &logs = LogSteps(),
 												 const std::string &fuzzy = std::string());
+//! A WARNING that rows of aborted transactions may be read, with why, unless `catalog.fuzzy` is 'ignore'; none for an
+//! empty `why`.
+void SayUnresolvedRows(ClientContext &context, const OpenedCatalog &catalog, const std::string &why);
 //! The catalog of `attached` for one statement: its files opened again and checked, its model. `fuzzy` as above.
 //! Spec 090 C3's speed-ups, PR 3b: its files validated as `call_validate` says (a call's validate_external_file_cache
 //! :=), else as its ATTACH said.

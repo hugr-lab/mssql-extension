@@ -146,6 +146,10 @@ std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, Op
 	if (!stage) {
 		stage = StatementRecovered(context, catalog.opened, *WholeModel(catalog, what));
 	}
+	catalog.recovered_unresolved = stage->store->Unresolved();
+	if (catalog.pages->store->Unresolved().empty()) {  // else the open said so
+		SayUnresolvedRows(context, catalog, catalog.recovered_unresolved);
+	}
 	catalog.tables = stage->tables.get();
 	if (catalog.attached_final) {
 		catalog.model = catalog.attached_final;	 // its ATTACH's, filtered as its entries are
@@ -436,6 +440,17 @@ static void TailNotRead(ClientContext &context, const std::string &given, FuzzyM
 					   given, why);
 }
 
+void RequireResolved(const OpenedCatalog &catalog, const std::string &given, FuzzyMode mode, const char *function,
+					 bool recovered) {
+	const std::string unresolved = recovered ? catalog.recovered_unresolved : catalog.pages->store->Unresolved();
+	if (mode == FuzzyMode::Error && !unresolved.empty()) {
+		throw InvalidInputException(
+			"%s: %s: rows of aborted transactions (accelerated database recovery) may be read "
+			"(fuzzy := 'error'): %s",
+			function, given, unresolved);
+	}
+}
+
 void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, const std::vector<uint64_t> &units,
 						 const std::string &name, const std::string &given, FuzzyMode mode, const char *function,
 						 const std::string &not_recovered) {
@@ -444,13 +459,7 @@ void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, c
 	}
 	// Accelerated database recovery: which rows are an aborted transaction's is not known, or a row of the catalog that
 	// describes the table is read as one left it. Under 'warn' the statement's open said so (SayUnresolved).
-	const std::string unresolved = catalog.pages->store->Unresolved();
-	if (mode == FuzzyMode::Error && !unresolved.empty()) {
-		throw InvalidInputException(
-			"%s: %s: rows of aborted transactions (accelerated database recovery) may be read "
-			"(fuzzy := 'error'): %s",
-			function, given, unresolved);
-	}
+	RequireResolved(catalog, given, mode, function, false);
 	BindFiles bound(catalog.Binding());
 	const FuzzySummary *tail = nullptr;
 	try {

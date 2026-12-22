@@ -372,6 +372,14 @@ private:
 	std::unique_ptr<Impl> impl_;
 };
 
+//! Accelerated database recovery: a rowset's page as its state has it, in place of the page as it lies -- each row in
+//! the version the state has (no row where it has none), without version tags --, so that two states of a page compare
+//! as any other database's: a version the server cleaned is no change, a row whose transaction committed since is one.
+//! True always; nothing done where the state undoes no transaction. `compression` is its layout's. A version not
+//! found, or a page its rows no longer fit, is a FormatError naming `what`: a change listed from the row as
+//! it lies would be a change no transaction made.
+bool PutInState(Page &page, int compression, const std::string &what);
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb

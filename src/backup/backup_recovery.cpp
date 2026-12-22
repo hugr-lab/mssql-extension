@@ -1,5 +1,7 @@
 #include "backup/backup_recovery.hpp"
 
+#include "backup/backup_versions.hpp"
+
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_cd_record.hpp"
 #include "backup/backup_cd_writer.hpp"
@@ -36,6 +38,17 @@ constexpr uint8_t CONTEXT_IAM = 0x0a;
 constexpr uint16_t SET_BITS_FIXED = 54;
 constexpr uint8_t CONTEXT_MARK_AS_GHOST = 0x13;
 
+// What a row keeps after its version tag (the bytes an update replaced, or a short row's whole record before), by the
+// tag's own count (VersionTag::Length). 0 with none, or one that runs past `available`.
+constexpr size_t VERSION_TAG_SIZE = 14;
+size_t VersionKeptBytes(const uint8_t *tag, size_t available) {
+	const VersionTag t = ReadVersionTag(tag);
+	const VersionTag::Kind kind = t.Which();
+	// None beside a stored one, and none of a form not known.
+	const bool beside = kind == VersionTag::Kind::Same || kind == VersionTag::Kind::Difference;
+	return beside && available >= VERSION_TAG_SIZE + t.Length() ? t.Length() : 0;
+}
+
 bool IsDataContext(uint8_t c) {
 	return c == CONTEXT_HEAP || c == CONTEXT_CLUSTERED || c == CONTEXT_TEXT_MIX || c == CONTEXT_TEXT_TREE ||
 		   c == CONTEXT_MARK_AS_GHOST;
@@ -44,7 +57,7 @@ bool IsDataContext(uint8_t c) {
 bool IsRedone(uint8_t op) {
 	return op == log_op::FORMAT_PAGE || op == log_op::INSERT_ROWS || op == log_op::DELETE_ROWS ||
 		   op == log_op::MODIFY_ROW || op == log_op::MODIFY_COLUMNS || op == log_op::DELETE_SPLIT ||
-		   op == log_op::EXPUNGE_ROWS || op == log_op::COMPRESSION_INFO;
+		   op == log_op::EXPUNGE_ROWS || op == log_op::COMPRESSION_INFO || op == log_op::REVERT_ROW;
 }
 
 // Spec 090 D12 (C2a): a page's header changed (LOP_MODIFY_HEADER, op 0x05; measured on the chain fixture, 2025, and
@@ -57,12 +70,22 @@ constexpr uint16_t MODIFY_HEADER_OFFSET_AT = 56;
 // A bulk operation's page (LCX_BULK_OPERATION_PAGE): laid out by a FORMAT_PAGE of no image (88 bytes), its rows then
 // inserted in its unit's own context and its type set by a MODIFY_HEADER (E25 §5 as corrected by D12).
 constexpr uint8_t CONTEXT_BULK_OPERATION_PAGE = 0x1d;
+// Accelerated database recovery: a page's rows cleaned of their versions (log_op::STRIP_VERSIONS), a row of the version
+// store inserted (its pages are followed by address, so redone as any other's).
+constexpr uint8_t CONTEXT_VERSION_CLEANUP = 0x1a;
+constexpr uint8_t CONTEXT_VERSION_STORE = log_context::VERSION_STORE;
 
 // A record redo applies to a page of a planned unit: D2's seven row operations (and PAGE's eighth) on its rows'
 // contexts, a bulk operation's page laid out, and a page's header changed there or on such a page (D12).
 bool IsRedoneRecord(const LogRecord &r) {
 	if (IsDataContext(r.context)) {
 		return IsRedone(r.op) || r.op == MODIFY_HEADER;
+	}
+	if (r.context == CONTEXT_VERSION_CLEANUP) {
+		return r.op == log_op::STRIP_VERSIONS;
+	}
+	if (r.context == CONTEXT_VERSION_STORE) {
+		return r.op == log_op::INSERT_ROWS;
 	}
 	return r.context == CONTEXT_BULK_OPERATION_PAGE && (r.op == log_op::FORMAT_PAGE || r.op == MODIFY_HEADER);
 }
@@ -216,11 +239,99 @@ bool IsVersionGhost(uint8_t b, bool cd) {
 	return cd ? (b & 0x01) && ((b >> 2) & 7) == CD_TYPE_GHOST_VERSION : ((b >> 1) & 7) == RECORD_GHOST_VERSION;
 }
 
-// A LOB fragment rewritten in place keeps its own length at +2 (21 LOB values wrong otherwise, E6§5).
-void FixBlobLength(uint8_t context, std::string &record) {
-	if ((context == CONTEXT_TEXT_MIX || context == CONTEXT_TEXT_TREE) && record.size() >= 4 &&
-		RecordType(record, false) == RECORD_BLOB_FRAGMENT) {
-		PutU16(reinterpret_cast<uint8_t *>(&record[2]), static_cast<uint16_t>(record.size()));
+// The flag of a record's version tag, in its first byte.
+uint8_t VersionFlag(bool cd) {
+	return cd ? CD_VERSION_TAG : 0x40;
+}
+
+// Where a record's own bytes end: before its version tag. A LOB fragment, a ghost of one too, says its length at +2.
+// `what` names the record that asks.
+size_t BodyEnd(const std::string &record, bool cd, bool lob, const char *what) {
+	const uint8_t status = static_cast<uint8_t>(record[0]);
+	const size_t tag = status & VersionFlag(cd) ? VERSION_TAG_SIZE : 0;
+	size_t end = 0;
+	try {
+		if (lob) {
+			end = record.size() >= 4 ? U16(reinterpret_cast<const uint8_t *>(record.data()) + 2) + tag : 0;
+		} else if (cd) {
+			// Read with a tag whether it has one or not: one without is padded to 9 bytes, and its end is the padding's
+			// (measured on 2019: a tag is laid at the values' end, a row of 7 bytes made a ghost is one of 21).
+			std::string tagged = record;
+			if (!tag) {
+				tagged[0] = static_cast<char>(status | CD_VERSION_TAG);
+				tagged.append(VERSION_TAG_SIZE, '\0');
+			}
+			CdRecord r;
+			ReadCdBytes(reinterpret_cast<const uint8_t *>(tagged.data()), tagged.size(), what, r);
+			end = IsVersionGhost(status, true) ? 0 : r.end - (tag ? 0 : VERSION_TAG_SIZE);
+		} else {
+			// ReadRecord reads a record of a page: past its header.
+			const std::string page = std::string(PAGE_HEADER_SIZE, '\0') + record;
+			end = ReadRecord(reinterpret_cast<const uint8_t *>(page.data()), page.size(), page.size(),
+							 static_cast<uint16_t>(PAGE_HEADER_SIZE), what)
+					  .End();
+		}
+	} catch (FormatError &) {
+		end = 0;
+	}
+	if (end <= tag || end > record.size()) {
+		throw FormatError(std::string(what) + " of a record that does not read");
+	}
+	return end - tag;
+}
+
+// The record without its version tag and what the tag keeps in the row.
+std::string WithoutVersion(const std::string &record, bool cd, const char *what, bool lob = false) {
+	if (record.empty() || !(static_cast<uint8_t>(record[0]) & VersionFlag(cd))) {
+		return record;
+	}
+	std::string out = record.substr(0, BodyEnd(record, cd, lob, what));
+	out[0] = static_cast<char>(static_cast<uint8_t>(out[0]) & ~VersionFlag(cd));
+	if (cd && out.size() < 9) {
+		out.resize(9, '\0');  // every CD record is padded to 9 bytes (E22)
+	}
+	return out;
+}
+
+// The record with `tag` (a version tag, and what it keeps) in the place of its own: at the record's end, a CD record's
+// before its padding.
+std::string WithVersion(const std::string &record, const LogElement &tag, bool cd, const char *what, bool lob) {
+	std::string out = record.substr(0, BodyEnd(record, cd, lob, what));
+	out[0] = static_cast<char>(static_cast<uint8_t>(out[0]) | VersionFlag(cd));
+	return out.append(reinterpret_cast<const char *>(tag.data), tag.length);
+}
+
+// Whether a record has a version tag that names a transaction: a final delete's names none (TakeVersionTag).
+bool NamesTransaction(const std::string &record, bool cd, bool lob) {
+	if (!(static_cast<uint8_t>(record[0]) & VersionFlag(cd))) {
+		return false;
+	}
+	try {
+		const size_t xid = BodyEnd(record, cd, lob, "a ghost") + VERSION_TAG_SIZE - 6;
+		return xid + 6 > record.size() || record.compare(xid, 6, std::string(6, '\0')) != 0;
+	} catch (FormatError &) {
+		return true;  // not known to be gone
+	}
+}
+
+bool IsTextContext(uint8_t context) {
+	return context == CONTEXT_TEXT_MIX || context == CONTEXT_TEXT_TREE;
+}
+
+// The bytes after a LOB fragment's own, its version tag and what that keeps: none on a fragment without one.
+size_t FragmentTail(uint8_t context, const std::string &record) {
+	if (!IsTextContext(context) || record.size() < 4 || !(static_cast<uint8_t>(record[0]) & 0x40)) {
+		return 0;
+	}
+	const size_t length = U16(reinterpret_cast<const uint8_t *>(record.data()) + 2);
+	return length < record.size() ? record.size() - length : 0;
+}
+
+// A LOB fragment rewritten in place keeps its own length at +2 (21 LOB values wrong otherwise, E6§5), its `tail` left
+// out.
+void FixBlobLength(uint8_t context, std::string &record, size_t tail = 0) {
+	if (IsTextContext(context) && record.size() >= 4 + tail && RecordType(record, false) == RECORD_BLOB_FRAGMENT) {
+		PutU16(reinterpret_cast<uint8_t *>(&record[2]), static_cast<uint16_t>(record.size() - tail));
 	}
 }
 
@@ -432,6 +543,7 @@ public:
 	// The records of `next` before `bounds.last` redone; what is done at LastLSN is Finish's. Spec 090 C2b: a log
 	// version's redo stage is the state between the two (Save, Load).
 	void Redo(const LogRecordSource &next, const TailBounds &bounds) {
+		row_versions_ = bounds.row_versions;
 		LogRecord r;
 		uint64_t seen = 0;
 		while (next(r)) {
@@ -568,6 +680,7 @@ public:
 	// What is done at LastLSN, after the records: the tail's checks, the split moves judged, the transactions open
 	// there undone, the pages rendered.
 	RecoveredState Finish(const TailBounds &bounds) {
+		row_versions_ = bounds.row_versions;
 		failing_from_ = nullptr;  // what is given up from here on was given up after the heap's redo
 		const Lsn &reached = reached_;
 		// A tail not read whole would recover a state RESTORE never gives (a transaction committed past where it stops
@@ -633,6 +746,14 @@ public:
 		// rolled back, a rollback under way at LastLSN -- is not undone, and the records of its transaction after the
 		// one it says is undone next are passed over (undone already; the first such record met has the lowest).
 		std::unordered_map<uint64_t, Lsn> undone_after;
+		std::set<std::pair<uint64_t, uint64_t>> versioned;	// (transaction, unit): its rows carry their versions
+		if (bounds.versions_on) {
+			for (const HeldRecord *h : undo) {
+				if (h->context != CONTEXT_PFS && h->context != CONTEXT_IAM && WritesVersionTag(*h)) {
+					versioned.emplace(h->transaction, h->unit);
+				}
+			}
+		}
 		uint64_t undone_records = 0;
 		for (const HeldRecord *h : undo) {
 			auto limit = undone_after.find(h->transaction);
@@ -645,7 +766,9 @@ public:
 			if (limit != undone_after.end() && Less(limit->second, h->lsn)) {
 				continue;
 			}
-			Undo(*h);
+			if (!versioned.count({h->transaction, h->unit})) {
+				Undo(*h);
+			}
 			UncountRows(*h);
 			// A large open transaction reserved for and interruptible as redo is (each page's growth counted, Grew).
 			if (++undone_records % 256 == 0) {
@@ -718,6 +841,7 @@ public:
 		std::sort(rendering.begin(), rendering.end());
 		for (uint64_t key : rendering) {
 			auto &p = state_.pages.at(key);
+			p.keep_versions = row_versions_;
 			std::string why;
 			if (!p.Render(rendered, &why)) {
 				Fail(p.allocation_unit,
@@ -1792,7 +1916,7 @@ private:
 	// A page recovery is done with, as the heap's end does them: one another unit laid out since is that unit's (its
 	// state dropped), one of a unit not recovered dropped, the rest rendered and handed to the spill; one that does
 	// not fit fails its unit.
-	void EmitPage(uint64_t key, const RecoveredPage &page) {
+	void EmitPage(uint64_t key, RecoveredPage &page) {
 		const uint64_t unit = page.allocation_unit;
 		handled_keys_.insert(key);
 		auto o = state_.owner.find(key);
@@ -1806,6 +1930,7 @@ private:
 			return;
 		}
 		std::string why;
+		page.keep_versions = row_versions_;
 		if (!page.Render(rendered_, &why)) {
 			// Named at the end, with the heap's (review: a cause here, before undo and the checks after the records,
 			// came ahead of theirs and stopped the unit's redo early).
@@ -2279,17 +2404,18 @@ private:
 		}
 		case log_op::MODIFY_ROW: {
 			const uint8_t b = byte61();
-			if (u.paged ? !(b == 0x20 && u.kind == RecoveryUnit::Kind::Heap) : b != 0) {
+			// 0x40: a whole record in the place of the whole one -- a delete that leaves its ghost, a row put in a
+			// ghost's place --, in ROW form on PAGE (0x60) too (measured on 2022 under accelerated database recovery).
+			const bool whole = b == (u.paged ? 0x60 : 0x40) && U16(r.bytes + 56) == 0;
+			if (!whole && (u.paged ? b != 0x20 : b != 0)) {
 				refuse(b);
 			}
 			break;
 		}
 		case log_op::MODIFY_COLUMNS: {
-			if (!u.paged) {
-				throw FormatError("a MODIFY_COLUMNS on a ROW-compressed rowset, which E26 did not see");
-			}
+			// On ROW, under accelerated database recovery (2022: byte 61 zero, its ranges as on uncompressed rows).
 			const uint8_t b = byte61();
-			if (b != 0x20) {
+			if (b != (u.paged ? 0x20 : 0)) {
 				refuse(b);
 			}
 			break;
@@ -2346,14 +2472,57 @@ private:
 		return std::string(reinterpret_cast<const char *>(out.data()), out.size());
 	}
 
+	// A heap's delete under row versioning logs, after the row, what it leaves in the slot (measured on 2022 under
+	// ADR): the deleting transaction's tag alone -- the row stays, a ghost with that tag --, or the record in its
+	// place, a version ghost or a moved row's ghost with its back pointer, each with the tag.
+	// A LOB fragment's the same.
+	static bool LeavesGhost(std::string &slot, const LogRecord &r, bool cd) {
+		const auto els = RowLogElements(r, "a row record of the log tail");
+		if (els.size() < 3 || els[1].length < VERSION_TAG_SIZE) {
+			return false;
+		}
+		if (els[1].length == VERSION_TAG_SIZE) {
+			slot = Ghosted(slot, cd);
+			TakeVersionTag(slot, r, cd);
+			return true;
+		}
+		if (!(els[1].data[0] & VersionFlag(cd))) {
+			throw FormatError("a delete that leaves a record of a form not known");
+		}
+		slot = Bytes(els[1]);
+		return true;
+	}
+
 	// Redo of one row record over its page (RedoRowRecord): no state of the recovery read or written.
+	// A row made a ghost under row versioning takes the deleting transaction's version tag, logged after its image
+	// (measured on 2019 - 2025 under ADR: the second element, 14 bytes), in the place of the versions it had.
+	static void TakeVersionTag(std::string &ghost, const LogRecord &r, bool cd) {
+		const auto els = RowLogElements(r, "a row record of the log tail");
+		if (els.size() >= 3 && els[1].length != 0 && els[1].length != VERSION_TAG_SIZE &&
+			(static_cast<uint8_t>(ghost[0]) & VersionFlag(cd))) {
+			throw FormatError("a delete whose version tag is of a form not known");	 // never taken for a final one
+		}
+		if (els.size() < 3 || els[1].length != VERSION_TAG_SIZE) {
+			// Deleted with no version kept (the cleaner's, 2019: the last row of a page left as its ghost): gone for
+			// every reader, so the tag it still has names no transaction any more -- its version may be cleaned away,
+			// and another row's put in the place it names. Its size stays, as later records count it.
+			if (static_cast<uint8_t>(ghost[0]) & VersionFlag(cd)) {
+				const size_t tag = BodyEnd(ghost, cd, IsTextContext(r.context), "a delete");
+				std::fill_n(ghost.begin() + static_cast<std::ptrdiff_t>(tag + VERSION_TAG_SIZE - 6), 6, '\0');
+			}
+			return;
+		}
+		ghost = WithVersion(ghost, els[1], cd, "a delete", IsTextContext(r.context));
+	}
+
 	static void Apply(RecoveredPage &p, const LogRecord &r, const RecoveryUnit &u) {
 		CheckCdRecord(r, u);
 		// Only the operations that carry row-log elements: what follows a DELETE_SPLIT's fixed part is none (measured
 		// on 2025, a catalog page's split in ddl_window), nor is an EXPUNGE_ROWS' or a DELETE_ROWS' needed.
 		const bool with_elements = r.op == log_op::FORMAT_PAGE || r.op == log_op::INSERT_ROWS ||
 								   r.op == log_op::MODIFY_ROW || r.op == log_op::MODIFY_COLUMNS ||
-								   r.op == MODIFY_HEADER;
+								   r.op == MODIFY_HEADER || r.op == log_op::REVERT_ROW ||
+								   r.op == log_op::STRIP_VERSIONS;
 		const auto els = with_elements ? RowLogElements(r, "a row record of the log tail") : std::vector<LogElement>();
 		const size_t s = r.slot;
 		auto need = [](bool ok, const char *what) {
@@ -2465,8 +2634,12 @@ private:
 		}
 		case log_op::DELETE_ROWS:
 			need(s < p.slots.size() && !p.slots[s].empty(), "a delete of an empty slot");
+			if ((r.context == CONTEXT_HEAP || IsTextContext(r.context)) && LeavesGhost(p.slots[s], r, u.cd)) {
+				break;
+			}
 			if (r.context == CONTEXT_MARK_AS_GHOST) {
 				p.slots[s] = Ghosted(p.slots[s], u.cd);
+				TakeVersionTag(p.slots[s], r, u.cd);
 			} else if (r.context == CONTEXT_CLUSTERED) {
 				p.slots.erase(p.slots.begin() + static_cast<std::ptrdiff_t>(s));
 			} else {
@@ -2479,11 +2652,100 @@ private:
 			const uint16_t offset = U16(r.bytes + 56), size = U16(r.bytes + 58);
 			need(s < p.slots.size() && !p.slots[s].empty(), "a modify of an empty slot");
 			std::string &rec = p.slots[s];
+			const uint8_t form = r.fixed_length >= 62 ? r.bytes[61] : 0;
+			if (u.cd && (form & 0x40)) {
+				rec = Bytes(els[1]);  // the whole record, in ROW form (CheckCdRecord): a row put in a ghost's place
+				break;
+			}
 			need(static_cast<size_t>(offset) + size <= rec.size(), "a modify past the record");
+			// A clustered PAGE row's is of the whole record alone (measured on 2019: a row put back).
+			need(!u.paged || u.kind == RecoveryUnit::Kind::Heap || (offset == 0 && size == rec.size()),
+				 "a modify of a part of a PAGE-compressed row");
+			const size_t tail = FragmentTail(r.context, rec);
 			// A record grows by its after image only up to a page (a zero `size` repeated grows it without bound).
 			need(rec.size() - size + els[1].length <= MAX_RECORD_BYTES, "a modify past a page's record length");
 			rec = rec.substr(0, offset) + Bytes(els[1]) + rec.substr(offset + size);
-			FixBlobLength(r.context, rec);
+			if (offset > 2 || offset + els[1].length < 4) {	 // else the image has the fragment's length in it
+				FixBlobLength(r.context, rec, tail);
+			}
+			if (IsTextContext(r.context) && (form & 0x80)) {
+				// Its version tag with it, under accelerated database recovery: the one it had (element 4), the new
+				// one.
+				need(els.size() >= 6 && els[5].length >= VERSION_TAG_SIZE, "a modify without its version tag");
+				rec = WithVersion(rec, els[5], false, "a modify", true);
+				need(rec.size() <= MAX_RECORD_BYTES, "a modify past a page's record length");
+			}
+			break;
+		}
+		case log_op::REVERT_ROW: {
+			// The row's committed version, whole; none: the row removed (an aborted insert's).
+			need(!els.empty(), "a row put back with no record");
+			need(els[0].length <= MAX_RECORD_BYTES, "a record longer than a page");
+			if (els[0].length && p.slots.size() <= s && u.kind == RecoveryUnit::Kind::Heap && s < RECOVERED_MAX_SLOTS) {
+				p.slots.resize(s + 1);	// a heap's slot past the page's last one
+			}
+			need(s < p.slots.size(), "a row put back past the page's slots");
+			// A PAGE rowset's in ROW form (byte 61 zero, as an insert's says), which its state is held in (D8).
+			need(!u.paged || (r.fixed_length >= 62 && r.bytes[61] == 0), "a row put back in a form not known");
+			if (els[0].length) {
+				p.slots[s] = Bytes(els[0]);
+			} else if (u.kind == RecoveryUnit::Kind::Heap) {
+				p.slots[s].clear();
+			} else {
+				p.slots.erase(p.slots.begin() + static_cast<std::ptrdiff_t>(s));  // its slot with it (097, 2022)
+			}
+			break;
+		}
+		case log_op::STRIP_VERSIONS: {
+			// Measured on 2019, 2022 and 2025 over uncompressed, ROW and PAGE rows, delete bitmaps and delta stores:
+			// one element, or five, whose first three are bitmaps of slots as they were before the record -- rows whose
+			// versions are dropped, ghosts of aborted deletes made rows again, rows of aborted inserts removed with
+			// their slots (never met on a heap, where whether the slot's two bytes count is not known).
+			need(r.fixed_length >= 56, "a cleanup of versions too short");
+			need(els.size() == 1 || els.size() == 5, "a cleanup of versions of a form not known");
+			const uint32_t freed = U32(r.bytes + 48), rows = U32(r.bytes + 52);
+			uint32_t met = 0;
+			size_t bytes = 0;
+			size_t slots_freed = 0;
+			std::vector<size_t> removed;
+			for (size_t e = 0; e < std::min<size_t>(els.size(), 3); e++) {
+				for (size_t i = 0; i < els[e].length * size_t(8); i++) {
+					if (!((els[e].data[i / 8] >> (i % 8)) & 1)) {
+						continue;
+					}
+					need(i < p.slots.size() && !p.slots[i].empty(), "versions cleaned off an empty slot");
+					met++;
+					if (e == 2) {
+						bytes += p.slots[i].size();
+						slots_freed += 2;  // its slot too
+						removed.push_back(i);
+						continue;
+					}
+					const bool lob = u.kind == RecoveryUnit::Kind::Lob;
+					std::string row = WithoutVersion(p.slots[i], u.cd, "a cleanup of versions", lob);
+					bytes += p.slots[i].size() - row.size();
+					if (e == 1) {
+						need(IsGhost(row, u.cd), "a row made a row again that is no ghost");
+						row[0] = static_cast<char>((static_cast<uint8_t>(row[0]) & ~(u.cd ? 0x1c : 0x0e)) |
+												   (lob ? RECORD_BLOB_FRAGMENT << 1 : 0));
+					}
+					p.slots[i] = std::move(row);
+				}
+			}
+			for (size_t k = removed.size(); k-- > 0;) {
+				if (u.kind == RecoveryUnit::Kind::Heap) {
+					p.slots[removed[k]].clear();  // a heap's slot numbers are its rows' places: none moves
+				} else {
+					p.slots.erase(p.slots.begin() + static_cast<std::ptrdiff_t>(removed[k]));
+				}
+			}
+			// The bytes of a PAGE row are of its stored form, which is not held here (D8).
+			const bool counted = bytes + slots_freed == freed || (u.kind == RecoveryUnit::Kind::Heap && bytes == freed);
+			if (met != rows || (!counted && !(u.paged && !p.ci.empty()))) {
+				throw FormatError("a cleanup of versions off " + std::to_string(rows) + " rows, " +
+								  std::to_string(freed) + " bytes, that frees " + std::to_string(bytes + slots_freed) +
+								  " off " + std::to_string(met));
+			}
 			break;
 		}
 		case log_op::MODIFY_COLUMNS: {
@@ -2526,6 +2788,47 @@ private:
 	}
 
 	// ------------------------------------------------------------------ undo
+	// Under accelerated database recovery: whether the record writes its transaction's version tag -- the transaction's
+	// six bytes end it --, so the row keeps the version before (measured on 2019, 2022, 2025: every rowset's rows but
+	// sysrowsets', sysallocunits' and sysrscols', which are undone as ever: never asked by their bytes, where a small
+	// transaction id is a column's value as well).
+	static bool WritesVersionTag(const HeldRecord &h) {
+		if (h.unit == 3ull << 16 || h.unit == 5ull << 16 || h.unit == 7ull << 16) {
+			return false;  // sysrscols, sysrowsets, sysallocunits: fixed units in every database
+		}
+		uint8_t id[6];
+		PutU32(id, static_cast<uint32_t>(h.transaction));
+		PutU16(id + 4, static_cast<uint16_t>(h.transaction >> 32));
+		const LogRecord r = h.View();
+		if (r.op != log_op::INSERT_ROWS && r.op != log_op::DELETE_ROWS && r.op != log_op::MODIFY_ROW &&
+			r.op != log_op::MODIFY_COLUMNS) {
+			return false;
+		}
+		try {
+			for (const auto &e : RowLogElements(r, "a row record of the log tail")) {
+				const uint8_t *end = e.data + e.length;
+				for (const uint8_t *at = e.data; (at = std::search(at, end, id, id + sizeof(id))) != end; at++) {
+					// The tag's eight bytes before the id: its form's kind is 1, 2 or 3. A modify's image may begin
+					// inside the tag.
+					const size_t before = static_cast<size_t>(at - e.data);
+					if (before < 8) {
+						if (r.op == log_op::MODIFY_ROW || r.op == log_op::MODIFY_COLUMNS) {
+							return true;
+						}
+						continue;
+					}
+					const uint8_t kind = at[-4] & 0x1f;
+					if (kind >= 1 && kind <= 3) {
+						return true;
+					}
+				}
+			}
+		} catch (FormatError &) {
+			// Undo names it.
+		}
+		return false;
+	}
+
 	void Undo(const HeldRecord &h) {
 		if (h.context == CONTEXT_PFS) {
 			UndoPfs(h);
@@ -3231,6 +3534,7 @@ private:
 	Lsn reached_;
 	uint16_t reached_block_size_ = 0;
 	bool saw_checkpoint_ = false;
+	bool row_versions_ = false;	 // TailBounds::row_versions
 };
 
 }  // namespace
@@ -3956,6 +4260,16 @@ RecoveryPlan PlanCatalogRecovery(const CatalogModel &model) {
 	return plan;
 }
 
+RecoveryPlan PlanVersionStore(const CatalogModel &model) {
+	RecoveryPlan plan;
+	for (const auto &t : model.tables) {
+		if (t.type == "IT" && t.name.compare(0, 24, "persistent_version_store") == 0) {
+			AddUnits(t, plan);
+		}
+	}
+	return plan;
+}
+
 std::map<uint64_t, DefiningUnit> PlanDefining(const CatalogModel &model) {
 	std::map<uint64_t, DefiningUnit> defining;
 	// The catalog base tables whose rows say how a table is stored, the id each one's key leads with, and the bytes a
@@ -4033,7 +4347,12 @@ uint16_t StoredRecordLength(const uint8_t *page, uint16_t slot_count, uint16_t o
 		try {
 			CdRecord record;
 			ReadCdRecord(page, PAGE_SIZE, slot_array, offset, "a record under recovery", record);
-			return record.end;
+			size_t end = record.end;
+			if (record.header & CD_VERSION_TAG) {
+				end += VersionKeptBytes(page + offset + end - VERSION_TAG_SIZE,
+										slot_array - offset - end + VERSION_TAG_SIZE);
+			}
+			return static_cast<uint16_t>(end);
 		} catch (FormatError &) {
 			return 0;
 		}
@@ -4042,20 +4361,35 @@ uint16_t StoredRecordLength(const uint8_t *page, uint16_t slot_count, uint16_t o
 	if (type == RECORD_FORWARDING_STUB) {
 		return offset + 9u <= slot_array ? 9 : 0;
 	}
-	if (type == RECORD_BLOB_FRAGMENT) {
+	const uint8_t page_type = page[1];
+	if (type == RECORD_BLOB_FRAGMENT || (type == RECORD_GHOST_DATA && (page_type == 3 || page_type == 4))) {
 		if (offset + 4u > slot_array) {
 			return 0;
 		}
-		const uint16_t length = U16(page + offset + 2);
-		return length >= 4 && offset + static_cast<size_t>(length) <= slot_array ? length : 0;
+		size_t end = offset + static_cast<size_t>(U16(page + offset + 2));
+		if (end < offset + 4u || end > slot_array) {
+			return 0;
+		}
+		if ((page[offset] & 0x40) && end + VERSION_TAG_SIZE <= slot_array) {
+			end += VERSION_TAG_SIZE + VersionKeptBytes(page + end, slot_array - end);
+		}
+		return static_cast<uint16_t>(end - offset);
 	}
 	try {
 		const RecordView v = ReadRecord(page, PAGE_SIZE, slot_array, offset, "a record under recovery");
-		const uint16_t end = v.End();
-		return end && offset + static_cast<size_t>(end) <= slot_array ? end : 0;
+		size_t end = v.End();
+		if (end && (v.status_a & 0x40) && offset + end <= slot_array) {
+			end +=
+				VersionKeptBytes(page + offset + end - VERSION_TAG_SIZE, slot_array - offset - end + VERSION_TAG_SIZE);
+		}
+		return end && offset + end <= slot_array ? static_cast<uint16_t>(end) : 0;
 	} catch (FormatError &) {
 		return 0;
 	}
+}
+
+std::string RecordWithoutVersion(const std::string &record, bool cd, const char *what) {
+	return WithoutVersion(record, cd, what);
 }
 
 RecoveredPage RecoveredPage::FromCopy(const Page &copy, bool cd, bool paged) {
@@ -4093,11 +4427,16 @@ RecoveredPage RecoveredPage::FromCopy(const Page &copy, bool cd, bool paged) {
 			row_form.clear();
 			CdRecordRowForm(stored, &page_ci, row_form, scratch, "a page under recovery");
 			p.slots[i].assign(reinterpret_cast<const char *>(row_form.data()), row_form.size());
+			p.slots[i].append(reinterpret_cast<const char *>(bytes) + offset + stored.end, length - stored.end);
 		} else if (length) {
 			p.slots[i].assign(reinterpret_cast<const char *>(bytes) + offset, length);
 		} else if (offset >= PAGE_HEADER_SIZE && offset < PAGE_SIZE - 2 * static_cast<size_t>(count) &&
 				   IsVersionGhost(bytes[offset], p.cd)) {
-			// A version ghost (a row deleted under row versioning: no fixed part, E20): no row, an empty slot.
+			// A version ghost (a row deleted under row versioning: no fixed part, E20): no row, its first byte and its
+			// version tag, by which the row is found again when the delete is undone (accelerated database recovery).
+			if (offset + 1 + VERSION_TAG_SIZE <= PAGE_SIZE - 2 * static_cast<size_t>(count)) {
+				p.slots[i].assign(reinterpret_cast<const char *>(bytes) + offset, 1 + VERSION_TAG_SIZE);
+			}
 		} else if (offset != 0) {
 			// A slot that points at a record that does not read: taken as empty, a row would go missing (review of
 			// #724).
@@ -4124,13 +4463,23 @@ RecoveredPage RecoveredPage::Formatted(const PagePointer &id, uint64_t unit, uin
 	return p;
 }
 
-bool RecoveredPage::Render(std::vector<uint8_t> &out, std::string *why) const {
+bool RecoveredPage::Render(std::vector<uint8_t> &out, std::string *why, size_t size) const {
 	// A page that does not fit with its ghosts is rendered without them: each a freed slot (offset 0), which every
 	// reader passes over. A ghost is no row, and nothing reads a slot number after recovery (a clustered row's
 	// _mssql_rid is its key). Undo leaves an undone insert as a ghost (review of #773), so a row an older undo grew
 	// back may need the room the server's own ghost cleanup would have given.
 	if (!paged || ci.empty()) {
-		return RenderSlots(out, false, slots) || RenderSlots(out, true, slots);
+		if (RenderSlots(out, false, slots, size)) {
+			return true;
+		}
+		// The server gives a heap page's last slots back once they are empty, with no record of it (measured on 2022:
+		// 59 slots where the records name 82): where the rows need their room, and only there.
+		size_t used = slots.size();
+		while (used && slots[used - 1].empty()) {
+			used--;
+		}
+		const std::vector<std::string> kept(slots.begin(), slots.begin() + static_cast<std::ptrdiff_t>(used));
+		return RenderSlots(out, false, kept, size) || RenderSlots(out, true, kept, size);
 	}
 	if (!rendered.empty()) {
 		out = rendered;
@@ -4165,6 +4514,9 @@ bool RecoveredPage::Render(std::vector<uint8_t> &out, std::string *why) const {
 			bytes.clear();
 			const size_t length = encoder.Encode(row_form, bytes, "a record under recovery");
 			encoded[i].assign(reinterpret_cast<const char *>(bytes.data()), length < 9 ? 9 : length);
+			if ((row_form.header & CD_VERSION_TAG) && row_form.end < source->size()) {
+				encoded[i].append(*source, row_form.end, std::string::npos);  // what its version tag keeps
+			}
 		}
 	} catch (FormatError &e) {
 		if (why) {
@@ -4172,17 +4524,17 @@ bool RecoveredPage::Render(std::vector<uint8_t> &out, std::string *why) const {
 		}
 		return false;
 	}
-	return RenderSlots(out, false, encoded) || RenderSlots(out, true, encoded);
+	return RenderSlots(out, false, encoded, size) || RenderSlots(out, true, encoded, size);
 }
 
-bool RecoveredPage::RenderSlots(std::vector<uint8_t> &out, bool without_ghosts,
-								const std::vector<std::string> &records) const {
+bool RecoveredPage::RenderSlots(std::vector<uint8_t> &out, bool without_ghosts, const std::vector<std::string> &records,
+								size_t size) const {
 	const size_t n = records.size();
 	const bool with_ci = paged && !ci.empty();
-	if (PAGE_HEADER_SIZE + (with_ci ? ci.size() : 0) + 2 * n > PAGE_SIZE) {
+	if (PAGE_HEADER_SIZE + (with_ci ? ci.size() : 0) + 2 * n > size) {
 		return false;  // more slots than a page's slot array holds, empty ones too (fuzz_backup_recovery)
 	}
-	out.assign(PAGE_SIZE, 0);
+	out.assign(size, 0);
 	std::memcpy(out.data(), header.data(), RECOVERED_HEADER_BYTES);
 	size_t at = PAGE_HEADER_SIZE;
 	if (with_ci) {
@@ -4196,8 +4548,12 @@ bool RecoveredPage::RenderSlots(std::vector<uint8_t> &out, bool without_ghosts,
 	for (size_t i = 0; i < n; i++) {
 		const std::string &rec = records[i];
 		uint16_t offset = 0;
-		if (!rec.empty() && !(without_ghosts && IsGhost(rec, cd))) {
-			if (at + rec.size() + 2 * n > PAGE_SIZE) {
+		// Under accelerated database recovery a ghost whose version tag names a transaction may be a row yet: its
+		// delete an aborted one's.
+		const bool gone = without_ghosts && !rec.empty() && IsGhost(rec, cd) &&
+						  !(keep_versions && NamesTransaction(rec, cd, header[1] == 3 || header[1] == 4));
+		if (!rec.empty() && !gone) {
+			if (at + rec.size() + 2 * n > size) {
 				return false;
 			}
 			std::memcpy(out.data() + at, rec.data(), rec.size());
@@ -4205,13 +4561,13 @@ bool RecoveredPage::RenderSlots(std::vector<uint8_t> &out, bool without_ghosts,
 			at += rec.size();
 			ghosts += IsGhost(rec, cd) ? 1 : 0;
 		}
-		PutU16(out.data() + PAGE_SIZE - 2 - 2 * i, offset);
+		PutU16(out.data() + size - 2 - 2 * i, offset);
 	}
-	if (at + 2 * n > PAGE_SIZE) {
+	if (at + 2 * n > size) {
 		return false;
 	}
 	PutU16(out.data() + 22, static_cast<uint16_t>(n));
-	PutU16(out.data() + 28, static_cast<uint16_t>(PAGE_SIZE - at - 2 * n));
+	PutU16(out.data() + 28, static_cast<uint16_t>(size - at - 2 * n));
 	PutU16(out.data() + 30, static_cast<uint16_t>(at));
 	PutU32(out.data() + 40, lsn.vlf);
 	PutU32(out.data() + 44, lsn.block);

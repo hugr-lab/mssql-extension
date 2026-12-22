@@ -76,6 +76,8 @@ public:
 	void Add(uint64_t transaction);
 	//! The changes of its nested ids `first` to `last`: rolled back to a savepoint.
 	void AddNested(uint64_t transaction, uint32_t first, uint32_t last);
+	//! Every one `other` names: what a log backup's own log adds to its base's.
+	void Merge(const UndoneTransactions &other);
 	bool Empty() const {
 		return whole_.empty() && nested_.empty();
 	}

@@ -51,6 +51,12 @@ FIXTURES = (
     ("chain_shapes", "csh_full1.bak", "csh_*.[bt][ar][kn]", "k", ("false", "true"), 13),
     ("chain_damaged", "cdm_full.bak", "cdm_*.[bt][ar][kn]", "k", ("false", "true"), 3),
 )
+# Accelerated database recovery's (SQL Server 2019 on): aborted transactions whose rows stay on the pages.
+FIXTURES_2019 = (
+    ("adr", "adr_full.bak", "adr_*.bak", "a_key", ("false", "true"), 2),
+    ("adr_chain", "ac_full.bak", "ac_*.[bt][ar][kn]", "u", ("false", "true"), 8),
+    ("adr_on", "ao_full.bak", "ao_*.[bt][ar][kn]", "u", ("false", "true"), 5),
+)
 
 # The moves fixture's rows deleted for a cause between its first and last versions, by table, and none in any other
 # table of the newer state (moves_changes.sql:
@@ -381,6 +387,22 @@ def check_fixture(binary, directory, prefix, files, anchor, modes, fewest, failu
         if ok and guard and guard[0]["held"] is not True:
             print("compare_feed: WARNING: k's rows T1 updated lie, in c06's differential, on a page written again after "
                   "c03's checkpoint: the older state's watermark is not exercised on this version's fixture")
+    if prefix == "adr_chain":
+        # The states as copied: transactions open at ac_full's end that ended before ac_diff write no page, so the
+        # listing must name their tables as the table's own changes do.
+        full, diff = (sql_string(os.path.join(directory, f)) for f in ("ac_full.bak", "ac_diff.bak"))
+        for t in ("e_com", "e_rb"):
+            call = f"diff := {diff}, recovery := false)"
+            ok, r = session.query(
+                f"SELECT (SELECT count(*) FROM mssql_backup_table_changes({full}, 'dbo', '{t}', fuzzy := 'ignore', {call}) AS n, "
+                f"(SELECT count(*) FROM mssql_backup_changed_tables({full}, {call} WHERE name = '{t}' AND row_changes) "
+                "AS listed")
+            if not ok:
+                failures.append(f"{prefix} as copied {t}: {r.splitlines()[0] if r else 'failed'}")
+            elif int(r[0]["n"]) > 0 and int(r[0]["listed"]) != 1:  # a page that changed, its rows not, may list it
+                failures.append(f"{prefix} as copied {t}: {r[0]['n']} changes, listed {r[0]['listed']} times")
+            else:
+                print(f"  ok   {prefix} as copied {t}: {r[0]['n']} changes, listed {r[0]['listed']} times")
     print(f"compare_feed: {prefix}: {pairs} pairs of {len(versions)} versions")
     return pairs
 
@@ -432,7 +454,10 @@ def main():
     args = parser.parse_args()
     failures = []
     pairs = 0
-    for prefix, first, files, anchor, modes, fewest in FIXTURES:
+    # The server that made the fixtures (generate.sh's server.txt): its major version.
+    with open(os.path.join(args.dir, "server.txt"), encoding="utf-8") as f:
+        major = int(f.read().strip().split(".")[0])
+    for prefix, first, files, anchor, modes, fewest in FIXTURES + (FIXTURES_2019 if major >= 15 else ()):
         if not glob.glob(os.path.join(args.dir, first)):
             failures.append(f"{prefix}: no fixture in {args.dir} ({first})")
             continue

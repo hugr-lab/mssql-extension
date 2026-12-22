@@ -177,6 +177,11 @@ TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail,
 							   const std::vector<uint64_t> &units, const std::string &name, FuzzyMode mode,
 							   const char *function, const UnitRecords &records, FuzzinessMemo *memo = nullptr,
 							   const std::string &not_recovered = std::string());
+//! Accelerated database recovery: under fuzzy := 'error', refused by name when rows of aborted transactions may be
+//! read: in the copy, or -- `recovered` -- in the recovered state alone (OpenedCatalog::recovered_unresolved), which
+//! may resolve a row the copy does not. Under 'warn' the open, or RecoverCatalog, said so.
+void RequireResolved(const OpenedCatalog &catalog, const std::string &given, FuzzyMode mode, const char *function,
+					 bool recovered);
 //! CheckFuzzyUnits with the tail of `catalog`'s backup read for the statement (stage 5), through its files:
 //! what every function that reads a table's pages does before it reads them. A tail that cannot be read
 //! leaves the status unknown: refused under 'error', said under 'warn' (naming `given`, the table as the

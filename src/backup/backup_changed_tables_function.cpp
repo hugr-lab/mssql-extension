@@ -387,9 +387,10 @@ void TailUnits(ClientContext &context, const OpenedCatalog &catalog, const Catal
 //! JudgeRecovery over its verdict alone (RecoveredTableOf with no pages): CoverageOf, then, for a table one recovery
 //! does not cover, the copy's description against the final one (JudgeAsCopied; review of #811), unrecoverable in a
 //! log version (#813) -- "recovered", "unrecoverable" (a unit not exact, D7, or a table read as copied the tail
-//! described anew) or "not_recovered" (a guarded unit the tail changed, an internal table), and why, by state.
+//! described anew), "not_recovered" (a guarded unit the tail changed, an internal table) or "unknown" (accelerated
+//! database recovery: which rows are an aborted transaction's is not known), and why, by state.
 void Judge(ClientContext &context, ChangedTablesState &state, TableWork &t) {
-	std::string unrecoverable, not_recovered;
+	std::string unrecoverable, not_recovered, unresolved;
 	auto judge = [&](const OpenedCatalog &catalog, const std::shared_ptr<const RecoveredBackup> &stage,
 					 CopiedModel &copy, const CatalogTable &table, const char *which) {
 		RecoveryCoverage coverage;
@@ -408,6 +409,7 @@ void Judge(ClientContext &context, ChangedTablesState &state, TableWork &t) {
 		};
 		add(unrecoverable, coverage.unrecoverable);
 		add(not_recovered, coverage.not_recovered);
+		add(unresolved, catalog.recovered_unresolved);
 	};
 	if (t.new_table) {
 		judge(*state.states.new_catalog, state.new_stage, state.new_copy, *t.new_table, "the newer state");
@@ -421,6 +423,9 @@ void Judge(ClientContext &context, ChangedTablesState &state, TableWork &t) {
 	} else if (!not_recovered.empty()) {
 		t.status = "not_recovered";
 		t.reason = std::move(not_recovered);
+	} else if (!unresolved.empty()) {
+		t.status = "unknown";
+		t.reason = "rows of aborted transactions (accelerated database recovery) may be read: " + unresolved;
 	} else {
 		t.status = "recovered";
 	}
@@ -500,9 +505,11 @@ void PrepareLists(ClientContext &context, ChangedTablesState &state, TableWork &
 	// the full's, unchanged) -- and under recovery one whose allocation either recovery set; every page otherwise.
 	// Counted first, so the list is reserved at its size before it is made.
 	const PageIndex &own = state.states.new_catalog->pages->index;
+	const bool every = !state.states.same_full || ((state.new_store->Undone() || state.old_store->Undone()) &&
+												   ChangedByOpen(context, *state.states.old_catalog, *t.old_table));
 	auto may_change = [&](const PagePointer &p) {
 		PageLocation location;
-		return !state.states.same_full || own.LocateOwn(p.file, p.page, location) ||
+		return every || own.LocateOwn(p.file, p.page, location) ||
 			   (state.recovery &&
 				(AllocationRecovered(state.old_stage.get(), p) || AllocationRecovered(state.new_stage.get(), p)));
 	};

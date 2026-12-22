@@ -1354,6 +1354,7 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		// Decided at bind (BindCoverage), where a table not recovered was bound against the copy's catalog.
 		const std::string &why = data.unrecoverable;
 		const FuzzyMode mode = FuzzyModeOf(context, data.fuzzy, data.function.c_str());
+		RequireResolved(*data.catalog, data.schema + "." + data.table, mode, data.function.c_str(), true);
 		if (!why.empty()) {
 			if (mode == FuzzyMode::Error) {
 				throw InvalidInputException(

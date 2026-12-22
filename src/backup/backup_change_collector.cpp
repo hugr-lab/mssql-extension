@@ -18,8 +18,10 @@
 #include "backup/backup_hash.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_record_stager.hpp"
+#include "backup/backup_recovery.hpp"
 #include "backup/backup_reservation.hpp"
 #include "backup/backup_schema_changes.hpp"
+#include "backup/backup_versions.hpp"
 #include "backup/columnstore/cs_rowgroup.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/radix_partitioning.hpp"
@@ -311,7 +313,7 @@ std::vector<bool> NeededColumns(const RowsetLayout &layout, const PartitionCurso
 const std::vector<uint16_t> &RecordBounds(const Page &page, uint16_t slots) {
 	static thread_local std::vector<RecordSpan> spans;	// kept by the thread, page to page
 	static thread_local std::vector<uint16_t> bound;
-	RecordSpans(page.bytes.data(), PAGE_SIZE, slots, spans);
+	RecordSpans(page.bytes.data(), page.bytes.size(), slots, spans);
 	bound.assign(slots, 0);
 	for (size_t i = 0; i < spans.size(); i++) {
 		if (i > 0 && spans[i].offset == spans[i - 1].offset) {
@@ -335,7 +337,8 @@ struct SlotReader {
 		  page_compressed(layout.compression == 2),
 		  needed(std::move(needed_p)) {
 		if (page_compressed && (page.header.type_flags & 0x80)) {
-			ReadPageCompression(page.bytes.data(), PAGE_SIZE, PAGE_SIZE - 2u * slots, data.table.c_str(), page_ci);
+			ReadPageCompression(page.bytes.data(), page.bytes.size(), page.bytes.size() - 2u * slots,
+								data.table.c_str(), page_ci);
 		}
 	}
 
@@ -344,6 +347,7 @@ struct SlotReader {
 	bool Read(uint16_t slot, uint16_t offset) {
 		at.page = page.header.page_id;
 		at.slot = slot;
+		page.FirstPlace(slot, at.page, at.slot);
 		return layout.compression == 1 || page_compressed ? ReadCompressed(offset) : ReadFixed(slot);
 	}
 
@@ -373,7 +377,8 @@ private:
 							  std::to_string(offset) + " inside its compression information (to " +
 							  std::to_string(page_ci.end) + ")");
 		}
-		ReadCdRecord(page.bytes.data(), PAGE_SIZE, PAGE_SIZE - 2u * slots, offset, data.table.c_str(), cd);
+		ReadCdRecord(page.bytes.data(), page.bytes.size(), page.bytes.size() - 2u * slots, offset, data.table.c_str(),
+					 cd);
 		if (cd.kind == CdRecord::Kind::Ghost || cd.kind == CdRecord::Kind::Stub) {
 			return false;
 		}
@@ -387,7 +392,7 @@ private:
 	}
 
 	bool ReadFixed(uint16_t slot) {
-		fixed = ReadSlot(page.bytes.data(), PAGE_SIZE, slots, slot, data.table.c_str());
+		fixed = ReadSlot(page.bytes.data(), page.bytes.size(), slots, slot, data.table.c_str());
 		if (fixed.Type() != RECORD_PRIMARY && fixed.Type() != RECORD_FORWARDED) {
 			return false;
 		}
@@ -624,7 +629,7 @@ private:
 
 //! Slot `slot`'s record offset on `page`.
 uint16_t SlotOffset(const Page &page, uint16_t slot) {
-	const size_t pos = PAGE_SIZE - 2 - 2 * static_cast<size_t>(slot);
+	const size_t pos = page.bytes.size() - 2 - 2 * static_cast<size_t>(slot);
 	return static_cast<uint16_t>(page.bytes[pos] | (page.bytes[pos + 1] << 8));
 }
 
@@ -636,7 +641,7 @@ void ReadPageRows(const ScanBindData &data, const PartitionCursor &cursor, const
 	out.clear();
 	const RowsetLayout &layout = *cursor.layout;
 	const uint16_t slots = page.header.slot_count;
-	if (static_cast<size_t>(slots) * 2 + PAGE_HEADER_SIZE > PAGE_SIZE) {
+	if (static_cast<size_t>(slots) * 2 + PAGE_HEADER_SIZE > page.bytes.size()) {
 		throw FormatError("backup: page " + page.header.page_id.ToString() + " has " + std::to_string(slots) +
 						  " slots, more than an 8 KB page holds");
 	}
@@ -1477,8 +1482,13 @@ public:
 				layouts.insert(LayoutForm(layout));
 			}
 		}
-		form_.by_value = form_.by_value || layouts.size() > 1;
+		// And under accelerated database recovery: a heap's row an aborted transaction moved is the same row in a
+		// record of another form (its first place in it), the values the same.
+		form_.by_value =
+			form_.by_value || layouts.size() > 1 || now.data.Store().Undone() || before->data.Store().Undone();
 		watermark_ = data.states.old_watermark;
+		older_undone_ = data.states.same_full && (now.data.Store().Undone() || before->data.Store().Undone()) &&
+						ChangedByOpen(context_, *before->data.catalog, *before->data.entry);
 		// Spec 089 PR 1c (D3): a rowset a TRUNCATE emptied, or a SWITCH OUT took, is read whole -- its older rows
 		// deleted
 		// (`cause`), a truncated one's newer rows inserted --, none of them paired with another row: a reload may take
@@ -1881,7 +1891,7 @@ private:
 			return true;
 		}
 		PageLocation location;
-		if (now_.data.catalog->pages->index.LocateOwn(p.file, p.page, location)) {
+		if (older_undone_ || now_.data.catalog->pages->index.LocateOwn(p.file, p.page, location)) {
 			return true;
 		}
 		if (!data_.recovery) {
@@ -1917,7 +1927,8 @@ private:
 		const PageStore &store = side.data.Store();
 		try {
 			try {
-				return ReadUnitDataPage(store, *side.cursors[partition].unit, p, name_, out);
+				return ReadUnitDataPage(store, *side.cursors[partition].unit, p, name_, out) &&
+					   PutInState(out, side.cursors[partition].layout->compression, name_);
 			} catch (ZeroCopyError &e) {
 				if (!side.data.recovered) {
 					throw;	// ThrowChangesError asks the tail about it
@@ -2187,7 +2198,8 @@ private:
 		// value stored off row may have changed under one (its record the same, its LOB pages not).
 		// On a PAGE page a record's bytes mean what its page's compression information says: unchanged bytes
 		// are an unchanged row only beside an unchanged record of it (spec 086 PR 2).
-		const bool skip_same = live && old_live && !lob_changed_ && SameCompressionInfo(task.old_page, task.page);
+		const bool skip_same = live && old_live && !lob_changed_ && task.page.bytes.size() == PAGE_SIZE &&
+							   task.old_page.bytes.size() == PAGE_SIZE && SameCompressionInfo(task.old_page, task.page);
 		if (skip_same) {
 			SameRecords(task.old_page.bytes.data(), task.old_page.header.slot_count, task.page.bytes.data(),
 						task.page.header.slot_count, PAGE_SIZE, now_.data.entry->shape == TableShape::Heap,
@@ -2465,6 +2477,10 @@ private:
 	std::string name_;
 	bool sha256_;
 	Lsn watermark_;
+	//! Accelerated database recovery, a differential over the older state's full: a transaction open at the older
+	//! state's end had changed the table. Its rows are on the full's pages, undone in the older state; its COMMIT (or,
+	//! the copies read as they are, its abort) writes no page, so no page the differential holds says so.
+	bool older_undone_ = false;
 	LobPageFetch new_fetch_, old_fetch_;
 	PageOwnerIndex old_owners_, new_owners_;
 	std::vector<uint64_t> changed_lob_;	 // PageKeyOf, sorted
@@ -2552,6 +2568,98 @@ bool ChangeCollector::TakePlaced(ClientContext &context, std::vector<ChangeItem>
 }
 void ChangeCollector::ReleaseItems(uint64_t bytes) {
 	impl_->ReleaseItems(bytes);
+}
+
+bool PutInState(Page &page, int compression, const std::string &what) {
+	page.moved.clear();	 // the page read before into the same object
+	if (!page.versions) {
+		return true;
+	}
+	PageVersions versions;
+	VersionResolver *resolver = versions.Of(page);
+	if (!resolver) {
+		return true;
+	}
+	const bool cd = compression != 0;
+	const TaggedForm form = cd ? TaggedForm::Compressed : TaggedForm::FixedVar;
+	const std::string where = "backup: page " + page.header.page_id.ToString() + " of " + what;
+	// Recovery's page: its slots' records, a PAGE page's in ROW form against its compression information.
+	RecoveredPage state = RecoveredPage::FromCopy(page, cd, compression == 2);
+	ResolvedRecord resolved;
+	bool any = false;
+	for (size_t slot = 0; slot < state.slots.size(); slot++) {
+		std::string &record = state.slots[slot];
+		if (record.empty()) {
+			continue;  // a freed slot
+		}
+		const uint8_t *bytes = reinterpret_cast<const uint8_t *>(record.data());
+		const uint8_t type = cd ? (*bytes >> 2) & 7 : (*bytes >> 1) & 7;
+		if (type == (cd ? CD_TYPE_STUB : RECORD_FORWARDING_STUB) || !PageVersions::Tagged(bytes, form)) {
+			continue;
+		}
+		any = true;
+		RecordPlace place;
+		place.file = page.header.page_id.file;
+		place.page = page.header.page_id.page;
+		place.slot = static_cast<uint16_t>(slot);
+		resolver->Resolve(bytes, record.size(), form, what.c_str(), resolved, &place);
+		switch (resolved.outcome) {
+		case ResolvedRecord::Outcome::NoRow:
+			record.clear();
+			break;
+		case ResolvedRecord::Outcome::Rebuilt:
+			// A moved row's version may be from before the move, with no back pointer: its first place, by the page's
+			// own record, is kept beside the page.
+			if (resolved.moved || type == (cd ? CD_TYPE_FORWARDED : RECORD_FORWARDED)) {
+				Page::MovedRow m;
+				m.slot = static_cast<uint16_t>(slot);
+				if (resolved.moved) {
+					m.home.file = resolved.home.file;
+					m.home.page = resolved.home.page;
+					m.home_slot = resolved.home.slot;
+				} else if (cd) {
+					CdRecord stored;
+					ReadCdBytes(bytes, record.size(), what.c_str(), stored);
+					stored.BackPointer(m.home.page, m.home.file, m.home_slot);
+				} else {
+					const RowLocation home =
+						ForwardedFrom(ReadRecordBytes(bytes, record.size(), 0, what.c_str()), what);
+					m.home = home.page;
+					m.home_slot = home.slot;
+				}
+				page.moved.push_back(m);
+			}
+			record = RecordWithoutVersion(
+				std::string(reinterpret_cast<const char *>(resolved.bytes.data()), resolved.bytes.size()), cd,
+				what.c_str());
+			break;
+		case ResolvedRecord::Outcome::AsStored:
+			record = RecordWithoutVersion(record, cd, what.c_str());
+			break;
+		case ResolvedRecord::Outcome::NotFound:
+			throw FormatError(where + " slot " + std::to_string(slot) +
+							  ": the row's version is not found: " + resolved.why);
+		}
+	}
+	if (!any) {
+		return true;
+	}
+	std::vector<uint8_t> out(PAGE_SIZE, 0);
+	std::string why;
+	// The rows an aborted transaction shrank may have given their room to others since: with their versions before it
+	// the page takes more than 8 KB. No page of the database, only the readers' here: laid out in as much as a slot's
+	// offset reaches.
+	static constexpr size_t WIDE_PAGE_SIZE = 65536;
+	if (!state.Render(out, &why) && !(why.empty() && state.Render(out, &why, WIDE_PAGE_SIZE))) {
+		throw FormatError(where +
+						  ": its rows in the state's versions (accelerated database recovery) are not laid out" +
+						  (why.empty() ? "" : " (" + why + ")"));
+	}
+	page.bytes = std::move(out);
+	page.header.slot_count = static_cast<uint16_t>(
+		page.bytes[22] | (page.bytes[23] << 8));  // as rendered: Render may drop trailing empty slots
+	page.versions = nullptr;
+	return true;
 }
 
 }  // namespace backup

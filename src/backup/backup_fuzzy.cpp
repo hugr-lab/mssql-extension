@@ -2,6 +2,7 @@
 
 #include "backup/backup_fuzzy.hpp"
 
+#include "backup/backup_boot.hpp"
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_catalog_model.hpp"
 #include "backup/backup_page.hpp"
@@ -86,6 +87,7 @@ public:
 			return;	 // LastLSN is the next record after the backup's (HEADERONLY): not the backup's
 		}
 		NoteRecord(r);
+		NoteVersions(r);
 		summary_.aborted.Take(r);
 		if (r.transaction == 0) {
 			// A record of no transaction (id 0) is the system's own work on the page, which no transaction of
@@ -174,6 +176,37 @@ private:
 		}
 	}
 
+	//! What accelerated database recovery writes beside the rows' changes (FuzzySummary::version_units).
+	void NoteVersions(const LogRecord &r) {
+		if (!r.has_page) {
+			return;
+		}
+		if (r.op == log_op::MODIFY_ROW && r.file == 1 && r.page == 9 && r.fixed_length >= 60) {
+			const size_t offset = static_cast<size_t>(r.bytes[56] | (r.bytes[57] << 8));
+			try {
+				const auto els = RowLogElements(r, "a boot page's change");
+				if (els.size() >= 2 && offset <= BOOT_ADR_AT && BOOT_ADR_AT < offset + els[1].length) {
+					const uint8_t byte = els[1].data[BOOT_ADR_AT - offset];
+					summary_.row_versions = summary_.row_versions || (byte & 3) != 0;
+					summary_.versions_on = byte & 1;
+				}
+			} catch (FormatError &) {
+				// Recovery's redo names it.
+			}
+			return;
+		}
+		if (!r.has_allocation_unit || !(r.op == log_op::REVERT_ROW || r.op == log_op::STRIP_VERSIONS ||
+										(r.context == log_context::VERSION_STORE && IsRowOperation(r.op)))) {
+			return;
+		}
+		auto made = summary_.version_units.emplace(r.allocation_unit, FuzzySummary::VersionChanges());
+		auto &unit = made.first->second;
+		const size_t sketch = made.second ? 0 : unit.pages.MemoryBytes();
+		unit.changes++;
+		unit.pages.Add(PageKeyOf(r));
+		summary_.version_bytes += (made.second ? FuzzySummary::UNIT_BYTES : 0) + unit.pages.MemoryBytes() - sketch;
+	}
+
 	static void Begin(FuzzySummary::Transaction &t, const LogRecord &r) {
 		t.state = FuzzySummary::State::Open;
 		t.begin = r.lsn;
@@ -256,7 +289,7 @@ PageState CopyOf(const PageStore &pages, uint64_t key, Page &copy) {
 }  // namespace
 
 size_t FuzzySummary::FixedBytes(const FuzzySummary &summary) {
-	return sizeof(summary) + summary.aborted.Undone().MemoryBytes() +
+	return sizeof(summary) + summary.aborted.Undone().MemoryBytes() + summary.version_bytes +
 		   summary.transactions.size() * (sizeof(Transaction) + 48) +
 		   summary.formatted.size() * (sizeof(uint64_t) + 2 * sizeof(void *)) +
 		   summary.formatted.bucket_count() * sizeof(void *);

@@ -98,11 +98,31 @@ class UndoneTransactions;
 
 //! A live page's latest copy, with its header.
 struct Page {
-	std::vector<uint8_t> bytes;	 // PAGE_SIZE
+	//! PAGE_SIZE; more only of a page the change functions put in its state's rows (PutInState), whose earlier versions
+	//! no longer fit 8 KB: laid out as a page is, the slot array at its end.
+	std::vector<uint8_t> bytes;
 	PageHeader header;
 	//! The store it was read from, when that store's state undoes transactions whose rows are still on its pages
 	//! (PageStore::UseUndone): what its records are resolved by (backup_versions.hpp's PageVersions). Null otherwise.
 	const PageStore *versions = nullptr;
+	//! The first places of rows moved within their heap whose record here does not name it: PutInState's, of a moved
+	//! row whose delete was undone, rebuilt from a version of before the move.
+	struct MovedRow {
+		uint16_t slot = 0;
+		PagePointer home;
+		uint16_t home_slot = 0;
+	};
+	std::vector<MovedRow> moved;
+	//! Where the row of `slot` was first, into `at` and `at_slot`, when `moved` holds it.
+	void FirstPlace(uint16_t slot, PagePointer &at, uint16_t &at_slot) const {
+		for (const auto &m : moved) {
+			if (m.slot == slot) {
+				at = m.home;
+				at_slot = m.home_slot;
+				return;
+			}
+		}
+	}
 };
 
 //! What the backup holds of a page.

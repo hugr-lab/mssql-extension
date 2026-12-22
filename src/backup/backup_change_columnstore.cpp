@@ -242,7 +242,7 @@ bool ReadBitmapPage(ClientContext &context, const ChangeSide &side, const SysAll
 	const PageStore &store = side.data.Store();
 	try {
 		try {
-			return ReadUnitDataPage(store, unit, at, what, out);
+			return ReadUnitDataPage(store, unit, at, what, out) && PutInState(out, 2, what);
 		} catch (ZeroCopyError &e) {
 			if (!side.data.recovered) {
 				throw;

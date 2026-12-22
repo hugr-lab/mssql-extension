@@ -271,8 +271,8 @@ void OpenChangesStates(ClientContext &context, TableChangesBindData &data) {
 //! checks the one it reads -- a WARNING each under 'warn', refused by name under 'error'. One state: nothing
 //! is read, nothing checked. At init, as the scan's: a DESCRIBE reads no tail (review of #591).
 void CheckChangesFuzzy(ClientContext &context, const TableChangesBindData &data) {
-	if (data.states.same || data.recovery) {
-		return;	 // under recovery both states are what RESTORE gives, or the call is refused (RecoverSide)
+	if (data.states.same) {
+		return;
 	}
 	std::string fuzzy = data.fuzzy;
 	if (fuzzy.empty() && data.paths.size() == 1) {
@@ -281,6 +281,13 @@ void CheckChangesFuzzy(ClientContext &context, const TableChangesBindData &data)
 	}
 	const FuzzyMode mode = FuzzyModeOf(context, fuzzy, data.function);
 	const std::string given = data.schema + "." + data.table;
+	if (data.recovery) {
+		// Both states are what RESTORE gives, or the call is refused (RecoverSide): but for the aborted transactions
+		// not known, or their versions.
+		RequireResolved(*data.states.new_catalog, given, mode, data.function, true);
+		RequireResolved(*data.states.old_catalog, given, mode, data.function, true);
+		return;
+	}
 	const std::string name = data.new_table->schema_name + "." + data.new_table->name;
 	CheckStatementFuzzy(context, *data.states.new_catalog, BaseUnitsOf(*data.new_table), name + " (the newer state)",
 						given, mode, data.function);
@@ -672,11 +679,13 @@ struct ChangeRowReader {
 		}
 		at.page = page.header.page_id;
 		at.slot = item.slot;
+		page.FirstPlace(item.slot, at.page, at.slot);
 		if (layout.compression == 1 || layout.compression == 2) {
 			ReadCompressed(item, row, at);
 			return;
 		}
-		fixed = ReadSlot(page.bytes.data(), PAGE_SIZE, page.header.slot_count, item.slot, side.data.table.c_str());
+		fixed =
+			ReadSlot(page.bytes.data(), page.bytes.size(), page.header.slot_count, item.slot, side.data.table.c_str());
 		if (fixed.Type() == RECORD_FORWARDED) {
 			at = ForwardedFrom(fixed, layout.table);
 		}
@@ -695,23 +704,24 @@ private:
 			throw FormatError("backup: page " + item.page.ToString() + " of " + name +
 							  " is no longer a data page of the table on its second read");
 		}
+		PutInState(page, layout.compression, name);
 		have = true;
 		page_ci.present = false;
 		if (layout.compression == 2 && (page.header.type_flags & 0x80)) {
-			ReadPageCompression(page.bytes.data(), PAGE_SIZE, PAGE_SIZE - 2u * page.header.slot_count,
+			ReadPageCompression(page.bytes.data(), page.bytes.size(), page.bytes.size() - 2u * page.header.slot_count,
 								side.data.table.c_str(), page_ci);
 		}
 	}
 
 	void ReadCompressed(const ChangeItem &item, RowRecord &row, RowLocation &at) {
-		const size_t pos = PAGE_SIZE - 2 - 2 * static_cast<size_t>(item.slot);
+		const size_t pos = page.bytes.size() - 2 - 2 * static_cast<size_t>(item.slot);
 		const uint16_t offset = static_cast<uint16_t>(page.bytes[pos] | (page.bytes[pos + 1] << 8));
 		if (page_ci.present && offset < page_ci.end) {
 			throw FormatError("backup: page " + item.page.ToString() + " has a record at offset " +
 							  std::to_string(offset) + " inside its compression information (to " +
 							  std::to_string(page_ci.end) + ")");
 		}
-		ReadCdRecord(page.bytes.data(), PAGE_SIZE, PAGE_SIZE - 2u * page.header.slot_count, offset,
+		ReadCdRecord(page.bytes.data(), page.bytes.size(), page.bytes.size() - 2u * page.header.slot_count, offset,
 					 side.data.table.c_str(), cd);
 		if (cd.kind == CdRecord::Kind::Forwarded) {
 			cd.BackPointer(at.page.page, at.page.file, at.slot);

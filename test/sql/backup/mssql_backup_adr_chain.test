@@ -1,0 +1,102 @@
+# name: test/sql/backup/mssql_backup_adr_chain.test
+# description: log versions of a database whose accelerated database recovery is turned on and off inside the log chain: aborted transactions' rows stay on the pages, and every version and every step between two is without them
+# group: [mssql]
+#
+# test/backup/gen/adr_on.sql (the committed sample, SQL Server 2025; each version compared with RESTORE on 2019, 2022 and
+# 2025 in the oracle lane, compare_rows.sh's RECOVERY_CHAIN_ADR, beside adr_chain). What the rows are is the script's.
+# No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '16GB';
+
+statement ok
+ATTACH 'test/data/backup/adr_on/ao_*.[bt][ar][kn]' AS h (TYPE mssql_backup, history true, recovery true, fuzzy 'error');
+
+query I
+SELECT count(*) FROM h.snapshots();
+----
+5
+
+# 1: the full. 2: an aborted transaction over every table, nothing else. 3: v = 3 where id % 4 = 0, and a heap's rows
+# deleted, then an aborted one over them. 4: v = 5 where id % 6 = 0, then a plain rollback, the setting off again
+query IIIIIII
+SELECT 1, count(*), count(DISTINCT id), count(*) FILTER (v = 1), count(*) FILTER (v = 3), count(*) FILTER (v = 5), count(*) FILTER (s IS DISTINCT FROM repeat('a', 60)) FROM h.dbo.u AT (VERSION => 1)
+UNION ALL
+SELECT 2, count(*), count(DISTINCT id), count(*) FILTER (v = 1), count(*) FILTER (v = 3), count(*) FILTER (v = 5), count(*) FILTER (s IS DISTINCT FROM repeat('a', 60)) FROM h.dbo.u AT (VERSION => 2)
+UNION ALL
+SELECT 3, count(*), count(DISTINCT id), count(*) FILTER (v = 1), count(*) FILTER (v = 3 AND id % 4 = 0), count(*) FILTER (v = 5), count(*) FILTER (s IS DISTINCT FROM repeat('a', 60)) FROM h.dbo.u AT (VERSION => 3)
+UNION ALL
+SELECT 4, count(*), count(DISTINCT id), count(*) FILTER (v = 1), count(*) FILTER (v = 3 AND id % 4 = 0), count(*) FILTER (v = 5 AND id % 6 = 0), count(*) FILTER (s IS DISTINCT FROM repeat('a', 60)) FROM h.dbo.u AT (VERSION => 4)
+ORDER BY 1;
+----
+1	1200	1200	1200	0	0	0
+2	1200	1200	1200	0	0	0
+3	1200	1200	900	300	0	0
+4	1200	1200	800	200	200	0
+
+query IIII
+SELECT 1, count(*), count(DISTINCT id), count(*) FILTER (v <> 1 OR s IS DISTINCT FROM repeat('a', 60)) FROM h.dbo.h AT (VERSION => 1)
+UNION ALL
+SELECT 2, count(*), count(DISTINCT id), count(*) FILTER (v <> 1 OR s IS DISTINCT FROM repeat('a', 60)) FROM h.dbo.h AT (VERSION => 2)
+UNION ALL
+SELECT 3, count(*), count(DISTINCT id), count(*) FILTER (v <> 1 OR s IS DISTINCT FROM repeat('a', 60) OR id % 7 = 0) FROM h.dbo.h AT (VERSION => 3)
+UNION ALL
+SELECT 4, count(*), count(DISTINCT id), count(*) FILTER (v <> 1 OR s IS DISTINCT FROM repeat('a', 60) OR id % 7 = 0) FROM h.dbo.h AT (VERSION => 4)
+ORDER BY 1;
+----
+1	1200	1200	0
+2	1200	1200	0
+3	1029	1029	0
+4	1029	1029	0
+
+# 5: the setting off, a transaction open: its rows carry no versions and are undone as without it, though one key of dbo.w
+# is the transaction's id, which a version tag ends in
+query III
+SELECT count(*), count(DISTINCT id), count(*) FILTER (v <> 1) FROM h.dbo.w AT (VERSION => 5);
+----
+6000	6000	0
+
+query I
+SELECT count(*) FROM (FROM h.dbo.u AT (VERSION => 5) EXCEPT ALL FROM h.dbo.u AT (VERSION => 4));
+----
+0
+
+# The steps: what committed alone. The aborted transaction moved rows of the heap to other pages: no row of it is
+# deleted and inserted again, and each change's _mssql_rid is the scan's
+query III
+SELECT change_type, v, count(*) FROM mssql_backup_table_changes('h', 'dbo', 'u', start_version := 1, end_version := 3) GROUP BY ALL ORDER BY ALL;
+----
+update_postimage	3	300
+update_preimage	1	300
+
+query II
+SELECT count(*), count(DISTINCT id) FROM mssql_backup_table_changes('h', 'dbo', 'h', start_version := 1, end_version := 2) WHERE change_type IN ('insert', 'delete');
+----
+0	0
+
+query II
+SELECT count(*) FILTER (id % 7 = 0), count(*) FILTER (id % 7 <> 0) FROM mssql_backup_table_changes('h', 'dbo', 'h', start_version := 1, end_version := 3) WHERE change_type IN ('insert', 'delete');
+----
+171	0
+
+query I
+SELECT count(*) FROM mssql_backup_table_changes('h', 'dbo', 'h', start_version := 1, end_version := 3) c
+WHERE change_type = 'update_postimage' AND NOT EXISTS (SELECT 1 FROM mssql_backup_scan('h', 'dbo', 'h', version := 3) n WHERE n._mssql_rid = c._mssql_rid AND n.id = c.id);
+----
+0
+
+# A differential over a full (the adr sample): an aborted transaction shrank rows of a heap and others took their room,
+# so the rows before it fill more than the page they lie on. Only the committed DELETE (id % 50) is listed: no row the
+# aborted transactions moved, none with equal values
+query III
+SELECT change_type, count(*), count(*) FILTER (id % 50 <> 0) FROM mssql_backup_table_changes('test/data/backup/adr/adr_full.bak', 'dbo', 'a_heap', diff := 'test/data/backup/adr/adr_diff.bak') GROUP BY ALL ORDER BY ALL;
+----
+delete	30	0
+
+query II
+SELECT change_type, count(*) FROM mssql_backup_table_changes('test/data/backup/adr/adr_full.bak', 'dbo', 'a_heap_row', diff := 'test/data/backup/adr/adr_diff.bak') GROUP BY ALL ORDER BY ALL;
+----
+update_postimage	166
+update_preimage	166

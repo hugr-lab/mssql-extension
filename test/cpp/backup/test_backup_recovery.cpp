@@ -218,7 +218,11 @@ static void RecordChecks() {
 			  "a heap insert past a page's slot array is refused");
 		RecoveredPage many = DataPage({IntRow(1)});
 		many.slots.resize(5001);
-		Check(!many.Render(rendered), "a page of 5001 slots, empty ones but one, does not render");
+		many.slots[5000] = IntRow(2);
+		Check(!many.Render(rendered), "a page of 5001 slots, empty ones but two, does not render");
+		many.slots[5000].clear();
+		Check(many.Render(rendered) && rendered[22] == 1 && rendered[23] == 0,
+			  "with its last slots empty it renders without them, as the server gives them back");
 	}
 
 	std::cout << "Redo of one record over a clustered page" << std::endl;
@@ -1803,7 +1807,8 @@ static void RecoveryChecks() {
 
 	std::cout << "A copy's records" << std::endl;
 	{
-		// A version ghost (a row deleted under row versioning: no fixed part) is no row: an empty slot.
+		// A version ghost (a row deleted under row versioning: no fixed part) is no row: its slot keeps
+		// its first byte and version tag, by which accelerated database recovery finds the row again.
 		RecoveredPage versioned =
 			DataPage({IntRow(1), std::string("\x4e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 14)});
 		bool read = true;
@@ -1813,7 +1818,9 @@ static void RecoveryChecks() {
 		} catch (FormatError &) {
 			read = false;
 		}
-		Check(read && Ints(back) == "1,-", "a version ghost read as an empty slot: " + Ints(back));
+		Check(read && back.slots.size() == 2 && back.slots[1].size() == 15 &&
+				  (static_cast<uint8_t>(back.slots[1][0]) & 0x4e) == 0x4e,
+			  "a version ghost keeps its first byte and its tag, no row");
 		RecoveredPage damaged = DataPage({IntRow(1), std::string("\x10\x00\xff\x7f", 4)});
 		bool refused = false;
 		try {
@@ -2967,6 +2974,110 @@ static void RowCompressionChecks() {
 		Check(RecoveryIndexKey(u, reinterpret_cast<const uint8_t *>(row.data()), row.size()).empty() &&
 				  RecoveryKeyOf(u, Hex("190112e5")).empty() && RecoveryKeyOf(u, Hex("0102")).empty(),
 			  "a row is no key element, a key element no row, a short record no key");
+	}
+
+	std::cout << "ROW compression: version tags in redo (accelerated database recovery)" << std::endl;
+	{
+		const RecoveryUnit u = PlannedUnit(CdIntColumns(), 1);
+		// The deleting transaction's: a delete that changed no byte (kind 1, nothing kept), transaction 0x10d6.
+		const std::string tag = Hex("010000000100fcffd61000000000");
+		const std::string row = CdRowOf(1, 1);	// shorter than a record's 9 bytes: padded
+		const std::string body = row.substr(0, 5);
+		RecoveredPage p = DataPage({row, CdRowOf(2, 1000)});
+		p.cd = true;
+		Check(Redo(p, Row(log_op::DELETE_ROWS, GHOST, 0, {AsBytes(row), AsBytes(tag), Bytes()}), u).empty() &&
+				  p.slots[0].size() == body.size() + 14 && p.slots[0].substr(1) == body.substr(1) + tag &&
+				  (p.slots[0][0] & 0x1f) == 0x0f,
+			  "a short row made a ghost has its tag at its values' end, not after its padding (2019): " +
+				  std::to_string(p.slots[0].size()) + " bytes");
+		// The cleaner's delete logs no tag: the row is gone for every reader, whatever its tag named.
+		Check(Redo(p, Row(log_op::DELETE_ROWS, GHOST, 0, {AsBytes(row), Bytes(), Bytes()}), u).empty() &&
+				  p.slots[0].size() == body.size() + 14 && p.slots[0].substr(body.size() + 8) == std::string(6, '\0'),
+			  "a ghost made with no tag names no transaction any more, its size kept");
+		// 0x40: a whole record in a ghost's place.
+		BuiltRecord whole = Row(log_op::MODIFY_ROW, CLUSTERED, 0, {AsBytes(row), AsBytes(CdRowOf(1, 1001)), Bytes()}, 0,
+								static_cast<uint16_t>(row.size()));
+		whole.bytes[61] = 0x40;
+		Check(Redo(p, whole, u).empty() && p.slots[0] == CdRowOf(1, 1001), "a whole record takes a ghost's place");
+	}
+
+	std::cout << "Rows put back and cleaned of their versions (accelerated database recovery)" << std::endl;
+	{
+		constexpr uint8_t CLEANUP = 0x1a;
+		RecoveryUnit clustered, heap;
+		clustered.kind = RecoveryUnit::Kind::Clustered;
+		const std::string tag = Hex("010000000100fcffd61000000000");
+		auto tagged = [&](uint32_t v, uint8_t type) {
+			std::string r = IntRow(v);
+			r[0] = static_cast<char>(0x50 | (type << 1));
+			return r + tag;
+		};
+		// REVERT_ROW: the committed record whole; an empty one takes the row away, its slot too but on a heap.
+		RecoveredPage p = DataPage({tagged(1, 0), tagged(2, 0), IntRow(3)});
+		Check(Redo(p, Row(log_op::REVERT_ROW, CLUSTERED, 0, {AsBytes(IntRow(9))}), clustered).empty() &&
+				  Redo(p, Row(log_op::REVERT_ROW, CLUSTERED, 1, {Bytes()}), clustered).empty() && Ints(p) == "9,3",
+			  "a row put back, an aborted insert's taken away with its slot: " + Ints(p));
+		RecoveredPage h = DataPage({tagged(1, 0), IntRow(2)});
+		Check(Redo(h, Row(log_op::REVERT_ROW, 0x01, 0, {Bytes()}), heap).empty() &&
+				  Redo(h, Row(log_op::REVERT_ROW, 0x01, 3, {AsBytes(IntRow(4))}), heap).empty() && Ints(h) == "-,2,-,4",
+			  "on a heap the slot stays, and one past the last is made: " + Ints(h));
+		Check(!Redo(p, Row(log_op::REVERT_ROW, CLUSTERED, 7, {AsBytes(IntRow(9))}), clustered).empty(),
+			  "a row put back past the page's slots: refused");
+
+		// STRIP_VERSIONS: three bitmaps of slots -- a version dropped, a ghost a row again, a row removed.
+		const size_t row = IntRow(1).size();
+		auto strip = [&](uint32_t freed, uint32_t rows) {
+			BuiltRecord b = Row(log_op::STRIP_VERSIONS, CLEANUP, 0, {{0x01}, {0x02}, {0x04}, Bytes(), Bytes()});
+			for (int i = 0; i < 4; i++) {
+				b.bytes[48 + i] = static_cast<uint8_t>(freed >> (8 * i));
+				b.bytes[52 + i] = static_cast<uint8_t>(rows >> (8 * i));
+			}
+			return b;
+		};
+		auto rows_of = [&]() {
+			return DataPage({tagged(1, 0), tagged(2, RECORD_GHOST_DATA), tagged(3, 0), IntRow(4)});
+		};
+		const uint32_t freed = static_cast<uint32_t>(14 + 14 + row + 14 + 2);
+		RecoveredPage c = rows_of();
+		Check(Redo(c, strip(freed, 3), clustered).empty() && c.slots.size() == 3 && c.slots[0] == IntRow(1) &&
+				  c.slots[1] == IntRow(2) && c.slots[2] == IntRow(4),
+			  "versions dropped, a ghost made a row again, an aborted insert's row removed with its slot: " + Ints(c));
+		RecoveredPage hc = rows_of();
+		Check(Redo(hc, strip(freed, 3), heap).empty() && Ints(hc) == "1,2,-,4", "on a heap no slot moves: " + Ints(hc));
+		RecoveredPage wrong = rows_of(), fewer = rows_of();
+		Check(!Redo(wrong, strip(freed + 1, 3), clustered).empty() && !Redo(fewer, strip(freed, 2), clustered).empty(),
+			  "bytes or rows other than the record counts: refused");
+
+		// A delete whose version tag is neither absent nor 14 bytes is not taken for a final one.
+		RecoveredPage d = DataPage({tagged(1, 0)});
+		Check(!Redo(d, Row(log_op::DELETE_ROWS, GHOST, 0, {AsBytes(tagged(1, 0)), Bytes(20), Bytes()}), clustered)
+				   .empty(),
+			  "a delete's version tag of a form not known: refused");
+
+		// A page that does not fit with its ghosts: one whose tag names a transaction is kept only under accelerated
+		// database recovery, one whose tag names none never.
+		auto big = [&](uint8_t type, const std::string &t) {
+			std::string r(4003, 'x');
+			r[0] = static_cast<char>((t.empty() ? 0x10 : 0x50) | (type << 1));
+			r[1] = 0;
+			r[2] = static_cast<char>(4000 & 0xff);
+			r[3] = static_cast<char>(4000 >> 8);
+			r[4000] = 1;
+			r[4001] = 0;
+			r[4002] = 0;
+			return r + t;
+		};
+		RecoveredPage full = DataPage({big(RECORD_GHOST_DATA, tag), big(0, ""), big(0, "")});
+		Bytes out;
+		const bool snapshot = full.Render(out);
+		full.keep_versions = true;
+		const bool kept = full.Render(out);
+		const bool wide = full.Render(out, nullptr, 65536) && out.size() == 65536 && out[22] == 3;
+		full.slots[0] = big(RECORD_GHOST_DATA, tag.substr(0, 8) + std::string(6, '\0'));
+		const bool final_delete = full.Render(out);
+		Check(
+			snapshot && !kept && wide && final_delete,
+			"a ghost with a version tag gives its room up unless its transaction may be undone; a wide page holds all");
 	}
 
 	std::cout << "ROW compression: redo and undo of CD records over a built tail" << std::endl;

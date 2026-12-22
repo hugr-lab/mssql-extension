@@ -178,6 +178,15 @@ void UndoneTransactions::AddNested(uint64_t transaction, uint32_t first, uint32_
 	ranges.erase(from + 1, to);
 }
 
+void UndoneTransactions::Merge(const UndoneTransactions &other) {
+	whole_.insert(other.whole_.begin(), other.whole_.end());
+	for (const auto &n : other.nested_) {
+		for (const auto &range : n.second) {
+			AddNested(n.first, range.first, range.second);
+		}
+	}
+}
+
 bool UndoneTransactions::Undone(uint64_t transaction, uint32_t nested) const {
 	if (whole_.count(transaction)) {
 		return true;

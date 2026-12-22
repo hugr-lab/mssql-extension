@@ -106,12 +106,15 @@ const CodeName OPERATION_NAMES[] = {
 	{0x14, "LOP_COMPRESSION_INFO"},	 // met on 2017-2025 (page_window: a PAGE page's CI, spec 090 PR 4c)
 	{0x15, "LOP_ENCRYPT_PAGE"},		 // spec 101 part 5: TDE's encryption scan (fn_dump_dblog names it, 2025)
 	{0x16, "LOP_INSYSXACT"},
+	{0x7b, "LOP_REVERT_ROW"},  // accelerated database recovery's, with those below (fn_dump_dblog, adr_chain, adr_on)
+	{0x7d, "LOP_STRIP_VERSION_INFO"},
 	{0x80, "LOP_BEGIN_XACT"},
 	{0x81, "LOP_COMMIT_XACT"},
 	{0x82, "LOP_ABORT_XACT"},
 	{0x83, "LOP_PREP_XACT"},
 	{0x84, "LOP_MARK_SAVEPOINT"},  // met on 2025 (fixture tail_window: a SAVE TRANSACTION)
-	{0x89, "LOP_HOBT_DDL"},		   // met on 2025 (tail_window: an index rebuilt, a column altered)
+	{0x85, "LOP_FORGET_XACT"},
+	{0x89, "LOP_HOBT_DDL"},	 // met on 2025 (tail_window: an index rebuilt, a column altered)
 	{0x8c, "LOP_HOBT_DELTA"},
 	{0x8d, "LOP_LOCK_XACT"},
 	{0x8f, "LOP_MIGRATE_LOCKS"},
@@ -125,9 +128,11 @@ const CodeName OPERATION_NAMES[] = {
 	{0xd6, "LOP_BULK_EXT_ALLOCATION"},	// met on 2017, 2022, 2025 (tail_window: rollback_grown)
 	{0xdd, "LOP_INVALIDATE_CACHE"},		// met on 2025 (tail_window: DDL)
 	{0xdf, "LOP_CSI_ROWGROUP"},			// met on 2019 - 2025 (columnstore_window: a rowgroup's state changed)
-	{0xe6, "LOP_HK"},					// spec 101 part 2 (E4): a memory-optimized table's changes, 2022 / 2025
-	{0xe9, "LOP_HK_DEPLOYED"},			// spec 101 part 2 (E4): In-Memory OLTP set up in the database
-	{0xf4, "LOP_CTR_NEST_ABORT"},		// accelerated database recovery: a rollback to a savepoint (fn_dblog, 2022)
+	{0xe1, "LOP_CSI_DBMP_INVALIDATION"},
+	{0xe6, "LOP_HK"},			// spec 101 part 2 (E4): a memory-optimized table's changes, 2022 / 2025
+	{0xe9, "LOP_HK_DEPLOYED"},	// spec 101 part 2 (E4): In-Memory OLTP set up in the database
+	{0xf2, "LOP_SLOG_CKPT"},
+	{0xf4, "LOP_CTR_NEST_ABORT"},  // accelerated database recovery: a rollback to a savepoint (fn_dblog, 2022)
 };
 
 const CodeName CONTEXT_NAMES[] = {
@@ -151,11 +156,14 @@ const CodeName CONTEXT_NAMES[] = {
 	{0x16, "LCX_CTR_ABORTED"},	// accelerated database recovery's, with the two below (fn_dblog, 2022; fixture adr)
 	{0x17, "LCX_BOOT_PAGE_CKPT"},
 	{0x18, "LCX_DIFF_MAP"},
-	{0x19, "LCX_ML_MAP"},				 // met on 2025 (bulk_logged: the bulk-changed map, fn_dump_dblog names it)
+	{0x19, "LCX_ML_MAP"},  // met on 2025 (bulk_logged: the bulk-changed map, fn_dump_dblog names it)
+	{0x1a, "LCX_REMOVE_VERSION_INFO"},
 	{0x1c, "LCX_UNLINKED_REORG_PAGE"},	 // met on 2017 - 2025 (chain_c05: DBCC SHRINKFILE's LOP_INSYSXACT records)
 	{0x1d, "LCX_BULK_OPERATION_PAGE"},	 // met on 2017, 2022, 2025 (tail_window: rollback_grown)
 	{0x1f, "LCX_ENCRYPT_UNALLOC_PAGE"},	 // spec 101 part 5: TDE's encryption scan (fn_dump_dblog names it, 2025)
 	{0x23, "LCX_OFF_ROW_PVS"},			 // a row of the persistent version store
+	{0x24, "LCX_CTR_XACT_CLEANUP"},
+	{0x25, "LCX_TRY_TRANSITION_TO_NON_CTR"},
 	{0x26, "LCX_CTR_NEST_ABORTED"},
 	{0x28, "LCX_LEDGER_TRANSACTIONS"},	// met on 2022, 2025 (table_kinds: a ledger database's LOP_XACT_CKPT)
 };
