@@ -121,7 +121,9 @@ void BindCoverage(ClientContext &context, ScanBindData &data, const BootstrapTab
 	{
 		// Spec 090 D11: the table recovered alone, now -- its units' records through the tail's log map.
 		BindFiles bound(data.catalog->Binding());
-		data.table_recovery = StatementRecoveredTable(context, data.catalog->opened, data.stage, *data.entry);
+		if (!data.entry->memory_optimized) {
+			data.table_recovery = StatementRecoveredTable(context, data.catalog->opened, data.stage, *data.entry);
+		}
 	}
 	const RecoveryCoverage coverage = CoverageOf(*data.stage, data.table_recovery.get(), *data.entry);
 	if (coverage.Covered()) {
@@ -244,6 +246,10 @@ void BindTable(ClientContext &context, ScanBindData &data, vector<Identifier> *n
 	if (!data.entry->decodable) {
 		throw InvalidInputException("%s: %s.%s is not read: %s", data.function.c_str(), data.schema, data.table,
 									data.entry->reason);
+	}
+	if (data.entry->memory_optimized && data.catalog->opened.backup->IsLogVersion()) {
+		throw InvalidInputException("%s: %s.%s is not read in a log version: %s", data.function.c_str(), data.schema,
+									data.table, IN_MEMORY_LOG_VERSION);
 	}
 	ScanColumns columns = ScanColumnsOf(*data.entry, data.Forms());
 	data.column_ids = std::move(columns.column_ids);
@@ -541,6 +547,13 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	std::mutex noted_lock;
 	std::set<std::string> noted;
 
+	//! Spec 101 part 2: a memory-optimized table's rows, its units a checkpoint file each and the log's tail; null for
+	//! any other table's scan. Its side (InMemoryScan's hold) stays reserved while the scan runs.
+	std::unique_ptr<ReservedBytes> in_memory_held;
+	std::unique_ptr<LogTailReader> in_memory_tail;
+	std::unique_ptr<InMemoryScan> in_memory;
+	size_t next_in_memory_unit = 0;
+
 	std::mutex claim;
 	std::shared_ptr<const PartitionCursor> cutting;	 // the partition units are being cut from
 	size_t cut_page = 0;
@@ -682,6 +695,14 @@ struct ScanLocalState : public LocalTableFunctionState {
 	std::unique_ptr<columnstore::RowgroupReader> rowgroup;
 	DataChunk rowgroup_chunk;
 	size_t notes_said = 0;
+
+	// Spec 101 part 2: the unit claimed of a memory-optimized table, its rows read and not staged yet (from
+	// `in_memory_next` on), and the values stored off row.
+	size_t in_memory_unit = 0;
+	std::unique_ptr<InMemoryUnitReader> in_memory;	// opened at the first call that reads the unit
+	std::unique_ptr<InMemoryValueReader> in_memory_values;
+	std::vector<InMemoryRow> in_memory_rows;
+	size_t in_memory_next = 0;
 
 	// The chunk's virtual values, row by row (only those projected are filled).
 	std::vector<std::string> page_keys;
@@ -1121,7 +1142,7 @@ static bool ReadsAhead(const ScanBindData &data);
 //! MSSQL_TEST_BACKUP_READ_AHEAD=1 counts a local file too, so the backup SQL tests run through the read-ahead
 //! (make test-backup-read-ahead, a CI lane).
 bool ReadAheadPays(const ScanBindData &data, const ScanGlobalState &state) {
-	if (state.columnstore || state.max_threads <= 1) {
+	if (state.columnstore || state.in_memory || state.max_threads <= 1) {
 		return false;
 	}
 	return ReadsAhead(data);
@@ -1335,6 +1356,65 @@ static uint64_t SweepAfter(ClientContext &context, const ScanBindData &data, con
 	return std::max<uint64_t>(1, std::min<uint64_t>(SWEEP_AFTER_UNITS, estimated_units / SWEEP_AFTER_UNITS));
 }
 
+//! Spec 101 part 2: a memory-optimized table's rows into `global`: its versions, what the log's tail did to its rows,
+//! where the values stored off row that the scan reads lie.
+void OpenInMemory(ClientContext &context, const ScanBindData &data, ScanGlobalState &global) {
+	BindFiles bound(data.catalog->Binding());
+	const std::string name = data.schema + "." + data.table;
+	const CatalogTable &t = *data.entry;
+	std::vector<InMemoryColumn> columns;
+	for (int32_t id : global.staged) {
+		for (const auto &c : t.columns) {
+			if (c.column_id != id) {
+				continue;
+			}
+			InMemoryColumn column;
+			column.column_id = id;
+			column.name = c.name;
+			if (!InMemoryType::OfCatalog(c.system_type_id, c.precision, c.scale, c.max_length,
+										 static_cast<int32_t>(c.collation_id), column.type)) {
+				throw InvalidInputException("%s: %s.%s, of type %s in a memory-optimized table, is not read",
+											data.function.c_str(), name, c.name, c.type_name);
+			}
+			columns.push_back(std::move(column));
+		}
+	}
+	try {
+		SerialSideBySide serial(data.max_threads == 1);
+		const auto tables = StatementInMemory(context, data.catalog->opened);
+		if (tables->Versions(t.object_id).empty()) {
+			if (!tables->Dropped(t.object_id)) {
+				throw FormatError("the In-Memory OLTP checkpoint describes no such table");
+			}
+			DUCKDB_LOG_WARNING(context,
+							   "%s: %s was dropped in the backup's log tail: it has no rows (recovery := true reads "
+							   "the catalog without it)",
+							   data.function.c_str(), name);
+		}
+		const auto &headers = data.catalog->opened.backup->Headers();
+		global.in_memory_held.reset(
+			new ReservedBytes(BufferManager::GetBufferManager(context), "memory-optimized table " + name));
+		global.in_memory_tail.reset(new LogTailReader(headers.LogTail()));
+		ReservedBytes *held = global.in_memory_held.get();
+		global.in_memory.reset(new InMemoryScan(
+			tables, t.object_id, std::move(columns), InMemoryLogOf(headers, *global.in_memory_tail),
+			[&context]() {
+				if (context.IsInterrupted()) {
+					throw InterruptException();
+				}
+			},
+			[held](uint64_t bytes) { held->Hold(bytes); }));
+	} catch (FormatError &e) {
+		throw InvalidInputException("%s: %s: %s", data.function.c_str(), name, e.what());
+	}
+	for (const auto &column : global.in_memory->Unconverted()) {
+		DUCKDB_LOG_WARNING(context,
+						   "%s: %s: column %s: a conversion the reader does not have: read as NULL, the rows' "
+						   "other columns read",
+						   data.function.c_str(), name, column);
+	}
+}
+
 unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
 	const auto &data = input.bind_data->Cast<ScanBindData>();
 	if (CdRoundTripChecked()) {	 // test-only: what make test-backup-cd-roundtrip checks before its run
@@ -1374,7 +1454,8 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	// bind: without recovery a DESCRIBE or an EXPLAIN reads no tail, and each EXECUTE says it once (review of #591: a
 	// PREPARE and two EXECUTEs logged three WARNINGs). A recovered table is what RESTORE gives: no status to act on. An
 	// unrecoverable one was said above.
-	if (!data.recovered && (!data.recovery || !not_recovered.empty())) {
+	// A memory-optimized table's rows are RESTORE's without recovery too (its changes in the tail always applied).
+	if (!data.entry->memory_optimized && !data.recovered && (!data.recovery || !not_recovered.empty())) {
 		CheckStatementFuzzy(context, *data.catalog, BaseUnitsOf(*data.entry),
 							data.entry->schema_name + "." + data.entry->name, data.schema + "." + data.table,
 							FuzzyModeOf(context, data.fuzzy, data.function.c_str()), data.function.c_str(),
@@ -1411,7 +1492,9 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 									static_cast<unsigned long long>(id));
 		}
 	}
-	if (data.entry->shape == TableShape::Columnstore) {
+	if (data.entry->memory_optimized) {
+		OpenInMemory(context, data, *state);
+	} else if (data.entry->shape == TableShape::Columnstore) {
 		ListColumnstorePieces(context, data, *state);
 	}
 	// D17: DuckDB's threads, or fewer when the call asks for fewer. The units are cut as they are claimed,
@@ -1441,6 +1524,9 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		threads = std::min(threads, off_row_units ? static_cast<idx_t>(data.entry->row_count) +
 														static_cast<idx_t>(data.entry->partitions.size())
 												  : units);
+	}
+	if (state->in_memory) {
+		threads = std::min<idx_t>(threads, state->in_memory->Units());
 	}
 	state->max_threads = std::max<idx_t>(1, threads);
 	if (ReadAheadPays(data, *state)) {
@@ -1689,6 +1775,15 @@ bool ClaimUnit(ClientContext &context, const ScanBindData &data, ScanGlobalState
 		return ClaimUnitAhead(context, data, global, local);
 	}
 	std::lock_guard<std::mutex> guard(global.claim);
+	if (global.in_memory) {
+		if (global.next_in_memory_unit >= global.in_memory->Units()) {
+			return false;
+		}
+		local.in_memory_unit = global.next_in_memory_unit++;
+		local.batch = global.next_batch++;
+		local.have_unit = true;
+		return true;
+	}
 	local.compressed = false;
 	local.rowgroup.reset();
 	local.bitmap.reset();
@@ -2713,6 +2808,188 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 	return true;
 }
 
+//! What `row`'s values stored off row take while they are staged: their bytes read, and the staging's, which doubles.
+uint64_t OffRowBytes(const InMemoryScan &scan, InMemoryValueReader &values, const InMemoryRow &row) {
+	uint64_t bytes = 0;
+	std::string none;
+	for (size_t c = 0; c < scan.Columns().size(); c++) {
+		if (row.layout->OffRowTable(c) == 0) {
+			continue;
+		}
+		const InMemoryValue v = row.layout->Value(row.data, row.size, c, none);
+		if (v.state == InMemoryValue::State::OffRow) {
+			bytes += 3 * values.Length(v.off_row_table_id, v.handle);
+		}
+	}
+	return bytes;
+}
+
+//! How many of the next `most` rows the chunk takes, the bytes of their values stored off row reserved (D17); 0: the
+//! next call's chunk begins with them. As ReserveOffRow: never waiting while holding another reservation.
+size_t ReserveInMemoryRows(const ScanGlobalState &global, ScanLocalState &local, size_t most, uint64_t chunk,
+						   CallReservations &held, Reserving &reserving) {
+	const InMemoryScan &scan = *global.in_memory;
+	size_t count = 0;
+	uint64_t bytes = 0;
+	const InMemoryRow *rows = local.in_memory_rows.data() + local.in_memory_next;
+	for (; count < most; count++) {
+		const uint64_t row = OffRowBytes(scan, *local.in_memory_values, rows[count]);
+		if (count > 0 && bytes + row > codec::staging::STAGING_CHUNK_PAYLOAD_BUDGET_BYTES) {
+			break;
+		}
+		bytes += row;
+	}
+	while (bytes > 0) {
+		reserving.row = "a row's values stored off row";
+		reserving.bytes = bytes;
+		try {
+			if (held.TryAcquire(bytes, bytes)) {
+				break;
+			}
+		} catch (ReservationRefused &) {
+			if (count == 1 && local.stager->Count() == 0) {
+				throw;	// past the whole budget alone
+			}
+		}
+		if (count > 1) {
+			count /= 2;
+			bytes = 0;
+			for (size_t i = 0; i < count; i++) {
+				bytes += OffRowBytes(scan, *local.in_memory_values, rows[i]);
+			}
+			continue;
+		}
+		if (local.stager->Count() > 0) {
+			return 0;
+		}
+		reserving.bytes = chunk + bytes;
+		held.ReleaseAll();
+		held.Acquire(reserving.bytes, reserving.bytes);
+		break;
+	}
+	reserving.row.clear();
+	reserving.bytes = chunk;
+	return count;
+}
+
+//! `count` of the unit's rows staged, a column at a time.
+void StageInMemoryRows(ClientContext &context, const ScanBindData &data, ScanGlobalState &global, ScanLocalState &local,
+					   size_t count) {
+	const InMemoryScan &scan = *global.in_memory;
+	const InMemoryRow *rows = local.in_memory_rows.data() + local.in_memory_next;
+	const uint8_t *values[STANDARD_VECTOR_SIZE];
+	uint32_t sizes[STANDARD_VECTOR_SIZE];
+	bool nulls[STANDARD_VECTOR_SIZE];
+	std::vector<std::string> converted(count);
+	std::vector<std::string> off_row;
+	for (size_t c = 0; c < scan.Columns().size(); c++) {
+		bool unread = false;
+		for (size_t i = 0; i < count; i++) {
+			InMemoryValue v = rows[i].layout->Value(rows[i].data, rows[i].size, c, converted[i]);
+			if (v.state == InMemoryValue::State::OffRow) {
+				off_row.resize(count);
+				local.in_memory_values->Read(v.off_row_table_id, v.handle, off_row[i]);
+				const auto *bytes = reinterpret_cast<const uint8_t *>(off_row[i].data());
+				v.state = rows[i].layout->OffRowValue(c, bytes, off_row[i].size(), converted[i], v.data, v.size)
+							  ? InMemoryValue::State::Value
+							  : InMemoryValue::State::Unread;
+			}
+			nulls[i] = v.state != InMemoryValue::State::Value;
+			unread = unread || v.state == InMemoryValue::State::Unread;
+			values[i] = v.data;
+			sizes[i] = v.size;
+		}
+		if (unread) {
+			std::lock_guard<std::mutex> guard(global.noted_lock);
+			if (global.noted.insert(scan.Columns()[c].name).second) {
+				DUCKDB_LOG_WARNING(context,
+								   "%s: %s.%s: column %s holds values of a type before its ALTER that cannot be given "
+								   "in its type, read as NULL, their rows read",
+								   data.function.c_str(), data.schema, data.table, scan.Columns()[c].name);
+			}
+		}
+		local.stager->StageColumnBytes(c, values, sizes, nulls, count);
+		off_row.clear();
+	}
+	local.stager->CommitColumns(count);
+	if (global.rid_output != DConstants::INVALID_INDEX) {
+		for (size_t i = 0; i < count; i++) {
+			// 0x04 ‖ u64 the BeginTs ‖ u32 the row's sequence number in its transaction: a version's own identity.
+			std::string rid(1, '\x04');
+			PutU64(rid, rows[i].version.first);
+			PutU32(rid, rows[i].version.second);
+			local.rids.push_back(std::move(rid));
+		}
+	}
+}
+
+//! Spec 101 part 2: the next chunk of the memory-optimized table's unit the task holds into `output`; false when it is
+//! read.
+bool ReadInMemoryChunk(ClientContext &context, const ScanBindData &data, ScanGlobalState &global, ScanLocalState &local,
+					   DataChunk &output, Reserving &reserving) {
+	const InMemoryScan &scan = *global.in_memory;
+	if (!local.in_memory) {
+		local.in_memory.reset(new InMemoryUnitReader(scan, local.in_memory_unit));
+		local.in_memory_rows.clear();
+		local.in_memory_next = 0;
+	}
+	if (!local.in_memory_values) {
+		local.in_memory_values.reset(new InMemoryValueReader(scan));
+	}
+	CallReservations held(*global.gate, [&context]() { return context.IsInterrupted(); });
+	const uint64_t chunk = global.chunk_bytes + local.in_memory->HeldBytes() + InMemoryValueReader::HELD_BYTES;
+	reserving.bytes = chunk;
+	held.Acquire(chunk, chunk);
+	std::vector<Vector *> targets;
+	for (idx_t c : global.stager_outputs) {
+		targets.push_back(&output.data[c]);
+	}
+	local.stager->BeginChunk(targets);
+	local.rids.clear();
+	while (const idx_t room = local.stager->Room()) {
+		if (local.in_memory_next >= local.in_memory_rows.size()) {
+			local.in_memory_next = 0;
+			if (!local.in_memory->Next(STANDARD_VECTOR_SIZE, local.in_memory_rows)) {
+				break;
+			}
+		}
+		const size_t most = std::min<size_t>(room, local.in_memory_rows.size() - local.in_memory_next);
+		const size_t count = ReserveInMemoryRows(global, local, most, chunk, held, reserving);
+		if (count == 0) {
+			break;
+		}
+		StageInMemoryRows(context, data, global, local, count);
+		local.in_memory_next += count;
+	}
+	const idx_t count = local.stager->Count();
+	local.stager->FinalizeChunk();
+	global.type_warnings.Say(context, data.function.c_str(), local.stager->TypeNotes());
+	if (count == 0) {
+		return false;
+	}
+	if (global.rid_output != DConstants::INVALID_INDEX) {
+		Vector &v = output.data[global.rid_output];
+		auto *out = FlatVector::GetDataMutable<string_t>(v);
+		for (idx_t r = 0; r < count; r++) {
+			out[r] = StringVector::AddStringOrBlob(v, local.rids[r]);
+		}
+	}
+	// It has no page, no page LSN and no rowstore LOB tree.
+	auto none = global.empty_outputs;
+	for (idx_t c : {global.page_output, global.lsn_output, global.lob_output}) {
+		if (c != DConstants::INVALID_INDEX) {
+			none.push_back(c);
+		}
+	}
+	for (idx_t c : none) {
+		output.data[c].SetVectorType(VectorType::CONSTANT_VECTOR);
+		ConstantVector::SetNull(output.data[c], true);
+	}
+	output.SetChildCardinality(count);
+	global.rows_read += count;
+	return true;
+}
+
 void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	const auto &data = input.bind_data->Cast<ScanBindData>();
 	auto &global = input.global_state->Cast<ScanGlobalState>();
@@ -2732,6 +3009,14 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 			if (!local.have_unit && !ClaimUnit(context, data, global, local)) {
 				output.SetChildCardinality(0);
 				return;
+			}
+			if (global.in_memory) {
+				if (ReadInMemoryChunk(context, data, global, local, output, reserving)) {
+					return;
+				}
+				local.have_unit = false;
+				local.in_memory.reset();
+				continue;
 			}
 			if (local.compressed) {
 				// Spec 088: a columnstore's COMPRESSED rowgroup, a unit of its own.

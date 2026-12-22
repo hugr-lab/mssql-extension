@@ -66,8 +66,8 @@ struct SourceTable {
 	//! Under recovery the table is unrecoverable at Q (mssql_backup_tables' fuzzy_status), and why.
 	bool unrecoverable = false;
 	std::string reason;
-	//! Why the applier cannot read the table whatever the policy (a column named as the change feed's own), else empty:
-	//! skipped, never refusing the step.
+	//! Why the applier cannot read the table whatever the policy (memory-optimized; a column named as the change feed's
+	//! own), else empty: skipped, never refusing the step.
 	std::string unreadable;
 	//! D12's layout at creation: `SET SORTED BY` / `SET PARTITIONED BY` text (empty: none) and why. Proposed sort: the
 	//! clustered rowstore key when every key column orders in DuckDB as on disk (DQ-25 (a)); a call's `sorting` /

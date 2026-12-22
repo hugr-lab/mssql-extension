@@ -41,6 +41,8 @@ struct BootPage {
 	//! record): rows of aborted transactions may be on the pages. False on a version with no such byte.
 	bool row_versions = false;
 	bool versions_on = false;  // on now (bit 1)
+	//! Spec 101 part 2: the In-Memory OLTP checkpoint's root file (its GUID); of zeros in a database with none.
+	Guid in_memory_root;
 };
 
 //! The boot page `page` (1:9, of type 13) read.

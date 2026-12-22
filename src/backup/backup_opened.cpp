@@ -1530,6 +1530,12 @@ bool OpenedBackup::HoldsReservations() const {
 		}
 	}
 	{
+		std::lock_guard<std::mutex> guard(in_memory_.lock);
+		if (in_memory_.memory) {
+			return true;
+		}
+	}
+	{
 		std::lock_guard<std::mutex> guard(chain_lock_);
 		if (chain_memory_) {
 			return true;
@@ -1593,12 +1599,13 @@ static uint64_t ColumnstoreReadBound(const PageStore &store, const BootstrapTabl
 	return bounds[0] + bounds[1] + bounds[2];
 }
 
-std::shared_ptr<const columnstore::ColumnstoreMetadata> OpenedBackup::Columnstore(ClientContext &context, bool *built,
-																				  const RecoveredBackup *stage) const {
+template <class T>
+std::shared_ptr<const T> OpenedBackup::Kept(
+	ClientContext &context, KeptSlot<T> &slot, bool *built, const std::string &what,
+	const std::function<std::shared_ptr<const T>(ReservedBytes &)> &read) const {
 	if (built) {
 		*built = false;
 	}
-	ColumnstoreSlot &slot = stage ? recovered_columnstore_ : columnstore_;
 	std::unique_lock<std::mutex> guard(slot.lock);
 	while (slot.building) {
 		// Another statement reads it: wait for it in slices, so an interrupt still ends this one.
@@ -1614,25 +1621,18 @@ std::shared_ptr<const columnstore::ColumnstoreMetadata> OpenedBackup::Columnstor
 		throw FormatError(slot.error);
 	}
 	if (!pages_ || !tables_) {
-		throw InternalException("backup: the columnstore metadata asked of an entry with no pages (EnsureTables)");
+		throw InternalException("backup: %s asked of an entry with no pages (EnsureTables)", what);
 	}
-	// The stage's pages and tables: restore mode's catalog, the rowgroups a tail's tuple mover made among them.
-	const PageStore &store = stage ? *stage->store : *pages_->store;
-	const BootstrapTables &tables = stage ? *stage->tables : *tables_;
 	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
 	std::unique_ptr<ReservedBytes> memory(
 		new ReservedBytes(BufferManager::GetBufferManager(*context.db),
-						  "backup file \"" + headers_->Path(headers_->families.front()->file) +
-							  "\": its columnstore metadata" + (stage ? " as recovered" : "")));
-	std::shared_ptr<const columnstore::ColumnstoreMetadata> metadata;
+						  "backup file \"" + headers_->Path(headers_->families.front()->file) + "\": " + what));
+	std::shared_ptr<const T> metadata;
 	slot.building = true;
 	guard.unlock();
 	try {
 		try {
-			// Reserved before it is read (D17): a bound from the tables' page counts, then what is kept.
-			memory->Hold(ColumnstoreReadBound(store, tables));
-			metadata = std::make_shared<const columnstore::ColumnstoreMetadata>(
-				columnstore::ColumnstoreMetadata::Read(store, tables, true));
+			metadata = read(*memory);
 		} catch (FileChangedError &) {
 			throw;	// the file changed under the statement, which may not hold for the next one: not kept
 		} catch (PendingPageError &) {
@@ -1641,7 +1641,7 @@ std::shared_ptr<const columnstore::ColumnstoreMetadata> OpenedBackup::Columnstor
 			throw;	// likewise (the review of #719: a FormatError, so it was kept for the entry's life)
 		} catch (FormatError &e) {
 			guard.lock();
-			slot.error = e.what();	// the metadata does not change under the entry: told again, not read
+			slot.error = e.what();	// it does not change under the entry: told again, not read
 			guard.unlock();
 			throw;
 		}
@@ -1661,6 +1661,68 @@ std::shared_ptr<const columnstore::ColumnstoreMetadata> OpenedBackup::Columnstor
 		*built = true;
 	}
 	return slot.metadata;
+}
+
+std::shared_ptr<const columnstore::ColumnstoreMetadata> OpenedBackup::Columnstore(ClientContext &context, bool *built,
+																				  const RecoveredBackup *stage) const {
+	return Kept<columnstore::ColumnstoreMetadata>(
+		context, stage ? recovered_columnstore_ : columnstore_, built,
+		std::string("its columnstore metadata") + (stage ? " as recovered" : ""), [this, stage](ReservedBytes &memory) {
+			// The stage's pages and tables: restore mode's catalog, the rowgroups a tail's tuple mover made among them.
+			const PageStore &store = stage ? *stage->store : *pages_->store;
+			const BootstrapTables &tables = stage ? *stage->tables : *tables_;
+			// Reserved before it is read (D17): a bound from the tables' page counts, then what is kept.
+			memory.Hold(ColumnstoreReadBound(store, tables));
+			return std::make_shared<const columnstore::ColumnstoreMetadata>(
+				columnstore::ColumnstoreMetadata::Read(store, tables, true));
+		});
+}
+
+InMemoryLog InMemoryLogOf(const OpenedHeaders &headers, const LogTailReader &tail) {
+	InMemoryLog log;
+	log.tail = &tail;
+	log.stream = &headers.LogStream();
+	log.block_header = LogBlockHeaderBytes(headers.Set().software_major);
+	log.last = headers.Set().last_lsn;
+	return log;
+}
+
+//! The checkpoint files `headers`' backup carries, and the root its boot page names.
+static ContainerFiles CheckpointFilesOf(const OpenedHeaders &headers, const PageStore &store, std::string &root) {
+	Page boot;
+	store.ReadLive(1, 9, boot, "the boot page");
+	ContainerFiles files;
+	for (const auto &family : headers.families) {
+		for (const auto &block : family->layout.blocks) {
+			AddContainerFiles(family->Stream(), block.container_files, files);
+		}
+	}
+	root = CheckpointGuid(ReadBootPage(boot).in_memory_root.bytes.data());
+	return files;
+}
+
+std::shared_ptr<const InMemoryTables> OpenedBackup::InMemory(ClientContext &context, bool *built) const {
+	RequireLogKey(context);	 // before the lock, as Fuzzy asks it
+	return Kept<InMemoryTables>(
+		context, in_memory_, built, "its memory-optimized tables", [this, &context](ReservedBytes &memory) {
+			memory.Hold(LOG_CURSOR_BYTES);
+			std::string root;
+			ContainerFiles files = CheckpointFilesOf(*headers_, *pages_->store, root);
+			const LogTailReader tail = headers_->LogTail();
+			try {
+				return std::make_shared<const InMemoryTables>(std::move(files), root, InMemoryLogOf(*headers_, tail),
+															  [&context]() {
+																  if (context.IsInterrupted()) {
+																	  throw InterruptException();
+																  }
+															  });
+			} catch (FileChangedError &) {
+				throw;
+			} catch (FormatError &e) {
+				throw FormatError("backup file \"" + headers_->Path(headers_->families.front()->file) +
+								  "\": its memory-optimized tables: " + WithoutPrefix(e));
+			}
+		});
 }
 
 void PutInCache(ObjectCache &cache, const std::string &key, const shared_ptr<OpenedBackup> &backup) {
@@ -2451,6 +2513,7 @@ void OpenedBackup::ReleaseReservations() const {
 	std::unique_ptr<ReservedBytes> tail;
 	std::unique_ptr<ReservedBytes> columnstore;
 	std::unique_ptr<ReservedBytes> recovered_columnstore;
+	std::unique_ptr<ReservedBytes> in_memory;
 	std::unique_ptr<ReservedBytes> recovery;
 	std::unique_ptr<ReservedBytes> tables;
 	std::unique_ptr<ReservedBytes> chain;
@@ -2469,6 +2532,10 @@ void OpenedBackup::ReleaseReservations() const {
 	{
 		std::lock_guard<std::mutex> guard(recovered_columnstore_.lock);
 		recovered_columnstore = std::move(recovered_columnstore_.memory);
+	}
+	{
+		std::lock_guard<std::mutex> guard(in_memory_.lock);
+		in_memory = std::move(in_memory_.memory);
 	}
 	{
 		std::lock_guard<std::mutex> guard(recovery_lock_);
@@ -2503,6 +2570,50 @@ std::shared_ptr<const columnstore::ColumnstoreMetadata> StatementColumnstore(Cli
 		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
 	}
 	return metadata;
+}
+
+std::shared_ptr<const InMemoryTables> StatementInMemory(ClientContext &context, const OpenedForStatement &opened) {
+	bool built = false;
+	auto tables = opened.backup->InMemory(context, &built);
+	if (built && !opened.cache_key.empty()) {
+		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
+	}
+	return tables;
+}
+
+InMemorySealed SealedInMemory(const OpenedForStatement &opened) {
+	InMemorySealed result;
+	const OpenedHeaders &headers = opened.backup->Headers();
+	if (!headers.Tde()) {
+		return result;
+	}
+	try {
+		std::string guid;
+		const ContainerFiles files = CheckpointFilesOf(headers, *opened.backup->Pages().store, guid);
+		const auto *file = FindCheckpointFile(files, guid);
+		if (!file) {
+			return result;
+		}
+		if (CheckpointSealed(*file)) {
+			result.sealed = true;
+			return result;
+		}
+		const CheckpointRoot root = ReadCheckpointRoot(files, guid);
+		for (const auto &entry : root.files) {
+			file = entry.to == CHECKPOINT_NONE ? FindCheckpointFile(files, entry.guid) : nullptr;
+			result.sealed = result.sealed || (file && CheckpointSealed(*file));
+		}
+		for (const auto &table : root.tables) {
+			if (!table.durable) {
+				result.schema_only.insert(table.object_id);
+			}
+		}
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &) {
+		return InMemorySealed();  // damage, not encryption: the scan says what
+	}
+	return result;
 }
 
 std::shared_ptr<const RecoveredBackup> StatementRecovered(ClientContext &context, const OpenedForStatement &opened,
@@ -2586,6 +2697,12 @@ bool OpenedBackup::Reweigh() {
 		std::lock_guard<std::mutex> guard(slot->lock);
 		if (slot->metadata) {
 			bytes += slot->metadata->MemoryBytes();
+		}
+	}
+	{
+		std::lock_guard<std::mutex> guard(in_memory_.lock);
+		if (in_memory_.metadata) {
+			bytes += in_memory_.metadata->MemoryBytes();
 		}
 	}
 	{

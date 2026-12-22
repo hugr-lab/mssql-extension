@@ -198,6 +198,7 @@ set(EXTENSION_SOURCES
     src/backup/backup_changed_tables_function.cpp
     src/backup/backup_cd_record.cpp
     src/backup/backup_cd_writer.cpp
+    src/backup/backup_checkpoint.cpp
     src/backup/backup_collation.cpp
     src/backup/backup_container.cpp
     src/backup/backup_crypto.cpp
@@ -205,6 +206,9 @@ set(EXTENSION_SOURCES
     src/backup/backup_type_forms.cpp
     src/backup/backup_history.cpp
     src/backup/backup_iam.cpp
+    src/backup/backup_in_memory.cpp
+    src/backup/backup_in_memory_table.cpp
+    src/backup/backup_in_memory_value.cpp
     src/backup/backup_indexes.cpp
     src/backup/backup_graph.cpp
     src/backup/backup_lob.cpp

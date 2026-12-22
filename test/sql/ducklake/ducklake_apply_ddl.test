@@ -244,7 +244,7 @@ SELECT count(*), bool_or(lagging) FROM mssql_backup_import_status('lag');
 
 # A rename onto a name whose lake table stays at its version (a table the step skips) waits: the table is followed under
 # its old lake name, and renamed once the name is free. The states made by hand: d_keyed as renamed at the source from
-# old_d, its name held by m_hash's lake table, a table the reader does not read
+# old_d, its name held by m_hash's lake table, a memory-optimized table, which the applier skips
 statement ok
 ATTACH 'test/data/backup/in_memory/*.[bt][ar][kn]' AS im (TYPE mssql_backup, history true, recovery true);
 
@@ -298,6 +298,18 @@ DELETE FROM held.__mssql_backup.tables WHERE table_name = 'm_hash';
 
 statement ok
 DELETE FROM held.__mssql_backup.columns WHERE lake_type = 'INTEGER' AND name = 'x' AND object_id NOT IN (SELECT object_id FROM held.__mssql_backup.tables);
+
+# A memory-optimized table is skipped by its own reason at every version, a log backup's too (where its status is
+# unrecoverable), so 'strict' does not refuse the step for it
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ddl_strict.ducklake' AS strict_lake (DATA_PATH '{TEST_DIR}/ddl_strict/');
+
+query III
+SELECT version, len(tables_skipped) > 0, len(list_filter(tables_skipped, lambda t: t.reason <> 'memory-optimized: the changes of its rows are not listed yet')) FROM mssql_backup_apply('im', 'strict_lake', unrecoverable := 'strict', until := getvariable('im3')) ORDER BY 1;
+----
+1	true	0
+2	true	0
+3	true	0
 
 query I
 SELECT count(*) FROM mssql_backup_apply('im', 'held', foreign_writes := 'ignore');

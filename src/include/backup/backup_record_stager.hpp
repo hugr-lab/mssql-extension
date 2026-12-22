@@ -217,6 +217,20 @@ public:
 			   large_staged_ ||
 			   (allowance_ != 0 && 2 * staged_bytes_ + count_ * extra_row_ + 2 * var_row_ + extra_row_ > allowance_);
 	}
+	//! The rows StageColumnBytes may add before Full is asked again: under LimitBytes as many of the widest as fit, one
+	//! at least.
+	idx_t Room() const {
+		if (Full()) {
+			return 0;
+		}
+		const idx_t rows = STANDARD_VECTOR_SIZE - count_;
+		const uint64_t widest = 2 * var_row_ + extra_row_;
+		if (allowance_ == 0 || widest == 0) {
+			return rows;
+		}
+		const uint64_t left = allowance_ - 2 * staged_bytes_ - count_ * extra_row_;	 // not Full: a widest row at least
+		return std::max<idx_t>(1, std::min<idx_t>(rows, left / widest));
+	}
 	//! The most the staging holds, for a reservation (D17): FixedStagingBytes() for any chunk (the
 	//! fixed columns' strides for a vector, the variable ones' offsets and first buffers), plus twice
 	//! (buffers grow by doubling) the variable values staged -- at most VarRowBytes() a row: the

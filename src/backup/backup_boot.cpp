@@ -18,6 +18,7 @@ static constexpr size_t BOOT_NAME_LENGTH_AT = 308;
 static constexpr size_t BOOT_CMPTLEVEL_AT = 314;
 static constexpr size_t BOOT_COLLATION_AT = 392;
 static constexpr size_t BOOT_FAMILY_GUID_AT = 408;
+static constexpr size_t BOOT_IN_MEMORY_ROOT_AT = 1556;	// measured on 2022 and 2025 (spec 101 E4)
 static constexpr size_t BOOT_FIRST_SYS_INDEXES_AT = 516;
 static constexpr uint16_t BOOT_ADR_VERSION = 904;  // 2019, the first with it
 static constexpr size_t BOOT_FIXED_NEEDED = BOOT_FIRST_SYS_INDEXES_AT + 6;
@@ -45,6 +46,9 @@ BootPage ReadBootPage(const Page &page) {
 	boot.compatibility_level = b.U8(BOOT_CMPTLEVEL_AT);
 	boot.collation_id = b.I32(BOOT_COLLATION_AT);
 	std::memcpy(boot.family_guid.bytes.data(), b.Bytes(BOOT_FAMILY_GUID_AT, 16), 16);
+	if (b.Has(BOOT_IN_MEMORY_ROOT_AT, 16)) {
+		std::memcpy(boot.in_memory_root.bytes.data(), b.Bytes(BOOT_IN_MEMORY_ROOT_AT, 16), 16);
+	}
 	boot.first_sys_indexes = ReadPagePointer(b, BOOT_FIRST_SYS_INDEXES_AT);
 	boot.row_versions = boot.version >= BOOT_ADR_VERSION && r.fixed_end > BOOT_ADR_AT && (b.U8(BOOT_ADR_AT) & 3) != 0;
 	boot.versions_on = boot.row_versions && (b.U8(BOOT_ADR_AT) & 1) != 0;

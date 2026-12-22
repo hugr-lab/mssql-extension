@@ -864,7 +864,9 @@ no output). A count leaving it shorter than a header is no block.
   ("File error during C code generation. The error code was 13", 41311), and the RESTORE ended in 3414. Without it,
   every In-Memory restore of a run passed (16 of 16).
 - **Restores in the lane.** `compare_rows.sh`'s `moves_of` puts a set's container (Type S) into a directory of its
-  own, and `server_log` prints the server's log after a failed RESTORE.
+  own, and `server_log` prints the server's log after a failed RESTORE. The 41311 failure came back on 2019 with
+  `in_memory_xpress`, restored right after `in_memory_full` (main's run of 077ee032): `restore_cmp` tries such a
+  RESTORE once more, and says so. Any other failure, and a second one, fails the job.
 - **Oracle lane.** `compare_rows.sh`'s QUIET (`in_memory_full`, `in_memory_xpress`), OVERLAYS (`in_memory_over`) and
   RECOVERY (`in_memory_full`):
   - the disk-based tables against RESTORE;
@@ -887,22 +889,147 @@ no output). A count leaving it shorter than a header is no block.
   - `test_backup_container`: pad blocks before blocks and mid-chain (the chain, `FindBlock`, the stream), and one
     too short.
 
-## Part 2 step B -- reading memory-optimized tables (specified, not built)
+## E5 -- step B's measurements (2026-12-21, SQL Server 2022 16.0, a throwaway container)
+
+**An open transaction (open point 8).**
+- A database `q3` got: 100 rows inserted (TS 3), a CHECKPOINT (its marker: an empty LOP_HK transaction, TS 4),
+  then 50 rows inserted (TS 5), 10 updated (TS 6) and 5 deleted (TS 7).
+- An In-Memory transaction inserting 10 rows was held open across a full backup and committed after it (TS 8).
+- RESTORE of that full gave 145 rows, none of the open transaction's.
+
+**Which of the tail's changes to apply (open point 3).**
+- The backup's root, named by the boot page, is the CHECKPOINT's, upper TS 4: the BACKUP took no In-Memory checkpoint
+  of its own. Its one DATA file holds TS 3's rows.
+- The tail starts earlier, at the table's creation (TS 2), and holds every LOP_HK: TS 2, 3, 4, a TX_SEGMENT (TS 0, no
+  transaction id), 5, 6, 7.
+- So a transaction is applied when its commit TS is above the root's upper TS (5, 6, 7). Those at or below it are in
+  the checkpoint files already; applying them again would double TS 3's rows.
+- Every LOP_HK record carries its transaction's commit TS at record offset 44 (u64). All 23 records of one large
+  transaction say the same TS.
+- u16 @62 reads 1 on a transaction's first record, 3 on the next ones, and 0x0416 on its last.
+- A record with no transaction id is either 88 bytes (a checkpoint marker, its TS) or 152 bytes (a TX_SEGMENT,
+  TS 0).
+
+**A differential (open point 1).** After inserts, deletes, a CHECKPOINT and an update, the differential's PH6S tree
+carries every file its root names, each whole:
+- the full's DATA and DELTA (the DELTA grown from 4096 to 8192 bytes);
+- the new DATA / DELTA pair;
+- both older roots.
+
+So its In-Memory state reads from the differential alone. RESTORE of the pair gave 435 rows.
+
+**The root is not logged (open point 7).** None of the three roots' GUIDs is in any record of a log backup that
+spans two CHECKPOINTs (478 records), nor in the differential's tail. The checkpoint writes the boot page's root GUID
+without a log record. Chain mode's redone boot page therefore keeps the base's root (B4).
+
+**An ALTER after the last checkpoint (open point 4, partly).**
+- A CHECKPOINT, then ALTER TABLE ... ADD c int NULL (xtp id 0x80000000 -> 0x80000001), then an insert and an update.
+  The full was taken with no checkpoint after the ALTER; RESTORE gave 436 rows, 4 with c set.
+- The root is the CHECKPOINT's.
+- After its TS the tail holds:
+  - one LOP_HK of 1968 bytes naming both xtp ids: the ALTER, metadata only, the rows not rebuilt;
+  - the insert and the update under 0x80000001.
+- So the checkpoint's rows stay under the old xtp id and layout, and the new table version is defined in the tail
+  alone. Reading it needs that record decoded. Until then such a table could be named not read ("altered after the
+  backup's last In-Memory checkpoint").
+
+**The root.**
+- It is a stream of records in DATA's form, each a row of a system table (an i32 id):
+  - 0, a table version: the checkpoint that dropped it (~0 when live), its created TS, its xtp id, the next and the
+    previous version's xtp id (0xFFFFFE0B for none), then its columns as XML;
+  - -12, a file: u64 from and u64 to checkpoint (to ~0: current), u32 kind, u64 lower and upper TS, its GUID, its
+    partner's.
+- The root's own file entry gives its upper TS.
+
+**LARGE DATA (open point 2).** Table L has an identity id, tag, s nvarchar(max), b varbinary(max) and twice AS
+tag * 2.
+- A segment is walked by its byte length (u32 @4); u32 @24 is its record count, u32 @28 is 0 in clear and 2 under TDE.
+- A record of length 0 was abandoned (it did not fit, and is whole in the next segment): skipped.
+- A record has an 8-byte prefix (u32 total = 8 + its length rounded up to 8, u32 its length), then:
+  - u32 the off-row table's xtp id, u64 BeginTs, u32 the piece's offset in the value;
+  - u16 last (1 on a value's last piece, 0 when more follow);
+  - u16 8 (the key's length), u16 the piece's length;
+  - u64 the handle (the u64 the row holds);
+  - the piece.
+- A value past about 23.5 KB is cut into pieces under one handle, contiguous bytes in order (an odd length splits a
+  UTF-16 unit): 70000 bytes in 4 pieces, 200000 in 10.
+- An empty value is a record of length 0. NULL has none: the row's null bit says it.
+- Handles are per database and increasing; none was reused. An UPDATE writes a new handle. A DELETE leaves its values
+  in LARGE DATA, only the row's version ending. So a value is read by the row's handle, never by scanning the file.
+- A non-persisted computed column is not among the root's columns: it is computed, not stored.
+
+**Encrypted and TDE backups (open point 6).**
+- Step A opens a full with COMPRESSION + ENCRYPTION (AES_256, a server certificate) and a full under TDE: the file
+  list with the container, the memory-optimized tables listed, not read.
+- Under TDE, the checkpoint files written since TDE went on are encrypted:
+  - `CKPT` and the header block are in clear;
+  - u32 @48 has the kind in its low byte and other bytes above it (0x5F2201.., 0x5F21FF..);
+  - the segments read as random.
+- Files from before TDE stay in clear. Step B decrypts the encrypted ones under the DEK, as part 5 does the log's
+  blocks; the key / IV scheme is to read.
+
+**The tail's operations (B-1).** A LOP_HK record's ops run from its byte 62 to 44 + u32 @40; none crosses a record.
+- 01 begin (16 bytes); 02 commit; 0x11 an engine's segment record.
+- 03 INSERT: u32 xtp, u32 seq, u16 size, the row.
+- 04 DELETE: u32 xtp, u64 old BeginTs, u32 old seq, u16 key size, the key.
+- 05 UPDATE: DELETE's four fields, u32 the new seq, u16 the row's size, then the key and the row.
+- 0x16 LARGE: a piece of an off-row value, by its table and handle.
+- A new version's (BeginTs, seq) is (the transaction's commit TS, seq). Every LOP_HK transaction has its
+  LOP_COMMIT_XACT; RESTORE takes those whose commit is before LastLSN.
+- CREATE and ALTER insert the root's table row (without its next / previous) and the description's further pieces; a
+  piece in the log is u32 xtp, u32 number, u32 length, text, with no TS, unlike the root's. ALTER deletes the old
+  version's row too; DROP only deletes it.
+
+**ALTER (open point 4).** An ALTER COLUMN is metadata only: the old rows stay in the old type and layout, and the server
+converts them as it reads. Three rewrite the rows: a column moved off row, `ADD x NULL DEFAULT v` without WITH VALUES,
+and, on 2022 and 2025, a text made a date or a time (25 pairs of types tried, any session language or DATEFORMAT). SQL
+Server 2017 and 2019 leave the texts (the oracle lane, 2026-12-22), so they are read as dates here, as 2022's
+`TRY_CAST` reads them under us_english: 1119 texts to eight types, every value it gives equal. A backup
+of 2019 with such texts (`a_dates`) and such an ADD (`a_late`: its old rows read NULL), restored on 2022, is equal to
+what is read of it, alone and with its differential;
+on 2017 and 2019 themselves the lane compares well-formed ones only (`a_types`), as their RESTORE of a backup with
+`a_dates` and `a_late` hung (an hour, no error; which of the two is to blame is not known): the two are made from 2022
+on. A session of another language or DATEFORMAT is not measured.
+- A value goes through every type its column had: decimal(9, 4) made (9, 2), then (9, 4) again, reads 1.2345 as 1.2300;
+  0xFFFFFFFF made an int, then a bigint, is -1.
+- A column added reads, in older rows, the default of the version that added it. Dropping or adding a constraint makes no
+  version; the next ALTER's description carries the constraint of its time, which older rows do not read.
+- ALTER takes the implicit conversions only: 454 of 676 type pairs tried.
+- Where a value does not fit: int, smallint and tinyint become `*` in a (var)char too short; an integer or a float
+  keeps its last bytes in a varbinary(n); a decimal keeps its first ones; a string or a binary loses only spaces or
+  zeros (the ALTER is refused otherwise); a time or a day's last fraction stays at the day's last value.
+- A default in the description is the slot's raw value (`SignedIntData`, `PalData`, `Int128Data`, ...).
+
+**Off-row values.** One handle counter serves the whole database, almost in order. A row past 8,060 bytes keeps its
+(n)varchar(n) / varbinary(n) values as DATA records of an off-row table of its own.
+
+**A columnstore index.** The rows of a memory-optimized table with one are whole in its DATA files, the segments beside
+them: equal to RESTORE under load.
+
+**Not reached.** SQL Server refuses an UPDATE of a memory-optimized primary key (12302). The 2017, 2019 and 2025 images
+crash under this Mac's x64 emulation, on CREATE TABLE and on RESTORE alike, so those versions are compared by the oracle
+lane; the lane's stored 2017, 2019 and 2022 backups of `in_memory` read here to the same counts and sums.
+
+## Part 2 step B -- reading memory-optimized tables (B-1 built, § as built; B-2, B-3 to do)
 
 - **B1 The checkpoint to read.**
-  - The boot page names the root; in a differential, its own boot page (open point 1).
-  - The root's inventory gives the live DATA / DELTA / LARGE DATA files (state (5, -1)), and its metadata each
+  - The boot page names the root; in a differential, its own boot page, and its tree carries every file the root
+    names (E5): no file of the full is read for it.
+  - The root's inventory gives the live DATA / DELTA / LARGE DATA files (those with no end checkpoint, E5), and its metadata each
     xtp_object_id's object, MdVersion and columns.
   - A file the root names that the backup's tree lacks is a FormatError naming it (after open point 1).
   - The tree's files are kept by path, a piece at a time.
 - **B2 The rows of a memory-optimized table.**
-  - Its current xtp_object_id's DATA records, less the versions a DELTA record ends.
+  - The DATA records of every version of the table, less those a DELTA record ends. An ALTER leaves the old rows under
+    the old xtp_object_id, in the old layout; the root links the versions (next / previous id), and a column a version
+    lacks is NULL or its default. Measured (E5): 432 rows under the old id and 4 under the new, RESTORE's 436.
   - Then the tail's `LOP_HK` transactions that committed after the checkpoint, in log order, inserting and ending
     versions by (BeginTs, seq), their (max) values from INSERT_LARGE_ROW.
   - A transaction's ops are taken across its records, by transaction (its commit timestamp in its first).
-  - "After the checkpoint" is to be measured: the root's TS against the transactions' commit timestamps (open point 3).
-  - The current xtp_object_id is the one whose metadata names the object at its newest MdVersion, or the tail's ALTER
-    (open point 4).
+  - After the checkpoint: a commit TS (record offset 44, on every record of the transaction) above the root's upper
+    TS (E5).
+  - The current xtp_object_id is the one whose metadata names the object at its newest MdVersion. A table the tail
+    ALTERs (E5) is named not read until that record is decoded.
 - **B3 When it applies.**
   - Whether a scan without `recovery :=` applies the tail too, and the table's D11 status (085 D11's checks go by
     allocation unit, and LOP_HK has none), is decided before building: apply it always, since only commits are logged
@@ -916,8 +1043,8 @@ no output). A count leaving it shorter than a header is no block.
   - The struct's layout is computed from the root's columns by the measured rule.
   - The values go into the record stager's canonical forms through the existing kernels (epochs re-based, money and
     decimal scaled).
-  - (max) values come from LARGE DATA and the tail by (off-row xtp id, handle), their pieces in order: how a value
-    ends (an UPDATE, a DELETE) and whether handles are reused is open point 2.
+  - (max) values come from LARGE DATA and the tail by (off-row xtp id, handle), their pieces in order to the one
+    marked last (E5); a value is looked up by the row's handle, never scanned for.
   - A SCHEMA_ONLY table reads empty, as RESTORE gives it.
 - **B6 Exposure.**
   - `mssql_backup_tables` gets a new column `is_memory_optimized`; such a table's `shape` / `row_count` /
@@ -931,6 +1058,8 @@ no output). A count leaving it shorter than a header is no block.
     between them; `schema_changes` gets an ALTER as a new xtp_object_id and MdVersion. Step A's "not listed" reason
     goes.
   - The census lines stay ignored: B2 applies LOP_HK beside recovery, not in its redo.
+- **B7b TDE.** Checkpoint files written under TDE are encrypted (E5): decrypted under the DEK the database's or the
+  secret's key unwraps, as part 5's log blocks; the scheme measured first.
 - **B8 Versions.** The oracle lane on 2017-2025: the block magic and CKPT versions it meets are added as measured, any
   other refused by name.
 
@@ -944,22 +1073,32 @@ no output). A count leaving it shorter than a header is no block.
 - `ReadSeekIndex` (the walk) refuses a seek index entry naming a pad block, where `OpenChainFromTail` takes it as a
   checkpoint. No backup seen has such an entry.
 
-**Open points, measured before their code:**
-1. A differential's tree: which files it carries, and whether the base's fill the rest.
-2. LARGE DATA: chunks past a segment, a value past 64 KB, an empty one, a handle past 65535; how an UPDATE / DELETE of
-   a (max) value ends it; whether handles are reused.
-3. Which LOP_HK a checkpoint covers: the root's TS against commit timestamps, for a full taken with no CHECKPOINT
-   before it.
-4. An ALTER after the last checkpoint (in the tail only).
-5. A columnstore index on a memory-optimized table (the root's HkSegTableId / HkRGInfoTableId); identity and computed
-   columns.
-6. An encrypted and a TDE backup of such a database (the PH6S block and the pad inside the container's stream).
-7. Whether a new root's GUID is logged on 1:9 (chain mode's redone boot page).
-8. An In-Memory transaction open across a backup (the engine logs at commit: documented, to confirm).
+**Open points** (E5 has what was measured, 2026-12-21, on 2022):
+1. *Measured (E5):* a differential's tree carries every file its root names, whole; its In-Memory state reads from it
+   alone.
+2. *Measured (E5):* LARGE DATA's records and pieces; empty, NULL, past 64 KB; an UPDATE's new handle, a DELETE's
+   values left; no handle reused. A handle past 65535: not reached.
+3. *Measured (E5):* the tail's LOP_HK above the root's upper TS are applied, those at or below it are the checkpoint's.
+4. *Measured (E5), built in B-1:* an ALTER after the last checkpoint is one LOP_HK defining the new table version over
+   the old rows.
+5. *Partly (E5):* a non-persisted computed column is not in the root's columns (computed); identity is a plain column.
+   A columnstore index on a memory-optimized table: its rows are whole in the DATA files (E5).
+6. *Measured (E5):* step A opens an encrypted and a TDE backup; under TDE the checkpoint files written since are
+   encrypted (their key / IV scheme still to read).
+7. *Measured (E5):* a new root's GUID is not logged: chain mode keeps the base's root (B4).
+8. *Measured (E5):* an In-Memory transaction open across a backup is not in it.
 9. The root states other than 4 and 5; 2017 / 2019's block magic and CKPT version.
 10. FILESTREAM: its container's SFIN type and tree, and the column bit 0x20, from a Windows sample.
 
 **Not in part 2:** pre-2008 full-text files.
+
+**Step B's PRs (owner, 2026-12-21):**
+- **B-1.** Read memory-optimized tables from a full or a differential: the checkpoint files (root, DATA / DELTA,
+  LARGE DATA) plus the tail's LOP_HK, always applied (only commits are logged, E5: exact), compared with RESTORE in the
+  lane. Checkpoint files under TDE are not read yet, by name. **Built 2026-12-21** (§ as built), with the tail's ALTERs.
+- **B-2.** TDE's encrypted checkpoint files, decrypted.
+- **B-3.** Chain mode (a log version: the base's root plus the LOP_HK along the path) and the change functions over
+  such tables.
 
 **Tasks of step B (≈ 2-3 w):**
 1. Open points 1-9.
@@ -971,6 +1110,37 @@ no output). A count leaving it shorter than a header is no block.
 7. Docs: "What is refused", the function rows, CLAUDE_FUNCTIONS.md, CHANGELOG, DATAMODEL.md where it lists the reader's
    blocks.
 
+## Part 2 step B-1 as built (2026-12-21): memory-optimized tables read from a full or a differential
+
+- **The checkpoint** (`backup_checkpoint`): the container's files with their places in the backup, the root the boot
+  page names, its live files and its tables' versions (their XML descriptions), a file's segments, rows and pieces.
+- **A row** (`backup_in_memory`, `backup_in_memory_value`): the struct's layout computed from the description; a value
+  given in an uncompressed record's form, so the record stager and the codec's kernels decode it; a value of an older
+  type converted as the server does.
+- **A table** (`backup_in_memory_table`): `InMemoryTables` is the root with the tail's DDL, a stage of the opened
+  backup; `InMemoryScan` is one table's DATA files and the tail as units, read side by side. Held are the versions the
+  tail ended, a file's DELTA and where the off-row values lie, reserved in DuckDB's memory; never the rows.
+- **B3, decided:** the tail is always applied, with `recovery :=` or without, since only commits are logged: the rows
+  are RESTORE's, `fuzzy_status` and `raw_status` are 'consistent'. Without `recovery :=` the columns are the copied
+  catalog's.
+- **B6:** `mssql_backup_tables.is_memory_optimized`; `row_count` stays NULL (the catalog has none). `_mssql_rid` is
+  0x04, BeginTs and seq; `_mssql_page`, `_mssql_page_lsn` and `_mssql_lob` are NULL.
+- **Not read, by name:** checkpoint files encrypted under TDE (B-2); a log version, and the change functions' rows (B-3). Until then
+  `mssql_backup_apply` skips every memory-optimized table by name, whatever its `unrecoverable` policy, never the step.
+- **TDE (measured on 2022 and 2025, not on 2017 / 2019; the review of #863):** only a backup WITH neither COMPRESSION nor CHECKSUM carries the
+  checkpoint files encrypted, as they lie on disk. One WITH either carries them decrypted and flags those the server
+  decrypted in the tree: kind 0x11, a file (1) with 0x10. Step A refused such a backup whole for that kind; its
+  memory-optimized tables are read. So are those of a database whose TDE was turned off, its files decrypted.
+  `mssql_backup_tables` says `decodable` false, with the reason, only where a live file is encrypted (its first
+  segment's u32 @28), and `mssql_backup_apply` gives that reason. Fixture `in_memory_tde`.
+- **A conversion the reader does not have** reads as NULL with a warning naming the column, its rows read.
+- **A two-digit year** in a text made a date is of 1950 to 2049, the server's default `two digit year cutoff`. The
+  instance's setting is not in the backup: with another one, a row written before the `ALTER` can differ from RESTORE's.
+
+Checked against the server, both ways: the fixtures `in_memory`, `in_memory_cci` and `in_memory_alter`; backups taken
+under four writers (371,561 and 373,200 rows); a striped set; 1,739 conversions, each byte the server's
+(`test/data/backup/in_memory_conversions.txt`).
+
 ## Tasks
 
 1. Part 1 (≈ 4 d), **done 2026-12-18** (§ Part 1 as built):
@@ -980,7 +1150,8 @@ no output). A count leaving it shorter than a header is no block.
    - D5: the cache key;
    - D3 per DQ-1;
    - the `sets` fixture, the oracle lane's FILE = n, the tests, and the docs ("What is refused", the function rows).
-2. Part 2: **measured 2026-12-21** (E4); step A **built 2026-12-21**; step B ≈ 2-3 w (its own task list there).
+2. Part 2: **measured 2026-12-21** (E4); step A and step B-1 **built 2026-12-21**;
+   B-2 and B-3 to do (their task list there).
 3. Part 3: measure, then build (≈ 2-3 d). **Measured 2026-12-19**: not written on Linux (§ Part 3 measured); waits for a
    sample from Windows.
 4. Part 4, after C2a (≈ 1 w). **Built 2026-12-19** (E2, § Part 4 as built).

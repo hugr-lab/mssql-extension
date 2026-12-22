@@ -1,0 +1,108 @@
+# name: test/sql/backup/mssql_backup_in_memory_alter.test
+# description: Spec 101 part 2 step B: memory-optimized tables altered between their rows' versions. ALTER COLUMN leaves the stored rows as they were, and the server converts them as it reads; some of the ALTERs are in the checkpoint files, the rest only in the backup's log tail. The expected values are the server's own (test/backup/compare_rows.sh compares the fixture with RESTORE).
+# group: [mssql]
+
+require mssql
+
+# Every table as RESTORE gives it: rows inserted, updated twice and deleted in the tail, keys of 1 and 16 bytes and of a varying number.
+query IIII
+SELECT (SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_key1')), (SELECT sum(v) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_key1')), (SELECT count(DISTINCT id) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_guid')), (SELECT sum(v) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_guid'))
+----
+160	16400	160	16400
+
+# A string key beside an int, and a varchar(max) set in the tail.
+query IIII
+SELECT count(*), sum(v), sum(len(doc)), count(DISTINCT _mssql_rid) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_text')
+----
+160	16400	969600	160
+
+# Rows past 8,060 bytes: their (n)varchar(n) and varbinary(n) values off row.
+query IIII
+SELECT count(*), sum(v), sum(octet_length(b)), sum(len(n)) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_long')
+----
+60	1860	99200	37200
+
+# More than 32 columns, and one added in the tail with a default its rows do not hold.
+query IIIII
+SELECT count(*), sum(c12), count(DISTINCT c15), min(last_one), max(last_one) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_wide')
+----
+150	-11325.11325	150	x	x
+
+# Types altered in the checkpoint: an int too long for a varchar(3) is '*', a varbinary(2) keeps its last bytes, a decimal is days since 1900.
+query IIIII
+SELECT id, int_text, int_bytes, num_date, dt_dt2 FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_types') WHERE id IN (1, 50, 2000, 3000) ORDER BY id
+----
+1	*	\xFF\xCF	1899-12-13 06:00:00	2026-12-21 00:00:12.346666
+50	850	\x00\x00	1900-02-12 12:00:00	2026-12-21 00:10:17.25
+2000	new	NULL	2026-12-21 10:11:12	NULL
+3000	end	NULL	NULL	NULL
+
+# Altered in the tail.
+query IIIII
+SELECT id, trim(money_text), text_date, bytes_int, flt_dec FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_types') WHERE id IN (1, 50, 2000, 3000) ORDER BY id
+----
+1	-29.00	2026-01-01 12:57:00	65537	0.1429
+50	20.25	2026-01-27 23:30:00	3276850	7.1429
+2000	NULL	NULL	NULL	NULL
+3000	NULL	2026-12-21 10:11:12.345	5	NULL
+
+# Columns added: the default for older rows, NULL with none.
+query IIII
+SELECT id, added, added_text, added_null FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_types') WHERE id IN (1, 50, 2000, 3000) ORDER BY id
+----
+1	7	было	NULL
+50	7	было	50.000
+2000	8	было	2000.000
+3000	7	было	3000.000
+
+# Every column altered twice, a value through each type it had (1.2345 by decimal(9, 2) is 1.2300); the columns added read what they were added with.
+query IIIIIIIIII
+SELECT * FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_steps') ORDER BY id
+----
+1	1.2300	-1	2026-01-02 03:04:06	*	12	1.2345678806304932	1	7	NULL
+2	-2.0000	1	2026-01-03 00:00:00	7	3	-2.5	2	7	NULL
+3	NULL	NULL	NULL	NULL	NULL	NULL	3	9	7
+
+# Texts made dates and times (2022 rewrote the rows; test_backup_in_memory reads the texts).
+query IIIIIII
+SELECT id, d, t, s, dt, dt2, dt0 FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_dates') WHERE id IN (1, 4, 7, 9) ORDER BY id
+----
+1	2026-01-02	14:51:07.123	2026-01-02 14:51:00	2026-01-02 14:51:07.123333	2026-01-02 14:51:07.123	2026-01-02 14:51:07
+4	2049-01-02	23:59:29.999	2049-01-03 00:00:00	2049-01-02 23:59:30	2049-01-02 23:59:29.999	2049-01-02 23:59:30
+7	1900-01-01	14:51:07.9	1900-01-01 14:51:00	1900-01-01 14:51:07.9	1900-01-01 14:51:07.9	1900-01-01 14:51:08
+9	NULL	NULL	NULL	NULL	NULL	NULL
+
+# A column added with a default and without WITH VALUES reads NULL in the rows before it.
+query IIII
+SELECT * FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_late') ORDER BY id
+----
+1	1	NULL	NULL
+2	2	NULL	NULL
+3	3	7	NULL
+4	4	7	8
+
+# With the differential.
+query IIII
+SELECT (SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_types', diff := 'test/data/backup/in_memory_alter/in_memory_alter_diff.bak')), (SELECT sum(added_null) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_types', diff := 'test/data/backup/in_memory_alter/in_memory_alter_diff.bak')), (SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_text', diff := 'test/data/backup/in_memory_alter/in_memory_alter_diff.bak')), (SELECT sum(v) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_key1', diff := 'test/data/backup/in_memory_alter/in_memory_alter_diff.bak'))
+----
+92	6460.000	121	16400
+
+# In restore mode too.
+query III
+SELECT count(*), sum(added), count(added_null) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_types', recovery := true)
+----
+103	722	13
+
+# No row count is in the catalog; a table dropped before the backup is not listed.
+query IIII
+SELECT table_name, decodable, is_memory_optimized, row_count FROM mssql_backup_tables('test/data/backup/in_memory_alter/in_memory_alter_full.bak', recovery := true) WHERE type = 'U' ORDER BY table_name
+----
+a_dates	true	true	NULL
+a_guid	true	true	NULL
+a_key1	true	true	NULL
+a_late	true	true	NULL
+a_long	true	true	NULL
+a_steps	true	true	NULL
+a_text	true	true	NULL
+a_types	true	true	NULL
+a_wide	true	true	NULL

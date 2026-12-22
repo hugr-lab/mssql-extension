@@ -725,8 +725,8 @@ int main() {
 		Check(has(why, "column created is stored as xtype 42") && has(why, "scale 3"),
 			  "a datetime2 stored with another scale than declared: " + why);
 		// Spec 101 part 2 step A: a FILESTREAM column (syscolpars status 0x20) is never a pointer's bytes read as a
-		// value; a memory-optimized table (sysschobjs.status2 0x8, whatever its filegroups: review of #845) is not
-		// read.
+		// value; a memory-optimized table (sysschobjs.status2 0x8, whatever its filegroups: review of #845) has
+		// its rows in no page, so its rowsets' layout is no reason not to read it.
 		why = reason_after([&](BootstrapTables &t) { declared(t, "price").status |= COLUMN_FILESTREAM; });
 		Check(has(why, "column price is FILESTREAM"), "a FILESTREAM column: the table not read: " + why);
 		why = reason_after([&](BootstrapTables &t) {
@@ -736,7 +736,7 @@ int main() {
 				}
 			}
 		});
-		Check(has(why, "a memory-optimized table"), "a memory-optimized table by its flag: not read: " + why);
+		Check(why == "decodable", "a memory-optimized table by its flag: its pages' layout is not checked: " + why);
 		// The flag as the bootstrap reads it: a sysschobjs row with no status2 (written before the server had the
 		// column) is an object that is not memory-optimized, not an unreadable backup (review of #845).
 		{

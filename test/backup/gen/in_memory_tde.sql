@@ -1,0 +1,65 @@
+-- Spec 101 part 2: a memory-optimized table of a TDE database, under the committed TEST-ONLY sample certificate
+-- sample_tde_cert (test/data/backup/encryption, its password public by design: generate.sh copies it into $(GEN)
+-- first); $(MKPASS) the master key's password. A full WITH neither COMPRESSION nor CHECKSUM carries the checkpoint
+-- files as they lie on disk, encrypted; one WITH either (here COMPRESSION) carries them decrypted and flags them in the
+-- PH6S block's tree. Not run by default: the lane holds no key. Committed under test/data/backup/in_memory_tde. Synthetic
+-- rows only (T4).
+SET NOCOUNT ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+USE master;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.symmetric_keys WHERE name = '##MS_DatabaseMasterKey##')
+	CREATE MASTER KEY ENCRYPTION BY PASSWORD = '$(MKPASS)';
+GO
+IF CERT_ID('sample_tde_cert') IS NULL
+	CREATE CERTIFICATE sample_tde_cert FROM FILE = '$(GEN)/sample_tde_cert.cer'
+		WITH PRIVATE KEY (FILE = '$(GEN)/sample_tde_cert.pvk', DECRYPTION BY PASSWORD = 'test-only sample key 087!');
+GO
+IF DB_ID('bak_in_memory_tde') IS NOT NULL DROP DATABASE bak_in_memory_tde;
+GO
+CREATE DATABASE bak_in_memory_tde;
+ALTER DATABASE bak_in_memory_tde SET RECOVERY FULL;
+ALTER DATABASE bak_in_memory_tde ADD FILEGROUP mo CONTAINS MEMORY_OPTIMIZED_DATA;
+ALTER DATABASE bak_in_memory_tde ADD FILE (NAME = 'bak_in_memory_tde_mo',
+	FILENAME = '/var/opt/mssql/data/bak_in_memory_tde_mo') TO FILEGROUP mo;
+GO
+USE bak_in_memory_tde;
+GO
+CREATE DATABASE ENCRYPTION KEY WITH ALGORITHM = AES_256 ENCRYPTION BY SERVER CERTIFICATE sample_tde_cert;
+ALTER DATABASE bak_in_memory_tde SET ENCRYPTION ON;
+GO
+DECLARE @tries int = 0;
+WHILE EXISTS (SELECT 1 FROM sys.dm_database_encryption_keys k WHERE k.database_id = DB_ID() AND k.encryption_state <> 3)
+		AND @tries < 120
+BEGIN
+	WAITFOR DELAY '00:00:01';
+	SET @tries += 1;
+END;
+IF EXISTS (SELECT 1 FROM sys.dm_database_encryption_keys k WHERE k.database_id = DB_ID() AND k.encryption_state <> 3)
+	THROW 50000, 'in_memory_tde.sql: the TDE encryption scan did not end within 120 s', 1;
+GO
+CREATE TABLE dbo.m (id int NOT NULL PRIMARY KEY NONCLUSTERED, v int NOT NULL, s nvarchar(max) NULL)
+	WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_AND_DATA);
+CREATE TABLE dbo.s_only (id int NOT NULL PRIMARY KEY NONCLUSTERED)	-- no rows in a backup
+	WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_ONLY);
+INSERT INTO dbo.s_only VALUES (1);
+CREATE TABLE dbo.d (id int NOT NULL PRIMARY KEY, v int NOT NULL);
+WITH n AS (SELECT TOP (200) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
+INSERT INTO dbo.m SELECT i, i * 10, REPLICATE(N'x', i) FROM n;
+WITH n AS (SELECT TOP (200) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
+INSERT INTO dbo.d SELECT i, i * 10 FROM n;
+GO
+CHECKPOINT;
+GO
+-- Past the checkpoint: in the backups' log alone.
+DELETE FROM dbo.m WHERE id <= 10;
+INSERT INTO dbo.m VALUES (201, 2010, REPLICATE(N'y', 201));
+GO
+USE master;
+GO
+BACKUP DATABASE bak_in_memory_tde TO DISK = '$(DIR)/in_memory_tde_full.bak' WITH FORMAT, INIT, NO_CHECKSUM,
+	NO_COMPRESSION, NAME = 'in_memory_tde_full';
+BACKUP DATABASE bak_in_memory_tde TO DISK = '$(DIR)/in_memory_tde_xpress.bak' WITH FORMAT, INIT, CHECKSUM, COMPRESSION,
+	NAME = 'in_memory_tde_xpress';
+GO

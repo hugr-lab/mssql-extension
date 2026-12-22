@@ -203,16 +203,57 @@ static uint64_t ReadBlockStreams(const RandomAccess &file, MtfBlock &block) {
 // has no stream: the u32 at +60 gives where a file tree starts, records each beginning 01 64 and a u16 kind --
 // 1 a file's piece and 2 a directory (a header of +56 bytes, 4096, then the piece, +52 bytes long; a file in a
 // differential comes in pieces), 4 a gap of zeros (+56 bytes long), 8 the end, the next block +4 bytes from it.
-// Measured on 2022 and 2025. What the tree holds -- the checkpoint files -- is part 2's later step's.
+// A backup of a TDE database WITH COMPRESSION or CHECKSUM carries the checkpoint files decrypted by the server and
+// flags those it decrypted with 0x10 in the kind (0x11); one WITH neither carries them as they lie on disk, encrypted,
+// with no flag. Measured on 2022 and 2025. What the tree holds -- the checkpoint files --
+// backup_checkpoint reads.
 static constexpr size_t CONTAINER_TREE_AT = 60;
 static constexpr size_t TREE_RECORD_BYTES = 64;	 // a record's fields read
 static constexpr uint16_t TREE_FILE = 1;
 static constexpr uint16_t TREE_DIRECTORY = 2;
 static constexpr uint16_t TREE_GAP = 4;
 static constexpr uint16_t TREE_END = 8;
+static constexpr uint16_t TREE_DECRYPTED = 0x10;  // a flag beside TREE_FILE
 
-//! Where a PH6S block ends: its tree walked to the end record.
-static uint64_t ReadContainerTree(const RandomAccess &file, const MtfBlock &block) {
+static constexpr size_t TREE_PATH_AT = 60;
+static constexpr uint32_t TREE_PATH_MAX_BYTES = 2048;
+
+//! A file's piece, the tree record `r` at `at`, into `files` (its pieces come one after another).
+static void KeepContainerPiece(const RandomAccess &file, const ByteReader &r, uint64_t at,
+							   std::vector<ContainerFile> &files) {
+	ContainerPiece piece;
+	piece.file_offset = r.U64(16);
+	piece.data_offset = at + r.U32(56);
+	piece.length = r.U32(52);
+	if (piece.length == 0) {
+		return;
+	}
+	const uint32_t name_bytes = r.U32(44);
+	if (name_bytes > TREE_PATH_MAX_BYTES || name_bytes % 2 != 0 || TREE_PATH_AT + name_bytes > r.U32(56)) {
+		throw FormatError(Where(file, at) + ": a PH6S file record's path of " + std::to_string(name_bytes) +
+						  " bytes does not fit its header");
+	}
+	const uint64_t size = r.U64(8);
+	if (piece.file_offset > size || piece.length > size - piece.file_offset) {
+		throw FormatError(Where(file, at) + ": a PH6S file record's piece leaves its " + std::to_string(size) +
+						  "-byte file");
+	}
+	auto name = ReadExact(file, at + TREE_PATH_AT, name_bytes, "a PH6S file record's path");
+	std::string path;
+	// The path ends in a zero code unit, counted in its length.
+	for (size_t i = 0; i < name.size() && (name[i] != 0 || name[i + 1] != 0); i += 2) {
+		path += name[i + 1] == 0 && name[i] < 0x80 ? static_cast<char>(name[i]) : '?';
+	}
+	if (files.empty() || files.back().path != path) {
+		files.emplace_back();
+		files.back().path = std::move(path);
+		files.back().size = size;
+	}
+	files.back().pieces.push_back(piece);
+}
+
+//! Where a PH6S block ends: its tree walked to the end record, its files' places into `block`.
+static uint64_t ReadContainerTree(const RandomAccess &file, MtfBlock &block) {
 	auto head = ReadExact(file, block.offset, CONTAINER_TREE_AT + 4, "the PH6S block's header");
 	ByteReader h(head.data(), head.size(), "the PH6S block", block.offset);
 	const uint32_t tree_at = h.U32(CONTAINER_TREE_AT);
@@ -229,7 +270,8 @@ static uint64_t ReadContainerTree(const RandomAccess &file, const MtfBlock &bloc
 			throw FormatError(Where(file, at) +
 							  ": no record of the PH6S block's tree (01 64) where the one before ended");
 		}
-		const uint16_t kind = r.U16(2);
+		const uint16_t raw_kind = r.U16(2);
+		const uint16_t kind = raw_kind == (TREE_FILE | TREE_DECRYPTED) ? TREE_FILE : raw_kind;
 		uint64_t next;
 		if (kind == TREE_FILE || kind == TREE_DIRECTORY) {
 			const uint32_t header = r.U32(56);
@@ -238,6 +280,9 @@ static uint64_t ReadContainerTree(const RandomAccess &file, const MtfBlock &bloc
 								  " bytes, shorter than its fields");
 			}
 			next = at + header + r.U32(52);
+			if (kind == TREE_FILE && next <= size) {
+				KeepContainerPiece(file, r, at, block.container_files);
+			}
 		} else if (kind == TREE_GAP) {
 			next = at + r.U32(56);
 		} else if (kind == TREE_END) {

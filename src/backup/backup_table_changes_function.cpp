@@ -188,6 +188,12 @@ void FindNewTable(TableChangesBindData &data) {
 		throw InvalidInputException("%s: %s.%s is not read: %s", data.function, data.schema, data.table,
 									data.new_table->reason);
 	}
+	if (data.new_table->memory_optimized) {
+		throw InvalidInputException(
+			"%s: %s.%s is memory-optimized: the changes of its rows are not listed yet "
+			"(mssql_backup_scan reads each state)",
+			data.function, data.schema, data.table);
+	}
 }
 
 //! The older state's table: by object id (a rename is a rename), by name across a break.
