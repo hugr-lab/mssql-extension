@@ -137,7 +137,7 @@
 # undo_window.sql, a rollback still under way at the backup's end, index pages emptied and freed and a TRUNCATE inside its
 # last data pass, held as ddl_window's (spec 085 D11: undo_window_full, then undo_window_whole, a whole backup inside another
 # rollback, once it undid the small tables; compared as compare_rows.sh's FUZZY and RECOVERY;
-# UNDO_WINDOW_ROWS rows, 300000 by default; committed under test/data/backup/undo_window with 2000, its rollback ended);
+# UNDO_WINDOW_ROWS rows, 300000 by default; committed under test/data/backup/undo_window with 50000, UNDO_WINDOW_REQUIRED=1 refusing a set whose rollback ended);
 # columnstore_window.sql, clustered columnstore tables changed in a backup's tail (spec 090 PR 4) -- held as
 # ddl_window's: delta-store rows, a REORGANIZE, a rowgroup compressed directly, a delta store made, a delete bitmap's
 # rows committed inside the last data pass, columnstore_window_open.sql's delta-store rows, bulk load and delete-bitmap
@@ -1204,7 +1204,7 @@ for fixture in ${FIXTURES}; do
 	undo_window)
 		# Spec 085 D11: a rollback under way at the backup's end, and index pages emptied and freed while it copies, held as
 		# ddl_window's (undo_window.sql says what each table is). Run by default, compared as compare_rows.sh's FUZZY and
-		# RECOVERY; the committed set's rollback, of UNDO_WINDOW_ROWS=2000 rows, may end inside the backup.
+		# RECOVERY; committed with UNDO_WINDOW_ROWS=50000. Below that the rollback may end inside the backup.
 		uw_failed() {	# $1 = what went wrong
 			echo "ERROR: the undo_window fixture $1; its logs:" >&2
 			docker exec "${CONTAINER}" sh -c 'cat /tmp/undo_window_*.log 2>/dev/null' >&2 || true
@@ -1332,7 +1332,7 @@ for fixture in ${FIXTURES}; do
 			uw_lsn_le "${uw_checkpoint}" "${uw_before_hold}" ||
 				missed="its last data pass checkpointed at ${uw_checkpoint}, after the hold's changes began (${uw_before_hold})"
 			if [ "${attempt}" -gt "${WINDOW_FORCE_MISSES:-0}" ] && uw_lsn_le "${uw_checkpoint}" "${uw_before_hold}" &&
-				{ [ "${undoing}" = 1 ] || [ "${UNDO_WINDOW_ROWS:-300000}" -lt 100000 ]; }; then
+				{ [ "${undoing}" = 1 ] || [ "${UNDO_WINDOW_ROWS:-300000}" -lt 50000 ]; }; then
 				break
 			fi
 			[ "${attempt}" -gt "${WINDOW_FORCE_MISSES:-0}" ] || missed="WINDOW_FORCE_MISSES takes attempt ${attempt} for a miss"
@@ -1353,8 +1353,10 @@ for fixture in ${FIXTURES}; do
 				echo ">> undo_window: undo_window_whole's rollback under way"
 				break
 			fi
-			[ "${UNDO_WINDOW_ROWS:-300000}" -ge 100000 ] || break
+			[ "${UNDO_WINDOW_ROWS:-300000}" -ge 50000 ] || break
 			[ "${attempt}" -lt "${WINDOW_ATTEMPTS:-3}" ] && continue
+			[ "${UNDO_WINDOW_REQUIRED:-0}" != 1 ] ||
+				uw_failed "rollback ended before undo_window_whole's backup in ${attempt} attempts; generate it again"
 			# Compared all the same (every table consistent): undo_window_full has the rollback under way.
 			echo ">> undo_window: WARNING: the rollback ended before undo_window_whole's backup in ${attempt} attempts"
 			[ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning::undo_window_whole missed its rollback under way"

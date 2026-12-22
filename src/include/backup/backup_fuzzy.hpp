@@ -35,6 +35,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -157,15 +158,16 @@ struct FuzzySummary {
 		// A row operation after CheckpointLSN, or extents set after it by the transaction once it changed rows (a
 		// rolled-back TRUNCATE's compensation; review of #748: any row of its, not one on the same page).
 		bool after_checkpoint = false;
-		//! The unit a ShrinkD system transaction unlinks an emptied index page of (its key deleted from the page
-		//! above), 0 for none: an extent it frees there held no row (measured on 2019: a table equal to the RESTORE
-		//! read stale by 29 of them). The deletes that emptied the page are records of their own.
-		uint64_t unlinks = 0;
 		//! It logged a compensation record: its rollback, whole or in part, is undone on the pages.
 		bool compensated = false;
 	};
 	//! By transaction id; the id 0 (records of no transaction) is not one.
 	std::unordered_map<uint64_t, Transaction> transactions;
+	//! (transaction, unit): the units a ShrinkD system transaction unlinks emptied index pages of (a page's key deleted
+	//! from the page above). An extent it frees of one held no row (measured on 2019: a table equal to the RESTORE read
+	//! stale by 29 of them), whichever of the two records comes first. The deletes that emptied the page are records of
+	//! their own.
+	std::set<std::pair<uint64_t, uint64_t>> unlinked;
 	//! The transactions the tail says were aborted with their rows left on the pages (accelerated database recovery).
 	AbortedTransactions aborted;
 

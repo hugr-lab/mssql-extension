@@ -41,9 +41,9 @@ OUT="${HERE}/sparse" VERSION="${VERSION}" FIXTURES=sparse "${HERE}/../../backup/
 # caught): generate.sh fails rather than write one that did not.
 OUT="${HERE}/tail_window" VERSION="${VERSION}" FIXTURES=tail_window TAIL_WINDOW_REQUIRED=1 \
 	"${HERE}/../../backup/gen/generate.sh"
-# Index pages emptied and freed inside a backup's copy, a rollback and a TRUNCATE beside them (D11's status); small, so its
-# rollback ends inside the backup (the oracle lane's, of 300000 rows, does not).
-OUT="${HERE}/undo_window" VERSION="${VERSION}" FIXTURES=undo_window UNDO_WINDOW_ROWS=2000 \
+# Index pages emptied and freed inside a backup's copy, a TRUNCATE beside them, a rollback still under way at each backup's
+# end (D11's status): 50000 rows, the fewest of those tried it outlasts them with (20000: ended; the oracle lane's: 300000).
+OUT="${HERE}/undo_window" VERSION="${VERSION}" FIXTURES=undo_window UNDO_WINDOW_ROWS=50000 UNDO_WINDOW_REQUIRED=1 \
 	"${HERE}/../../backup/gen/generate.sh"
 # sql_variant of every base type in every storage form, a full and a differential (spec 093 T8b).
 OUT="${HERE}/variant" VERSION="${VERSION}" FIXTURES=variant "${HERE}/../../backup/gen/generate.sh"

@@ -2,16 +2,16 @@
 # description: D11's status where the tail changes a table and a RESTORE leaves it as the copy has it
 # group: [mssql]
 #
-# test/data/backup/undo_window (test/backup/gen/undo_window.sql, SQL Server 2025, UNDO_WINDOW_ROWS=2000), a backup held
+# test/data/backup/undo_window (test/backup/gen/undo_window.sql, SQL Server 2025, UNDO_WINDOW_ROWS=50000), a backup held
 # inside its last data pass while
 #   emptied          1800 rows deleted before the pass are committed and the server unlinks the pages they emptied: 11
 #                    system transactions ShrinkD free an extent of the table each, no row with them. Read stale, by 11
 #                    transactions, until 2026-12-22
-#   big, small_*     changed before the pass by a transaction rolled back inside it: the copy holds its changes
+#   big, small_*     changed before the pass by a transaction whose rollback starts inside it, still under way at
+#                    LastLSN: the copy holds its changes, their undos after it
 #   truncated        is truncated: its extents freed too, and its rows gone
-# and undo_window_whole, taken after another such rollback. A rollback still under way at LastLSN takes a large
-# transaction: the oracle lane's (compare_rows.sh FUZZY, RECOVERY), its rule in test_backup_log_tail.cpp. No SQL Server
-# is needed.
+# and undo_window_whole, a backup taken inside another such rollback once small_* are undone: their copies hold every
+# change with its undo (read dirty until 2026-12-22), big's do not. No SQL Server is needed.
 
 require mssql
 
@@ -22,11 +22,11 @@ query TTII
 SELECT table_name, fuzzy_status, open_transactions, stale_transactions FROM mssql_backup_tables(getvariable('uw'))
 WHERE type = 'U' ORDER BY 1;
 ----
-big	stale	0	1
+big	dirty	1	0
 emptied	consistent	0	0
 filler	consistent	0	0
-small_heap	stale	0	1
-small_tree	stale	0	1
+small_heap	dirty	1	0
+small_tree	dirty	1	0
 static	consistent	0	0
 truncated	stale	0	1
 
@@ -51,10 +51,51 @@ SELECT (SELECT sum(v) FROM mssql_backup_scan(getvariable('uw'), 'dbo', 'big', fu
 	(SELECT count(*) FROM mssql_backup_scan(getvariable('uw'), 'dbo', 'truncated', fuzzy := 'ignore')),
 	(SELECT count(*) FROM mssql_backup_scan(getvariable('uw'), 'dbo', 'truncated', recovery := true));
 ----
-2000	0	100	0
+50000	0	100	0
 
-query TI
-SELECT fuzzy_status, count(*) FROM mssql_backup_tables('test/data/backup/undo_window/undo_window_whole.bak')
-WHERE type = 'U' GROUP BY ALL;
+# The rollback under way: what it has undone already is as a RESTORE leaves it.
+statement ok
+SET VARIABLE uww = 'test/data/backup/undo_window/undo_window_whole.bak';
+
+query TTII
+SELECT table_name, fuzzy_status, open_transactions, stale_transactions FROM mssql_backup_tables(getvariable('uww'))
+WHERE type = 'U' ORDER BY 1;
 ----
-consistent	7
+big	dirty	1	0
+emptied	consistent	0	0
+filler	consistent	0	0
+small_heap	consistent	0	0
+small_tree	consistent	0	0
+static	consistent	0	0
+truncated	consistent	0	0
+
+foreach t small_heap small_tree
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('uww'), 'dbo', '{t}', fuzzy := 'error');
+----
+1000	0
+
+query I
+SELECT count(*) FROM (
+	(SELECT * FROM mssql_backup_scan(getvariable('uww'), 'dbo', '{t}', fuzzy := 'error')
+	 EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('uww'), 'dbo', '{t}', recovery := true))
+	UNION ALL
+	(SELECT * FROM mssql_backup_scan(getvariable('uww'), 'dbo', '{t}', recovery := true)
+	 EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('uww'), 'dbo', '{t}', fuzzy := 'error')));
+----
+0
+
+endloop
+
+query III
+SELECT (SELECT count(*) FROM mssql_backup_scan(getvariable('uww'), 'dbo', 'big', fuzzy := 'ignore') WHERE v <> 0) > 0,
+	(SELECT count(*) FROM mssql_backup_scan(getvariable('uww'), 'dbo', 'big', recovery := true)),
+	(SELECT sum(v) FROM mssql_backup_scan(getvariable('uww'), 'dbo', 'big', recovery := true));
+----
+true	50000	0
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('uww'), 'dbo', 'big', fuzzy := 'error');
+----
+dbo.big
