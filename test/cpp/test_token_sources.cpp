@@ -13,7 +13,10 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 
+#include "azure/azure_device_code.hpp"
+#include "azure/azure_http.hpp"
 #include "azure/azure_token_source.hpp"
 
 using namespace duckdb::mssql::azure;
@@ -117,9 +120,18 @@ static AzureSecretInfo Secret(const std::string &provider, const std::string &ch
 	return info;
 }
 
+static AcquireRequest Request(bool allow_interactive, std::chrono::milliseconds budget = std::chrono::seconds(30),
+							  std::function<bool()> interrupted = nullptr) {
+	AcquireRequest request;
+	request.budget = budget;
+	request.interrupted = interrupted;
+	request.allow_interactive = allow_interactive;
+	return request;
+}
+
 static TokenRun RunOne(const AzureSecretInfo &secret, const Environment &environment, const CommandRunner &runner,
 					   bool allow_interactive = true) {
-	return RunTokenSources(MakeTokenSources(secret, environment, runner), allow_interactive);
+	return RunTokenSources(MakeTokenSources(secret, environment, runner), Request(allow_interactive));
 }
 
 //==============================================================================
@@ -325,7 +337,7 @@ static void test_loop() {
 	list.emplace_back(new FixedSource("a", TokenOutcome::Unavailable("a has nothing"), &a));
 	list.emplace_back(new FixedSource("b", TokenOutcome::Token("tok", later), &b));
 	list.emplace_back(new FixedSource("c", TokenOutcome::Token("other", later), &c));
-	auto run = RunTokenSources(list, false);
+	auto run = RunTokenSources(list, Request(false));
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Token);
 	ASSERT_EQ(run.outcome.access_token, std::string("tok"));
 	ASSERT_EQ(run.step, std::string("b"));
@@ -337,7 +349,7 @@ static void test_loop() {
 	TokenSourceList failing;
 	failing.emplace_back(new FixedSource("a", TokenOutcome::Failed("a refused"), &a));
 	failing.emplace_back(new FixedSource("b", TokenOutcome::Token("tok", later), &b));
-	run = RunTokenSources(failing, false);
+	run = RunTokenSources(failing, Request(false));
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
 	ASSERT_EQ(run.outcome.reason, std::string("a refused"));
 	ASSERT_EQ(run.step, std::string("a"));
@@ -346,20 +358,170 @@ static void test_loop() {
 	TokenSourceList unavailable;
 	unavailable.emplace_back(new FixedSource("a", TokenOutcome::Unavailable("a has nothing"), &a));
 	unavailable.emplace_back(new FixedSource("b", TokenOutcome::Unavailable("b has nothing"), &b));
-	run = RunTokenSources(unavailable, false);
+	run = RunTokenSources(unavailable, Request(false));
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Unavailable);
 	ASSERT_EQ(run.outcome.reason, std::string("b has nothing"));
 	ASSERT_EQ(run.step, std::string("b"));
 
 	TokenSourceList empty;
-	run = RunTokenSources(empty, false);
+	run = RunTokenSources(empty, Request(false));
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Unavailable);
 	ASSERT_EQ(run.step, std::string(""));
 	std::cout << "  loop: token ends, failed ends, unavailable passes, none" << std::endl;
 }
 
+//==============================================================================
+// PR 1a (§ D1): the budget, the loop's clock, the interrupt
+//==============================================================================
+
+static void test_budget_normalised_and_floored() {
+	ASSERT_EQ(TokenBudget(0).count(), 30000);
+	ASSERT_EQ(TokenBudget(-5).count(), 30000);
+	ASSERT_EQ(TokenBudget(3).count(), 10000);
+	ASSERT_EQ(TokenBudget(10).count(), 10000);
+	ASSERT_EQ(TokenBudget(45).count(), 45000);
+	std::cout << "  budget: 0 is 30 s, never below 10 s" << std::endl;
+}
+
+//! Records the call it was given and answers as told.
+class ClockSource : public TokenSource {
+public:
+	ClockSource(const char *name, bool outside, TokenOutcome outcome, std::chrono::milliseconds sleep = {})
+		: name_(name), outside_(outside), outcome_(outcome), sleep_(sleep) {}
+	const char *Name() const override {
+		return name_;
+	}
+	bool OutsideBudget() const override {
+		return outside_;
+	}
+	TokenOutcome Acquire(const SourceCall &call) override {
+		calls++;
+		deadline = call.deadline;
+		allow_interactive = call.allow_interactive;
+		called_at = std::chrono::steady_clock::now();
+		if (sleep_.count() > 0) {
+			std::this_thread::sleep_for(sleep_);
+		}
+		return outcome_;
+	}
+	int calls = 0;
+	bool allow_interactive = false;
+	std::chrono::steady_clock::time_point deadline;
+	std::chrono::steady_clock::time_point called_at;
+
+private:
+	const char *name_;
+	bool outside_;
+	TokenOutcome outcome_;
+	std::chrono::milliseconds sleep_;
+};
+
+static void test_one_deadline_for_every_step() {
+	auto later = std::chrono::system_clock::now() + std::chrono::hours(1);
+	auto *a = new ClockSource("a", false, TokenOutcome::Unavailable("none"));
+	auto *b = new ClockSource("b", false, TokenOutcome::Token("tok", later));
+	TokenSourceList list;
+	list.emplace_back(a);
+	list.emplace_back(b);
+	auto before = std::chrono::steady_clock::now();
+	auto run = RunTokenSources(list, Request(true, std::chrono::seconds(20)));
+	auto after = std::chrono::steady_clock::now();
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Token);
+	// both steps share the one deadline: now + the budget when the loop started
+	ASSERT_TRUE(a->deadline == b->deadline);
+	ASSERT_TRUE(a->deadline >= before + std::chrono::seconds(20));
+	ASSERT_TRUE(a->deadline <= after + std::chrono::seconds(20));
+	ASSERT_TRUE(a->allow_interactive);
+	std::cout << "  loop: one deadline shared by a chain's steps" << std::endl;
+}
+
+static void test_no_time_left_fails_by_name() {
+	auto later = std::chrono::system_clock::now() + std::chrono::hours(1);
+	auto *slow = new ClockSource("slow", false, TokenOutcome::Unavailable("none"), std::chrono::milliseconds(30));
+	auto *next = new ClockSource("next", false, TokenOutcome::Token("tok", later));
+	TokenSourceList list;
+	list.emplace_back(slow);
+	list.emplace_back(next);
+	auto run = RunTokenSources(list, Request(false, std::chrono::milliseconds(10)));
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
+	ASSERT_EQ(run.step, std::string("next"));
+	ASSERT_TRUE(Contains(run.outcome.reason, "next: no time left of the token's"));
+	ASSERT_EQ(next->calls, 0);
+	std::cout << "  loop: a step with no time left fails by name, not called" << std::endl;
+}
+
+static void test_outside_budget() {
+	auto later = std::chrono::system_clock::now() + std::chrono::hours(1);
+	// a cli that outlasts the budget: called with no deadline, its token taken
+	auto *cli = new ClockSource("cli", true, TokenOutcome::Token("late", later), std::chrono::milliseconds(30));
+	TokenSourceList one;
+	one.emplace_back(cli);
+	auto run = RunTokenSources(one, Request(false, std::chrono::milliseconds(10)));
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Token);
+	ASSERT_EQ(run.outcome.access_token, std::string("late"));
+	ASSERT_TRUE(cli->deadline == std::chrono::steady_clock::time_point::max());
+
+	// the step after it gets the whole budget anew, not a remainder
+	auto *slow_cli =
+		new ClockSource("cli", true, TokenOutcome::Unavailable("not logged in"), std::chrono::milliseconds(30));
+	auto *after = new ClockSource("after", false, TokenOutcome::Token("tok", later));
+	TokenSourceList two;
+	two.emplace_back(slow_cli);
+	two.emplace_back(after);
+	run = RunTokenSources(two, Request(false, std::chrono::milliseconds(20)));
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Token);
+	ASSERT_EQ(run.step, std::string("after"));
+	// a fresh budget counts from the end of the cli step (which slept 30 ms), not from the run's start
+	ASSERT_TRUE(after->deadline >= slow_cli->called_at + std::chrono::milliseconds(30) + std::chrono::milliseconds(20));
+	std::cout << "  loop: cli / interactive outside the budget; a fresh budget after them" << std::endl;
+}
+
+static void test_interrupt_between_steps() {
+	auto later = std::chrono::system_clock::now() + std::chrono::hours(1);
+	int asked = 0;
+	auto *a = new ClockSource("a", false, TokenOutcome::Unavailable("none"));
+	auto *b = new ClockSource("b", false, TokenOutcome::Token("tok", later));
+	TokenSourceList list;
+	list.emplace_back(a);
+	list.emplace_back(b);
+	auto run = RunTokenSources(list, Request(true, std::chrono::seconds(30), [&asked]() {
+								   asked++;
+								   return true;
+							   }));
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
+	ASSERT_EQ(run.outcome.reason, std::string("b: interrupted"));
+	ASSERT_EQ(a->calls, 1);	 // the first step is reached as it always was
+	ASSERT_EQ(b->calls, 0);
+	ASSERT_EQ(asked, 1);
+	std::cout << "  loop: interrupted between steps" << std::endl;
+}
+
+static void test_http_post_deadline_passed() {
+	std::map<std::string, std::string> params;
+	params["k"] = "v";
+	// a deadline already passed: nothing is dialled (no network needed)
+	auto response = HttpPost("login.microsoftonline.invalid", "/x", params,
+							 std::chrono::steady_clock::now() - std::chrono::seconds(1));
+	ASSERT_EQ(response.status, 0);
+	ASSERT_EQ(response.error, std::string("the deadline passed before the request was sent"));
+	std::cout << "  http: a passed deadline sends nothing" << std::endl;
+}
+
+static void test_device_code_poll_interrupted() {
+	int asked = 0;
+	// the interrupt is asked before the poll's request, so nothing is sent (no network)
+	auto result = PollForToken("t", "c", "code", 1, 60, [&asked]() {
+		asked++;
+		return true;
+	});
+	ASSERT_TRUE(!result.success);
+	ASSERT_EQ(result.error_message, std::string("Device code sign-in interrupted"));
+	ASSERT_EQ(asked, 1);
+	std::cout << "  interactive: the device code's poll asks the interrupt first" << std::endl;
+}
+
 int main() {
-	std::cout << "Spec 096 PR 0: token sources" << std::endl;
+	std::cout << "Spec 096 PR 0 / 1a: token sources" << std::endl;
 	test_factory_picks_today_s_source();
 	test_factory_refusals_keep_today_s_messages();
 	test_access_token();
@@ -367,6 +529,13 @@ int main() {
 	test_cli();
 	test_interactive_refused_without_prompt();
 	test_loop();
+	test_budget_normalised_and_floored();
+	test_one_deadline_for_every_step();
+	test_no_time_left_fails_by_name();
+	test_outside_budget();
+	test_interrupt_between_steps();
+	test_http_post_deadline_passed();
+	test_device_code_poll_interrupted();
 	std::cout << "ALL TOKEN SOURCE TESTS PASSED" << std::endl;
 	return 0;
 }

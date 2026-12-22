@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <functional>
 #include <string>
 #include "azure_secret_reader.hpp"
 #include "azure_token.hpp"
@@ -62,12 +63,13 @@ DeviceCodeResponse RequestDeviceCode(const std::string &tenant_id, const std::st
 //   device_code - Device code from RequestDeviceCode()
 //   interval    - Polling interval in seconds
 //   timeout     - Maximum time to wait in seconds
+//   interrupted - asked before every poll (spec 096 § D1); may be empty
 //
 // Returns:
 //   TokenResult with access token on success, error message on failure/timeout
 //===----------------------------------------------------------------------===//
 TokenResult PollForToken(const std::string &tenant_id, const std::string &client_id, const std::string &device_code,
-						 int interval, int timeout);
+						 int interval, int timeout, const std::function<bool()> &interrupted = nullptr);
 
 //===----------------------------------------------------------------------===//
 // AcquireInteractiveToken - Main entry point for Device Code Flow
@@ -78,12 +80,15 @@ TokenResult PollForToken(const std::string &tenant_id, const std::string &client
 // 3. Poll for token until user completes authentication
 //
 // Parameters:
-//   info - Parsed Azure secret information (must have chain='interactive')
+//   info        - Parsed Azure secret information (must have chain='interactive')
+//   interrupted - asked before every poll (spec 096 § D1); may be empty. The
+//                 sign-in is bounded by the device code's own expires_in, not
+//                 by the token's budget, and each HTTP call keeps its fixed 30 s.
 //
 // Returns:
 //   TokenResult with access token on success, error message on failure
 //===----------------------------------------------------------------------===//
-TokenResult AcquireInteractiveToken(const AzureSecretInfo &info);
+TokenResult AcquireInteractiveToken(const AzureSecretInfo &info, const std::function<bool()> &interrupted = nullptr);
 
 //===----------------------------------------------------------------------===//
 // DisplayDeviceCodeMessage - Display device code to user

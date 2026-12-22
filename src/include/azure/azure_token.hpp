@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <utility>
 #include "azure_secret_reader.hpp"
+#include "azure_token_source.hpp"
 #include "duckdb.hpp"
 #include "duckdb/main/database.hpp"
 
@@ -170,21 +171,26 @@ private:
 // Parameters:
 //   context          - DuckDB client context
 //   secret_name      - Name of the Azure secret to use for authentication
-//   tenant_id_override - Optional tenant ID override for interactive auth
+//   tenant_id_override - Tenant ID override for interactive auth ("" for none)
+//   budget           - The token's budget, TokenBudget(setting) (spec 096 § D1):
+//                      mssql_attach_validation_timeout at ATTACH, else
+//                      mssql_connection_timeout. The context's interrupt is
+//                      asked between a chain's steps and the device code's polls.
 //
 // Returns:
 //   TokenResult with access token on success, error message on failure
 //===----------------------------------------------------------------------===//
-TokenResult AcquireToken(ClientContext &context, const std::string &secret_name,
-						 const std::string &tenant_id_override = "");
+TokenResult AcquireToken(ClientContext &context, const std::string &secret_name, const std::string &tenant_id_override,
+						 std::chrono::milliseconds budget);
 
 //! The same acquisition from a DatabaseInstance, for a caller with no
 //! ClientContext -- the connection-pool factory refreshing a token for a new
 //! connection (issue #302, spec 073). `allow_interactive = false` refuses the
 //! device-code / interactive chain with a message naming the way out rather
-//! than prompting a user from inside a query on a worker thread.
+//! than prompting a user from inside a query on a worker thread. No interrupt:
+//! the budget alone bounds it.
 TokenResult AcquireToken(DatabaseInstance &db, const std::string &secret_name, const std::string &tenant_id_override,
-						 bool allow_interactive);
+						 bool allow_interactive, std::chrono::milliseconds budget);
 
 }  // namespace azure
 }  // namespace mssql

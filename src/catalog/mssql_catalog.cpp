@@ -214,7 +214,10 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 		DatabaseInstance *db = &GetDatabase();
 		factory = [db, host, port, database, app_name, tds_packet_size, utf8_support, vector_support, security,
 				   secret_name, tenant, connect_timeout]() -> std::shared_ptr<tds::TdsConnection> {
-			auto token_result = mssql::azure::AcquireToken(*db, secret_name, tenant, /*allow_interactive=*/false);
+			// Spec 096 § D1: the token's budget is the login's timeout, normalised
+			// and floored at 10 s; the login after it keeps its whole timeout.
+			auto token_result = mssql::azure::AcquireToken(*db, secret_name, tenant, /*allow_interactive=*/false,
+														   mssql::azure::TokenBudget(connect_timeout->load()));
 			if (!token_result.success) {
 				throw ConnectionException("Azure AD token for secret '%s': %s", secret_name,
 										  token_result.error_message);

@@ -56,6 +56,18 @@ TokenOutcome TokenOutcome::Failed(const std::string &reason) {
 	return outcome;
 }
 
+std::chrono::milliseconds TokenBudget(int setting_seconds) {
+	int seconds = setting_seconds > 0 ? setting_seconds : TOKEN_BUDGET_DEFAULT_SECONDS;
+	if (seconds < TOKEN_BUDGET_FLOOR_SECONDS) {
+		seconds = TOKEN_BUDGET_FLOOR_SECONDS;
+	}
+	return std::chrono::milliseconds(static_cast<int64_t>(seconds) * 1000);
+}
+
+bool SourceCall::Interrupted() const {
+	return interrupted && interrupted();
+}
+
 bool Environment::Get(const std::string &name, std::string &value) const {
 	return lookup && lookup(name, value);
 }
@@ -148,7 +160,8 @@ static TokenOutcome FromTokenResult(const TokenResult &result) {
 //===----------------------------------------------------------------------===//
 
 static TokenOutcome RequestClientCredentials(const std::string &tenant_id, const std::string &client_id,
-											 const std::string &client_secret) {
+											 const std::string &client_secret,
+											 std::chrono::steady_clock::time_point deadline) {
 	std::string path = "/" + tenant_id + "/oauth2/v2.0/token";
 
 	std::map<std::string, std::string> params;
@@ -157,7 +170,7 @@ static TokenOutcome RequestClientCredentials(const std::string &tenant_id, const
 	params["client_secret"] = client_secret;
 	params["scope"] = AZURE_SQL_SCOPE;
 
-	auto response = HttpPost(AZURE_AD_BASE_URL, path, params);
+	auto response = HttpPost(AZURE_AD_BASE_URL, path, params, deadline);
 	if (!response.error.empty()) {
 		return TokenOutcome::Failed("HTTP request failed: " + response.error);
 	}
@@ -193,8 +206,8 @@ public:
 	const char *Name() const override {
 		return "service_principal";
 	}
-	TokenOutcome Acquire(const SourceCall &) override {
-		return RequestClientCredentials(secret_.tenant_id, secret_.client_id, secret_.client_secret);
+	TokenOutcome Acquire(const SourceCall &call) override {
+		return RequestClientCredentials(secret_.tenant_id, secret_.client_id, secret_.client_secret, call.deadline);
 	}
 
 private:
@@ -241,7 +254,7 @@ public:
 	const char *Name() const override {
 		return "env";
 	}
-	TokenOutcome Acquire(const SourceCall &) override {
+	TokenOutcome Acquire(const SourceCall &call) override {
 		static const char *const NAMES[] = {"AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"};
 		std::string values[3];
 		std::vector<std::string> set_vars;
@@ -282,7 +295,7 @@ public:
 			}
 			return TokenOutcome::Failed(error_msg);
 		}
-		return RequestClientCredentials(values[0], values[1], values[2]);
+		return RequestClientCredentials(values[0], values[1], values[2], call.deadline);
 	}
 
 private:
@@ -297,6 +310,11 @@ public:
 	explicit CliSource(const CommandRunner &run_command) : run_command_(run_command) {}
 	const char *Name() const override {
 		return "cli";
+	}
+	//! `az` is a child process read through popen, which cannot be cut off
+	//! portably; a token it returns late is a good token (§ D1).
+	bool OutsideBudget() const override {
+		return true;
 	}
 	TokenOutcome Acquire(const SourceCall &) override {
 		// az uses --resource (not --scope) and does not want the /.default suffix
@@ -350,6 +368,11 @@ public:
 	const char *Name() const override {
 		return "interactive";
 	}
+	//! A person signs in: bounded by the device code's own expires_in, and
+	//! interruptible between polls (§ D1).
+	bool OutsideBudget() const override {
+		return true;
+	}
 	TokenOutcome Acquire(const SourceCall &call) override {
 		if (!call.allow_interactive) {
 			return TokenOutcome::Failed("Azure AD token for secret '" + secret_.secret_name +
@@ -357,7 +380,7 @@ public:
 										"authentication, which cannot run from a pooled connection; DETACH "
 										"and ATTACH to authenticate again");
 		}
-		return FromTokenResult(AcquireInteractiveToken(secret_));
+		return FromTokenResult(AcquireInteractiveToken(secret_, call.interrupted));
 	}
 
 private:
@@ -450,14 +473,38 @@ TokenSourceList MakeTokenSources(const AzureSecretInfo &secret) {
 	return MakeTokenSources(secret, Environment::Process(), ProcessCommandRunner());
 }
 
-TokenRun RunTokenSources(const TokenSourceList &sources, bool allow_interactive) {
+TokenRun RunTokenSources(const TokenSourceList &sources, const AcquireRequest &request) {
 	TokenRun run;
 	run.outcome = TokenOutcome::Unavailable("no token source");
-	SourceCall call;
-	call.allow_interactive = allow_interactive;
+	auto deadline = std::chrono::steady_clock::now() + request.budget;
+	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(request.budget).count();
+	bool first = true;
 	for (const auto &source : sources) {
-		run.outcome = source->Acquire(call);
 		run.step = source->Name();
+		// The interrupt is asked between a chain's steps; the first step is
+		// reached as it always was.
+		if (!first && request.interrupted && request.interrupted()) {
+			run.outcome = TokenOutcome::Failed(std::string(source->Name()) + ": interrupted");
+			break;
+		}
+		first = false;
+		SourceCall call;
+		call.interrupted = request.interrupted;
+		call.allow_interactive = request.allow_interactive;
+		if (source->OutsideBudget()) {
+			call.deadline = std::chrono::steady_clock::time_point::max();
+			run.outcome = source->Acquire(call);
+			// A fresh budget for the steps after it, not the remainder (§ D1).
+			deadline = std::chrono::steady_clock::now() + request.budget;
+		} else {
+			if (std::chrono::steady_clock::now() >= deadline) {
+				run.outcome = TokenOutcome::Failed(std::string(source->Name()) + ": no time left of the token's " +
+												   std::to_string(seconds) + " s budget");
+				break;
+			}
+			call.deadline = deadline;
+			run.outcome = source->Acquire(call);
+		}
 		if (run.outcome.kind != TokenOutcomeKind::Unavailable) {
 			break;
 		}
