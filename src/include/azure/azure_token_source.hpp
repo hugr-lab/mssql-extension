@@ -96,6 +96,9 @@ struct Environment {
 using CommandRunner = std::function<bool(const std::string &command, std::string &output, int &exit_code)>;
 CommandRunner ProcessCommandRunner();
 
+//! A CHAIN string's items, trimmed; no CHAIN is today's default list.
+std::vector<std::string> ParseChain(const std::string &chain);
+
 //! The ordered list for a secret. A plain provider gives one entry; a
 //! `credential_chain` gives the one step today's fixed priority picks
 //! (env, then cli, then interactive) until the chain runs as written (PR 5).

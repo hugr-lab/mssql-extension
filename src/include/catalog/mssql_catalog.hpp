@@ -41,6 +41,9 @@ class LogicalUpdate;
 
 namespace mssql {
 struct WrittenQuery;
+namespace azure {
+class CatalogToken;
+}  // namespace azure
 }  // namespace mssql
 
 //===----------------------------------------------------------------------===//
@@ -213,6 +216,15 @@ public:
 	//! with the table. A pool of one is no
 	//! exception: nothing is dialled.
 	void PublishTransactionMetadata(MSSQLTransactionMetadata &metadata) noexcept;
+
+	//! Spec 096 § D0b: the catalog's own Azure AD token, made by ATTACH; set
+	//! before Initialize, whose pool factory asks it for every login's token.
+	void SetCatalogToken(std::shared_ptr<mssql::azure::CatalogToken> token) {
+		catalog_token_ = std::move(token);
+	}
+	const std::shared_ptr<mssql::azure::CatalogToken> &GetCatalogToken() const {
+		return catalog_token_;
+	}
 
 	//! Why the ATTACH-time Prewarm opened fewer than mssql_min_connections, or
 	//! "" -- for the ATTACH to log; the pool itself stays healthy.
@@ -728,11 +740,12 @@ private:
 	// Member Variables
 	//===----------------------------------------------------------------------===//
 
-	string context_name_;							   // Attached context name
-	shared_ptr<MSSQLConnectionInfo> connection_info_;  // Connection parameters
-	tds::PoolConfiguration pool_config_;			   // Pool config (spec 047)
-	std::vector<uint8_t> fedauth_token_utf16le_;	   // FEDAUTH token (spec 047)
-	AccessMode access_mode_;						   // READ_ONLY enforced
+	string context_name_;										 // Attached context name
+	shared_ptr<MSSQLConnectionInfo> connection_info_;			 // Connection parameters
+	tds::PoolConfiguration pool_config_;						 // Pool config (spec 047)
+	std::vector<uint8_t> fedauth_token_utf16le_;				 // FEDAUTH token (spec 047)
+	std::shared_ptr<mssql::azure::CatalogToken> catalog_token_;	 // spec 096 § D0b; Azure secrets only
+	AccessMode access_mode_;									 // READ_ONLY enforced
 	MSSQLCatalogStartup startup_;
 	string prewarm_shortfall_;
 	// The dial and login-read timeout every factory reads per login. Shared so

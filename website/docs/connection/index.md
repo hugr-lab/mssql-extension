@@ -509,7 +509,7 @@ This fail-fast behavior ensures that:
 ATTACH 'Server=...' AS db (TYPE mssql, lazy_validation true);
 ```
 
-With `lazy_validation true`, ATTACH succeeds without the TCP+LOGIN7 round trip; the first query then pays the connection-establishment cost (pre-spec-047 behaviour). The eager-validation ceiling is bounded by `mssql_attach_validation_timeout` (default `0` inherits `mssql_connection_timeout`).
+With `lazy_validation true`, ATTACH succeeds without the TCP+LOGIN7 round trip; the first query then pays the connection-establishment cost (pre-spec-047 behaviour). With an Azure secret that cannot prompt (`service_principal`, `access_token`, a `credential_chain` without `interactive`), no Azure AD token is acquired at ATTACH either: the catalog's first login acquires it, so a wrong client secret is reported by the first query. A chain holding `interactive` still signs in at ATTACH. The eager-validation ceiling is bounded by `mssql_attach_validation_timeout` (default `0` inherits `mssql_connection_timeout`).
 
 ### External access (`enable_external_access`)
 

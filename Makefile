@@ -57,7 +57,7 @@ include extension-ci-tools/makefiles/duckdb_extension.Makefile
 # Custom targets (preserved from original Makefile)
 #
 
-.PHONY: azure-test code-pages-generate code-pages-tables code-pages-check-wire test-code-page test-code-page-portable bench-code-page bench-backup-xpress bench-code-page-tiers bench-code-page-column test-cpp test-cpp-run test-transaction-pin test-dml-vehicle test-backup-computed-key test-dead-connection test-rowid-debug vcpkg-setup docker-up docker-down docker-status integration-test test-all test-debug test-simple-query test-multi-instance-pool-isolation test-issue-96-attach-loop test-spec047-us1 test-result-stream-registry-isolation test-spec047-us3 test-token-cache-isolation test-spec047-us-sec test-concurrent-reads bench-build test-column-staging test-skip-form-equivalence test-row-reader-values test-row-stager test-row-stager-framing test-index-kind test-load-policy test-dml-capabilities counters-test joern-cpg joern-scan joern-shell fuzz-encode-replay fuzz-backup-replay test-backup-golden test-backup-strict-layout test-backup-read-ahead test-ducklake backup-oracle-build check-credential-logging leak-check help
+.PHONY: azure-test code-pages-generate code-pages-tables code-pages-check-wire test-code-page test-code-page-portable bench-code-page bench-backup-xpress bench-code-page-tiers bench-code-page-column test-cpp test-cpp-run test-transaction-pin test-dml-vehicle test-backup-computed-key test-dead-connection test-rowid-debug vcpkg-setup docker-up docker-down docker-status integration-test test-all test-debug test-simple-query test-multi-instance-pool-isolation test-issue-96-attach-loop test-spec047-us1 test-result-stream-registry-isolation test-spec047-us3 test-concurrent-reads bench-build test-column-staging test-skip-form-equivalence test-row-reader-values test-row-stager test-row-stager-framing test-index-kind test-load-policy test-dml-capabilities counters-test joern-cpg joern-scan joern-shell fuzz-encode-replay fuzz-backup-replay test-backup-golden test-backup-strict-layout test-backup-read-ahead test-ducklake backup-oracle-build check-credential-logging leak-check help
 
 # Bootstrap vcpkg if not present.
 # Spec 052 PR #127 CI fix: check for the toolchain file specifically, not just
@@ -791,6 +791,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_insert_executor.cpp \
     test/cpp/test_jwt_parser.cpp \
     test/cpp/test_token_sources.cpp \
+    test/cpp/test_catalog_token.cpp \
     test/cpp/test_fedauth_encoding.cpp \
     test/cpp/test_bcp_row_encoder.cpp \
     test/cpp/test_incremental_cache.cpp \
@@ -1537,30 +1538,6 @@ test-concurrent-reads: $(DEBUG_BUILD_PREREQ)
 	@echo ""
 	@echo "Running concurrent-reads stress test..."
 	$(SPEC047_TEST_RPATH) build/test/test_concurrent_reads
-
-# Spec 047 US-SEC: TokenCache per-DatabaseInstance namespace isolation (T046g, SC-011).
-# Compiles src/azure/azure_token.cpp (with azure_token_source.cpp and jwt_parser.cpp, which
-# it calls since spec 096 PR 0) together with the test driver. The driver
-# stubs HttpPost / ReadAzureSecret / AcquireInteractiveToken so AcquireToken's
-# call graph links cleanly without dragging in httplib, OpenSSL, or the DuckDB
-# Secret API. Test only exercises TokenCache::Set/Get/Has/Invalidate.
-test-token-cache-isolation: debug
-	@echo "Building spec 047 TokenCache isolation test (T046g)..."
-	@mkdir -p build/test
-	$(CXX) $(SPEC047_TEST_FLAGS) $(SPEC047_TEST_INCLUDES) -I src/include \
-	    test/cpp/test_token_cache_isolation.cpp \
-	    src/azure/azure_token.cpp \
-	    src/azure/azure_token_source.cpp \
-	    src/azure/jwt_parser.cpp \
-	    $(SPEC047_TEST_LIBS) \
-	    -o build/test/test_token_cache_isolation
-	@echo ""
-	@echo "Running spec 047 TokenCache isolation test..."
-	$(SPEC047_TEST_RPATH) build/test/test_token_cache_isolation
-
-test-spec047-us-sec: test-token-cache-isolation
-	@echo ""
-	@echo "Spec 047 US-SEC TokenCache isolation test PASSED (SC-011)"
 
 # Joern static analysis (see joern/README.md).
 #
