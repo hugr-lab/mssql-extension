@@ -1171,6 +1171,9 @@ private:
 	const BoundaryCheck &check_;
 	const CatalogScope &scope_;
 	CatalogModel model_;
+	//! The database's graph tables' names, made at the first one described.
+	std::shared_ptr<const GraphNames> Graph();
+	std::shared_ptr<const GraphNames> graph_names_;
 	std::unordered_map<int32_t, std::string> type_names_;
 	std::unordered_map<int32_t, int32_t> type_schemas_;	 // a type's schema id (sysscalartypes.schid)
 	std::map<int32_t, std::vector<const SysColumn *>> columns_of_;
@@ -1263,7 +1266,8 @@ CatalogColumn ModelBuilder::DescribeColumn(const SysObject &o, const SysColumn &
 	col.is_ansi_padded = (c.status & COLUMN_ANSI_PADDED) != 0;
 	col.is_identity = (c.status & COLUMN_IDENTITY) != 0;
 	col.is_rowguidcol = (c.status & COLUMN_ROWGUIDCOL) != 0;
-	col.is_computed = (c.status & COLUMN_COMPUTED) != 0;
+	col.graph = GraphRoleOf(o.status2, c.column_id, (c.status & COLUMN_HIDDEN) != 0);
+	col.is_computed = (c.status & COLUMN_COMPUTED) != 0 && !IsGraphId(col.graph);
 	col.is_persisted = (c.status & COLUMN_PERSISTED) != 0;
 	col.is_sparse = (c.status & COLUMN_SPARSE) != 0;
 	col.is_column_set = (c.status & COLUMN_SET) != 0;
@@ -1323,6 +1327,19 @@ void ModelBuilder::AddRowset(const SysRowset &r, CatalogTable &t, RowsetSummary 
 	}
 }
 
+std::shared_ptr<const GraphNames> ModelBuilder::Graph() {
+	if (!graph_names_) {
+		auto names = std::make_shared<GraphNames>();
+		for (const auto &o : tables_.objects) {
+			if (o.id > 0 && IsTable(o) && (o.status2 & (OBJECT_GRAPH_NODE | OBJECT_GRAPH_EDGE))) {
+				names->Add(o.id, (o.status2 & OBJECT_GRAPH_EDGE) != 0, model_.SchemaName(o.schema_id), o.name);
+			}
+		}
+		graph_names_ = std::move(names);
+	}
+	return graph_names_;
+}
+
 //! A table, or an indexed view's stored rows (task 16f: its clustered index is a rowset of the view's
 //! object, laid out as a clustered table's): its columns, allocation units, partitions, shape,
 //! partitioning, and whether the scan reads it.
@@ -1346,6 +1363,9 @@ CatalogTable ModelBuilder::Describe(const SysObject &o, const std::string &schem
 		t.columns.push_back(DescribeColumn(o, *c));
 	}
 	AssignDuckDBNames(t.columns);
+	if (o.status2 & (OBJECT_GRAPH_NODE | OBJECT_GRAPH_EDGE)) {
+		t.graph_names = Graph();
+	}
 	RowsetSummary summary;
 	for (const SysRowset *r : tables_.RowsetsOf(o.id)) {
 		AddRowset(*r, t, summary);

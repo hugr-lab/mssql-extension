@@ -5,6 +5,7 @@ schema_id|schema_name
 3|INFORMATION_SCHEMA
 4|sys
 5|cdc
+6|g"s\x/é
 16384|db_owner
 16385|db_accessadmin
 16386|db_securityadmin

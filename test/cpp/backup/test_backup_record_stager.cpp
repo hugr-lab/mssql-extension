@@ -1136,7 +1136,7 @@ int main() {
 		Check(ErrorOf([&]() {
 				  unbegun.Append(ReadSlot(page.bytes.data(), PAGE_SIZE, 1, 0, "the test"));
 			  }).find("not begun") != std::string::npos &&
-				  ErrorOf([&]() { unbegun.BeginChunk(wrong); }).find("vector is INTEGER") != std::string::npos,
+				  ErrorOf([&]() { unbegun.BeginChunk(wrong); }).find("INTEGER vector") != std::string::npos,
 			  "an Append with no BeginChunk, and a vector of another type, are refused");
 	}
 

@@ -26,11 +26,13 @@ namespace duckdb {
 namespace mssql {
 namespace backup {
 
-//! A column the scan does not read: its name, the type it would have, why.
+//! A column the scan does not read: its name, the type it would have, why. One of a `column_id` is read when it is
+//! named, and in no SELECT * (a graph table's internal column: ColumnReading::by_name).
 struct UnreadColumn {
 	std::string name;
 	LogicalType type;
 	std::string reason;
+	int32_t column_id = 0;
 };
 
 //! A table's columns as the scan reads them: the readable ones (catalog column ids, types, names, in

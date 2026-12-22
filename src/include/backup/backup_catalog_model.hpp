@@ -31,6 +31,7 @@
 
 #pragma once
 
+#include "backup/backup_graph.hpp"
 #include "backup/backup_sql_variant.hpp"
 #include "backup/backup_system_tables.hpp"
 
@@ -66,6 +67,7 @@ static constexpr int32_t COLUMN_FILESTREAM = 0x20;
 static constexpr int32_t COLUMN_PERSISTED = 0x40;
 static constexpr int32_t COLUMN_SPARSE = 0x1000000;
 static constexpr int32_t COLUMN_SET = 0x2000000;
+static constexpr int32_t COLUMN_HIDDEN = 0x2000;  // sys.columns.is_hidden
 
 //! A table of the database, whoever made it (sys.objects.type): a user table ('U ', MS-shipped or not), a
 //! system base table ('S ', the catalog's own) or an internal table ('IT', a feature's: Query Store, a
@@ -146,6 +148,9 @@ struct CatalogColumn {
 	bool is_sparse = false;
 	bool is_column_set = false;
 	bool is_rowguidcol = false;
+	//! A graph table's column of the engine's (backup_graph). Its $ columns are flagged computed in syscolpars and not
+	//! in sys.columns: `is_computed` says as sys.columns does, false.
+	GraphRole graph = GraphRole::None;
 	//! A computed column's definition (sysobjvalues valclass 2).
 	ModuleDefinition definition;
 };
@@ -259,6 +264,8 @@ struct CatalogTable {
 	int64_t row_count = 0;				 // the partitions' rows summed (CatalogPartition::rows: tombstones too)
 	bool row_count_known = true;		 // false: a count negative, or the sum past int64
 	std::vector<CatalogColumn> columns;	 // by column id
+	//! A graph table's: the database's nodes and edges by object id, shared by its graph tables; else null.
+	std::shared_ptr<const GraphNames> graph_names;
 	std::vector<CatalogUnit> units;
 	//! Spec 101 part 2: a memory-optimized table, by its object's flag (sysschobjs.status2 0x8) or a rowset in an FX
 	//! filegroup (a clustered columnstore index's are not in one) -- its rows In-Memory OLTP's checkpoint files and

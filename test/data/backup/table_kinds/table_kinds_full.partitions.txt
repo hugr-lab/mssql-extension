@@ -5,6 +5,16 @@ dbo|ct_before|1|PRIMARY|4|NONE
 dbo|ct_item|1|PRIMARY|3|NONE
 dbo|ct_page|1|PRIMARY|2002|PAGE
 dbo|ct_row|1|PRIMARY|3|ROW
+dbo|g_city|1|PRIMARY|2|NONE
+dbo|g_cs|1|PRIMARY|8|COLUMNSTORE
+dbo|g_ends|1|PRIMARY|3|NONE
+dbo|g_friend|1|PRIMARY|12|NONE
+dbo|g_lives|1|PRIMARY|4|NONE
+dbo|g_new|1|PRIMARY|1|NONE
+dbo|g_page|1|PRIMARY|2000|PAGE
+dbo|g_person|1|PRIMARY|3|NONE
+dbo|g_row|1|PRIMARY|3|ROW
 dbo|l_account|1|PRIMARY|2|NONE
 dbo|l_account_history|1|PRIMARY|3|PAGE
 dbo|l_audit|1|PRIMARY|3|NONE
+g"s\x/é|n"t\d/é|1|PRIMARY|1|NONE

@@ -2,7 +2,8 @@
 -- PR 1a, the kinds the reader should read already:
 --   ledger tables (2022 on) -- an updatable one with its history table, an append-only one;
 --   internal tables that hold rows -- change tracking's side table, a Service Broker queue's messages -- and change data
---   capture's tables, filled by sys.sp_cdc_scan (no SQL Server Agent needed).
+--   capture's tables, filled by sys.sp_cdc_scan (no SQL Server Agent needed);
+-- PR 1b: graph nodes and edges (2017 on), their $ columns computed as the server computes them.
 -- A quiet full backup (no transaction open, the queue delivered, capture scanned), compared with RESTORE on every version.
 -- Synthetic values only (T4).
 SET NOCOUNT ON;
@@ -111,6 +112,52 @@ EXEC sys.sp_cdc_scan @maxtrans = 500, @maxscans = 10, @continuous = 0;
 GO
 DECLARE @n int = (SELECT COUNT(*) FROM cdc.dbo_cdc_item_CT);
 IF @n < 5 RAISERROR('cdc.dbo_cdc_item_CT holds %d rows, not 5 or more', 16, 1, @n);
+GO
+
+-- 5. Graph tables (2017 on). A node's graph_id and an edge's ends are stored in internal columns no query may name;
+-- $node_id / $edge_id / $from_id / $to_id are computed from them: JSON of the table's current schema and name, a table's
+-- dropped since a NULL, a row's deleted since as it was.
+CREATE SCHEMA [g"s\x/é];
+GO
+CREATE TABLE dbo.g_person (id int NOT NULL PRIMARY KEY, name nvarchar(40) NOT NULL) AS NODE;
+CREATE TABLE dbo.g_city (id int NOT NULL PRIMARY KEY, name nvarchar(40) NOT NULL) AS NODE;
+CREATE TABLE dbo.g_friend (since int NULL) AS EDGE;
+CREATE TABLE dbo.g_lives AS EDGE;
+CREATE TABLE [g"s\x/é].[n"t\d/é] (id int NOT NULL) AS NODE;
+CREATE TABLE dbo.g_gone (id int NOT NULL) AS NODE;
+CREATE TABLE dbo.g_old (id int NOT NULL) AS NODE;
+CREATE TABLE dbo.g_ends (what varchar(20) NOT NULL) AS EDGE;
+CREATE TABLE dbo.g_row (id int NOT NULL PRIMARY KEY WITH (DATA_COMPRESSION = ROW)) AS NODE;
+CREATE TABLE dbo.g_page (w int NULL) AS EDGE WITH (DATA_COMPRESSION = PAGE);
+CREATE TABLE dbo.g_cs (id int NOT NULL, INDEX cci CLUSTERED COLUMNSTORE) AS NODE;
+GO
+INSERT INTO dbo.g_person VALUES (1, N'ann'), (2, N'bob'), (3, N'cid'), (4, N'dee');
+INSERT INTO dbo.g_city VALUES (1, N'Oslo'), (2, N'Kyiv');
+INSERT INTO [g"s\x/é].[n"t\d/é] VALUES (1);
+INSERT INTO dbo.g_gone VALUES (1);
+INSERT INTO dbo.g_old VALUES (1);
+INSERT INTO dbo.g_row VALUES (1), (2), (3);
+INSERT INTO dbo.g_cs SELECT TOP (3) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_columns;
+ALTER INDEX cci ON dbo.g_cs REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+INSERT INTO dbo.g_cs VALUES (4), (5);
+INSERT INTO dbo.g_friend ($from_id, $to_id, since)
+	SELECT a.$node_id, b.$node_id, 2000 + a.id * 10 + b.id FROM dbo.g_person a, dbo.g_person b WHERE a.id <> b.id;
+INSERT INTO dbo.g_lives ($from_id, $to_id)
+	SELECT p.$node_id, c.$node_id FROM dbo.g_person p JOIN dbo.g_city c ON c.id = 1 + p.id % 2;
+INSERT INTO dbo.g_ends ($from_id, $to_id, what) SELECT a.$node_id, b.$node_id, 'escaped name'
+	FROM dbo.g_person a, [g"s\x/é].[n"t\d/é] b WHERE a.id = 1;
+INSERT INTO dbo.g_ends ($from_id, $to_id, what) SELECT a.$node_id, b.$node_id, 'dropped, renamed'
+	FROM dbo.g_gone a, dbo.g_old b;
+INSERT INTO dbo.g_ends ($from_id, $to_id, what) SELECT a.$node_id, b.$node_id, 'columnstore, row'
+	FROM dbo.g_cs a, dbo.g_row b WHERE a.id = 5 AND b.id = 3;
+INSERT INTO dbo.g_page ($from_id, $to_id, w) SELECT TOP (2000) a.$node_id, b.$node_id,
+	ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM dbo.g_person a CROSS JOIN dbo.g_city b CROSS JOIN sys.all_columns c;
+ALTER TABLE dbo.g_page REBUILD WITH (DATA_COMPRESSION = PAGE);
+GO
+DROP TABLE dbo.g_gone;
+EXEC sp_rename 'dbo.g_old', 'g_new';
+DELETE FROM dbo.g_person WHERE id = 3;
+UPDATE dbo.g_friend SET since = NULL WHERE since % 2 = 0;
 GO
 
 CHECKPOINT;

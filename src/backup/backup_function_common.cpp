@@ -1004,6 +1004,10 @@ ColumnReading ReadingOf(const CatalogColumn &c, const TypeForms &forms) {
 		r.note = why;
 		return r;
 	};
+	if (c.graph == GraphRole::Internal) {
+		r.by_name = true;
+		return not_readable("a graph table's internal column, not in its SELECT *; read when it is named");
+	}
 	if (c.is_computed && !c.is_persisted) {
 		return not_readable("a computed column that is not persisted has no stored value");
 	}
@@ -1027,6 +1031,8 @@ ColumnState StateOf(const CatalogTable &t, const CatalogColumn &c, const TypeFor
 		s.reason = r.note;
 	} else if (r.raw) {
 		s.state = "stored_bytes";
+		s.reason = r.note;
+	} else if (r.by_name) {
 		s.reason = r.note;
 	}
 	if (!t.decodable) {

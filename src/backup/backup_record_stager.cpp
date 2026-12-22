@@ -315,7 +315,7 @@ RecordStager::Column RecordStager::ResolveColumn(const std::string &table, const
 		c.system_type_id == XTYPE_TEXT || c.system_type_id == XTYPE_NTEXT || c.system_type_id == XTYPE_IMAGE;
 	col.declared_bytes = c.max_length < 0 || legacy_lob ? IN_ROW_BYTES : static_cast<uint32_t>(c.max_length);
 	const ColumnReading reading = ReadingOf(c, forms);
-	if (!reading.readable) {
+	if (!reading.readable && !reading.by_name) {
 		throw InvalidInputException("backup: %s: %s", col.name, reading.note);
 	}
 	type = reading.type;
@@ -383,6 +383,9 @@ void RecordStager::MeasureStaging() {
 		}
 	}
 	var_row_ = std::min<uint64_t>(declared, IN_ROW_BYTES) + delimiters;
+	if (!graph_.empty()) {
+		var_row_ += graph_.size() * graph_names_->MaxBytes();  // computed, past what a record holds
+	}
 }
 
 RecordStager::RecordStager(const CatalogTable &table, const std::vector<int32_t> &column_ids, const TypeForms &forms)
@@ -397,8 +400,25 @@ RecordStager::RecordStager(const CatalogTable &table, const std::vector<int32_t>
 		if (!found) {
 			throw InvalidInputException("backup: %s has no column %d", table_, id);
 		}
+		if (IsGraphId(found->graph)) {
+			if (!table.graph_names) {
+				throw InternalException("backup: %s.%s with no graph names", table_, found->name);
+			}
+			const GraphSources from = GraphSourcesOf(found->graph);
+			GraphColumn g;
+			g.output = types_.size();
+			g.id_column = from.id_column;
+			g.object_column = from.object_column;
+			g.own = table.graph_names->Find(table.object_id);
+			g.name = table_ + "." + found->name;
+			graph_.push_back(std::move(g));
+			graph_names_ = table.graph_names;
+			types_.push_back(LogicalType::VARCHAR);
+			continue;
+		}
 		LogicalType type;
 		columns_.push_back(ResolveColumn(table_, *found, forms, type));
+		outputs_.push_back(types_.size());
 		types_.push_back(type);
 	}
 	prepared_.assign(columns_.size(), PreparedValue());
@@ -450,6 +470,25 @@ void RecordStager::UseLayout(const RowsetLayout &layout) {
 							  " bytes, where its type takes " + std::to_string(width));
 		}
 		places.emplace_back(k, p.bit_position);
+	}
+	std::vector<std::pair<size_t, size_t>> graph_places;
+	for (const auto &g : graph_) {
+		auto place = [&](int32_t column_id, uint8_t xtype) {
+			for (size_t k = 0; k < layout.columns.size(); k++) {
+				const PhysicalColumn &p = layout.columns[k];
+				if (p.rscolid == column_id && !p.Dropped() && !p.Uniquifier() && p.xtype == xtype) {
+					return k;
+				}
+			}
+			throw FormatError("backup: " + g.name + " is computed from column " + std::to_string(column_id) +
+							  ", which its partition's layout does not hold as a graph table's");
+		};
+		graph_places.emplace_back(place(g.id_column, XTYPE_BIGINT),
+								  g.object_column ? place(g.object_column, XTYPE_INT) : 0);
+	}
+	for (size_t i = 0; i < graph_.size(); i++) {
+		graph_[i].id_index = graph_places[i].first;
+		graph_[i].object_index = graph_places[i].second;
 	}
 	for (size_t i = 0; i < columns_.size(); i++) {
 		columns_[i].layout_index = places[i].first;
@@ -805,31 +844,39 @@ void RecordStager::MapRow(const RowRecord &row) {
 }
 
 void RecordStager::BeginChunk(DataChunk &out) {
-	if (out.ColumnCount() != columns_.size()) {
+	if (out.ColumnCount() != types_.size()) {
 		throw InternalException("backup: RecordStager::BeginChunk with a chunk of %d columns for %d",
-								static_cast<int>(out.ColumnCount()), static_cast<int>(columns_.size()));
+								static_cast<int>(out.ColumnCount()), static_cast<int>(types_.size()));
 	}
 	std::vector<Vector *> targets;
-	for (size_t i = 0; i < columns_.size(); i++) {
+	for (size_t i = 0; i < types_.size(); i++) {
 		targets.push_back(&out.data[i]);
 	}
 	BeginChunk(targets);
 }
 
 void RecordStager::BeginChunk(const std::vector<Vector *> &targets) {
-	if (targets.size() != columns_.size()) {
+	if (targets.size() != types_.size()) {
 		throw InternalException("backup: RecordStager::BeginChunk with %d vectors for %d columns",
-								static_cast<int>(targets.size()), static_cast<int>(columns_.size()));
+								static_cast<int>(targets.size()), static_cast<int>(types_.size()));
 	}
 	// The kernels and the direct writes resolved against Types(): a vector of another type (a plan whose
 	// types are not this stager's) would be written at another width -- refused before any write.
-	for (size_t i = 0; i < columns_.size(); i++) {
+	for (size_t i = 0; i < types_.size(); i++) {
 		if (targets[i]->GetType() != types_[i]) {
-			throw InternalException("backup: RecordStager::BeginChunk: %s's vector is %s, the stager's type %s",
-									columns_[i].name, targets[i]->GetType().ToString(), types_[i].ToString());
+			throw InternalException(
+				"backup: RecordStager::BeginChunk: %s's column %d has a %s vector, the stager's type %s", table_,
+				static_cast<int>(i), targets[i]->GetType().ToString(), types_[i].ToString());
 		}
 	}
-	targets_ = targets;
+	targets_.clear();
+	for (size_t output : outputs_) {
+		targets_.push_back(targets[output]);
+	}
+	graph_targets_.clear();
+	for (const auto &g : graph_) {
+		graph_targets_.push_back(targets[g.output]);
+	}
 	for (size_t i = 0; i < columns_.size(); i++) {
 		uint8_t *direct = columns_[i].ops.direct_write
 							  ? reinterpret_cast<uint8_t *>(FlatVector::GetDataMutable(*targets_[i]))
@@ -1010,9 +1057,11 @@ void RecordStager::StageColumnBytes(size_t column, const uint8_t *const *data, c
 }
 
 void RecordStager::CommitColumns(idx_t count) {
-	if (!begun_ || count_ + count > STANDARD_VECTOR_SIZE) {
-		throw InternalException("backup: RecordStager::CommitColumns on a chunk that is %s",
-								!begun_ ? "not begun" : "full");
+	if (!begun_ || !graph_.empty() || count_ + count > STANDARD_VECTOR_SIZE) {
+		throw InternalException("backup: RecordStager::CommitColumns on a chunk that is %s", !begun_ ? "not begun"
+																							 : !graph_.empty()
+																								 ? "of $ columns"
+																								 : "full");
 	}
 	column_staged_.resize(columns_.size(), 0);
 	for (size_t i = 0; i < columns_.size(); i++) {
@@ -1034,6 +1083,44 @@ void RecordStager::MarkNeeded(std::vector<bool> &needed) const {
 	for (const auto &c : columns_) {
 		needed[c.layout_index] = true;
 	}
+	for (const auto &g : graph_) {
+		needed[g.id_index] = true;
+		if (g.object_column) {
+			needed[g.object_index] = true;
+		}
+	}
+}
+
+void RecordStager::AppendGraph(const GraphColumn &g, const RowRecord &row) {
+	Vector &out = *graph_targets_[static_cast<size_t>(&g - graph_.data())];
+	const auto fixed = [&](size_t index, void *value, uint32_t size) {
+		const ValueRef v = row.Locate(*layout_, index);
+		if (v.state == ValueState::Null) {
+			return false;
+		}
+		if (v.state == ValueState::OffRow || v.size != size) {
+			throw FormatError("backup: " + g.name + " is computed from a value of " + std::to_string(v.size) +
+							  " bytes, not " + std::to_string(size));
+		}
+		std::memcpy(value, v.data, size);
+		return true;
+	};
+	int64_t id = 0;
+	int32_t object = 0;
+	const std::string *prefix = nullptr;
+	if (fixed(g.id_index, &id, sizeof(id))) {
+		// An end's table dropped since: the server gives NULL.
+		prefix = !g.object_column								  ? g.own
+				 : fixed(g.object_index, &object, sizeof(object)) ? graph_names_->Find(object)
+																  : nullptr;
+	}
+	if (!prefix) {
+		FlatVector::SetNull(out, count_, true);
+		return;
+	}
+	const std::string text = GraphIdText(*prefix, id);
+	FlatVector::GetDataMutable<string_t>(out)[count_] = StringVector::AddString(out, text);
+	staged_bytes_ += text.size();
 }
 
 void RecordStager::Append(const RecordView &record) {
@@ -1109,6 +1196,9 @@ void RecordStager::Append(const RowRecord &row) {
 			AppendValue(c, st, v);
 			break;
 		}
+	}
+	for (const auto &g : graph_) {
+		AppendGraph(g, row);
 	}
 	if (map_off_row_) {
 		// The map is staged for the chunk too (the scan keeps it until the chunk is written): it counts

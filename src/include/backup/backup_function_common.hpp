@@ -230,6 +230,9 @@ struct ColumnReading {
 	LogicalType type = LogicalType::BLOB;
 	bool readable = true;
 	bool raw = false;
+	//! Not readable among the table's columns, but by its name: a graph table's internal column (backup_graph), which
+	//! the server's SELECT * leaves out -- a virtual column of the scan.
+	bool by_name = false;
 	//! Why the column is raw or not readable; empty for a converted one.
 	std::string note;
 };

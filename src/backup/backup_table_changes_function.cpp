@@ -945,7 +945,7 @@ void StageCompressed(ClientContext &context, const TableChangesBindData &data, T
 	if (stream.job != item.partition) {
 		const auto hbcolid = columnstore::HbColIds(*side.data.catalog->tables, table.object_id, ip.columnstore);
 		std::vector<int32_t> hbcolids;
-		for (int32_t id : column_ids) {
+		for (int32_t id : columnstore::StoredColumnsOf(table, column_ids)) {
 			auto h = hbcolid.find(id);
 			if (h != hbcolid.end()) {
 				hbcolids.push_back(h->second);
