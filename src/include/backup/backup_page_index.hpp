@@ -524,6 +524,8 @@ public:
 		return families_.size();
 	}
 	size_t MemoryBytes() const;
+	//! The groups ReadPage decoded so far, the base's among them (for the tests: an extent's pages, one decode).
+	uint64_t PageGroupsDecoded() const;
 	//! Spec 097 task 6 (*Many tables*): the searched passes of a container that a sweep may read (PassSearch::Sweep):
 	//! this index's and its base's (a differential's full), not swept and not given up.
 	std::vector<const IndexedPass *> SweepablePasses() const;
@@ -570,7 +572,28 @@ private:
 	//! (review of #699: the scan reads through ReadExtent).
 	void DecryptUnits(ExtentCopy &out, bool verify, uint32_t family) const;
 
+	//! The groups ReadPage decoded last, by their blocks (up to 4 MiB, made as they are read): the pages of an extent
+	//! read one at a time -- a recovery's copies, a change listing's, a value's fragments -- decode its block once.
+	//! Spec 090 C3: before it each page did, 94 % of a table_changes over a table with a row changed on every page.
+	//! Units as stored, a TDE page decrypted in its reader's copy. Shared pointers: a reader copies its unit out after
+	//! the lock is released, while another may take the slot.
+	struct RecentGroups {
+		static constexpr size_t SLOTS = 64;
+		struct Group {
+			uint32_t family = 0;
+			uint64_t block = 0;
+			std::shared_ptr<const std::vector<uint8_t>> units;
+		};
+		std::shared_ptr<const std::vector<uint8_t>> Find(uint32_t family, uint64_t block) const;
+		void Keep(uint32_t family, uint64_t block, std::shared_ptr<const std::vector<uint8_t>> units);
+		mutable std::mutex lock;
+		std::vector<Group> groups;
+		size_t next = 0;
+		uint64_t decoded = 0;  // groups ReadPage decoded so far
+	};
+
 	std::vector<FamilyStream> families_;
+	mutable std::unique_ptr<RecentGroups> recent_;
 	//! PageIndexOptions::mapper, for FallBack.
 	PassMapper mapper_;
 	//! This index among every one made, for the thread's last extent located (LocateOnce).

@@ -1350,6 +1350,30 @@ log backups (R§8 phase 4 stays out).
       counts the requests of a second read (none with false, the call's and the ATTACH's; some with true, the call's
       over an ATTACH's false; some with no option). For backups written once, documented: a file replaced in place
       reads as a mix of both.
+    - *PR 4 as built (measured again first: the plan's "a recovery decodes each log block once" was already so, a pass;
+      the pages were decoded again and again, and XPRESS's decoding is some 90 % of a call's CPU):*
+      - `PageIndex::ReadPage` keeps the last 64 groups it decoded (`RecentGroups`, 4 MiB an index at most, counted in
+        `MemoryBytes`, which the opened-file cache reads when a statement next opens the backup, as it does the search's
+        samples), by family and block: a page located in a searched pass decoded its whole 64 KB block for itself,
+        so redo, the change collector and a value's fragments, which read page by page, decoded an extent once a page
+        (94 % of table_changes of `big` 1 to 2). ContainerStream keeps its blocks the same way.
+      - `PageStore::LoadExtent` over a recovered store reads nothing for an extent whose live pages are all recovered
+        (`AllRecovered`): FetchIn asks recovery first, so its copy was decoded for nobody; nor does the scan's
+        read-ahead fetch it, which asked the copies' store (review).
+      - `RecoverySpill`'s buckets go by the page's extent, not the page: redo by page meets an extent's pages in one
+        bucket, their copies mostly decoded once (a bucket is redone in log order: a block out of the last 64 between
+        two of its pages is decoded again).
+      - ContainerStream's window of the file is two a thread, of two streams: a recovery reads the log and another
+        file's pages by turns, and each threw the other's 256 KB out.
+      The big chain, four threads, warm, table_changes: `big` 1 to 2 5.1 to 0.8 s, 1 to 7 2.5 to 0.9 s, `heap_t` 1 to 2
+      1.4 to 0.2 s; by page (MSSQL_TEST_BACKUP_BY_PAGE) `big` 1 to 2 5.9 to 1.1 s, 1 to 7 4.6 to 1.5 s; `big` 4 to 5 as
+      before (0.9 s: the differential's pass is mapped by its headers, whose blocks ContainerStream already kept; each is
+      still decoded twice, for redo and as the older state). One
+      read of `big` at version 5: log3 (20 MB) read as 58 MB, not 176, its pages' file as 181 MB, not 375 (its time 0.87 to 0.73 s).
+      Over S3 (the latency lab, the same chain, each statement in a process of its own, 20 ms each way): `big` at
+      version 2 9.2 to 3.2 s, its requests 93 to 51 and its bytes 190 to 102 MB, table_changes `big` 1 to 2 7.8 to 3.4 s,
+      1 to 7 5.3 to 3.9 s, `heap_t` 1 to 2 2.5 to 1.2 s, these three with the same requests; `big` at version 2 at 100 ms
+      23.3 to 10.6 s. `lob_t`, `big` at version 5 and 4 to 5 as before.
   - **C5, a point in time** (2-3 d): D12's item. Its PR records the change of `AT (TIMESTAMP)`'s meaning in
     CLAUDE_FUNCTIONS.md and the CHANGELOG.
   - **C6, a backup folder as a catalog** (3-4 d), after C2b: D12's last item. The TTL setting and ATTACH option,
