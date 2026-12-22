@@ -470,10 +470,12 @@ def main():
             # value fits in a row).
             # An xml value may be compressed into its row (XML_COMPRESSION, 2022 on), DATALENGTH its size uncompressed:
             # it says nothing of its place there.
-            ok, wrapped = session.query("SELECT * FROM mssql_scan('srv', " + sql_string(
-                "SELECT name FROM sys.all_columns WHERE object_id = OBJECT_ID('sys.partitions') AND name = 'xml_compression'")
-                + ")")
-            xml_wrapped = bool(ok and wrapped) and any(c["system_type_id"] in (241, "241") for c in columns)
+            xml_wrapped = any(c["system_type_id"] in (241, "241") for c in columns)
+            if xml_wrapped:
+                ok, wrapped = session.query("SELECT * FROM mssql_scan('srv', " + sql_string(
+                    "SELECT name FROM sys.all_columns WHERE object_id = OBJECT_ID('sys.partitions') AND name = 'xml_compression'")
+                    + ")")
+                xml_wrapped = bool(ok and wrapped)
             if xml_wrapped:
                 ok, wrapped = session.query("SELECT * FROM mssql_scan('srv', " + sql_string(
                     "SELECT count(*) AS n FROM sys.partitions WHERE xml_compression = 1 AND index_id < 2 AND object_id = "

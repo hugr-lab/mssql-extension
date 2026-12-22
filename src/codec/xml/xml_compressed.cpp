@@ -1,6 +1,6 @@
 #include "codec/xml/xml_compressed.hpp"
 
-#include "backup/backup_page.hpp"
+#include "backup/backup_bytes.hpp"
 #include "backup/backup_xpress.hpp"
 
 #include <cstring>
