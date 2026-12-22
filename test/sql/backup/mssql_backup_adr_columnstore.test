@@ -1,0 +1,179 @@
+# name: test/sql/backup/mssql_backup_adr_columnstore.test
+# description: clustered columnstores of a database under accelerated database recovery, whose aborted transactions' rows are still on the backup's pages: delete bitmaps, delta stores, a bulk load and DDL rolled back
+# group: [mssql]
+#
+# test/backup/gen/adr_columnstore.sql, adr_columnstore_changes.sql and adr_columnstore_drop.sql (the committed sample, SQL
+# Server 2025; the first two compared with RESTORE on 2019, 2022 and 2025 in the oracle lane, compare_rows.sh's QUIET_ADR).
+# What the rows are is the scripts': ids 1 - 3000 with v three times the id, 500 more in a delta store with v the id less
+# 3000, but for what committed. fuzzy := 'error' refuses a row whose version before is not found. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '16GB';
+
+statement ok
+ATTACH 'test/data/backup/adr_columnstore/adr_columnstore_full.bak' AS bk (TYPE mssql_backup, fuzzy 'error');
+
+statement ok
+ATTACH 'test/data/backup/adr_columnstore/adr_columnstore_full.bak' AS bd (TYPE mssql_backup, diff 'test/data/backup/adr_columnstore/adr_columnstore_diff.bak', fuzzy 'error');
+
+statement ok
+CREATE MACRO first_v(id) AS CASE WHEN id > 3000 THEN id - 3000 ELSE id * 3 END;
+
+statement ok
+CREATE MACRO first_s(id) AS CASE WHEN id > 3000 THEN 'delta' || (id - 3000) ELSE repeat(chr((65 + id % 26)::INTEGER), id % 30) || id END;
+
+# Transactions did abort with their rows left on the pages
+query I
+SELECT count(*) > 1000 FROM mssql_backup_scan('test/data/backup/adr_columnstore/adr_columnstore_full.bak', 'sys', 'persistent_version_store');
+----
+true
+
+# Nothing committed but the first rows: rows deleted and updated in a compressed rowgroup and in a delta store, inserted
+# and deleted again; TRUNCATE, REBUILD, a heap made a columnstore, a columnstore made a heap, a column added
+foreach table c_arch c_open d_trunc d_rebuild d_made d_heap
+
+query IIII
+SELECT count(*), count(DISTINCT id), count(*) FILTER (v <> first_v(id)), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM bk.dbo.{table};
+----
+3000	3000	0	0
+
+endloop
+
+query I
+SELECT string_agg(column_name, ' ' ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'bk' AND table_name = 'd_add';
+----
+id v s
+
+query III
+SELECT count(*), count(DISTINCT id), count(*) FILTER (v <> first_v(id) OR s IS DISTINCT FROM first_s(id)) FROM bk.dbo.d_add;
+----
+3000	3000	0
+
+# The same with a delta store beside the compressed rows, a nonclustered index over them, and partitions truncated and
+# switched out
+foreach table c_key c_part
+
+query IIII
+SELECT count(*), count(DISTINCT id), count(*) FILTER (v <> first_v(id)), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM bk.dbo.{table};
+----
+3500	3500	0	0
+
+endloop
+
+query I
+SELECT count(*) FROM bk.dbo.c_part_out;
+----
+0
+
+# (max) values off the delta store's rows
+query IIIII
+SELECT count(*), count(DISTINCT id), count(*) FILTER (v <> first_v(id)), count(*) FILTER (id > 3400 AND s = repeat(id || '.', 3000)), count(*) FILTER (id <= 3400 AND s IS DISTINCT FROM first_s(id)) FROM bk.dbo.c_max;
+----
+3500	3500	0	100	0
+
+# Rows a committed statement deleted before stay deleted
+query IIII
+SELECT count(*), count(*) FILTER (id % 50 = 7), count(*) FILTER (v <> first_v(id)), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM bk.dbo.c_del;
+----
+2940	0	0	0
+
+query IIII
+SELECT count(*), count(*) FILTER (id % 50 = 7), count(*) FILTER (v <> first_v(id)), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM bk.dbo.c_mixed;
+----
+3430	0	0	0
+
+# A committed transaction between two aborted ones, over the same rows
+query IIII
+SELECT count(*), count(*) FILTER (id % 27 = 0), count(*) FILTER (v <> CASE WHEN id % 6 = 0 THEN 10 ELSE first_v(id) END), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM bk.dbo.c_twice;
+----
+2889	0	0	0
+
+# A committed transaction that rolled back to savepoints
+query IIII
+SELECT count(*), count(*) FILTER (id % 5 = 2), count(*) FILTER (v <> CASE id % 5 WHEN 0 THEN 20 WHEN 1 THEN 22 ELSE first_v(id) END), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM bk.dbo.c_save;
+----
+2400	0	0	0
+
+# A bulk load rolled back, its rowgroup still there
+query II
+SELECT count(*), count(*) FILTER (v <> id * 3) FROM bk.dbo.d_bulk;
+----
+3000	0
+
+# The differential's: committed changes over rows the aborted transactions left versions of, and another aborted one
+query IIII
+SELECT count(*), count(*) FILTER (id % 18 = 0 OR id % 50 = 7), count(*) FILTER (v <> first_v(id)), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM bd.dbo.c_del;
+----
+2774	0	0	0
+
+query III
+SELECT count(*), count(*) FILTER (v <> CASE WHEN id % 9 = 3 THEN 100 ELSE first_v(id) END), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM bd.dbo.c_open;
+----
+3000	0	0
+
+query III
+SELECT count(*), count(*) FILTER (v <> CASE WHEN id % 9 = 4 THEN 100 ELSE first_v(id) END), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM bd.dbo.c_mixed;
+----
+3430	0	0
+
+query II
+SELECT count(*), max(id) FROM bd.dbo.d_trunc;
+----
+3001	9001
+
+foreach table c_arch d_heap
+
+query II
+SELECT count(*), count(*) FILTER (v <> first_v(id) OR s IS DISTINCT FROM first_s(id)) FROM bd.dbo.{table};
+----
+3000	0
+
+endloop
+
+# The changes between the two are what committed: rows deleted and updated in rowgroups and in delta stores, one inserted
+foreach recovery false true
+
+query TIII
+WITH c AS (SELECT 'c_del' AS t, change_type FROM mssql_backup_table_changes('test/data/backup/adr_columnstore/adr_columnstore_full.bak', 'dbo', 'c_del', diff := 'test/data/backup/adr_columnstore/adr_columnstore_diff.bak', recovery := {recovery})
+	UNION ALL SELECT 'c_open', change_type FROM mssql_backup_table_changes('test/data/backup/adr_columnstore/adr_columnstore_full.bak', 'dbo', 'c_open', diff := 'test/data/backup/adr_columnstore/adr_columnstore_diff.bak', recovery := {recovery})
+	UNION ALL SELECT 'c_mixed', change_type FROM mssql_backup_table_changes('test/data/backup/adr_columnstore/adr_columnstore_full.bak', 'dbo', 'c_mixed', diff := 'test/data/backup/adr_columnstore/adr_columnstore_diff.bak', recovery := {recovery})
+	UNION ALL SELECT 'd_trunc', change_type FROM mssql_backup_table_changes('test/data/backup/adr_columnstore/adr_columnstore_full.bak', 'dbo', 'd_trunc', diff := 'test/data/backup/adr_columnstore/adr_columnstore_diff.bak', recovery := {recovery}))
+SELECT t, count(*) FILTER (change_type IN ('delete', 'update_preimage')), count(*) FILTER (change_type IN ('insert', 'update_postimage')), count(*) FROM c GROUP BY t ORDER BY t;
+----
+c_del	166	0	166
+c_mixed	381	381	762
+c_open	334	334	668
+d_trunc	0	1	1
+
+endloop
+
+# ... and put on the older rows they give the newer ones, each row
+foreach table c_del c_open c_mixed d_trunc
+
+query I
+WITH c AS (SELECT change_type, id, v, s FROM mssql_backup_table_changes('test/data/backup/adr_columnstore/adr_columnstore_full.bak', 'dbo', '{table}', diff := 'test/data/backup/adr_columnstore/adr_columnstore_diff.bak')),
+	n AS ((SELECT id, v, s FROM bk.dbo.{table} EXCEPT ALL SELECT id, v, s FROM c WHERE change_type IN ('delete', 'update_preimage'))
+		UNION ALL SELECT id, v, s FROM c WHERE change_type IN ('insert', 'update_postimage'))
+SELECT (SELECT count(*) FROM (SELECT * FROM n EXCEPT ALL SELECT id, v, s FROM bd.dbo.{table})) + (SELECT count(*) FROM (SELECT id, v, s FROM bd.dbo.{table} EXCEPT ALL SELECT * FROM n));
+----
+0
+
+endloop
+
+# No change of a table for which nothing committed between the two
+foreach table c_arch c_max c_key c_twice c_save c_part c_part_out d_rebuild d_made d_heap d_add d_bulk
+
+query I
+SELECT count(*) FROM mssql_backup_table_changes('test/data/backup/adr_columnstore/adr_columnstore_full.bak', 'dbo', '{table}', diff := 'test/data/backup/adr_columnstore/adr_columnstore_diff.bak');
+----
+0
+
+endloop
+
+# A column an aborted transaction dropped: SQL Server cannot read the table afterwards (error 7105), its rows are whole
+query IIII
+SELECT count(*), sum(v), sum(length(s)), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM mssql_backup_scan('test/data/backup/adr_columnstore/adr_columnstore_drop_full.bak', 'dbo', 'd_drop', fuzzy := 'error');
+----
+3000	13504500	54393	0

@@ -86,6 +86,8 @@ OUT="${HERE}/xml_compression" VERSION="${VERSION}" FIXTURES=xml_compression "${H
 OUT="${HERE}/table_kinds" VERSION="${VERSION}" FIXTURES=table_kinds "${HERE}/../../backup/gen/generate.sh"
 # A database under accelerated database recovery, aborted transactions' rows left on its pages, a full and a differential.
 OUT="${HERE}/adr" VERSION="${VERSION}" FIXTURES=adr "${HERE}/../../backup/gen/generate.sh"
+# Clustered columnstores of such databases; one whose column an aborted transaction dropped in a database of its own.
+OUT="${HERE}/adr_columnstore" VERSION="${VERSION}" FIXTURES="adr_columnstore adr_columnstore_drop" "${HERE}/../../backup/gen/generate.sh"
 # Rows that move between two states and rowsets a TRUNCATE empties or a SWITCH OUT takes, a full and a differential
 # (spec 089 PR 1c).
 OUT="${HERE}/moves" VERSION="${VERSION}" FIXTURES=moves "${HERE}/../../backup/gen/generate.sh"

@@ -53,7 +53,8 @@ FIXTURES = (
 )
 # Accelerated database recovery's (SQL Server 2019 on): aborted transactions whose rows stay on the pages.
 FIXTURES_2019 = (
-    ("adr", "adr_full.bak", "adr_*.bak", "a_key", ("false", "true"), 2),
+    ("adr", "adr_full.bak", "adr_[fd]*.bak", "a_key", ("false", "true"), 2),
+    ("adr_columnstore", "adr_columnstore_full.bak", "adr_columnstore_[fd][ui]*.bak", "c_open", ("false", "true"), 2),
     ("adr_chain", "ac_full.bak", "ac_*.[bt][ar][kn]", "u", ("false", "true"), 8),
     ("adr_on", "ao_full.bak", "ao_*.[bt][ar][kn]", "u", ("false", "true"), 5),
 )
