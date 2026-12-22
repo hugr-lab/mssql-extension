@@ -301,14 +301,16 @@ std::string WithVersion(const std::string &record, const LogElement &tag, bool c
 	return out.append(reinterpret_cast<const char *>(tag.data), tag.length);
 }
 
-// Whether a record has a version tag that names a transaction: a final delete's names none (TakeVersionTag).
-bool NamesTransaction(const std::string &record, bool cd, bool lob) {
+// Whether a record has a version tag that names a transaction of `undone`: a final delete's names none
+// (TakeVersionTag).
+bool NamesTransaction(const std::string &record, bool cd, bool lob, const UndoneTransactions &undone) {
 	if (!(static_cast<uint8_t>(record[0]) & VersionFlag(cd))) {
 		return false;
 	}
 	try {
 		const size_t xid = BodyEnd(record, cd, lob, "a ghost") + VERSION_TAG_SIZE - 6;
-		return xid + 6 > record.size() || record.compare(xid, 6, std::string(6, '\0')) != 0;
+		return xid + 6 > record.size() ||
+			   undone.Names(ReadVersionTag(reinterpret_cast<const uint8_t *>(record.data()) + xid - 8).transaction);
 	} catch (FormatError &) {
 		return true;  // not known to be gone
 	}
@@ -543,7 +545,7 @@ public:
 	// The records of `next` before `bounds.last` redone; what is done at LastLSN is Finish's. Spec 090 C2b: a log
 	// version's redo stage is the state between the two (Save, Load).
 	void Redo(const LogRecordSource &next, const TailBounds &bounds) {
-		row_versions_ = bounds.row_versions;
+		undone_ = bounds.undone.get();
 		LogRecord r;
 		uint64_t seen = 0;
 		while (next(r)) {
@@ -680,7 +682,7 @@ public:
 	// What is done at LastLSN, after the records: the tail's checks, the split moves judged, the transactions open
 	// there undone, the pages rendered.
 	RecoveredState Finish(const TailBounds &bounds) {
-		row_versions_ = bounds.row_versions;
+		undone_ = bounds.undone.get();
 		failing_from_ = nullptr;  // what is given up from here on was given up after the heap's redo
 		const Lsn &reached = reached_;
 		// A tail not read whole would recover a state RESTORE never gives (a transaction committed past where it stops
@@ -841,7 +843,7 @@ public:
 		std::sort(rendering.begin(), rendering.end());
 		for (uint64_t key : rendering) {
 			auto &p = state_.pages.at(key);
-			p.keep_versions = row_versions_;
+			p.undone = bounds.undone.get();
 			std::string why;
 			if (!p.Render(rendered, &why)) {
 				Fail(p.allocation_unit,
@@ -1930,7 +1932,7 @@ private:
 			return;
 		}
 		std::string why;
-		page.keep_versions = row_versions_;
+		page.undone = undone_;
 		if (!page.Render(rendered_, &why)) {
 			// Named at the end, with the heap's (review: a cause here, before undo and the checks after the records,
 			// came ahead of theirs and stopped the unit's redo early).
@@ -2489,6 +2491,9 @@ private:
 		if (!(els[1].data[0] & VersionFlag(cd))) {
 			throw FormatError("a delete that leaves a record of a form not known");
 		}
+		if (els[1].length > MAX_RECORD_BYTES) {
+			throw FormatError("a delete that leaves a record longer than a page");
+		}
 		slot = Bytes(els[1]);
 		return true;
 	}
@@ -2654,6 +2659,7 @@ private:
 			std::string &rec = p.slots[s];
 			const uint8_t form = r.fixed_length >= 62 ? r.bytes[61] : 0;
 			if (u.cd && (form & 0x40)) {
+				need(els[1].length <= MAX_RECORD_BYTES, "a record longer than a page");
 				rec = Bytes(els[1]);  // the whole record, in ROW form (CheckCdRecord): a row put in a ghost's place
 				break;
 			}
@@ -3534,7 +3540,7 @@ private:
 	Lsn reached_;
 	uint16_t reached_block_size_ = 0;
 	bool saw_checkpoint_ = false;
-	bool row_versions_ = false;	 // TailBounds::row_versions
+	const UndoneTransactions *undone_ = nullptr;  // TailBounds::undone
 };
 
 }  // namespace
@@ -4548,10 +4554,9 @@ bool RecoveredPage::RenderSlots(std::vector<uint8_t> &out, bool without_ghosts, 
 	for (size_t i = 0; i < n; i++) {
 		const std::string &rec = records[i];
 		uint16_t offset = 0;
-		// Under accelerated database recovery a ghost whose version tag names a transaction may be a row yet: its
-		// delete an aborted one's.
+		// Under accelerated database recovery a ghost may be a row yet, its delete an undone transaction's.
 		const bool gone = without_ghosts && !rec.empty() && IsGhost(rec, cd) &&
-						  !(keep_versions && NamesTransaction(rec, cd, header[1] == 3 || header[1] == 4));
+						  !(undone && NamesTransaction(rec, cd, header[1] == 3 || header[1] == 4, *undone));
 		if (!rec.empty() && !gone) {
 			if (at + rec.size() + 2 * n > size) {
 				return false;

@@ -308,7 +308,7 @@ struct RecoveredBackup {
 	//! Under accelerated database recovery: the transactions this state is without -- those aborted on its path, its
 	//! data backup's log and each log backup's, and those open at its LastLSN --, by which its stores resolve a row
 	//! (PageStore::UseUndone). Null otherwise.
-	std::unique_ptr<UndoneTransactions> undone_transactions;
+	std::shared_ptr<const UndoneTransactions> undone_transactions;
 	//! The version store's pages recovery changed (`pages.source`), in DuckDB's buffer-managed memory. Null when none.
 	std::shared_ptr<const SpilledPages> versions;
 	std::unique_ptr<PageStore> store;
@@ -555,10 +555,10 @@ private:
 	//! catalog's among them. A tail not read is noted (PageStore::NoteUnresolved): the rows are then as copied.
 	void TakeAborted(ClientContext &context, PageStore &store) const;
 	//! No secret held the key of the log TakeAborted read (a TDE database's, its certificate rotated along the log).
+	mutable std::atomic<bool> aborted_key_missing_{false};
 	//! BootPage::row_versions of the boot page as copied (a log version's: its base's).
 	std::atomic<bool> row_versions_{false};
 	std::atomic<bool> versions_on_{false};	// BootPage::versions_on, as it
-	mutable std::atomic<bool> aborted_key_missing_{false};
 
 	std::unique_ptr<OpenedHeaders> headers_;
 	shared_ptr<OpenedBackup> base_;

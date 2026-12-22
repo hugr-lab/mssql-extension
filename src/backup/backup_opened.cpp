@@ -1250,6 +1250,18 @@ RecoveryInput OpenedBackup::RecoveryInputOf(ClientContext &context) const {
 		input.bounds.versions_on = summary->versions_on < 0 ? input.bounds.versions_on : summary->versions_on == 1;
 	}
 	input.map = path.size() == 1 ? input.files.front().map : &ChainMap(context, path);
+	if (input.bounds.row_versions) {
+		auto undone = std::make_shared<UndoneTransactions>();
+		for (const FuzzySummary *summary : input.summaries) {
+			undone->Merge(summary->aborted.Undone());
+		}
+		for (const auto &t : input.map->transactions) {
+			if (t.second.Open()) {
+				undone->Add(t.first);
+			}
+		}
+		input.bounds.undone = std::move(undone);
+	}
 	return input;
 }
 
@@ -2434,15 +2446,9 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			PageStore over_catalog(pages_->index, *pages_->allocation, &out->pages);
 			std::string undone_doubt;
 			if (bounds.row_versions) {
-				out->undone_transactions.reset(new UndoneTransactions());
+				out->undone_transactions = bounds.undone;
 				for (const FuzzySummary *summary : input.summaries) {
-					out->undone_transactions->Merge(summary->aborted.Undone());
 					undone_doubt = undone_doubt.empty() ? summary->aborted.Doubt() : undone_doubt;
-				}
-				for (const auto &t : map.transactions) {
-					if (t.second.Open()) {
-						out->undone_transactions->Add(t.first);
-					}
 				}
 			}
 			if (undone_doubt.empty() && !versions_lost.empty()) {

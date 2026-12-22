@@ -302,7 +302,34 @@ static void TestEveryTableScope() {
 	Check(by_name.FilteredByAttach(), "an ATTACH's table filter: filtered");
 }
 
+static void TestDoubt() {
+	std::cout << "accelerated database recovery: aborted transactions not all known" << std::endl;
+	Check(StatusUnderDoubt("recovered", "why") == "unknown" && StatusUnderDoubt("recovered", "") == "recovered",
+		  "a recovered table: unknown under a doubt alone");
+	Check(StatusUnderDoubt("unrecoverable", "why") == "unrecoverable" &&
+			  StatusUnderDoubt("not_recovered", "why") == "not_recovered" && StatusUnderDoubt("", "why").empty(),
+		  "unrecoverable and not_recovered stand, as does a table recovery gives no status");
+	OpenedCatalog catalog;
+	auto refusal = [&catalog](FuzzyMode mode) {
+		try {
+			RequireResolved(catalog, "dbo.t", mode, "mssql_backup_scan", true);
+		} catch (std::exception &e) {
+			return std::string(e.what());
+		}
+		return std::string();
+	};
+	Check(refusal(FuzzyMode::Error).empty(), "no doubt: fuzzy := 'error' reads the recovered state");
+	catalog.recovered_unresolved = "the version store is not recovered: page 1:9";
+	const std::string error = refusal(FuzzyMode::Error);
+	Check(Has(error,
+			  "mssql_backup_scan: dbo.t: rows of aborted transactions (accelerated database recovery) may be "
+			  "read (fuzzy := 'error'): the version store is not recovered: page 1:9"),
+		  "a doubt: refused under 'error', saying why: " + error);
+	Check(refusal(FuzzyMode::Warn).empty() && refusal(FuzzyMode::Ignore).empty(), "read under 'warn' and 'ignore'");
+}
+
 int main() {
+	TestDoubt();
 	TestCovered();
 	TestUnrecoverableFirst();
 	TestInternalTable();

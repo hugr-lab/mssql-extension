@@ -455,10 +455,17 @@ def main():
     args = parser.parse_args()
     failures = []
     pairs = 0
-    # The server that made the fixtures (generate.sh's server.txt): its major version.
-    with open(os.path.join(args.dir, "server.txt"), encoding="utf-8") as f:
-        major = int(f.read().strip().split(".")[0])
-    for prefix, first, files, anchor, modes, fewest in FIXTURES + (FIXTURES_2019 if major >= 15 else ()):
+    # The server that made the fixtures (generate.sh's server.txt): its major version. Without it -- a directory the
+    # generator did not write whole -- the fixtures from 2019 on are compared where they are, not asked for.
+    major = 0
+    server = os.path.join(args.dir, "server.txt")
+    if os.path.exists(server):
+        with open(server, encoding="utf-8") as f:
+            major = int(f.read().strip().split(".")[0])
+    else:
+        print(f"compare_feed: no server.txt in {args.dir}: the fixtures of SQL Server 2019 on compared only if there")
+    later = [f for f in FIXTURES_2019 if major >= 15 or (not major and glob.glob(os.path.join(args.dir, f[1])))]
+    for prefix, first, files, anchor, modes, fewest in list(FIXTURES) + later:
         if not glob.glob(os.path.join(args.dir, first)):
             failures.append(f"{prefix}: no fixture in {args.dir} ({first})")
             continue
