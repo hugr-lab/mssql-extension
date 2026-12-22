@@ -283,7 +283,6 @@ set(EXTENSION_SOURCES
     src/tds/tds_column_metadata.cpp
     # TDS authentication strategies (Spec 031, Spec 032, Spec 042)
     src/tds/auth/sql_auth_strategy.cpp
-    src/tds/auth/fedauth_strategy.cpp
     src/tds/auth/manual_token_strategy.cpp
     src/tds/auth/auth_strategy_factory.cpp
     src/tds/auth/krb5_test_function.cpp
@@ -412,6 +411,7 @@ set(EXTENSION_SOURCES
     src/azure/azure_http.cpp
     src/azure/azure_secret_reader.cpp
     src/azure/azure_token.cpp
+    src/azure/azure_token_source.cpp
     src/azure/azure_test_function.cpp
     src/azure/azure_device_code.cpp
     src/azure/azure_fedauth.cpp

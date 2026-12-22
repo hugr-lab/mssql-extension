@@ -98,7 +98,8 @@ src/
 ├── mssql_connection_error.cpp    # Connection error translation
 │
 ├── azure/                        # Azure AD authentication infrastructure
-│   ├── azure_token.cpp           # Token acquisition and caching
+│   ├── azure_token.cpp           # AcquireToken and the token cache
+│   ├── azure_token_source.cpp    # Spec 096 § D0: one TokenSource per way of getting a token
 │   ├── azure_device_code.cpp     # Interactive device code flow (RFC 8628)
 │   └── azure_secret_reader.cpp   # Azure secret parsing from DuckDB SecretManager
 │
@@ -402,7 +403,6 @@ src/tds/auth/
 ├── auth_strategy.hpp                     # Single-shot AuthenticationStrategy interface
 ├── auth_strategy_factory.hpp             # Factory for strategy creation
 ├── sql_auth_strategy.hpp/.cpp            # SQL Server username/password auth
-├── fedauth_strategy.hpp/.cpp             # Azure AD FEDAUTH authentication
 ├── manual_token_strategy.hpp/.cpp        # Pre-acquired Azure AD JWT (Spec 032)
 ├── integrated_auth_strategy.hpp          # NEW (spec 042) — wraps an IAuthenticator
 │                                         #   in the AuthenticationStrategy interface
@@ -426,7 +426,7 @@ Two distinct interfaces operate at different granularities:
                   ┌───────────────────┼───────────────────────┐
                   │                   │                       │
         ┌─────────▼────────┐ ┌────────▼───────┐  ┌────────────▼────────────────┐
-        │ SqlAuthStrategy  │ │ FedAuthStrategy│  │ IntegratedAuthStrategy      │
+        │ SqlAuthStrategy  │ │ ManualToken... │  │ IntegratedAuthStrategy      │
         │  (no auth'r)     │ │  (no auth'r)   │  │  GetAuthenticator() => IAu  │
         └──────────────────┘ └────────────────┘  └──────────────┬──────────────┘
                                                                 │
@@ -486,7 +486,6 @@ Standard library types (`std::vector`, `std::runtime_error`) only.
 | Strategy | File | Purpose | Multi-round? |
 |----------|------|---------|---|
 | `SqlAuthStrategy` | `sql_auth_strategy.cpp` | SQL Server username/password auth | No |
-| `FedAuthStrategy` | `fedauth_strategy.cpp` | Azure AD via Azure secret (service principal, CLI, interactive) | No (single token) |
 | `ManualTokenAuthStrategy` | `manual_token_strategy.cpp` | Pre-provided Azure AD access token (Spec 032) | No |
 | `IntegratedAuthStrategy` | `integrated_auth_strategy.hpp` | Wraps an `IAuthenticator` (spec 042) | **Yes** |
 
@@ -552,7 +551,8 @@ if (!info.access_token.empty()) {
     return CreateManualToken(info.access_token, info.database);
 }
 if (info.use_azure_auth) {
-    return CreateFedAuth(context, info.azure_secret_name, info.database, info.host);
+    // refused: an Azure secret's token is acquired by the catalog's pool factory
+    // (azure::AcquireToken); spec 096 PR 0 removed FedAuthStrategy, which nothing reached
 }
 return CreateSqlAuth(info.user, info.password, info.database, info.UsesTls());
 ```
@@ -586,13 +586,15 @@ The extension includes Azure AD token acquisition infrastructure in `src/azure/`
 
 ```
 src/azure/
-├── azure_token.cpp           # Token acquisition and caching
+├── azure_token.cpp           # AcquireToken and the token cache
+├── azure_token_source.cpp    # Spec 096 § D0: TokenSource per way of getting a token; MakeTokenSources, RunTokenSources
 ├── azure_device_code.cpp     # Interactive device code flow (RFC 8628)
 ├── azure_secret_reader.cpp   # Azure secret parsing from DuckDB SecretManager
 ├── azure_fedauth.cpp         # FEDAUTH data structures and endpoint detection
 ├── jwt_parser.cpp            # JWT token validation (Spec 032)
 └── include/azure/
     ├── azure_token.hpp       # TokenCache, TokenResult, acquisition functions
+    ├── azure_token_source.hpp # TokenOutcome, TokenSource, Environment, the factory and the loop
     ├── azure_device_code.hpp # Device code flow constants and functions
     ├── azure_secret_reader.hpp # AzureSecretInfo struct
     ├── azure_fedauth.hpp     # FedAuthData, FedAuthLibrary, endpoint detection
