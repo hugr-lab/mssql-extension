@@ -39,10 +39,29 @@ struct TokenOutcome {
 	static TokenOutcome Failed(const std::string &reason);
 };
 
-//! What one source is given for one call. Built by the loop, never by a caller.
-//! The deadline and the interrupt come in PR 1a with the clock (§ D1).
-struct SourceCall {
+//! The token's budget (§ D1): the setting it comes from normalised as the login
+//! normalises it -- 0 or less is the 30 s default -- and never below 10 s, so a
+//! timeout lowered for a slow dial to SQL Server does not starve Azure AD.
+constexpr int TOKEN_BUDGET_DEFAULT_SECONDS = 30;
+constexpr int TOKEN_BUDGET_FLOOR_SECONDS = 10;
+std::chrono::milliseconds TokenBudget(int setting_seconds);
+
+//! What a caller asks for.
+struct AcquireRequest {
+	std::chrono::milliseconds budget;	//! normalised: TokenBudget
+	std::function<bool()> interrupted;	//! may be empty (a pool refill has none)
 	bool allow_interactive;
+};
+
+//! What one source is given for one call. Built by the loop, never by a caller:
+//! a source given the budget would start its own clock, and a chain of N steps
+//! could take N budgets.
+struct SourceCall {
+	std::chrono::steady_clock::time_point deadline;	 //! the loop's clock
+	std::function<bool()> interrupted;				 //! may be empty
+	bool allow_interactive;
+
+	bool Interrupted() const;
 };
 
 class TokenSource {
@@ -50,6 +69,12 @@ public:
 	virtual ~TokenSource() = default;
 	//! The step's name: "env", "cli", "service_principal", ...
 	virtual const char *Name() const = 0;
+	//! True for `cli` and `interactive` (§ D1): called with a deadline that never
+	//! comes, whatever it returns is taken, and the steps after it get the whole
+	//! budget anew.
+	virtual bool OutsideBudget() const {
+		return false;
+	}
 	virtual TokenOutcome Acquire(const SourceCall &call) = 0;
 };
 
@@ -87,8 +112,10 @@ struct TokenRun {
 
 //! Runs the list in order (§ D6): a token or a `Failed` step ends it, an
 //! `Unavailable` one passes to the next; when every step is unavailable the
-//! last one's answer is the run's. Reads and writes no cache.
-TokenRun RunTokenSources(const TokenSourceList &sources, bool allow_interactive);
+//! last one's answer is the run's. Keeps the clock (§ D1): one deadline, now
+//! plus the budget, for every step; a step with none left, or a run
+//! interrupted between steps, is `Failed` by name. Reads and writes no cache.
+TokenRun RunTokenSources(const TokenSourceList &sources, const AcquireRequest &request);
 
 }  // namespace azure
 }  // namespace mssql

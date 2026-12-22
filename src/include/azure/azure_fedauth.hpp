@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -73,8 +74,9 @@ std::vector<uint8_t> EncodeFedAuthToken(const std::string &token_utf8);
 //! freshly acquired token and no context (issue #302).
 FedAuthData BuildFedAuthData(const std::string &access_token);
 
+//! `budget` is the token's (spec 096 § D1): TokenBudget(the ATTACH's validation timeout).
 FedAuthData BuildFedAuthExtension(ClientContext &context, const std::string &azure_secret_name,
-								  const std::string &tenant_id_override = "");
+								  const std::string &tenant_id_override, std::chrono::milliseconds budget);
 
 }  // namespace azure
 }  // namespace mssql
