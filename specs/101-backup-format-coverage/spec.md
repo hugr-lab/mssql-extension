@@ -984,8 +984,12 @@ tag * 2.
 converts them as it reads. Three rewrite the rows: a column moved off row, `ADD x NULL DEFAULT v` without WITH VALUES,
 and, on 2022 and 2025, a text made a date or a time (25 pairs of types tried, any session language or DATEFORMAT). SQL
 Server 2017 and 2019 leave the texts (the oracle lane, 2026-12-22), so they are read as dates here, as 2022's
-`TRY_CAST` reads them under us_english: 1119 texts to eight types, every value it gives equal. What 2017 and 2019 give
-is checked by the lane's samples only, and a session of another language or DATEFORMAT is not measured.
+`TRY_CAST` reads them under us_english: 1119 texts to eight types, every value it gives equal. A backup
+of 2019 with such texts (`a_dates`) and such an ADD (`a_late`: its old rows read NULL), restored on 2022, is equal to
+what is read of it, alone and with its differential;
+on 2017 and 2019 themselves the lane compares well-formed ones only (`a_types`), as their RESTORE of a backup with
+`a_dates` and `a_late` hung (an hour, no error; which of the two is to blame is not known): the two are made from 2022
+on. A session of another language or DATEFORMAT is not measured.
 - A value goes through every type its column had: decimal(9, 4) made (9, 2), then (9, 4) again, reads 1.2345 as 1.2300;
   0xFFFFFFFF made an int, then a bigint, is -1.
 - A column added reads, in older rows, the default of the version that added it. Dropping or adding a constraint makes no

@@ -95,8 +95,8 @@
 # version; 2025's committed under test/data/backup/in_memory); in_memory_alter.sql, rows
 # of several versions of their table -- ALTER COLUMN, ADD and DROP, in the checkpoint files and in the log's tail alone --,
 # rows updated twice in it, keys of every length, then in_memory_alter_changes.sql's changes and a differential
-# (in_memory_alter_full, in_memory_alter_diff, paired as in_memory_alter_over; every version; 2025's committed under
-# test/data/backup/in_memory_alter); in_memory_cci.sql, a memory-optimized table with a
+# (in_memory_alter_full, in_memory_alter_diff, paired as in_memory_alter_over; every version, a_dates and a_late
+# from 2022 on; 2022's committed under test/data/backup/in_memory_alter); in_memory_cci.sql, a memory-optimized table with a
 # clustered columnstore index, a compressed full the oracle lane does not restore (review of #845: its RESTORE's
 # recovery failed now and then on the lane's runners; 2025's committed under test/data/backup/in_memory_cci);
 # vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
