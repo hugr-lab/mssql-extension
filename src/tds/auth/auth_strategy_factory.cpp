@@ -33,7 +33,6 @@
 // clang-format on
 
 #include "tds/auth/auth_strategy_factory.hpp"
-#include "azure/azure_token.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "mssql_storage.hpp"
 #include "tds/auth/integrated_auth_strategy.hpp"
@@ -265,7 +264,7 @@ bool TryDeriveDefaultSpn(const std::string &host, uint16_t port, std::string &sp
 	}
 }
 
-AuthStrategyPtr AuthStrategyFactory::Create(const MSSQLConnectionInfo &conn_info, ClientContext *context) {
+AuthStrategyPtr AuthStrategyFactory::Create(const MSSQLConnectionInfo &conn_info) {
 	// Spec 047 FR-014 / T065: single resolution point for LOGIN7 program_name.
 	// 128-char clamp + default fallback inside ResolveAppName; the resolved
 	// value is forwarded to every concrete strategy below so the wire format
@@ -320,12 +319,14 @@ AuthStrategyPtr AuthStrategyFactory::Create(const MSSQLConnectionInfo &conn_info
 		// Manual token authentication (Spec 032)
 		return CreateManualToken(conn_info.access_token, conn_info.database, app_name);
 	} else if (conn_info.use_azure_auth) {
-		// Azure secret-based authentication
-		if (!context) {
-			throw std::runtime_error("AuthStrategyFactory: ClientContext required for Azure authentication");
-		}
-		return CreateFedAuth(*context, conn_info.azure_secret_name, conn_info.database, conn_info.host,
-							 conn_info.azure_tenant_id, app_name);
+		// An Azure secret's token is acquired by the catalog's pool factory
+		// (azure::AcquireToken), never through a strategy built here. Spec 096
+		// PR 0 removed the strategy this branch used to build: its one caller
+		// (the integrated-auth routing hop in mssql_catalog.cpp) passes no
+		// ClientContext, so it was never reached.
+		throw std::runtime_error(
+			"AuthStrategyFactory: Azure authentication is not built here; its token is acquired by "
+			"the catalog's connection pool");
 	} else {
 		// SQL Server authentication
 		return CreateSqlAuth(conn_info.user, conn_info.password, conn_info.database, conn_info.UsesTls(), app_name);
@@ -338,51 +339,11 @@ AuthStrategyPtr AuthStrategyFactory::CreateSqlAuth(const std::string &username, 
 	return std::make_shared<SqlServerAuthStrategy>(username, password, database, use_encrypt, app_name);
 }
 
-AuthStrategyPtr AuthStrategyFactory::CreateFedAuth(ClientContext &context, const std::string &secret_name,
-												   const std::string &database, const std::string &host,
-												   const std::string &tenant_override, const std::string &app_name) {
-	// Spec 047 FR-012: strategy holds the DatabaseInstance reference so its
-	// InvalidateToken/IsTokenExpired calls hit the correct TokenCache namespace.
-	auto strategy =
-		std::make_shared<FedAuthStrategy>(*context.db, secret_name, database, host, tenant_override, app_name);
-
-	// Set up token acquirer that uses the DuckDB context
-	strategy->SetTokenAcquirer(BuildTokenAcquirer(context));
-
-	return strategy;
-}
-
 AuthStrategyPtr AuthStrategyFactory::CreateManualToken(const std::string &access_token, const std::string &database,
 													   const std::string &app_name) {
 	// Spec 032: Create ManualTokenAuthStrategy with pre-provided token
 	// Token validation (JWT format, audience, expiration) is done in the constructor
 	return std::make_shared<ManualTokenAuthStrategy>(access_token, database, app_name);
-}
-
-TokenAcquirer AuthStrategyFactory::BuildTokenAcquirer(ClientContext &context) {
-	// Capture context by reference - caller must ensure context lifetime
-	// In practice, context outlives the connection pool that uses this acquirer
-	return [&context](const std::string &secret_name, const std::string &tenant_override) -> std::string {
-		// Spec 047 FR-012: cache reads are namespaced by DatabaseInstance.
-		// Build the same cache key shape AcquireToken uses (secret_name[:tenant]).
-		auto &db_instance = *context.db;
-		std::string cache_key = secret_name;
-		if (!tenant_override.empty()) {
-			cache_key += ":" + tenant_override;
-		}
-
-		std::string cached = mssql::azure::TokenCache::Instance().GetToken(db_instance, cache_key);
-		if (!cached.empty()) {
-			return cached;
-		}
-
-		// Acquire fresh token using DuckDB Azure extension
-		auto result = mssql::azure::AcquireToken(context, secret_name, tenant_override);
-		if (!result.success) {
-			throw std::runtime_error("Azure token acquisition failed: " + result.error_message);
-		}
-		return result.access_token;
-	};
 }
 
 }  // namespace tds

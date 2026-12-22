@@ -790,6 +790,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_batch_builder.cpp \
     test/cpp/test_insert_executor.cpp \
     test/cpp/test_jwt_parser.cpp \
+    test/cpp/test_token_sources.cpp \
     test/cpp/test_fedauth_encoding.cpp \
     test/cpp/test_bcp_row_encoder.cpp \
     test/cpp/test_incremental_cache.cpp \
