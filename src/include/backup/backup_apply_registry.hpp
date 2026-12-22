@@ -17,6 +17,7 @@
 #include "backup/backup_apply_steps.hpp"
 #include "backup/backup_apply_tables.hpp"
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -26,7 +27,7 @@ namespace backup {
 
 constexpr const char *REGISTRY_SCHEMA = "__mssql_backup";
 //! The registry's layout, in `config` (key 'registry_version'): what a later build reads to add what it lacks.
-constexpr int64_t REGISTRY_VERSION = 2;
+constexpr int64_t REGISTRY_VERSION = 3;
 
 //! `lake`.__mssql_backup.`table`, quoted.
 std::string RegistryTable(const std::string &lake, const std::string &table);
@@ -42,11 +43,32 @@ struct RegistryColumns {
 };
 const std::vector<RegistryColumns> &RegistryLayout();
 
+//! A table's mode as a call gives it (`modes`, `retain`).
+struct ModeRequest {
+	std::string mode;
+	//! retain's column at the source, and its age (an INTERVAL's text); empty: those the table has.
+	std::string column;
+	std::string older_than;
+
+	//! As `config` records it: the mode, retain's as `retain older than <age> by <column>`.
+	std::string Text() const;
+	static ModeRequest FromText(const std::string &text);
+};
+
+//! The `config` key of the mode a table's name (`schema.table`, lower case) is given.
+constexpr const char *MODE_KEY = "mode:";
+
+//! The statements that record `rules` in `config` where the registry's (`recorded`) are others.
+std::vector<std::string> ModeRulesSql(const std::string &lake, const std::map<std::string, ModeRequest> &recorded,
+									  const std::map<std::string, ModeRequest> &rules);
+
 //! What the registry says, read in the step's transaction.
 struct RegistryState {
 	//! The lake holds the registry (its `config` table), and every table of it (a table dropped from it is refused).
 	bool exists = false;
 	bool complete = false;
+	//! Its layout (REGISTRY_VERSION); an older one, of a build before spec 089's modes, is refused.
+	int64_t version = 0;
 	ApplyHead head;
 	//! The lake snapshot through which the last step checked for foreign writes (its transaction's newest): the next
 	//! check starts after it, so a write that committed while that step ran is not passed over.
@@ -64,6 +86,8 @@ struct RegistryState {
 	bool scope_set = false;
 	//! The json columns' lake type the first step fixed (`config` key json_type: variant / varchar), empty when none.
 	std::string json_type;
+	//! The mode of each table name a call gave one, the name in lower case (`config`, MODE_KEY).
+	std::map<std::string, ModeRequest> rules;
 };
 
 RegistryState ReadRegistry(ApplySession &session, const std::string &lake);

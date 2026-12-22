@@ -268,7 +268,7 @@ std::vector<ForeignWrite> ImportedForeignWrites(ApplySession &session, const std
 		present.emplace(row[0].ToString(), row[1].ToString());
 	}
 	for (const auto &t : registered) {
-		if (t.status == "live" && !present.count({t.lake_schema, t.lake_table})) {
+		if (t.InLake() && !present.count({t.lake_schema, t.lake_table})) {
 			throw InvalidInputException(
 				"%s: the lake table %s.%s, which the registry follows (source table %s.%s), is gone: dropped or "
 				"renamed "
@@ -323,7 +323,7 @@ std::vector<ForeignWrite> ImportedForeignWrites(ApplySession &session, const std
 		}
 	}
 	for (const auto &t : registered) {
-		if (t.status != "live") {
+		if (!t.InLake()) {
 			continue;
 		}
 		const auto name = t.lake_schema + "." + t.lake_table;
@@ -361,7 +361,7 @@ std::vector<ForeignWrite> ImportedForeignWrites(ApplySession &session, const std
 		// nullable. A partition, sort or comment change, or a rename of the table, keeps them.
 		const auto described = session.Query("SELECT column_name, column_type, \"null\" FROM (DESCRIBE " +
 											 LakeTableName(lake, t.lake_schema, t.lake_table) + ")");
-		const auto expected = session.Query("SELECT duckdb_name, lake_type FROM " + RegistryTable(lake, "columns") +
+		const auto expected = session.Query("SELECT lake_name, lake_type FROM " + RegistryTable(lake, "columns") +
 											" WHERE object_id = " + std::to_string(t.object_id) +
 											" AND lake_type IS NOT NULL ORDER BY column_id");
 		std::vector<std::pair<std::string, std::string>> columns;
@@ -370,6 +370,9 @@ std::vector<ForeignWrite> ImportedForeignWrites(ApplySession &session, const std
 		}
 		if (t.key.empty()) {
 			columns.emplace_back("_mssql_rid", "BLOB");
+		}
+		if (t.mode.Archives()) {
+			columns.emplace_back(DELETED_AT, "TIMESTAMP");
 		}
 		// In any order: a column added in place comes last in the lake (D5).
 		std::map<std::string, std::string> held;
@@ -419,6 +422,8 @@ struct ApplyBindData : public TableFunctionData {
 	//! a later call that does not give it keeps it, one that gives another makes the tables with json columns again.
 	std::string json_type = "variant";
 	bool json_type_given = false;
+	//! D10's modes, by `schema.table` (lower case).
+	std::map<std::string, ModeRequest> modes;
 
 	bool SupportStatementCache() const override {
 		return false;
@@ -597,6 +602,46 @@ unique_ptr<FunctionData> BindApply(ClientContext &context, TableFunctionBindInpu
 				}
 				data->json_type_given = true;
 			}
+		} else if (name == "modes" && !kv.second.IsNull()) {
+			for (const auto &entry : MapValue::GetChildren(kv.second)) {
+				const auto &pair = StructValue::GetChildren(entry);
+				const auto mode = pair[1].IsNull() ? std::string() : StringUtil::Lower(pair[1].ToString());
+				if (mode != "mirror" && mode != "accumulate" && mode != "retain") {
+					throw InvalidInputException(
+						"%s: the mode of table %s is 'mirror', 'accumulate' or 'retain', not '%s'", function,
+						pair[0].ToString(), pair[1].ToString());
+				}
+				auto &request = data->modes[StringUtil::Lower(pair[0].ToString())];
+				if (!request.mode.empty() && request.mode != mode) {
+					throw InvalidInputException("%s: table %s is given two modes, '%s' and '%s'", function,
+												pair[0].ToString(), request.mode, mode);
+				}
+				request.mode = mode;
+			}
+		} else if (name == "retain" && !kv.second.IsNull()) {
+			for (const auto &entry : MapValue::GetChildren(kv.second)) {
+				const auto &pair = StructValue::GetChildren(entry);
+				const auto rule = pair[1].IsNull() ? vector<Value>() : StructValue::GetChildren(pair[1]);
+				if (rule.empty() || rule[0].IsNull() || rule[0].ToString().empty() || rule[1].IsNull()) {
+					throw InvalidInputException(
+						"%s: retain maps a table (schema.table) to {'column': a date column, 'older_than': an "
+						"INTERVAL}; "
+						"%s has not both",
+						function, pair[0].ToString());
+				}
+				auto &request = data->modes[StringUtil::Lower(pair[0].ToString())];
+				if (!request.mode.empty() && request.mode != "retain") {
+					throw InvalidInputException("%s: table %s is given two modes, '%s' and 'retain'", function,
+												pair[0].ToString(), request.mode);
+				}
+				if (rule[1].GetValue<interval_t>() < interval_t{0, 0, 0}) {
+					throw InvalidInputException("%s: retain's older_than of table %s is negative (%s)", function,
+												pair[0].ToString(), rule[1].ToString());
+				}
+				request.mode = "retain";
+				request.column = rule[0].ToString();
+				request.older_than = rule[1].ToString();
+			}
 		} else if (name == "sorting" || name == "partitioning") {
 			auto &layout = name == "sorting" ? data->sorting : data->partitioning;
 			if (!kv.second.IsNull()) {
@@ -647,6 +692,11 @@ struct ApplyState : public GlobalTableFunctionState {
 	//! commit's extra_info are made from them, not from the function bound again (every version's row each bind).
 	std::vector<std::vector<Value>> version_rows;
 	RegistryState registry;
+	//! The call's modes were checked against the tables there are.
+	bool modes_checked = false;
+	//! The mode of each table name, the call's over the registry's (RulesOf).
+	std::map<std::string, ModeRequest> rules;
+	int64_t applied = 0;
 	//! The plan's rows (plan_only), returned a chunk at a time.
 	vector<vector<Value>> rows;
 	idx_t next_row = 0;
@@ -667,8 +717,14 @@ std::vector<PlannedStep> Plan(const ApplyState &state, const StepOptions &option
 //! A registry with a table gone, or none in a lake the applier wrote (dropped, renamed): refused, not made again --
 //! every version would be applied from the first.
 void RequireUsableRegistry(ApplySession &session, const ApplyBindData &bind, const RegistryState &registry) {
-	if (registry.complete) {
+	if (registry.complete && registry.version >= REGISTRY_VERSION) {
 		return;
+	}
+	if (registry.complete) {
+		throw InvalidInputException(
+			"%s: the lake's registry (schema %s) is of layout %lld, made by a build before the tables' modes (spec 089 "
+			"PR 2d); this one reads layout %lld: apply into another lake",
+			APPLY, REGISTRY_SCHEMA, static_cast<long long>(registry.version), static_cast<long long>(REGISTRY_VERSION));
 	}
 	if (registry.exists) {
 		throw InvalidInputException(
@@ -731,6 +787,8 @@ struct PlannedStatement {
 struct TableLoad {
 	std::string table;
 	std::vector<std::string> sql;
+	//! Said once it committed: the step after it may not.
+	std::vector<std::string> warnings;
 };
 
 //! What a step does to the tables (PR 2b, mirror): the loads committed before it, then its own statements.
@@ -738,6 +796,12 @@ struct StepWork {
 	std::vector<TableLoad> loads;
 	std::vector<PlannedStatement> statements;
 	std::vector<std::pair<std::string, std::string>> skipped;
+	//! The rules a load's commit leaves out, and the step's: one that makes a table keep less is recorded with the step
+	//! that follows it, so that a call cut short before it, or whose table lags, gives it as new again.
+	std::set<std::string> rules_not_loaded;
+	std::set<std::string> rules_not_applied;
+	//! What a table's mode does not keep (D3), said once the step committed.
+	std::vector<std::string> warnings;
 	int64_t tables_changed = 0;
 	//! A table loaded ahead of the step holds Q: the step's commit makes it follow the head again.
 	bool resets_loaded = false;
@@ -745,6 +809,26 @@ struct StepWork {
 	std::vector<RegisteredTable> after;
 	//! The source's views at Q, the registry's `views` once the step committed.
 	std::vector<SourceView> views;
+};
+
+//! A table's rule: the entry of the modes' map, whether this call gives it, and whether it is news: not the one the
+//! registry has recorded, which a call may repeat (a scheduled one does) whatever became of retain's column since.
+struct RuleOfTable {
+	const ModeRequest *entry = nullptr;
+	bool given = false;
+	bool news = false;
+	//! The name it is of, lower case; whether it makes the table keep less than it did.
+	std::string name;
+	bool keeps_less = false;
+	//! The entries that would keep less of the table than the mode it has, not followed and not said by an earlier
+	//! step.
+	struct Unfollowed {
+		const ModeRequest *entry;
+		std::string name;
+		//! It is of the name the table had before the step, not of its name now.
+		bool former;
+	};
+	std::vector<Unfollowed> unfollowed;
 };
 
 //! A table the registry follows, at a step to Q: its source table there, the version it moves from, and what stops it.
@@ -764,6 +848,11 @@ struct TableMove {
 	//! Why it stays at its version, empty: it moves.
 	std::string stays;
 	bool unrecoverable = false;
+	//! The rule its mode comes from (none: its registry row), by its name at Q or the one it had.
+	RuleOfTable rule;
+	//! Its mode after the step (its retain column not settled yet), and whether the call changes it.
+	TableMode mode;
+	bool mode_changed = false;
 	//! The lake name it has after the step.
 	std::string lake_schema;
 	std::string lake_table;
@@ -827,11 +916,17 @@ RegisteredTable RegisteredFrom(const SourceTable &table) {
 	r.schema_name = table.schema_name;
 	r.table_name = table.table_name;
 	r.lake_schema = table.schema_name;
-	r.lake_table = table.table_name;
+	r.lake_table = table.lake_table.empty() ? table.table_name : table.lake_table;
 	r.key = table.key;
 	for (const auto &c : table.columns) {
-		r.columns.push_back({c.column_id, c.duckdb_name, c.duckdb_type, c.lake_type, c.note, c.sql_type});
+		r.columns.push_back({c.column_id, c.duckdb_name, c.duckdb_type, c.lake_type, c.note, c.sql_type, c.lake_name});
 	}
+	r.kept = table.kept;
+	for (auto &k : r.kept) {
+		k.renamed_from.clear();
+	}
+	r.mode = table.mode;
+	r.planned = true;
 	r.described = DescribedAt(table);
 	r.sorting = table.sorting;
 	r.partitioning = table.partitioning;
@@ -859,27 +954,46 @@ bool LayoutAtQ(const RegisteredTable &registered, const SourceTable &table, bool
 		if (table.key.empty() && StringUtil::CIEquals(name, "_mssql_rid")) {
 			return;	 // a keyless table's own column in the lake (CreateAndLoadSql), none of the source's
 		}
+		for (const auto &k : table.kept) {
+			if (StringUtil::CIEquals(k.renamed_from, name)) {
+				names.back() = Identifier(k.lake_name);
+				renamed = true;
+				return;
+			}
+			if (StringUtil::CIEquals(k.lake_name, name)) {
+				return;	 // the lake's still
+			}
+		}
+		if (table.mode.Archives() && StringUtil::CIEquals(name, DELETED_AT)) {
+			return;
+		}
+		for (const auto &was : registered.kept) {
+			if (StringUtil::CIEquals(was.lake_name, name)) {
+				there = false;	// the lake alone had it, and mirrors again: a source column of the name is another
+				return;
+			}
+		}
 		const SourceColumn *now = nullptr;
 		for (const auto &was : registered.columns) {
-			if (StringUtil::CIEquals(was.duckdb_name, name)) {
+			if (StringUtil::CIEquals(was.lake_name, name)) {
 				for (const auto &c : table.columns) {
 					now = c.column_id == was.column_id ? &c : now;
 				}
 			}
 		}
 		for (const auto &c : table.columns) {
-			now = !now && StringUtil::CIEquals(c.duckdb_name, name) ? &c : now;
+			now = !now && StringUtil::CIEquals(c.lake_name, name) ? &c : now;
 		}
 		for (const auto &was : registered.columns) {
 			// Of a type the layout may not be for (year(d), d an integer now): gone, as far as the layout goes.
-			if (now && StringUtil::CIEquals(was.duckdb_name, name) && !LayoutHolds(was.lake_type, now->lake_type)) {
+			if (now && StringUtil::CIEquals(was.lake_name, name) && !LayoutHolds(was.lake_type, now->lake_type)) {
 				now = nullptr;
 			}
 		}
 		if (!now) {
 			there = false;
-		} else if (!StringUtil::CIEquals(now->duckdb_name, name)) {
-			names.back() = Identifier(now->duckdb_name);
+		} else if (!StringUtil::CIEquals(now->lake_name, name)) {
+			names.back() = Identifier(now->lake_name);
 			renamed = true;
 		}
 	};
@@ -951,7 +1065,8 @@ void SettleLayout(const ApplyBindData &bind, const RegisteredTable *registered, 
 std::vector<std::string> TableLoadStatements(const ApplyBindData &bind, int64_t version, const SourceTable &table,
 											 const std::string &backup_set) {
 	auto sql = CreateAndLoadSql(bind.lake, bind.source, version, table);
-	for (auto &s : RegisterTableSql(bind.lake, table, backup_set, table.schema_name, table.table_name)) {
+	for (auto &s : RegisterTableSql(bind.lake, table, backup_set, table.schema_name,
+									table.lake_table.empty() ? table.table_name : table.lake_table)) {
 		sql.push_back(std::move(s));
 	}
 	return sql;
@@ -1053,7 +1168,8 @@ void ProposePartitions(ApplySession &session, const ApplyBindData &bind, int64_t
 		const auto values = held[0][i + 1].GetValue<int64_t>();
 		if (values > 0 && total / static_cast<double>(values) >= enough) {
 			const auto &transform = table.partition_transforms[i];
-			table.partitioning = transform.empty() ? name : transform + "(" + name + ")";
+			const auto held_in = SQLIdentifier::ToString(column->lake_name);
+			table.partitioning = transform.empty() ? held_in : transform + "(" + held_in + ")";
 			reason("partitioned as its partition function (spec 089 D12)");
 			return;
 		}
@@ -1203,32 +1319,77 @@ void EvolveLayout(ApplySession &session, const ApplyBindData &bind, int64_t vers
 	table.layout_reason = reset_sorting || reset_partitioning ? anew.layout_reason : registered.layout_reason;
 }
 
-//! The lake names the tables have after a step: the source's at Q, but one held by a table that stays at its version
-//! (D8) -- the table that would take it keeps its own until a later step finds the name free.
-void SettleLakeNames(std::vector<TableMove> &moves) {
+//! The number of a lake table named beside another that holds its name (`<name>__v2`, `__v3`, ...), 0: not named so.
+int LakeNameVersion(const std::string &lake_table, const std::string &table_name) {
+	const auto prefix = StringUtil::Lower(table_name) + "__v";
+	const auto lower = StringUtil::Lower(lake_table);
+	if (!StringUtil::StartsWith(lower, prefix) || lower.size() == prefix.size() || lower.size() > prefix.size() + 9 ||
+		lower.find_first_not_of("0123456789", prefix.size()) != std::string::npos) {
+		return 0;
+	}
+	return std::stoi(lower.substr(prefix.size()));
+}
+
+//! Whether a table the registry follows holds its lake name for good, so that another takes `<name>__v2`: it keeps
+//! rows and is gone at the source or moved to another schema there, or is itself named so. One that lags (D8) gives the
+//! name up when it moves, and one of the same name in another case never does.
+bool HoldsLakeName(const RegisteredTable &r) {
+	return r.applied_backup_set.empty() &&
+		   (r.status == "inactive" || (r.mode.Archives() && !StringUtil::CIEquals(r.schema_name, r.lake_schema)) ||
+			LakeNameVersion(r.lake_table, r.table_name) > 0);
+}
+
+using LakeName = std::pair<std::string, std::string>;
+
+//! The lake names the tables have after a step: the source's at Q. One an archive table holds for good (HoldsLakeName)
+//! makes the other's `<name>__v2`, from `free_name`; one held by a table that stays at its version (D8) leaves the
+//! other under the name it has. Either takes its own name in the step that finds it free.
+void SettleLakeNames(std::vector<TableMove> &moves,
+					 const std::function<std::string(const std::string &, const std::string &)> &free_name) {
 	auto lower = [](const std::string &schema, const std::string &table) {
-		return std::make_pair(StringUtil::Lower(schema), StringUtil::Lower(table));
+		return LakeName(StringUtil::Lower(schema), StringUtil::Lower(table));
 	};
-	std::vector<bool> keeps(moves.size());
+	enum class Takes : uint8_t { OWN, KEEPS, VERSION };
+	std::vector<Takes> takes(moves.size(), Takes::OWN);
+	auto versioned = [&](const TableMove &m) {
+		return StringUtil::CIEquals(m.at_q->schema_name, m.registered.lake_schema) &&
+			   LakeNameVersion(m.registered.lake_table, m.at_q->table_name) > 0;
+	};
 	for (size_t i = 0; i < moves.size(); i++) {
 		const auto &m = moves[i];
-		keeps[i] =
-			!m.at_q || !m.stays.empty() || m.holds_q ||
-			lower(m.at_q->schema_name, m.at_q->table_name) == lower(m.registered.lake_schema, m.registered.lake_table);
+		if (!m.at_q || (m.mode.Archives() && !StringUtil::CIEquals(m.at_q->schema_name, m.registered.lake_schema)) ||
+			!m.stays.empty() || m.holds_q ||
+			lower(m.at_q->schema_name, m.at_q->table_name) ==
+				lower(m.registered.lake_schema, m.registered.lake_table)) {
+			takes[i] = Takes::KEEPS;
+		}
 	}
 	for (bool settled = false; !settled;) {
 		settled = true;
-		std::set<std::pair<std::string, std::string>> held;
+		// The names held, and whether for good.
+		std::map<LakeName, bool> held;
 		for (size_t i = 0; i < moves.size(); i++) {
-			if (keeps[i] && moves[i].at_q) {
-				held.insert(lower(moves[i].registered.lake_schema, moves[i].registered.lake_table));
+			const auto &m = moves[i];
+			const auto name = lower(m.registered.lake_schema, m.registered.lake_table);
+			if (takes[i] == Takes::KEEPS && (m.at_q || m.mode.Archives())) {
+				held[name] = !m.at_q || (m.stays.empty() && !m.holds_q && m.mode.Archives() &&
+										 !StringUtil::CIEquals(m.at_q->schema_name, m.registered.lake_schema));
+			} else if (takes[i] == Takes::VERSION && versioned(m)) {
+				held[name] = true;
 			}
 		}
 		for (size_t i = 0; i < moves.size(); i++) {
-			if (!keeps[i] && !held.insert(lower(moves[i].at_q->schema_name, moves[i].at_q->table_name)).second) {
-				keeps[i] = true;
-				settled = false;
+			if (takes[i] != Takes::OWN) {
+				continue;
 			}
+			const auto name = lower(moves[i].at_q->schema_name, moves[i].at_q->table_name);
+			auto holder = held.find(name);
+			if (holder == held.end()) {
+				held[name] = false;
+				continue;
+			}
+			takes[i] = holder->second ? Takes::VERSION : Takes::KEEPS;
+			settled = false;
 		}
 	}
 	for (size_t i = 0; i < moves.size(); i++) {
@@ -1239,24 +1400,468 @@ void SettleLakeNames(std::vector<TableMove> &moves) {
 			continue;
 		}
 		const bool same_name = lower(m.at_q->schema_name, m.at_q->table_name) == lower(m.lake_schema, m.lake_table);
-		if (!keeps[i]) {
-			m.lake_schema = m.at_q->schema_name;
-		}
-		if (!keeps[i] || same_name) {
+		if (takes[i] == Takes::OWN || same_name) {
+			m.lake_schema = same_name ? m.lake_schema : m.at_q->schema_name;
 			m.lake_table = m.at_q->table_name;
+		} else if (takes[i] == Takes::VERSION && !versioned(m)) {
+			m.lake_schema = m.at_q->schema_name;
+			m.lake_table = free_name(m.at_q->schema_name, m.at_q->table_name);
 		}
 	}
 }
 
-//! The tables' part of a step from the head P to Q, in `mirror`. Each registered table moves from its own version (D8):
-//! the head's, or the one it lags at; a table the source no longer has is dropped; one the lake lacks is loaded (D11),
-//! in the step's transaction when the source made it in the step or under 'atomic', else in a commit of its own first.
-//! A table's columns are brought to Q's in place (D5, PR 2c), then its rows: by the feed's change set (D3), or compared
-//! with Q's where none holds (D7: a reload, another key, a break, a lost P). Only a table moved to another schema is
-//! made again: DuckLake has no ALTER for it. An unrecoverable table is skipped (it lags, D8) or refuses the step
+//! The modes' map a step follows: the registry's, a call's entries over it. `retain` with no rule keeps the name's.
+std::map<std::string, ModeRequest> RulesOf(const ApplyBindData &bind, const RegistryState &registry) {
+	auto rules = registry.rules;
+	for (const auto &m : bind.modes) {
+		auto &rule = rules[m.first];
+		if (m.second.mode != "retain" || !m.second.column.empty() || rule.mode != "retain") {
+			rule = m.second;
+		}
+	}
+	return rules;
+}
+
+//! The registry's column retain judges a table by, or null: gone from the source it is among those the lake keeps.
+const RegisteredColumn *RetainedColumn(const RegisteredTable *row, bool kept_too) {
+	if (!row || row->mode.mode != "retain") {
+		return nullptr;
+	}
+	for (const auto &c : row->columns) {
+		if (c.lake_name == row->mode.retain_column) {
+			return &c;
+		}
+	}
+	for (const auto &c : row->kept) {
+		if (kept_too && c.lake_name == row->mode.retain_column) {
+			return &c;
+		}
+	}
+	return nullptr;
+}
+
+int Strength(const std::string &mode) {
+	return mode == "accumulate" ? 2 : mode == "retain" ? 1 : 0;
+}
+
+//! Whether `entry` makes a table of the registry keep less than its row does: mirror < retain < accumulate, and another
+//! retain rule than the row's counts as less. `columns`: the table's at Q, where a column renamed, or dropped and added
+//! again, is the rule's still.
+template <class COLUMN>
+bool KeepsLess(const ModeRequest &entry, bool news, const RegisteredTable &row, const std::vector<COLUMN> &columns) {
+	if (entry.mode != row.mode.mode || entry.mode != "retain" || entry.column.empty()) {
+		return Strength(entry.mode) < Strength(row.mode.mode);
+	}
+	if (entry.older_than != row.mode.older_than) {
+		return true;
+	}
+	const auto *was = RetainedColumn(&row, false);
+	const COLUMN *named = nullptr;
+	bool was_there = false;
+	for (const auto &c : columns) {
+		named = StringUtil::CIEquals(c.duckdb_name, entry.column) ? &c : named;
+		was_there = was_there || (was && c.column_id == was->column_id);
+	}
+	if (!named) {
+		return news && !(was && StringUtil::CIEquals(was->duckdb_name, entry.column));	// mistyped: refused after
+	}
+	return was_there && named->column_id != was->column_id;
+}
+
+//! The rule of a table named `name` at Q, `row` its registry's (null: the lake has none of it): of the entries of its
+//! name at Q and of the name the registry has it under -- the lake's, renamed in this step -- the one that keeps more;
+//! of two alike, the one this call gives before one only recorded, then the name at Q's. A table never keeps less than
+//! before unless a call newly says so for the name it already has: else the mode its row holds stays, as with no entry.
+template <class COLUMN>
+RuleOfTable RuleOf(const ApplyBindData &bind, const ApplyState &state, const std::string &name,
+				   const RegisteredTable *row, const std::vector<COLUMN> &columns) {
+	const auto at_q = StringUtil::Lower(name);
+	const auto before = row ? StringUtil::Lower(QualifiedName(row->schema_name, row->table_name)) : at_q;
+	auto rule_of = [&](const std::string &key) {
+		RuleOfTable rule;
+		auto found = state.rules.find(key);
+		if (found != state.rules.end()) {
+			auto recorded = state.registry.rules.find(key);
+			rule.entry = &found->second;
+			rule.name = key;
+			rule.given = bind.modes.count(key) > 0;
+			rule.news = rule.given &&
+						(recorded == state.registry.rules.end() || recorded->second.Text() != found->second.Text());
+		}
+		return rule;
+	};
+	auto rule = rule_of(at_q);
+	auto other = at_q == before ? RuleOfTable() : rule_of(before);
+	if (other.entry) {
+		// Of two retain rules the row's own keeps more than another.
+		auto rank = [&](const RuleOfTable &of) {
+			return std::make_tuple(Strength(of.entry->mode), !KeepsLess(*of.entry, of.news, *row, columns), of.given);
+		};
+		if (!rule.entry || rank(rule) < rank(other)) {
+			std::swap(rule, other);
+		}
+	}
+	if (!rule.entry || !row) {
+		return rule;
+	}
+	std::vector<RuleOfTable::Unfollowed> unfollowed;
+	auto leave = [&](const RuleOfTable &of) {
+		// The rule of the name it had was followed until now, unless this call newly gives it.
+		if (of.name == at_q || of.news) {
+			unfollowed.push_back({of.entry, of.name, of.name != at_q});
+		}
+	};
+	const auto kept = KeepsLess(*rule.entry, rule.news, *row, columns);
+	if (kept && !(rule.news && rule.name == before)) {
+		if (rule.news || at_q != before) {
+			leave(rule);
+		}
+		rule = RuleOfTable();
+	} else {
+		rule.keeps_less = kept;
+	}
+	if (other.entry &&
+		(rule.entry ? other.entry->Text() != rule.entry->Text() : KeepsLess(*other.entry, other.news, *row, columns))) {
+		leave(other);
+	}
+	rule.unfollowed = std::move(unfollowed);
+	return rule;
+}
+
+//! Said when the step gives a table a name whose entry it does not follow, or a call newly gives such an entry.
+void WarnUnfollowed(const RuleOfTable &rule, const std::string &name, const TableMode &mode,
+					std::vector<std::string> &warnings) {
+	for (const auto &u : rule.unfollowed) {
+		const auto text = u.entry->Text();
+		warnings.push_back(
+			u.former ? StringUtil::Format(
+						   "%s: table %s is in mode '%s': the mode '%s' given to the name it had before, %s, would "
+						   "keep less of it; to follow it, give %s the mode '%s' in the next call that applies "
+						   "a version (spec 089 D10)",
+						   APPLY, name, mode.mode, text, u.name, name, u.entry->mode)
+					 : StringUtil::Format(
+						   "%s: table %s stays in mode '%s': the mode '%s' given to the name %s would keep less "
+						   "of it, and it did not have that name when the mode was given; to follow it, give "
+						   "%s the mode '%s' in a call that applies a version, then '%s' in the next (spec "
+						   "089 D10)",
+						   APPLY, name, mode.mode, text, u.name, name, mode.mode, u.entry->mode));
+	}
+}
+
+//! A table's mode under `rule` (none: `was`); retain's column stays `was`'s until SettleRetain.
+TableMode ModeAfter(const RuleOfTable &rule, const std::string &name, const TableMode &was) {
+	if (!rule.entry) {
+		return was;
+	}
+	TableMode mode;
+	mode.mode = rule.entry->mode;
+	if (mode.mode != "retain") {
+		return mode;
+	}
+	if (rule.entry->column.empty() && was.mode != "retain" && rule.given) {
+		throw InvalidInputException(
+			"%s: table %s is given the mode 'retain' with no rule: retain := MAP {'%s': {'column': a date column, "
+			"'older_than': an INTERVAL}} (spec 089 D10)",
+			APPLY, name, name);
+	}
+	mode.retain_column = was.retain_column;
+	mode.older_than = rule.entry->column.empty() ? was.older_than : rule.entry->older_than;
+	return mode;
+}
+
+bool HoldsDates(const std::string &lake_type) {
+	return lake_type == "DATE" || StringUtil::StartsWith(lake_type, "TIMESTAMP");
+}
+
+//! retain's column among `columns`, the table's at Q. A rule of the row's own: the column with the id the row recorded
+//! (a rename), else the one of its name (dropped and added again). A call's new rule: the one it names, at Q or before
+//! a rename in this step. Null: the table has none.
+template <class COLUMN>
+const COLUMN *RetainColumnAt(const RuleOfTable &rule, const RegisteredTable *row, const std::vector<COLUMN> &columns) {
+	const auto *last = RetainedColumn(row, true);
+	const auto *was = RetainedColumn(row, false);
+	const std::string given = rule.entry ? rule.entry->column : std::string();
+	const bool news = rule.news && !given.empty();
+	auto by_id = [&]() -> const COLUMN * {
+		for (const auto &c : columns) {
+			if (was && c.column_id == was->column_id) {
+				return &c;
+			}
+		}
+		return nullptr;
+	};
+	auto by_name = [&](const std::string &name) -> const COLUMN * {
+		for (const auto &c : columns) {
+			if (!name.empty() && StringUtil::CIEquals(c.duckdb_name, name)) {
+				return &c;
+			}
+		}
+		return nullptr;
+	};
+	if (news) {
+		const auto *named = by_name(given);
+		return named || !was || !StringUtil::CIEquals(was->duckdb_name, given) ? named : by_id();
+	}
+	const auto *found = by_id();
+	found = found ? found : by_name(given);
+	return found || !last ? found : by_name(last->duckdb_name);
+}
+
+//! Whether `after`, a registered table's mode under `rule`, is not what its row holds: another mode, age or column.
+template <class COLUMN>
+bool ModeChanges(const RuleOfTable &rule, const RegisteredTable &row, const TableMode &after,
+				 const std::vector<COLUMN> &columns) {
+	if (after.mode != row.mode.mode || after.older_than != row.mode.older_than) {
+		return true;
+	}
+	const auto *column = after.mode == "retain" ? RetainColumnAt(rule, &row, columns) : nullptr;
+	const auto *was = RetainedColumn(&row, false);
+	return column && HoldsDates(column->lake_type) && (!was || was->column_id != column->column_id);
+}
+
+std::string NoRetainColumn(const std::string &name, const std::string &column, const std::string &type) {
+	return "retain judges table " + name + " by column " + column +
+		   (type.empty() ? ", which it has not" : ", which is " + type + ", not a date or a time stamp");
+}
+
+//! retain's lake column at Q (RetainColumnAt), and the registry's column that holds the values the step's deleted rows
+//! had. With none, a call's new rule is refused, and a recorded one keeps every deleted row, as `accumulate` does,
+//! which `warnings` says once: it never fails a step.
+void SettleRetain(const RuleOfTable &rule, const RegisteredTable *row, SourceTable &table,
+				  std::vector<std::string> &warnings) {
+	if (table.mode.mode != "retain") {
+		return;
+	}
+	const auto *column = RetainColumnAt(rule, row, table.columns);
+	const auto *was = RetainedColumn(row, false);
+	if (column && HoldsDates(column->lake_type)) {
+		table.mode.retain_column = column->lake_name;
+		if (row) {
+			// A column added in the step is NULL in the rows it deletes: they are judged by the one before it.
+			for (const auto &c : row->columns) {
+				table.judged_id = c.column_id == column->column_id ? c.column_id : table.judged_id;
+			}
+			if (table.judged_id == SourceTable::NOT_JUDGED && was && HoldsDates(was->lake_type)) {
+				table.judged_id = was->column_id;
+			}
+			table.keeps_all = table.judged_id == SourceTable::NOT_JUDGED;
+		}
+		return;
+	}
+	const auto *last = RetainedColumn(row, true);
+	const auto named = rule.entry && !rule.entry->column.empty() ? rule.entry->column
+					   : last									 ? last->duckdb_name
+																 : std::string("(none)");
+	const auto message = NoRetainColumn(QualifiedName(table.schema_name, table.table_name),
+										column ? column->duckdb_name : named, column ? column->sql_type : "");
+	if (rule.news) {
+		throw InvalidInputException("%s: %s", APPLY, message);
+	}
+	table.keeps_all = true;
+	if (column) {
+		table.mode.retain_column = column->lake_name;
+	}
+	for (const auto &k : table.kept) {
+		if (!column && k.renamed_from == table.mode.retain_column) {
+			table.mode.retain_column = k.lake_name;
+		}
+	}
+	if (!row || row->mode.mode != "retain" || (was && HoldsDates(was->lake_type))) {
+		warnings.push_back(std::string(APPLY) + ": " + message +
+						   ": every row deleted is kept, as in the mode 'accumulate', until it has one or retain := "
+						   "names another (spec 089 D10)");
+	}
+}
+
+//! D3's limit, said when a table is given a mode that keeps rows.
+std::string ModeWarning(const std::string &name, const TableMode &mode, bool each) {
+	return StringUtil::Format(
+		"%s: table %s in mode '%s': a row deleted and replaced by another of its key (in a table with no key, in its "
+		"heap slot) between two versions applied reads as an update, and is overwritten, not kept%s (spec 089 D3)",
+		APPLY, name, mode.mode, each ? "" : "; step := 'each' applies every version");
+}
+
+//! A name in `modes` / `retain` that is no table's is refused: mistyped, its table would mirror the deletes. The tables
+//! are the registry's, those given a mode before among them, and those of the versions the call goes over: the first
+//! and the last, then, for a name at neither, the ones between.
+void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplyState &state,
+					   const std::vector<PlannedStep> &steps, const TableScope &scope,
+					   const std::vector<RegisteredTable> &registered) {
+	if (state.modes_checked || bind.modes.empty() || steps.empty()) {
+		return;
+	}
+	std::set<std::string> names;
+	for (const auto &r : registered) {
+		names.insert(StringUtil::Lower(QualifiedName(r.schema_name, r.table_name)));
+	}
+	for (const auto &rule : state.registry.rules) {
+		names.insert(rule.first);  // given while a table had it
+	}
+	auto check = [&]() -> const std::string * {
+		for (const auto &m : bind.modes) {
+			if (!names.count(m.first)) {
+				return &m.first;
+			}
+		}
+		return nullptr;
+	};
+	std::vector<size_t> versions = {steps.front().q, steps.back().q};
+	for (const auto &step : steps) {
+		versions.insert(versions.end(), step.skipped.begin(), step.skipped.end());
+		versions.push_back(step.q);
+	}
+	std::set<size_t> read;
+	for (const auto v : versions) {
+		if (check() && read.insert(v).second) {
+			const auto there = SourceTableNames(session, bind.source, state.versions[v].number, scope);
+			names.insert(there.begin(), there.end());
+		}
+	}
+	const auto *unknown = check();
+	if (unknown) {
+		throw InvalidInputException(
+			"%s: modes / retain name %s, no user table of the source in the registry's scope (schema.table)", APPLY,
+			*unknown);
+	}
+	state.modes_checked = true;
+}
+
+//! Nothing to apply, yet the call gives a table of the lake another mode or rule than it has: refused, as json_type is.
+void RequireModesApplied(ApplySession &session, const ApplyBindData &bind, ApplyState &state) {
+	if (bind.modes.empty() || state.applied > 0 || !state.registry.complete) {
+		return;
+	}
+	state.rules = RulesOf(bind, state.registry);
+	for (const auto &r : ReadRegisteredTables(session, bind.lake)) {
+		const auto name = QualifiedName(r.schema_name, r.table_name);
+		if (!r.InLake()) {
+			continue;
+		}
+		const auto rule = RuleOf(bind, state, name, &r, r.columns);
+		if (!rule.given) {
+			continue;
+		}
+		const auto after = ModeAfter(rule, name, r.mode);
+		if (after.mode == "retain" && rule.news) {
+			const auto *column = RetainColumnAt(rule, &r, r.columns);
+			if (!column || !HoldsDates(column->lake_type)) {
+				throw InvalidInputException("%s: %s", APPLY,
+											NoRetainColumn(name, column ? column->duckdb_name : rule.entry->column,
+														   column ? column->sql_type : ""));
+			}
+		}
+		if (!ModeChanges(rule, r, after, r.columns)) {
+			continue;
+		}
+		// One that lags takes the mode recorded for it with the version that moves it.
+		auto recorded = state.registry.rules.find(StringUtil::Lower(name));
+		if (!r.applied_backup_set.empty() && recorded != state.registry.rules.end() &&
+			recorded->second.Text() == rule.entry->Text()) {
+			continue;
+		}
+		throw InvalidInputException(
+			"%s: the mode given to %s takes effect at a version applied, and the lake holds the newest (its mode is "
+			"'%s'): give it with the next version",
+			APPLY, name, r.mode.mode);
+	}
+}
+
+//! Whether a registered table of an archive mode holds rows the source deleted.
+bool HoldsArchive(ApplySession &session, const std::string &lake, const RegisteredTable &r) {
+	if (!r.mode.Archives()) {
+		return false;
+	}
+	const auto rows = session.Query("SELECT count(*) FROM " + LakeTableName(lake, r.lake_schema, r.lake_table) +
+									" WHERE " + DELETED_AT + " IS NOT NULL");
+	return rows[0][0].GetValue<int64_t>() > 0;
+}
+
+//! retain by a datetime2(7): what the reader reads as NULL has no date.
+void WarnOfNanoseconds(const std::string &name, const SourceTable &table, std::vector<std::string> &warnings) {
+	for (const auto &c : table.columns) {
+		if (table.mode.mode == "retain" && c.lake_name == table.mode.retain_column && c.lake_type == "TIMESTAMP_NS") {
+			warnings.push_back(StringUtil::Format(
+				"%s: table %s is retained by %s, a datetime2(7) read as TIMESTAMP_NS: a value outside 1677-2262 "
+				"is NULL there, so has no age, and the row's delete is applied; attach the source with "
+				"datetime2_7_as 'timestamp' to keep such rows",
+				APPLY, name, c.duckdb_name));
+		}
+	}
+}
+
+//! Whether the source had table `t` under its name at `version`.
+bool HadTable(ApplySession &session, const std::string &source, int64_t version, const SourceTable &t) {
+	const auto rows = session.Query("SELECT count(*) FROM mssql_backup_tables(" + SQLString::ToString(source) +
+									", version := " + std::to_string(version) +
+									", recovery := true) WHERE object_id = " + std::to_string(t.object_id) +
+									" AND schema_name = " + SQLString::ToString(t.schema_name) +
+									" AND table_name = " + SQLString::ToString(t.table_name));
+	return rows[0][0].GetValue<int64_t>() > 0;
+}
+
+std::string SetModeSql(const std::string &lake, int32_t object_id, const TableMode &mode) {
+	auto nullable = [](const std::string &text) { return text.empty() ? "NULL" : SQLString::ToString(text); };
+	return "UPDATE " + RegistryTable(lake, "tables") + " SET mode = " + SQLString::ToString(mode.mode) +
+		   ", retain_column = " + nullable(mode.retain_column) + ", retain_older_than = " + nullable(mode.older_than) +
+		   " WHERE object_id = " + std::to_string(object_id);
+}
+
+//! A table gone at the source given another archive mode (`m.mode`): recorded with it, and the archive's column added
+//! to one that mirrored, so later calls keep it. `gone`: the registry's table after the step.
+std::vector<std::string> KeepGoneSql(const std::string &lake, const TableMove &m, RegisteredTable &gone) {
+	std::vector<std::string> sql;
+	const auto name = QualifiedName(gone.schema_name, gone.table_name);
+	const auto alter = "ALTER TABLE " + LakeTableName(lake, gone.lake_schema, gone.lake_table) + " ";
+	if (!gone.mode.Archives()) {
+		std::set<std::string> used;
+		for (const auto &c : gone.columns) {
+			used.insert(StringUtil::Lower(c.lake_name));
+		}
+		for (auto &c : gone.columns) {
+			if (!StringUtil::CIEquals(c.lake_name, DELETED_AT)) {
+				continue;
+			}
+			// The source's own column of the name.
+			const auto was = c.lake_name;
+			for (int i = 2; used.count(StringUtil::Lower(c.lake_name)); i++) {
+				c.lake_name = was + "__v" + std::to_string(i);
+			}
+			sql.push_back(alter + "RENAME " + SQLIdentifier::ToString(was) + " TO " +
+						  SQLIdentifier::ToString(c.lake_name));
+			sql.push_back("UPDATE " + RegistryTable(lake, "columns") + " SET lake_name = " +
+						  SQLString::ToString(c.lake_name) + " WHERE object_id = " + std::to_string(gone.object_id) +
+						  " AND lake_name = " + SQLString::ToString(was));
+		}
+		sql.push_back(alter + "ADD COLUMN " + DELETED_AT + " TIMESTAMP");
+		gone.planned = true;
+	}
+	auto mode = m.mode;
+	if (mode.mode == "retain") {
+		const auto *column = RetainColumnAt(m.rule, &m.registered, gone.columns);
+		column = column ? column : RetainColumnAt(m.rule, &m.registered, gone.kept);
+		const bool dated = column && HoldsDates(column->lake_type);
+		if (!dated && m.rule.news) {
+			throw InvalidInputException("%s: %s", APPLY,
+										NoRetainColumn(name, column ? column->duckdb_name : m.rule.entry->column,
+													   column ? column->sql_type : ""));
+		}
+		mode.retain_column = dated ? column->lake_name : mode.retain_column;
+	}
+	gone.mode = mode;
+	sql.push_back(SetModeSql(lake, gone.object_id, mode));
+	return sql;
+}
+
+//! The tables' part of a step from the head P to Q, by mode (D10). Each registered table moves from its own version
+//! (D8): the head's, or the one it lags at; a table the source no longer has is dropped; one the lake lacks is loaded
+//! (D11), in the step's transaction when the source made it in the step or under 'atomic', else in a commit of its own
+//! first. A table's columns are brought to Q's in place (D5, PR 2c), then its rows: by the feed's change set (D3), or
+//! compared with Q's where none holds (D7: a reload, another key, a break, a lost P). Only a table moved to another
+//! schema is made again: DuckLake has no ALTER for it. An unrecoverable table is skipped (it lags, D8) or refuses the
+//! step
 //! (`unrecoverable := 'strict'`).
-StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const ApplyState &state,
-					  const PlannedStep &step, const TableScope &scope, const std::string &json_type,
+StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplyState &state, const PlannedStep &step,
+					  const TableScope &scope, const std::string &json_type,
 					  const std::vector<RegisteredTable> &registered, const std::vector<SourceView> &views) {
 	StepWork work;
 	const auto &q = state.versions[step.q];
@@ -1265,6 +1870,20 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 	for (auto &t : source_tables) {
 		by_id[t.object_id] = &t;
 	}
+	// Archived rows are marked with the finish time of Q's backup (D3).
+	const auto archived_at =
+		SQLString::ToString(Timestamp::ToString(Timestamp::FromEpochMicroSeconds(q.finish_micros))) + "::TIMESTAMP";
+	const bool each = bind.options.cadence == StepCadence::EACH;
+	auto set_mode = [&](SourceTable &t, const TableMode &mode) {
+		t.mode = mode;
+		t.archived_at = archived_at;
+		for (const auto &c : t.columns) {
+			if (mode.Archives() && t.unreadable.empty() && StringUtil::CIEquals(c.duckdb_name, DELETED_AT)) {
+				t.unreadable = "its column " + c.duckdb_name + " is named as the one mode '" + mode.mode +
+							   "' marks kept rows in: not applied";
+			}
+		}
+	};
 	std::map<std::string, size_t> version_of;
 	for (size_t i = 0; i < state.versions.size(); i++) {
 		version_of[state.versions[i].backup_set] = i;
@@ -1298,27 +1917,130 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 	};
 	// The source's tables the registry does not follow under their object ids, by name.
 	std::map<std::pair<std::string, std::string>, SourceTable *> unfollowed;
+	std::set<std::pair<std::string, std::string>> exact_at_q;
 	for (auto &t : source_tables) {
 		unfollowed[{t.schema_name, t.table_name}] = &t;
+		exact_at_q.insert({t.schema_name, t.table_name});
 	}
 	for (const auto &r : registered) {
 		auto found = by_id.find(r.object_id);
-		if (r.status == "live" && found != by_id.end()) {
+		if (r.InLake() && found != by_id.end()) {
 			unfollowed.erase({found->second->schema_name, found->second->table_name});
+		}
+	}
+	// A table built anew and followed on its own meanwhile (t_new), renamed at the source over one an archive mode
+	// keeps (t): the lake has one table of it (DQ-49), t's, carried on and compared with Q; t_new's, a mirror, goes.
+	// One that keeps rows of its own stays, and both do.
+	// The name in another case is the table's too, where no table at Q has it exactly and that one came by it in the
+	// step: two tables of a case-sensitive source stay two.
+	auto same_table = [&](const RegisteredTable &r, const SourceTable &t) {
+		return lower_name(r.schema_name, r.table_name) == lower_name(t.schema_name, t.table_name) &&
+			   ((r.schema_name == t.schema_name && r.table_name == t.table_name) ||
+				!exact_at_q.count({r.schema_name, r.table_name}));
+	};
+	auto mode_of = [&](const RegisteredTable &r) {
+		const auto name = QualifiedName(r.schema_name, r.table_name);
+		return ModeAfter(RuleOf(bind, state, name, &r, r.columns), name, r.mode);
+	};
+	// Of the tables under one name that all lost their object (a rebuild renamed over it, twice), the one that followed
+	// the source last: live, else the last one named beside the others.
+	auto newest = [&](const RegisteredTable &r) {
+		auto rank = [](const RegisteredTable &t) {
+			return std::make_tuple(t.status == "live", LakeNameVersion(t.lake_table, t.table_name), t.object_id);
+		};
+		for (const auto &other : registered) {
+			if (other.InLake() && !by_id.count(other.object_id) &&
+				lower_name(other.schema_name, other.table_name) == lower_name(r.schema_name, r.table_name) &&
+				((other.schema_name == r.schema_name && other.table_name == r.table_name) ||
+				 !exact_at_q.count({r.schema_name, r.table_name})) &&
+				rank(r) < rank(other)) {
+				return false;
+			}
+		}
+		return true;
+	};
+	auto anew_of = [&](const RegisteredTable &r) {
+		if (!newest(r)) {
+			return unfollowed.end();
+		}
+		auto anew = unfollowed.find({r.schema_name, r.table_name});
+		if (anew != unfollowed.end() || !mode_of(r).Archives()) {
+			return anew;
+		}
+		for (anew = unfollowed.begin(); anew != unfollowed.end(); ++anew) {
+			const auto &t = *anew->second;
+			bool its_own = false;
+			for (const auto &other : registered) {
+				its_own = its_own ||
+						  (other.InLake() && other.schema_name == t.schema_name && other.table_name == t.table_name);
+			}
+			if (same_table(r, t) && !its_own && step.has_p &&
+				!HadTable(session, bind.source, state.versions[step.p].number, t)) {
+				break;
+			}
+		}
+		return anew;
+	};
+	std::set<int32_t> absorbed;
+	std::map<int32_t, std::string> both_stay;
+	for (const auto &r : registered) {
+		if (!r.InLake() || by_id.count(r.object_id) || !newest(r) || !mode_of(r).Archives() ||
+			anew_of(r) != unfollowed.end()) {
+			continue;
+		}
+		const auto name = QualifiedName(r.schema_name, r.table_name);
+		for (const auto &other : registered) {
+			auto found = by_id.find(other.object_id);
+			if (!other.InLake() || found == by_id.end() || !same_table(r, *found->second) ||
+				found->second->unrecoverable || !found->second->unreadable.empty()) {
+				continue;
+			}
+			const bool exact = found->second->schema_name == r.schema_name && found->second->table_name == r.table_name;
+			if (!exact && lower_name(other.schema_name, other.table_name) == lower_name(r.schema_name, r.table_name)) {
+				continue;  // named so before: another table
+			}
+			const auto at_q = QualifiedName(found->second->schema_name, found->second->table_name);
+			const auto rule = RuleOf(bind, state, at_q, &other, found->second->columns);
+			if (other.mode.Archives() && ModeAfter(rule, at_q, other.mode).Archives()) {
+				// Said in the step that gives it the name.
+				if (other.schema_name != r.schema_name || other.table_name != r.table_name) {
+					both_stay.emplace(other.object_id, name);
+				}
+				continue;
+			}
+			bool named_as_archive = false;
+			for (const auto &c : found->second->columns) {
+				named_as_archive = named_as_archive || StringUtil::CIEquals(c.duckdb_name, DELETED_AT);
+			}
+			if (named_as_archive) {
+				continue;  // no archive table can be made of it: both stay
+			}
+			if (rule.keeps_less) {
+				work.rules_not_loaded.insert(rule.name);
+			}
+			absorbed.insert(other.object_id);
+			unfollowed[{r.schema_name, r.table_name}] = found->second;
 		}
 	}
 	// What each table followed does in the step.
 	std::vector<TableMove> moves;
+	// The lake tables dropped before the step's other statements: one absorbed, one loaded ahead of the step.
+	std::vector<RegisteredTable> given_up;
+	std::vector<RegisteredTable> remade;
 	for (const auto &r : registered) {
-		if (r.status != "live") {
+		if (!r.InLake()) {
 			work.after.push_back(r);
+			continue;
+		}
+		if (absorbed.count(r.object_id)) {
+			given_up.push_back(r);
 			continue;
 		}
 		TableMove m;
 		m.registered = r;
 		m.registry_id = r.object_id;
 		auto found = by_id.find(r.object_id);
-		auto anew = unfollowed.find({r.schema_name, r.table_name});
+		auto anew = found != by_id.end() ? unfollowed.end() : anew_of(r);
 		if (found != by_id.end()) {
 			m.at_q = found->second;
 		} else if (anew != unfollowed.end()) {
@@ -1326,10 +2048,30 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 			m.made_anew = true;
 			unfollowed.erase(anew);
 			m.registered = CarriedOn(r, *m.at_q);
-		} else {
+		}
+		// Loaded ahead of a version before the one it holds (D11, a step cut short): it has rows of the source's
+		// future.
+		auto loaded = r.applied_backup_set.empty() ? version_of.end() : version_of.find(r.applied_backup_set);
+		const bool ahead_of_q = loaded != version_of.end() && loaded->second >= step.q;
+		const auto name_at_q = m.at_q ? QualifiedName(m.at_q->schema_name, m.at_q->table_name)
+									  : QualifiedName(r.schema_name, r.table_name);
+		m.rule = m.at_q ? RuleOf(bind, state, name_at_q, &m.registered, m.at_q->columns)
+						: RuleOf(bind, state, name_at_q, &r, r.columns);
+		if (m.rule.keeps_less) {
+			work.rules_not_loaded.insert(m.rule.name);
+		}
+		m.mode = ModeAfter(m.rule, name_at_q, r.mode);
+		m.mode_changed = m.at_q ? ModeChanges(m.rule, m.registered, m.mode, m.at_q->columns)
+								: ModeChanges(m.rule, m.registered, m.mode, m.registered.columns);
+		if (!m.at_q && ahead_of_q && m.mode.Archives() && !HoldsArchive(session, bind.lake, r)) {
+			given_up.push_back(r);	// not made at the source yet
+			continue;
+		}
+		if (!m.at_q) {
 			moves.push_back(std::move(m));
 			continue;
 		}
+		set_mode(*m.at_q, m.mode);
 		// The version the table holds: the head's, or its own (D8).
 		m.own = step.has_p ? step.p : 0;
 		bool own_known = step.has_p;
@@ -1344,10 +2086,24 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 			// Loaded ahead of this step (D11): it holds Q; the step's commit makes it follow the head. Loaded ahead of
 			// a later version (a step cut short before), or of this one in another shape (a json_type given since):
 			// made Q's, as the snapshot says.
-			m.holds_q = own_known && m.own == step.q && !m.made_anew && !ShapeChanged(m.registered, as_loaded);
+			m.holds_q = own_known && m.own == step.q && !m.made_anew && !m.mode_changed &&
+						!ShapeChanged(m.registered, as_loaded);
 			ahead = own_known && m.own >= step.q;
+			if (ahead && !m.holds_q && m.mode.Archives() &&
+				(m.own > step.q || m.made_anew || ShapeChanged(m.registered, as_loaded)) && !m.at_q->unrecoverable &&
+				m.at_q->unreadable.empty() && !HoldsArchive(session, bind.lake, r)) {
+				// Compared with Q, the rows only its later version has would be archived, and its columns kept, though
+				// the source never deleted them. It has no archive of its own: loaded again, at Q.
+				given_up.push_back(r);
+				if (m.made_anew) {
+					// Another object has the name at Q: it is loaded with the mode and the layout of the one ahead.
+					remade.push_back(m.registered);
+				}
+				continue;
+			}
 		}
-		m.same_chain = own_known && !ahead && !m.made_anew && (m.lagging || follows);
+		// A table gone at the source and back: no change set tells its rows.
+		m.same_chain = own_known && !ahead && !m.made_anew && r.status == "live" && (m.lagging || follows);
 		if (m.same_chain && m.lagging) {
 			for (size_t v = m.own + 1; v <= step.q; v++) {
 				if (state.versions[v].history_break) {
@@ -1374,17 +2130,94 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 		}
 		moves.push_back(std::move(m));
 	}
-	SettleLakeNames(moves);
+	// A name for a lake table beside the one that holds its own: free in the lake, the registry and the source at Q.
+	std::set<LakeName> names_taken;
+	auto free_name = [&](const std::string &schema, const std::string &table) {
+		if (names_taken.empty()) {
+			for (const auto *rows : {"tables", "views"}) {
+				const std::string column = rows == std::string("tables") ? "table_name" : "view_name";
+				for (const auto &row : session.Query("SELECT schema_name, " + column + " FROM duckdb_" + rows +
+													 "() WHERE database_name = " + SQLString::ToString(bind.lake))) {
+					names_taken.insert(lower_name(row[0].ToString(), row[1].ToString()));
+				}
+			}
+			for (const auto &r : registered) {
+				if (r.InLake()) {
+					names_taken.insert(lower_name(r.lake_schema, r.lake_table));
+				}
+			}
+			for (const auto &t : source_tables) {
+				names_taken.insert(lower_name(t.schema_name, t.table_name));
+			}
+		}
+		for (int i = 2;; i++) {
+			const auto name = table + "__v" + std::to_string(i);
+			if (names_taken.insert(lower_name(schema, name)).second) {
+				return name;
+			}
+		}
+	};
+	SettleLakeNames(moves, free_name);
+	for (const auto &m : moves) {
+		auto stays = both_stay.find(m.registry_id);
+		if (stays != both_stay.end()) {
+			work.skipped.emplace_back(
+				stays->second, "it is now the table the lake holds as " + QualifiedName(m.lake_schema, m.lake_table) +
+								   ", which keeps deleted rows of its own (mode '" + m.registered.mode.mode +
+								   "'): both lake tables stay, the newer one following the source");
+		}
+	}
 	// The step's statements in phases, so no name is taken before it is freed: the tables dropped (at the source, or to
 	// be made again), every rename through a temporary name (a swap), the final names, then each table's columns and
 	// rows, the tables made in the step last (D5's order).
 	std::vector<PlannedStatement> drops, to_temporary, renames, body;
 	std::set<std::pair<std::string, std::string>> names_freed;
 	std::set<int32_t> followed;
+	for (const auto &r : given_up) {
+		drops.push_back({"DROP TABLE " + LakeTableName(bind.lake, r.lake_schema, r.lake_table), ""});
+		names_freed.insert(lower_name(r.lake_schema, r.lake_table));
+		if (absorbed.count(r.object_id)) {
+			for (const auto *t : {"tables", "columns"}) {
+				body.push_back(
+					{"DELETE FROM " + RegistryTable(bind.lake, t) + " WHERE object_id = " + std::to_string(r.object_id),
+					 ""});
+			}
+			continue;
+		}
+		body.push_back({SetTableStateSql(bind.lake, r.object_id, "", "dropped"), ""});
+		auto gone = r;
+		gone.status = "dropped";
+		gone.applied_backup_set.clear();
+		work.after.push_back(std::move(gone));
+	}
+	for (auto &r : remade) {
+		r.status = "dropped";
+		r.applied_backup_set.clear();
+	}
 	for (const auto &m : moves) {
 		const auto &r = m.registered;
 		const auto lake_name = LakeTableName(bind.lake, r.lake_schema, r.lake_table);
 		const auto name = QualifiedName(r.schema_name, r.table_name);
+		if (!m.at_q && m.mode.Archives()) {
+			// Gone at the source: an archive mode keeps its lake table as it is.
+			auto gone = r;
+			if (r.status == "live") {
+				body.push_back({SetTableStateSql(bind.lake, r.object_id, "", "inactive"), ""});
+				gone.status = "inactive";
+				gone.applied_backup_set.clear();
+				work.tables_changed++;
+			}
+			if (m.mode_changed) {
+				for (auto &s : KeepGoneSql(bind.lake, m, gone)) {
+					body.push_back({std::move(s), ""});
+				}
+				if (!r.mode.Archives()) {
+					work.warnings.push_back(ModeWarning(name, gone.mode, each));
+				}
+			}
+			work.after.push_back(std::move(gone));
+			continue;
+		}
 		if (!m.at_q) {
 			// Dropped at the source, or out of the scope: `mirror` drops it (older snapshots keep it, D5).
 			drops.push_back({"DROP TABLE " + lake_name, ""});
@@ -1392,6 +2225,10 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 			names_freed.insert(lower_name(r.lake_schema, r.lake_table));
 			auto gone = r;
 			gone.status = "dropped";
+			if (r.mode.Archives()) {
+				gone.mode = TableMode();
+				body.push_back({SetModeSql(bind.lake, r.object_id, gone.mode), ""});
+			}
 			work.after.push_back(std::move(gone));
 			work.tables_changed++;
 			continue;
@@ -1417,6 +2254,14 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 			if (lags.applied_backup_set.empty()) {
 				lags.applied_backup_set = step.p_backup_set;
 			}
+			if (m.rule.keeps_less) {
+				work.rules_not_applied.insert(m.rule.name);
+				work.skipped.back().second +=
+					"; the mode '" + m.mode.mode + "' needs a call that gives it with the version that moves it";
+			} else if (m.mode_changed) {
+				work.skipped.back().second +=
+					"; it takes the mode '" + m.mode.mode + "' with the version that moves it";
+			}
 			body.push_back(
 				{"UPDATE " + RegistryTable(bind.lake, "tables") + " SET applied_backup_set = " +
 					 (lags.applied_backup_set.empty() ? std::string("NULL")
@@ -1427,8 +2272,12 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 			work.after.push_back(std::move(lags));
 			continue;
 		}
+		WarnUnfollowed(m.rule, QualifiedName(m.at_q->schema_name, m.at_q->table_name), m.mode, work.warnings);
 		auto table = *m.at_q;
 		KeepJsonDecisions(r, table);
+		if (m.mode.Archives() && m.mode.mode != r.mode.mode) {
+			work.warnings.push_back(ModeWarning(QualifiedName(m.at_q->schema_name, m.at_q->table_name), m.mode, each));
+		}
 		// D4's kept key: the registry's while the feed names no key change against it (a key added beside it, or one
 		// ranked first at Q, changes nothing), its columns named as Q names them (a key column renamed is the same
 		// column); with no feed between the two, Q's pick.
@@ -1438,7 +2287,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 			for (const auto &k : r.key) {
 				for (const auto &c : table.columns) {
 					if (c.column_id == k.column_id) {
-						kept.push_back({k.column_id, c.name, c.duckdb_name});
+						kept.push_back({k.column_id, c.name, c.duckdb_name, c.lake_name});
 					}
 				}
 			}
@@ -1463,6 +2312,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 			ProbeJsonColumns(session, bind, q.number, table);
 			SettleLayout(bind, &r, table);
 			ProposePartitions(session, bind, q.number, table);
+			table.lake_table = m.lake_table;
 			drops.push_back({"DROP TABLE " + lake_name, ""});
 			names_freed.insert(lower_name(r.lake_schema, r.lake_table));
 			for (auto &s : TableLoadStatements(bind, q.number, table, "")) {
@@ -1478,7 +2328,14 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 			ProbeJsonColumns(session, bind, q.number, table, &r);
 		}
 		const auto name_after = LakeTableName(bind.lake, r.lake_schema, m.lake_table);
+		AssignLakeNames(session, lake_name, r, table);
+		SettleRetain(m.rule, &r, table, work.warnings);
+		if (m.mode_changed) {
+			WarnOfNanoseconds(name, table, work.warnings);
+		}
 		const auto evolution = EvolveTable(name_after, r, table);
+		table.judged_column = evolution.judged_column;
+		table.judged_type = evolution.judged_type;
 		bool reset_sorting = false;
 		bool reset_partitioning = false;
 		EvolveLayout(session, bind, q.number, r, evolution, table, reset_sorting, reset_partitioning);
@@ -1525,18 +2382,22 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 				sql.push_back({std::move(s), ""});
 			}
 		}
+		for (const auto &s : evolution.after) {
+			sql.push_back({s, ""});
+		}
 		if (!sql.empty() || renamed) {
 			work.tables_changed++;
 		}
-		const bool evolved = !evolution.ddl.empty() || !evolution.last.empty();
+		const bool evolved = !evolution.ddl.empty() || !evolution.last.empty() || !evolution.after.empty();
+		next.planned = r.planned || evolved || renamed;
 		for (auto &s : sql) {
 			body.push_back(std::move(s));
 		}
 		// The registry's rows again when what it records changed: names, the key, a column's description (a widened
 		// varchar, its nullability or collation: D5, review of #851).
-		if (renamed || evolved || key_changed || !m.same_chain || r.schema_name != table.schema_name ||
-			r.table_name != table.table_name || r.described != next.described || JsonNotesDiffer(r, table) ||
-			r.key.size() != table.key.size() || [&] {
+		if (renamed || evolved || key_changed || !(r.mode == table.mode) || r.kept.size() != table.kept.size() ||
+			!m.same_chain || r.schema_name != table.schema_name || r.table_name != table.table_name ||
+			r.described != next.described || JsonNotesDiffer(r, table) || r.key.size() != table.key.size() || [&] {
 				for (size_t i = 0; i < r.key.size(); i++) {
 					if (r.key[i].duckdb_name != table.key[i].duckdb_name) {
 						return true;
@@ -1556,10 +2417,15 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 		work.after.push_back(std::move(next));
 	}
 	// The lake names the step leaves taken: a table that lags keeps its lake table whatever the source calls it now.
-	std::map<std::pair<std::string, std::string>, std::string> taken;
+	std::map<LakeName, std::string> taken;
+	std::set<LakeName> held_for_good;
 	for (const auto &r : work.after) {
-		if (r.status == "live") {
-			taken[lower_name(r.lake_schema, r.lake_table)] = QualifiedName(r.schema_name, r.table_name);
+		if (r.InLake()) {
+			const auto name = lower_name(r.lake_schema, r.lake_table);
+			taken[name] = QualifiedName(r.schema_name, r.table_name);
+			if (HoldsLakeName(r)) {
+				held_for_good.insert(name);
+			}
 		}
 	}
 	// The tables the lake lacks: loaded (D11). One the registry records as dropped is loaded again when the source has
@@ -1569,25 +2435,56 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 		if (followed.count(t.object_id)) {
 			continue;
 		}
-		SettleLayout(bind, nullptr, t);
 		const auto name = QualifiedName(t.schema_name, t.table_name);
+		// Its mode: what its name is given, or was; a table loaded ahead of the step and made again keeps its own.
+		const RegisteredTable *was = nullptr;
+		for (const auto *rows : {&work.after, &remade}) {
+			for (const auto &a : *rows) {
+				was = a.object_id == t.object_id ? &a : was;
+			}
+		}
+		// One the registry has as dropped before the step is a new table.
+		const RegisteredTable *before = nullptr;
+		for (const auto &r : registered) {
+			before = was && r.InLake() && r.object_id == t.object_id ? &r : before;
+		}
+		for (const auto &r : remade) {
+			before = was && r.object_id == t.object_id ? &r : before;
+		}
+		const auto rule = RuleOf(bind, state, name, before, t.columns);
+		set_mode(t, ModeAfter(rule, name, was ? was->mode : TableMode()));
+		SettleLayout(bind, nullptr, t);
 		if (t.unrecoverable || !t.unreadable.empty()) {
 			skip(name, t.unreadable.empty() ? t.reason : t.unreadable, t.unreadable.empty());
 			continue;
 		}
 		auto holder = taken.find(lower_name(t.schema_name, t.table_name));
-		if (holder != taken.end()) {
+		if (holder != taken.end() && held_for_good.count(holder->first)) {
+			t.lake_table = free_name(t.schema_name, t.table_name);
+		} else if (holder != taken.end()) {
 			// The lake table of that name is another source table's, which lags (D8): this one loads once it moves.
 			work.skipped.emplace_back(name, "its lake name is held by the lake table of " + holder->second +
 												", which the registry follows (it lags, or the source tells the two "
 												"names apart by case): loaded once the name is free");
 			continue;
 		}
+		if (rule.keeps_less) {
+			work.rules_not_loaded.insert(rule.name);
+		}
+		std::vector<std::string> warnings;
+		WarnUnfollowed(rule, name, t.mode, warnings);
+		SettleRetain(rule, was, t, warnings);
+		if (t.mode.Archives()) {
+			warnings.push_back(ModeWarning(name, t.mode, each));
+			WarnOfNanoseconds(name, t, warnings);
+		}
 		// A dropped row of the same object gives way to the table loaded again, which keeps the layout a call gave it.
+		if (was) {
+			SettleLayout(bind, was, t);
+			KeepJsonDecisions(*was, t);
+		}
 		for (auto it = work.after.begin(); it != work.after.end(); ++it) {
 			if (it->object_id == t.object_id) {
-				SettleLayout(bind, &*it, t);
-				KeepJsonDecisions(*it, t);
 				work.after.erase(it);
 				break;
 			}
@@ -1597,17 +2494,22 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 		auto c = head_changes.find(t.object_id);
 		const bool created_in_step = c != head_changes.end() && HasEvent(&c->second, "table_created");
 		// A name another table gives up in this step is free only once the step's statements ran.
-		const bool name_freed = names_freed.count(lower_name(t.schema_name, t.table_name)) > 0;
+		bool name_freed = names_freed.count(lower_name(t.schema_name, t.table_name)) > 0;
+		for (const auto &r : given_up) {
+			name_freed = name_freed || r.object_id == t.object_id;	// its registry rows go in the step
+		}
 		if (bind.atomic_load || created_in_step || name_freed) {
 			for (auto &s : TableLoadStatements(bind, q.number, t, "")) {
 				made.push_back({std::move(s), ""});
 			}
+			work.warnings.insert(work.warnings.end(), warnings.begin(), warnings.end());
 			work.tables_changed++;
 		} else {
-			work.loads.push_back({name, TableLoadStatements(bind, q.number, t, q.backup_set)});
+			work.loads.push_back({name, TableLoadStatements(bind, q.number, t, q.backup_set), std::move(warnings)});
 			work.resets_loaded = true;
 		}
 		work.after.push_back(RegisteredFrom(t));
+		taken[lower_name(t.schema_name, t.lake_table.empty() ? t.table_name : t.lake_table)] = name;
 	}
 	for (auto *phase : {&drops, &to_temporary, &renames, &body, &made}) {
 		for (auto &s : *phase) {
@@ -1621,12 +2523,27 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, const Ap
 	return work;
 }
 
+//! The rules a commit leaves in the registry: the step's, but `left_out` as they were.
+std::map<std::string, ModeRequest> RulesRecorded(const std::map<std::string, ModeRequest> &recorded,
+												 const std::map<std::string, ModeRequest> &rules,
+												 const std::set<std::string> &left_out) {
+	auto after = rules;
+	for (const auto &name : left_out) {
+		auto was = recorded.find(name);
+		after.erase(name);
+		if (was != recorded.end()) {
+			after.insert(*was);
+		}
+	}
+	return after;
+}
+
 //! A table's load, committed on its own before its step (D11's per_table): the registry made first when the lake has
 //! none (its head row naming no version yet), Q's `imports` row as `loading`, the head's count moved (D13: two
 //! appliers loading at once conflict), a commit message naming the table.
 std::vector<std::string> LoadCommitStatements(const ApplyBindData &bind, const ApplyState &state,
 											  const RegistryState &registry, const PlannedStep &step,
-											  const TableScope &scope, const TableLoad &load) {
+											  const TableScope &scope, const StepWork &work, const TableLoad &load) {
 	std::vector<std::string> statements;
 	const auto &q = state.versions[step.q];
 	if (!registry.complete) {
@@ -1635,6 +2552,10 @@ std::vector<std::string> LoadCommitStatements(const ApplyBindData &bind, const A
 	}
 	for (const auto &s : load.sql) {
 		statements.push_back(s);
+	}
+	for (auto &s :
+		 ModeRulesSql(bind.lake, registry.rules, RulesRecorded(registry.rules, state.rules, work.rules_not_loaded))) {
+		statements.push_back(std::move(s));
 	}
 	statements.push_back(DropLoadingSql(bind.lake, q.backup_set));
 	statements.push_back(
@@ -1683,6 +2604,10 @@ std::vector<PlannedStatement> StepStatements(const ApplyBindData &bind, const Ap
 								  : "UPDATE " + RegistryTable(bind.lake, "config") + " SET value = " + json_type +
 										" WHERE key = 'json_type'",
 							  ""});
+	}
+	for (auto &s :
+		 ModeRulesSql(bind.lake, registry.rules, RulesRecorded(registry.rules, state.rules, work.rules_not_applied))) {
+		statements.push_back({std::move(s), ""});
 	}
 	if (registry.complete) {
 		// Q's loads are in; a version passed over keeps no `loading` row either (its loads went with a cut-short step).
@@ -1738,15 +2663,19 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 	if (steps.empty()) {
 		RequireSourceOfRegistry(state.registry, state);
 		RequireJsonTypeApplied(bind, state.registry);
+		RequireModesApplied(session, bind, state);
 	}
 	// The plan runs nothing: what each step would leave (the registry made, the tables loaded) is carried to the next.
 	auto registry = state.registry;
 	auto registered = registry.complete ? ReadRegisteredTables(session, bind.lake) : std::vector<RegisteredTable>();
 	auto views = registry.complete ? ReadRegisteredViews(session, bind.lake) : std::vector<SourceView>();
+	RequireModeTables(session, bind, state, steps, scope, registered);
 	int32_t number = 0;
 	for (const auto &step : steps) {
 		const auto &q = state.versions[step.q];
 		RequireSameSource(state.registry, q);
+		state.registry.rules = registry.rules;	// what the commits before it record
+		state.rules = RulesOf(bind, registry);
 		auto work = PlanStepWork(session, bind, state, step, scope, JsonTypeOf(bind, registry), registered, views);
 		int32_t commit = 0;
 		auto emit = [&](const std::vector<std::string> &statements) {
@@ -1767,12 +2696,13 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 			}
 		};
 		for (const auto &load : work.loads) {
-			emit(LoadCommitStatements(bind, state, registry, step, scope, load));
+			emit(LoadCommitStatements(bind, state, registry, step, scope, work, load));
 			if (!registry.complete) {
 				registry.json_type = JsonTypeOf(bind, registry);  // the first load's ConfigStartSql wrote it
 			}
 			registry.complete = true;
 			registry.head_row = true;
+			registry.rules = RulesRecorded(registry.rules, state.rules, work.rules_not_loaded);
 		}
 		std::vector<std::string> own;
 		for (const auto &s : StepStatements(bind, state, registry, step, scope, work, {}, -1)) {
@@ -1782,6 +2712,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 		registry.complete = true;
 		registry.head_row = true;
 		registry.json_type = JsonTypeOf(bind, registry);
+		registry.rules = RulesRecorded(registry.rules, state.rules, work.rules_not_applied);
 		registered = std::move(work.after);
 		views = std::move(work.views);
 		number++;
@@ -1837,12 +2768,14 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 			session.Begin();
 			state.registry = ReadRegistry(session, bind.lake);
 			RequireUsableRegistry(session, bind, state.registry);
+			state.rules = RulesOf(bind, state.registry);
 			if (!planned || state.registry.commits != expected) {
 				scope = ScopeOf(bind, state.registry);
 				const auto steps = Plan(state, bind.options);
 				if (steps.empty()) {
 					RequireSourceOfRegistry(state.registry, state);
 					RequireJsonTypeApplied(bind, state.registry);
+					RequireModesApplied(session, bind, state);
 					session.Rollback();
 					return false;
 				}
@@ -1850,6 +2783,7 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 				RequireSameSource(state.registry, state.versions[step.q]);
 				const auto registered =
 					state.registry.complete ? ReadRegisteredTables(session, bind.lake) : std::vector<RegisteredTable>();
+				RequireModeTables(session, bind, state, steps, scope, registered);
 				const auto views =
 					state.registry.complete ? ReadRegisteredViews(session, bind.lake) : std::vector<SourceView>();
 				work = PlanStepWork(session, bind, state, step, scope, JsonTypeOf(bind, state.registry), registered,
@@ -1859,11 +2793,14 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 			}
 			if (next_load < work.loads.size()) {
 				for (const auto &sql :
-					 LoadCommitStatements(bind, state, state.registry, step, scope, work.loads[next_load])) {
+					 LoadCommitStatements(bind, state, state.registry, step, scope, work, work.loads[next_load])) {
 					session.Query(sql);
 				}
 				RequireSameNumbers(session, bind, state);
 				session.Commit();
+				for (const auto &w : work.loads[next_load].warnings) {
+					session.Warn(w);
+				}
 				expected = state.registry.commits + 1;
 				next_load++;
 				continue;
@@ -1950,6 +2887,10 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 			retries++;
 			planned = false;
 		}
+	}
+	state.applied++;
+	for (const auto &w : work.warnings) {
+		session.Warn(w);
 	}
 	// Committed: what follows reports the step, and an error here is no reason to apply it again.
 	const auto &q = state.versions[step.q];
@@ -2141,7 +3082,9 @@ unique_ptr<FunctionData> ImportStatusBind(ClientContext &context, TableFunctionB
 		{"as_read", LogicalType::BOOLEAN},
 		{"reason", LogicalType::VARCHAR},
 		{"sorting", LogicalType::VARCHAR},
-		{"partitioning", LogicalType::VARCHAR}};
+		{"partitioning", LogicalType::VARCHAR},
+		{"retain_column", LogicalType::VARCHAR},
+		{"retain_older_than", LogicalType::VARCHAR}};
 	for (const auto &c : columns) {
 		names.emplace_back(c.first);
 		return_types.push_back(c.second);
@@ -2159,13 +3102,17 @@ void ImportStatusExecute(ClientContext &context, TableFunctionInput &input, Data
 	if (!state.read) {
 		state.read = true;
 		ApplySession session(context);
-		if (ReadRegistry(session, bind.lake).complete) {
+		const auto registry = ReadRegistry(session, bind.lake);
+		if (registry.complete) {
+			ApplyBindData target;
+			target.lake = bind.lake;
+			RequireUsableRegistry(session, target, registry);
 			// A table that moves with every step holds the head's version; one that lags (D8), its own.
 			state.rows = session.Query(
 				"SELECT t.object_id, t.schema_name, t.table_name, t.lake_schema, t.lake_table, t.status, t.mode, "
 				"t.keep_history, list_transform(t.key_columns, lambda k: k.name), coalesce(t.applied_backup_set, "
 				"TRY_CAST(h.value AS UUID)), t.applied_backup_set IS NOT NULL AND t.status = 'live', t.as_read, "
-				"t.reason, t.sorting, t.partitioning FROM " +
+				"t.reason, t.sorting, t.partitioning, t.retain_column, t.retain_older_than FROM " +
 				RegistryTable(bind.lake, "tables") + " t LEFT JOIN " + RegistryTable(bind.lake, "config") +
 				" h ON h.key = 'head' ORDER BY t.schema_name, t.table_name, t.object_id");
 		}
@@ -2192,6 +3139,11 @@ void AddApplyParameters(TableFunction &function, bool apply) {
 	const auto layout = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
 	function.GetSignature().AddKeywordOnly("sorting", layout, Value(layout));
 	function.GetSignature().AddKeywordOnly("partitioning", layout, Value(layout));
+	const auto rule = LogicalType::MAP(
+		LogicalType::VARCHAR,
+		LogicalType::STRUCT({{"column", LogicalType::VARCHAR}, {"older_than", LogicalType::INTERVAL}}));
+	function.GetSignature().AddKeywordOnly("modes", layout, Value(layout));
+	function.GetSignature().AddKeywordOnly("retain", rule, Value(rule));
 	function.GetSignature().AddKeywordOnly("conflict_retries", LogicalType::BIGINT, Value(LogicalType::BIGINT));
 	function.GetSignature().AddKeywordOnly("foreign_writes", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 	if (apply) {
@@ -2217,7 +3169,9 @@ void RegisterBackupApplyFunctions(ExtensionLoader &loader) {
 			 "on a side connection (spec 089). The source's user tables (tables := / schemas := patterns, fixed at "
 			 "the first step) are mirrored: a table the lake lacks is made and loaded (initial_load := 'per_table', a "
 			 "commit each, or 'atomic'), its rows then moved by key, or by rid in a keyless table, a table dropped at "
-			 "the source dropped; an unrecoverable table lags (unrecoverable := 'skip') or refuses the step "
+			 "the source dropped. modes := MAP {'dbo.t': 'accumulate'} keeps every row the source deletes, marked in "
+			 "_mssql_deleted_at, and retain := MAP {'dbo.t': {'column': 'created_at', 'older_than': INTERVAL 1 "
+			 "YEAR}} those older than that; an unrecoverable table lags (unrecoverable := 'skip') or refuses the step "
 			 "('strict'). The versions after the lake's registry head (schema __mssql_backup), by step := 'each' "
 			 "(default), 'latest' or an INTERVAL, up to until := a backup set or a TIMESTAMP; a DuckLake transaction "
 			 "conflict is retried (conflict_retries, default 3), another writer's change to the registry or an "
@@ -2249,7 +3203,8 @@ void RegisterBackupApplyFunctions(ExtensionLoader &loader) {
 			loader, std::move(set),
 			{{},
 			 "A row per source table the registry of mssql_backup_apply follows in a DuckLake: its lake table, status "
-			 "(live / dropped), mode, key, the backup set it holds (the head's, or its own when it lags behind an "
+			 "(live / dropped / inactive), mode, key, the backup set it holds (the head's, or its own when it lags "
+			 "behind an "
 			 "unrecoverable step) and why (spec 089 D8).",
 			 {"SELECT * FROM mssql_backup_import_status('lake')"},
 			 {"backup"}});

@@ -2332,7 +2332,15 @@ the caller's transaction. The steps come from `PlanSteps` (`backup_apply_steps`,
 - **A lake table's layout is proposed when it is made** (D12): the clustered key's sort, and the partitions of the
   source's partition function where their files would be large enough. Later versions change it only when the column it
   names goes.
-- **What 2d adds**: `accumulate` / `retain`, `keep_history`, `as_read`.
+- **An archive table's live rows are the source's** (PR 2d, `accumulate` / `retain`): a delete it keeps marks the row in
+  `_mssql_deleted_at`, and every match and comparison of the applier is over the rows where that is NULL. Its columns
+  only grow, so a source column and the lake column that holds it can have two names: `SourceColumn::duckdb_name` names
+  the source's side and the change set's, `lake_name` (`AssignLakeNames`, `columns.lake_name`) the lake's. `mirror` keeps
+  neither rows nor columns, and there the two are one. A step's row work runs while a column of another type still has its
+  old lake column beside it, so an archived row keeps the value it had. The modes are declarative: `config` holds one a
+  table name, a call's over it, and a table keeps less than its registry row says only by a mode newly given for the
+  name it already has. A lake name an archive table holds for good makes another's `<name>__v2` (`tables.lake_table`).
+- **Still to come in 2d**: `keep_history`, `as_read`.
 
 ```mermaid
 flowchart LR

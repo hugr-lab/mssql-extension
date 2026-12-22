@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,9 @@ struct SourceColumn {
 	std::string crs;
 	//! Why the lake type is not the profile's (a json column kept as text), recorded in the registry; empty: it is.
 	std::string note;
+	//! The lake column that holds it: its name, or `<name>__v2` in an archive mode where the lake keeps an older column
+	//! under that name (AssignLakeNames).
+	std::string lake_name;
 };
 
 //! A column of a table's key (D4), as mssql_backup_indexes' `key_columns` and the registry give it.
@@ -51,6 +55,40 @@ struct KeyColumn {
 	int32_t column_id = 0;
 	std::string name;
 	std::string duckdb_name;
+	std::string lake_name;
+};
+
+//! D10's mode of a table. `accumulate` keeps every row the source deletes, `retain` those older than `older_than` on a
+//! column when the source deletes them, both marked in `_mssql_deleted_at`; `mirror` keeps none.
+struct TableMode {
+	std::string mode = "mirror";
+	//! retain: the lake column judged, and the age (an INTERVAL's text).
+	std::string retain_column;
+	std::string older_than;
+
+	//! Whether the lake keeps rows, and columns, the source no longer has.
+	bool Archives() const {
+		return mode != "mirror";
+	}
+	bool operator==(const TableMode &o) const {
+		return mode == o.mode && retain_column == o.retain_column && older_than == o.older_than;
+	}
+};
+
+//! A lake column as the registry records it.
+struct RegisteredColumn {
+	int32_t column_id = 0;
+	std::string duckdb_name;
+	std::string duckdb_type;
+	//! The lake's (D6): a json column's follows the call's json_type, a change of which makes the table again.
+	std::string lake_type;
+	//! Why it is not the profile's (SourceColumn::note): such a json column stays text.
+	std::string note;
+	//! The source's type: one changed though the lake's is the same had its values converted (PR 2c).
+	std::string sql_type;
+	std::string lake_name;
+	//! A column the lake keeps from this step on under another name than it had (AssignLakeNames): that one.
+	std::string renamed_from;
 };
 
 //! A user table of the source at Q, in the registry's scope.
@@ -58,6 +96,8 @@ struct SourceTable {
 	int32_t object_id = 0;
 	std::string schema_name;
 	std::string table_name;
+	//! The lake table it is made as, empty: under its own name (an archive table may hold that, SettleLakeNames).
+	std::string lake_table;
 	std::vector<SourceColumn> columns;
 	//! Columns the scan does not read (a column set): not in the lake, recorded in the registry.
 	std::vector<SourceColumn> omitted;
@@ -84,6 +124,22 @@ struct SourceTable {
 	std::string partitions_unread;
 	//! The listing's row count at Q; -1: not known, or a columnstore's, which recovery does not bring up to date.
 	int64_t row_count = -1;
+	//! The clustered key the proposed sort is made of: column ids, descending or not.
+	std::vector<std::pair<int32_t, bool>> sort_key;
+	//! D10's mode at Q, and the finish time of Q's backup (a SQL expression) its archived rows are marked with.
+	TableMode mode;
+	std::string archived_at;
+	//! retain with no column to judge by at Q (its own is gone, or no date): every deleted row is kept.
+	bool keeps_all = false;
+	//! The registry's column whose values retain judges the step's deleted rows by, NOT_JUDGED: none.
+	static constexpr int32_t NOT_JUDGED = -2147483647;
+	int32_t judged_id = NOT_JUDGED;
+	//! The lake column that holds them during the step, and its type then (TableEvolution); empty: retain's own.
+	std::string judged_column;
+	std::string judged_type;
+	//! In an archive mode, the lake columns the source no longer has: dropped, or of a type its archived values do not
+	//! convert to.
+	std::vector<RegisteredColumn> kept;
 };
 
 //! A table the registry follows (its `tables` row).
@@ -93,26 +149,23 @@ struct RegisteredTable {
 	std::string table_name;
 	std::string lake_schema;
 	std::string lake_table;
-	std::string mode = "mirror";
+	TableMode mode;
 	std::vector<KeyColumn> key;
 	//! The version the table holds when it is not the head's (D8): a table that lags, one loaded ahead of its step's
 	//! commit (D11's per_table), empty when it moves with every step.
 	std::string applied_backup_set;
-	//! live / dropped
+	//! live / dropped (no lake table) / inactive (gone at the source, its lake table kept: an archive mode)
 	std::string status = "live";
+	//! A plan's: an earlier step it lists makes or alters the lake table, which is not as this says yet.
+	bool planned = false;
+	bool InLake() const {
+		return status != "dropped";
+	}
 	//! Its lake columns as last made or loaded (`columns` with a lake type), in column order.
-	struct Column {
-		int32_t column_id = 0;
-		std::string duckdb_name;
-		std::string duckdb_type;
-		//! The lake's (D6): a json column's follows the call's json_type, a change of which makes the table again.
-		std::string lake_type;
-		//! Why it is not the profile's (SourceColumn::note): such a json column stays text.
-		std::string note;
-		//! The source's type: one changed though the lake's is the same had its values converted (PR 2c).
-		std::string sql_type;
-	};
+	using Column = RegisteredColumn;
 	std::vector<Column> columns;
+	//! The lake columns the source no longer has (SourceTable::kept).
+	std::vector<Column> kept;
 	//! Every column's SQL Server description as the registry keeps it (ColumnDescription), a column the lake leaves out
 	//! among them, in column order: a change of one -- a widened varchar, its nullability, collation -- rewrites
 	//! `columns` (D5).
@@ -157,6 +210,13 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 
 //! The registry's `tables` rows (live and dropped), with their `columns`.
 std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const std::string &lake);
+
+//! The names (`schema.table`, lower case) of the source's user tables at `version` in `scope`.
+std::set<std::string> SourceTableNames(ApplySession &session, const std::string &source, int64_t version,
+									   const TableScope &scope);
+
+//! The key's lake names, and the proposed sort's, once the columns' are settled.
+void SettleNames(SourceTable &table);
 
 //! What changed_tables says of a table between two versions.
 struct ChangedTable {
@@ -206,7 +266,7 @@ std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::st
 										  const SourceTable &table);
 
 //! The lake table's rows replaced by the source's at `version`: what CompareSql (D7) does where the lake holds no value
-//! to tell a row by.
+//! to tell a row by. In an archive mode every live row is archived and Q's are inserted, those that did not change too.
 std::vector<std::string> ReloadSql(const std::string &lake, const std::string &source, int64_t version,
 								   const SourceTable &table, const RegisteredTable &registered);
 

@@ -10,6 +10,7 @@
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/query_result.hpp"
@@ -95,6 +96,10 @@ void ApplySession::Rollback() {
 	if (connection_.HasActiveTransaction()) {
 		connection_.Query("ROLLBACK");
 	}
+}
+
+void ApplySession::Warn(const std::string &message) {
+	DUCKDB_LOG_WARNING(caller_, "%s", message);
 }
 
 bool ApplySession::InTransaction() {

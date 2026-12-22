@@ -61,6 +61,8 @@ public:
 	void Commit();
 	//! Rolls back an open transaction; nothing when none is open (a failed COMMIT ended it).
 	void Rollback();
+	//! A warning in the caller's log.
+	void Warn(const std::string &message);
 	bool InTransaction();
 
 	//! A DuckLake transaction conflict ("Transaction conflict - ..."): the step is retried (D13).
