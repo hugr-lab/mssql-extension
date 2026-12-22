@@ -1539,7 +1539,8 @@ test-concurrent-reads: $(DEBUG_BUILD_PREREQ)
 	$(SPEC047_TEST_RPATH) build/test/test_concurrent_reads
 
 # Spec 047 US-SEC: TokenCache per-DatabaseInstance namespace isolation (T046g, SC-011).
-# Compiles src/azure/azure_token.cpp together with the test driver. The driver
+# Compiles src/azure/azure_token.cpp (with azure_token_source.cpp and jwt_parser.cpp, which
+# it calls since spec 096 PR 0) together with the test driver. The driver
 # stubs HttpPost / ReadAzureSecret / AcquireInteractiveToken so AcquireToken's
 # call graph links cleanly without dragging in httplib, OpenSSL, or the DuckDB
 # Secret API. Test only exercises TokenCache::Set/Get/Has/Invalidate.
@@ -1549,6 +1550,8 @@ test-token-cache-isolation: debug
 	$(CXX) $(SPEC047_TEST_FLAGS) $(SPEC047_TEST_INCLUDES) -I src/include \
 	    test/cpp/test_token_cache_isolation.cpp \
 	    src/azure/azure_token.cpp \
+	    src/azure/azure_token_source.cpp \
+	    src/azure/jwt_parser.cpp \
 	    $(SPEC047_TEST_LIBS) \
 	    -o build/test/test_token_cache_isolation
 	@echo ""
