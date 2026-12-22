@@ -20,6 +20,7 @@
 #include <sys/time.h>
 #endif
 
+#include "azure/azure_device_code.hpp"
 #include "azure/azure_http.hpp"
 #include "azure/azure_token_source.hpp"
 
@@ -590,7 +591,8 @@ static void test_outside_budget() {
 	run = RunTokenSources(two, Request(false, std::chrono::milliseconds(20)));
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Token);
 	ASSERT_EQ(run.step, std::string("after"));
-	ASSERT_TRUE(after->deadline >= after->called_at + std::chrono::milliseconds(15));
+	// a fresh budget counts from the end of the cli step (which slept 30 ms), not from the run's start
+	ASSERT_TRUE(after->deadline >= slow_cli->called_at + std::chrono::milliseconds(30) + std::chrono::milliseconds(20));
 	std::cout << "  loop: cli / interactive outside the budget; a fresh budget after them" << std::endl;
 }
 
@@ -625,6 +627,19 @@ static void test_http_post_deadline_passed() {
 	std::cout << "  http: a passed deadline sends nothing" << std::endl;
 }
 
+static void test_device_code_poll_interrupted() {
+	int asked = 0;
+	// the interrupt is asked before the poll's request, so nothing is sent (no network)
+	auto result = PollForToken("t", "c", "code", 1, 60, [&asked]() {
+		asked++;
+		return true;
+	});
+	ASSERT_TRUE(!result.success);
+	ASSERT_EQ(result.error_message, std::string("Device code sign-in interrupted"));
+	ASSERT_EQ(asked, 1);
+	std::cout << "  interactive: the device code's poll asks the interrupt first" << std::endl;
+}
+
 int main() {
 	std::cout << "Spec 096 PR 0 / 1a: token sources" << std::endl;
 	test_factory_picks_today_s_source();
@@ -641,6 +656,7 @@ int main() {
 	test_outside_budget();
 	test_interrupt_between_steps();
 	test_http_post_deadline_passed();
+	test_device_code_poll_interrupted();
 	std::cout << "ALL TOKEN SOURCE TESTS PASSED" << std::endl;
 	return 0;
 }
