@@ -448,6 +448,9 @@ public:
 	//! own (an older DEK's or certificate's files stay under it), selected or asked again as RequireLogKey's are.
 	//! Nothing for a backup carrying them in clear. InMemory asks it, every statement.
 	void RequireCheckpointKeys(ClientContext &context) const;
+	//! Why table `object_id`'s rows are not read though every key asked for is held: a live checkpoint file its scan
+	//! opens is encrypted and names no DEK. Empty: they are, a SCHEMA_ONLY table's always.
+	std::string InMemoryKeyless(int32_t object_id) const;
 	//! RequireLogKey of this backup and of each one before it on its log version's path (spec 090 D12): what a
 	//! recovered state of the path was made from (a stage reaches only a caller holding every key of its path).
 	void RequirePathLogKeys(ClientContext &context) const;
@@ -663,6 +666,13 @@ private:
 	struct CheckpointDeks {
 		std::map<std::string, size_t> files;
 		std::vector<OpenedHeaders::HeldKey> deks;  // their keys null
+		//! The first file that is encrypted and names no DEK, by its path (empty: none): of rows or of their ends,
+		//! which every table's scan opens but a SCHEMA_ONLY one's, and of MAX values.
+		std::string keyless_rows;
+		std::string keyless_large;
+		//! With either: the SCHEMA_ONLY tables, and those with MAX values.
+		std::set<int32_t> schema_only;
+		std::set<int32_t> large;
 	};
 	std::shared_ptr<const CheckpointDeks> ReadCheckpointDeks() const;
 	mutable std::shared_ptr<const CheckpointDeks> checkpoint_deks_;

@@ -484,9 +484,11 @@ public:
 	bool Encrypted() const {
 		return page_key_ != nullptr;
 	}
-	//! The flag of the pages under SetPageKey's DEK, told by the backup's first GAM page, whose first bytes are known:
-	//! a page with the other flag is under an earlier DEK (a backup taken while the server re-encrypts), refused by
-	//! DecryptPage with no checksum needed. Called once the pages are placed, before any other is read.
+	//! The flag of the pages under SetPageKey's DEK, told by the first GAM, SGAM, DCM and BCM pages: the flag of one
+	//! whose checksum, or whose bytes known beforehand, it decrypts to, or the other one when none does. Not told for a
+	//! backup carrying none of the four. A page with the other flag is under an earlier DEK (a backup taken while the
+	//! server re-encrypts), refused by DecryptPage with no checksum needed. Called once the pages are placed, before
+	//! any other is read.
 	void FindKeyFlag();
 
 	size_t PassCount() const {

@@ -21,7 +21,11 @@ INSERT dbo.d_drop SELECT id, id * 3, CONCAT(REPLICATE(CHAR(65 + id % 26), id % 3
 	(SELECT TOP 3000 CONVERT(int, ROW_NUMBER() OVER (ORDER BY (SELECT 1))) AS id FROM sys.all_columns a CROSS JOIN sys.all_columns b) n;
 ALTER INDEX cci ON dbo.d_drop REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
 GO
-SELECT 'as the server read it before' AS note, COUNT(*) AS n, SUM(v) AS v, SUM(LEN(s)) AS s FROM dbo.d_drop;
+-- As the server reads it before: it cannot afterwards.
+:OUT $(DIR)/adr_columnstore_drop_full.before.txt
+SELECT COUNT(*) AS n, SUM(v) AS v, SUM(LEN(s)) AS s FROM dbo.d_drop;
+GO
+:OUT stdout
 -- filler's rows make the aborted transaction a large one, whose changes stay on the pages.
 BEGIN TRAN;
 ALTER TABLE dbo.d_drop DROP COLUMN s;

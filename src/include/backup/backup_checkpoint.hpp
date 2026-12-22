@@ -31,6 +31,8 @@ enum class CheckpointKind : uint8_t { ROOT = 1, DATA = 2, DELTA = 3, LARGE_DATA 
 constexpr uint64_t CHECKPOINT_NONE = ~static_cast<uint64_t>(0);
 //! "No table": the version chain's end.
 constexpr uint32_t XTP_NO_TABLE = 0xFFFFFE0B;
+//! CheckpointTable::fixed_schema of the off-row table of a MAX column, whose values lie in the LARGE DATA files.
+constexpr uint32_t XTP_LARGE_SCHEMA = 3;
 
 //! A row record: a row version is identified by (begin_ts, seq). `row` lives until the next segment is read.
 struct CheckpointRow {

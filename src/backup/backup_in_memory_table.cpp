@@ -15,9 +15,8 @@ static constexpr uint32_t BLOCK_BYTES = 64U << 10;
 // The engine's own tables, as the root has them (backup_checkpoint.cpp).
 static constexpr uint32_t TABLES = 0;
 static constexpr uint32_t TABLE_PIECES = 0xFFFFFFFD;
-//! The off-row table whose values lie in LARGE DATA files (a MAX type's); another's are rows of DATA files.
-static constexpr uint32_t LARGE_SCHEMA = 3;
-//! A row of such another: u64 the handle, u32 the value's length, u32 0, the value.
+//! A row of an off-row table of no MAX type, one of a DATA file: u64 the handle, u32 the value's length, u32 0, the
+//! value.
 static constexpr size_t OFF_ROW_VALUE_AT = 16;
 
 static std::string RecordName(const LogRecord &record) {
@@ -262,8 +261,8 @@ InMemoryScan::InMemoryScan(std::shared_ptr<const InMemoryTables> tables, int32_t
 	bool rows = false;
 	for (const auto &table : tables_->Root().tables) {
 		if (value_tables_.count(table.xtp_id)) {
-			large = large || table.fixed_schema == LARGE_SCHEMA;
-			rows = rows || table.fixed_schema != LARGE_SCHEMA;
+			large = large || table.fixed_schema == XTP_LARGE_SCHEMA;
+			rows = rows || table.fixed_schema != XTP_LARGE_SCHEMA;
 		}
 	}
 	ids.insert(value_tables_.begin(), value_tables_.end());

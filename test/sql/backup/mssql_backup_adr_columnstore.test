@@ -62,6 +62,8 @@ SELECT count(*), count(DISTINCT id), count(*) FILTER (v <> first_v(id)), count(*
 
 endloop
 
+# The rolled back switch gave its target no rows. This, and d_made's rows above, do not test the version resolution: both
+# hold without it.
 query I
 SELECT count(*) FROM bk.dbo.c_part_out;
 ----
@@ -172,7 +174,8 @@ SELECT count(*) FROM mssql_backup_table_changes('test/data/backup/adr_columnstor
 
 endloop
 
-# A column an aborted transaction dropped: SQL Server cannot read the table afterwards (error 7105), its rows are whole
+# A column an aborted transaction dropped: SQL Server cannot read the table afterwards (error 7105), its rows are whole:
+# the server's own count and sums before the DROP are adr_columnstore_drop_full.before.txt's
 query IIII
 SELECT count(*), sum(v), sum(length(s)), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM mssql_backup_scan('test/data/backup/adr_columnstore/adr_columnstore_drop_full.bak', 'dbo', 'd_drop', fuzzy := 'error');
 ----
