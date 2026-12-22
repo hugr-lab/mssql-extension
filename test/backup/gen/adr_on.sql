@@ -18,9 +18,10 @@ CREATE TABLE dbo.u (id int NOT NULL PRIMARY KEY, v bigint NOT NULL, s varchar(30
 CREATE TABLE dbo.h (id int NOT NULL, v bigint NOT NULL, s varchar(3000) NULL);
 INSERT dbo.u SELECT TOP 1200 ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1, REPLICATE('a', 60) FROM sys.all_columns a CROSS JOIN sys.all_columns b;
 INSERT dbo.h SELECT * FROM dbo.u;
--- For adr_on_open.sql: keys that take in the id of its transaction, one of the next 6,000.
+-- For adr_on_open.sql: keys that take in its transaction's id in this database's log, which a version tag ends in: a new
+-- database's own small count (some 1,400 - 1,700 here), not the server's CURRENT_TRANSACTION_ID().
 CREATE TABLE dbo.w (id bigint NOT NULL PRIMARY KEY, v int NOT NULL);
-INSERT dbo.w SELECT TOP 6000 CURRENT_TRANSACTION_ID() + ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1 FROM sys.all_columns a CROSS JOIN sys.all_columns b;
+INSERT dbo.w SELECT TOP 6000 ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1 FROM sys.all_columns a CROSS JOIN sys.all_columns b;
 CREATE TABLE dbo.ready (name varchar(20) NOT NULL);
 CREATE TABLE dbo.go (n int NOT NULL);
 INSERT dbo.go VALUES (0);
