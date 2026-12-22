@@ -1212,6 +1212,27 @@ is applied by D7's comparison at each step that lists it: correct, slower)
    - Found, 090's (reported): the `chain` history without its differentials does not read version 14 (c12's log, the
      BULK_LOGGED window, over the full and its logs): a page an earlier log of the path formatted, on the catalog's
      system-table walk. Fixed by #852 (spec 090 C2a); `ducklake_apply.test` steps over every version of that history.
+   **PR 2c as built (2026-12-21).** D5's DDL and D7's comparison, the views. What differs from the text above, and why:
+   - A type change DuckLake refuses is a column dropped and added, its values read from Q, not a cast of the lake's old
+     ones: Q's are the server's own conversion. Every column added or of another type is filled from Q after the change
+     set, by key or rid -- the feed lists no untouched row, and a default added is metadata only at the source. So D5's
+     promotion rule (measured in task 7) saves writes and decides no value; its measurement against SQL Server's
+     conversions (task 10) is not needed.
+   - A change into `datetime2(7)` is such a rewrite too, though DuckLake promotes it: a table holding a date outside
+     1677-2262 (a sentinel's 9999-12-31) could not be read after it, and every later step failed (review of PR 2c). So
+     did a sort set after the key's values were cast (DuckLake sets none over rows its transaction wrote inlined), and
+     partitions given for a date on a column added again under its name as an int.
+   - D7 by a new key needs no check of the lake's rows first: rows are paired by their values, the leftovers by the new
+     key where exactly one lake row holds it (by rid in a table keyless on both sides), then every pair's values are
+     compared and set. A wrong pair costs an update, never a wrong row. A `mirror` row whose key changed in the very step
+     the table's key did is a delete and an insert.
+   - A table built anew under its name (dropped and another made, or renamed over it) is one lake table, its columns
+     matched by name; one moved to another schema is made again (DuckLake has no `SET SCHEMA`).
+   - Lake columns are in the order they were made: an added one is last.
+   - `views` is the registry's fifth table: a lake an earlier build made is refused by name.
+   - Checked: `lake_ddl` (six versions, a kind or several of DDL each), each with rows inlined and in Parquet; every
+     committed fixture history the applier reads, by steps and by `latest` from its first version, against the source.
+   - Not in it: D12's partition proposal, a PR of its own (it needs nothing of this one).
 9. DDL planner: events → DDL by mode (D5), the DuckLake profile's types (D6), the layout proposal (D12),
    the registry's columns and views — 6 d
 10. Rows: the change set classified by key, equal updates dropped, TRUNCATE / SWITCH OUT first (by

@@ -1,0 +1,6 @@
+ld_full1|ld_full1.bak
+ld_log2|ld_log2.trn
+ld_log3|ld_log3.trn
+ld_log4|ld_log4.trn
+ld_log5|ld_log5.trn
+ld_diff6|ld_diff6.bak

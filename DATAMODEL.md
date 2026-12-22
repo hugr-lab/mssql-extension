@@ -2300,8 +2300,13 @@ the caller's transaction. The steps come from `PlanSteps` (`backup_apply_steps`,
 - **Lake tables are found by name.** DuckLake gives a table its id at commit, after the statements that made it, so the
   registry records the names it made the table under; a table gone from the lake (dropped or renamed by another writer)
   is refused.
-- **What 2c and 2d replace**: a table whose columns changed is made again from Q, and a reload, a key change, a break or
-  a lost P replaces its rows; D5's DDL and D7's comparison by key come with PR 2c, the modes and the history log with 2d.
+- **A lake table is evolved, not remade** (PR 2c, `backup_apply_evolve`): its columns, matched by column id, are brought
+  to Q's by ALTERs in the step's transaction, before its rows; what the change set cannot give (a column added or of
+  another type, in a row the source did not touch) is read from Q after it. Where no change set holds -- a reload,
+  another key, a break, a lost P -- the rows are compared with Q's, by the key both sides were matched by or by pairs of
+  equal rows, and only those that differ are written: a row the source did not change keeps its DuckLake `rowid`. Only a
+  table moved to another schema is made again.
+- **What 2d adds**: `accumulate` / `retain`, `keep_history`, `as_read`.
 
 ```mermaid
 flowchart LR

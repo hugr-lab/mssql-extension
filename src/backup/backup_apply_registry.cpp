@@ -136,7 +136,16 @@ const std::vector<RegistryColumns> &RegistryLayout() {
 		  // a geography's or geometry's CRS, which the lake's GEOMETRY does not keep (D6)
 		  {"crs", "VARCHAR"},
 		  // why the lake type is not the profile's: a json column kept as text (D6)
-		  {"note", "VARCHAR"}}}};
+		  {"note", "VARCHAR"}}},
+		// the source's views as of the head (an older version's: AT its snapshot), their T-SQL (PR 2c)
+		{"views",
+		 {{"object_id", "INTEGER"},
+		  {"schema_name", "VARCHAR"},
+		  {"view_name", "VARCHAR"},
+		  {"definition", "VARCHAR"},
+		  {"is_encrypted", "BOOLEAN"},
+		  // why there is no definition
+		  {"reason", "VARCHAR"}}}};
 	return layout;
 }
 
@@ -160,7 +169,7 @@ RegistryState ReadRegistry(ApplySession &session, const std::string &lake) {
 	const auto found = session.Query(
 		"SELECT count(*) FILTER (WHERE table_name = 'config'), count(*) FROM duckdb_tables() WHERE database_name = " +
 		SQLString::ToString(lake) + " AND schema_name = " + SQLString::ToString(REGISTRY_SCHEMA) +
-		" AND table_name IN ('imports', 'config', 'tables', 'columns')");
+		" AND table_name IN ('imports', 'config', 'tables', 'columns', 'views')");
 	state.exists = found.size() == 1 && found[0][0].GetValue<int64_t>() > 0;
 	state.complete = found.size() == 1 && found[0][1].GetValue<int64_t>() == int64_t(RegistryLayout().size());
 	if (!state.complete) {

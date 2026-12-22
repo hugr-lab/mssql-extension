@@ -9,11 +9,13 @@
 #include "backup/backup_apply_tables.hpp"
 
 #include "backup/backup_apply_registry.hpp"
+#include "backup/backup_apply_sql.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
 
+#include <algorithm>
 #include <set>
 
 namespace duckdb {
@@ -21,6 +23,62 @@ namespace mssql {
 namespace backup {
 
 const char *const CHANGES_TABLE = "__mssql_apply_changes";
+
+std::string Id(const std::string &name) {
+	return SQLIdentifier::ToString(name);
+}
+
+std::string Column(const std::string &qualifier, const std::string &name) {
+	return qualifier.empty() ? Id(name) : qualifier + "." + Id(name);
+}
+
+std::vector<std::string> LakeColumnNames(const SourceTable &table) {
+	std::vector<std::string> names;
+	for (const auto &c : table.columns) {
+		names.push_back(c.duckdb_name);
+	}
+	if (table.key.empty()) {
+		names.push_back("_mssql_rid");
+	}
+	return names;
+}
+
+std::string JoinIds(const std::vector<std::string> &names, const std::string &qualifier) {
+	std::string out;
+	for (size_t i = 0; i < names.size(); i++) {
+		out += (i ? ", " : "") + Column(qualifier, names[i]);
+	}
+	return out;
+}
+
+std::string LakeSelectList(const SourceTable &table, const std::string &qualifier) {
+	std::string out;
+	for (size_t i = 0; i < table.columns.size(); i++) {
+		out += (i ? ", " : "") + LakeValueExpression(table.columns[i], qualifier) + " AS " +
+			   Id(table.columns[i].duckdb_name);
+	}
+	return out;
+}
+
+std::string SourceTableName(const std::string &source, const SourceTable &table) {
+	return Id(source) + "." + Id(table.schema_name) + "." + Id(table.table_name);
+}
+
+std::string KeyMatch(const std::vector<KeyColumn> &key, const std::string &a, const std::string &b) {
+	std::string out;
+	for (size_t i = 0; i < key.size(); i++) {
+		out += (i ? " AND " : "") + Column(a, key[i].duckdb_name) + " = " + Column(b, key[i].duckdb_name);
+	}
+	return out;
+}
+
+std::string ValuesDiffer(const SourceTable &table, const std::string &a, const std::string &b) {
+	std::string out;
+	for (const auto &c : table.columns) {
+		out += (out.empty() ? "" : " OR ") + Column(a, c.duckdb_name) + " IS DISTINCT FROM " + Column(b, c.duckdb_name);
+	}
+	return out.empty() ? "false" : "(" + out + ")";
+}
 
 namespace {
 
@@ -36,17 +94,8 @@ bool Bool(const Value &v) {
 	return !v.IsNull() && v.GetValue<bool>();
 }
 
-std::string Id(const std::string &name) {
-	return SQLIdentifier::ToString(name);
-}
-
 std::string Str(const std::string &text) {
 	return SQLString::ToString(text);
-}
-
-//! `q`.`column`, or the bare column with no qualifier.
-std::string Column(const std::string &qualifier, const std::string &name) {
-	return qualifier.empty() ? Id(name) : qualifier + "." + Id(name);
 }
 
 //! The scope's filter over mssql_backup_tables' schema_name / table_name: GLOBs, case-insensitive.
@@ -94,56 +143,6 @@ bool OrdersLikeDuckDB(const std::string &sql_type) {
 		"tinyint",	  "smallint", "int",   "bigint", "bit",		 "decimal",		  "numeric",   "money",
 		"smallmoney", "real",	  "float", "date",	 "datetime", "smalldatetime", "datetime2", "time"};
 	return ordered.count(base) > 0;
-}
-
-//! The columns a table's lake form has: its own, in the lake's types, and `_mssql_rid` when it is keyless (D4 (c)).
-std::vector<std::string> LakeColumnNames(const SourceTable &table) {
-	std::vector<std::string> names;
-	for (const auto &c : table.columns) {
-		names.push_back(c.duckdb_name);
-	}
-	if (table.key.empty()) {
-		names.push_back("_mssql_rid");
-	}
-	return names;
-}
-
-std::string JoinIds(const std::vector<std::string> &names, const std::string &qualifier = std::string()) {
-	std::string out;
-	for (size_t i = 0; i < names.size(); i++) {
-		out += (i ? ", " : "") + Column(qualifier, names[i]);
-	}
-	return out;
-}
-
-//! The source's columns in their lake form, read from `qualifier`, each named as its column.
-std::string LakeSelectList(const SourceTable &table, const std::string &qualifier) {
-	std::string out;
-	for (size_t i = 0; i < table.columns.size(); i++) {
-		out += (i ? ", " : "") + LakeValueExpression(table.columns[i], qualifier) + " AS " +
-			   Id(table.columns[i].duckdb_name);
-	}
-	return out;
-}
-
-std::string SourceTableName(const std::string &source, const SourceTable &table) {
-	return Id(source) + "." + Id(table.schema_name) + "." + Id(table.table_name);
-}
-
-std::string KeyMatch(const std::vector<KeyColumn> &key, const std::string &a, const std::string &b) {
-	std::string out;
-	for (size_t i = 0; i < key.size(); i++) {
-		out += (i ? " AND " : "") + Column(a, key[i].duckdb_name) + " = " + Column(b, key[i].duckdb_name);
-	}
-	return out;
-}
-
-std::string ValuesDiffer(const SourceTable &table, const std::string &a, const std::string &b) {
-	std::string out;
-	for (const auto &c : table.columns) {
-		out += (out.empty() ? "" : " OR ") + Column(a, c.duckdb_name) + " IS DISTINCT FROM " + Column(b, c.duckdb_name);
-	}
-	return out.empty() ? "false" : "(" + out + ")";
 }
 
 std::string ChangesCall(const std::string &source, int64_t from, int64_t to, const SourceTable &table, bool rid_moves) {
@@ -463,7 +462,7 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const s
 		c.is_computed = Bool(row[13]);
 		c.crs = Text(row[14]);
 		if (!row[4].IsNull()) {
-			t.columns.push_back({c.column_id, c.duckdb_name, c.duckdb_type, Text(row[4]), Text(row[15])});
+			t.columns.push_back({c.column_id, c.duckdb_name, c.duckdb_type, Text(row[4]), Text(row[15]), c.sql_type});
 		}
 		t.described.push_back(ColumnDescription(c));
 	}
@@ -504,6 +503,64 @@ std::map<int32_t, ChangedTable> ReadChangedTables(ApplySession &session, const s
 		changed[c.object_id] = std::move(c);
 	}
 	return changed;
+}
+
+std::vector<SourceView> Views(const ApplyRows &rows) {
+	std::vector<SourceView> views;
+	for (const auto &row : rows) {
+		SourceView v;
+		v.object_id = Int(row[0]);
+		v.schema_name = Text(row[1]);
+		v.view_name = Text(row[2]);
+		v.definition = Text(row[3]);
+		v.is_encrypted = Bool(row[4]);
+		v.reason = Text(row[5]);
+		views.push_back(std::move(v));
+	}
+	return views;
+}
+
+std::vector<SourceView> ReadSourceViews(ApplySession &session, const std::string &source, int64_t version,
+										const TableScope &scope) {
+	return Views(session.Query(
+		"SELECT object_id, schema_name, table_name, definition, is_encrypted, reason FROM (SELECT *, view_name AS "
+		"table_name FROM mssql_backup_views(" +
+		Str(source) + ", version := " + std::to_string(version) +
+		", recovery := true)) WHERE object_id > 0 AND schema_name <> 'sys' AND " + ScopeFilter(scope) +
+		" ORDER BY object_id"));
+}
+
+std::vector<SourceView> ReadRegisteredViews(ApplySession &session, const std::string &lake) {
+	return Views(session.Query("SELECT object_id, schema_name, view_name, definition, is_encrypted, reason FROM " +
+							   RegistryTable(lake, "views") + " ORDER BY object_id"));
+}
+
+std::vector<std::string> ViewsSql(const std::string &lake, const std::vector<SourceView> &was,
+								  const std::vector<SourceView> &now) {
+	std::string gone;
+	for (const auto &w : was) {
+		if (std::find(now.begin(), now.end(), w) == now.end()) {
+			gone += (gone.empty() ? "" : ", ") + std::to_string(w.object_id);
+		}
+	}
+	std::string rows;
+	auto nullable = [](const std::string &text) { return text.empty() ? std::string("NULL") : Str(text); };
+	for (const auto &n : now) {
+		if (std::find(was.begin(), was.end(), n) == was.end()) {
+			rows += (rows.empty() ? "(" : ", (") + std::to_string(n.object_id) + ", " + Str(n.schema_name) + ", " +
+					Str(n.view_name) + ", " + nullable(n.definition) + ", " + (n.is_encrypted ? "true" : "false") +
+					", " + nullable(n.reason) + ")";
+		}
+	}
+	std::vector<std::string> sql;
+	if (!gone.empty()) {
+		sql.push_back("DELETE FROM " + RegistryTable(lake, "views") + " WHERE object_id IN (" + gone + ")");
+	}
+	if (!rows.empty()) {
+		sql.push_back("INSERT INTO " + RegistryTable(lake, "views") +
+					  " (object_id, schema_name, view_name, definition, is_encrypted, reason) VALUES " + rows);
+	}
+	return sql;
 }
 
 std::string LakeTableName(const std::string &lake, const std::string &schema, const std::string &table) {
