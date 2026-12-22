@@ -166,6 +166,12 @@ bool StorageRowsExact(const RecoveredBackup &stage);
 StepTouch TouchOf(const WrittenPages *written, const RecoveredBackup *old_stage, const RecoveredBackup *new_stage,
 				  const CatalogTable &old_t, const CatalogTable &new_t);
 
+//! Accelerated database recovery: whether a transaction open at the end of `catalog`'s backup changed rows, and its log
+//! tail the ones of `table` (the summary's transactions do not name their units). Its end -- a commit, or a rollback
+//! that leaves its versions -- writes no page, so a differential over that full need not hold the pages it changed:
+//! each page of the table is then compared, not only the differential's.
+//! True when the tail does not read.
+bool ChangedByOpen(ClientContext &context, const OpenedCatalog &catalog, const CatalogTable &table);
 //! `open_same`: when the bounds are one state, open it (table_changes names its columns by it);
 //! schema_changes, which returns no rows then, opens nothing.
 //! `recovery`: the call's (its recovery :=, else an attached backup's ATTACH option): a log version named by its number

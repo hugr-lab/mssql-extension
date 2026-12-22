@@ -112,6 +112,20 @@ struct FuzzySummary {
 	};
 	//! By allocation unit (PageHeader::AllocationUnit's form): the units a row change of the tail names.
 	std::unordered_map<uint64_t, Unit> units;
+	//! Accelerated database recovery: the tail turned it on (a change of the boot page's byte: BOOT_ADR_AT), so a base
+	//! whose boot page has never had it is under it from here on.
+	bool row_versions = false;
+	//! Whether it is on at the tail's end, by the last change of that byte: -1 when the tail changes it nowhere.
+	int8_t versions_on = -1;
+	//! Its records that change pages and no row a reader sees, by allocation unit: the version store's rows, rows put
+	//! back, rows cleaned of their versions. Kept apart from `units`, whose changes make a table's status; what
+	//! recovery chooses its path by takes both (RecoveryInput::ChangedPages).
+	struct VersionChanges {
+		PageSketch pages;
+		uint64_t changes = 0;
+	};
+	std::unordered_map<uint64_t, VersionChanges> version_units;
+	size_t version_bytes = 0;  // their measure, kept as they grow
 	//! By allocation unit: the IAM pages extents are set on. Kept apart from `units` (review of #748: an allocation
 	//! made a unit of its own, whose records a status then read to learn nothing); an IAM page all the same, judged
 	//! whole with the unit's (IsIamPage).

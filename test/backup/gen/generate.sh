@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -195,7 +195,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr in_memory in_memory_cci}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on in_memory in_memory_cci}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -417,7 +417,7 @@ for fixture in ${FIXTURES}; do
 		printf "DECLARE @b varbinary(max) = 0x%s;\nDECLARE @h varbinary(64) = HASHBYTES('SHA2_512', @b);\nIF NOT EXISTS (SELECT 1 FROM sys.trusted_assemblies WHERE hash = @h) EXEC sys.sp_add_trusted_assembly @h, N'mssql_test_udt';\nCREATE ASSEMBLY MssqlTestUdt FROM @b WITH PERMISSION_SET = SAFE;\n" \
 			"${hex}" | docker exec -i -u 0 "${CONTAINER}" sh -c 'cat >/tmp/gen/clr_assembly.sql && chmod 644 /tmp/gen/clr_assembly.sql'
 	fi
-	if [ "${major}" -lt 15 ] && [ "${fixture}" = adr ]; then
+	if [ "${major}" -lt 15 ] && [[ "${fixture}" = adr* ]]; then
 		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no accelerated database recovery (2019 on)"
 		continue
 	fi
@@ -820,6 +820,39 @@ for fixture in ${FIXTURES}; do
 		run_sql datetime2_changes.sql
 		sets+=("datetime2_full|datetime2_full.bak" "datetime2_diff|datetime2_diff.bak")
 		overlays+=("datetime2_over|datetime2_full|datetime2_diff")
+		;;
+	adr_chain)
+		# Spec 090: a log chain under accelerated database recovery (adr_chain.sql's tables), two transactions open across
+		# ac_full and two across ac_log2 and ac_diff, one of each rolled back and one committed (in the background, their
+		# output in /tmp).
+		ac_failed() {	# $1 = the step
+			echo "ERROR: the adr_chain fixture failed at $1; the open transactions' logs:" >&2
+			docker exec "${CONTAINER}" sh -c 'cat /tmp/adr_chain_*.log' >&2 || true
+			exit 1
+		}
+		ac_background() {
+			for t in "$@"; do
+				docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c 'log=$1; shift; "$@" >"${log}" 2>&1' sh \
+					"/tmp/adr_chain_${t}.log" "${SQLCMD[@]}" -S localhost -U sa -b -i "/tmp/gen/adr_chain_${t}.sql"
+			done
+		}
+		ac_background early early_rb
+		run_sql adr_chain_p1.sql || ac_failed "ac_full, ac_log1"
+		ac_background rb com
+		run_sql adr_chain_p2.sql || ac_failed "ac_log2 to ac_diff2"
+		sets+=("ac_full|ac_full.bak" "ac_log1|ac_log1.trn" "ac_log2|ac_log2.trn" "ac_diff|ac_diff.bak"
+			"ac_log3|ac_log3.trn" "ac_log4|ac_log4.trn" "ac_log5|ac_log5.trn" "ac_diff2|ac_diff2.bak")
+		chains+=("adr_chain|ac_full,ac_log1,ac_log2,ac_diff,ac_log3,ac_log4,ac_log5,ac_diff2")
+		;;
+	adr_on)
+		# Spec 090: accelerated database recovery turned on, and off again, between a chain's log backups.
+		# ao_log4 with a transaction open, accelerated database recovery off.
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c 'log=$1; shift; "$@" >"${log}" 2>&1' sh \
+			/tmp/adr_on_open.log "${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/adr_on_open.sql
+		run_sql adr_on_p2.sql || { docker exec "${CONTAINER}" cat /tmp/adr_on_open.log >&2; exit 1; }
+		sets+=("ao_full|ao_full.bak" "ao_log1|ao_log1.trn" "ao_log2|ao_log2.trn" "ao_log3|ao_log3.trn"
+			"ao_log4|ao_log4.trn")
+		chains+=("adr_on|ao_full,ao_log1,ao_log2,ao_log3,ao_log4")
 		;;
 	adr)
 		# Rows of aborted transactions under accelerated database recovery, resolved through their versions; then

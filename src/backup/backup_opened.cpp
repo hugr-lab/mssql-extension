@@ -1131,6 +1131,8 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 				// redid it (Recovered).
 				CheckBootAgainstSet(boot, headers_->Set());
 			}
+			row_versions_.store(boot.row_versions, std::memory_order_release);
+			versions_on_.store(boot.versions_on, std::memory_order_release);
 			if (boot.row_versions) {
 				TakeAborted(context, *pages->store);
 			}
@@ -1175,9 +1177,6 @@ bool OpenedBackup::IsLogVersion() const {
 }
 
 uint64_t RecoveryInput::ChangedPages(uint64_t unit) const {
-	if (summaries.size() == 1) {
-		return summaries.front()->ChangedPages(unit);
-	}
 	// The files' sketches united (review of #814): a page changed in many log backups, or in the overlap of the first
 	// with its base's tail, is counted once; bounded by the row changes, as one summary's estimate is.
 	PageSketch pages;
@@ -1187,6 +1186,12 @@ uint64_t RecoveryInput::ChangedPages(uint64_t unit) const {
 		if (it != s->units.end()) {
 			pages.Merge(it->second.pages);
 			row_changes += it->second.row_changes;
+		}
+		// The version store's rows, rows put back or cleaned of their versions: pages redone as the others are.
+		auto v = s->version_units.find(unit);
+		if (v != s->version_units.end()) {
+			pages.Merge(v->second.pages);
+			row_changes += v->second.changes;
 		}
 	}
 	return std::min<uint64_t>(pages.Estimate(), row_changes);
@@ -1236,6 +1241,13 @@ RecoveryInput OpenedBackup::RecoveryInputOf(ClientContext &context) const {
 	input.bounds.first = data.first_lsn;
 	input.bounds.last = headers_->Set().last_lsn;
 	input.bounds.checkpoint = data.checkpoint_lsn;
+	input.bounds.row_versions = row_versions_.load(std::memory_order_acquire);
+	input.bounds.versions_on = versions_on_.load(std::memory_order_acquire);
+	for (const FuzzySummary *summary : input.summaries) {
+		// Turned on by a log on the path: its base's boot page has never had it.
+		input.bounds.row_versions = input.bounds.row_versions || summary->row_versions;
+		input.bounds.versions_on = summary->versions_on < 0 ? input.bounds.versions_on : summary->versions_on == 1;
+	}
 	input.map = path.size() == 1 ? input.files.front().map : &ChainMap(context, path);
 	return input;
 }
@@ -1666,9 +1678,10 @@ void PutInCache(ObjectCache &cache, const std::string &key, const shared_ptr<Ope
 }
 
 uint64_t RecoveredBackup::MemoryBytes() const {
-	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64) + pages.allocated.size() * 32 +
-					 pages.owner.size() * 40 + pages.laid_out_at.size() * 48 + pages.rowless.size() * 32 +
-					 pages.laid_out.size() * 24 + units.size() * 32 + (row_count_base.size() + rows_logged.size()) * 48;
+	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64) + (versions ? versions->IndexBytes() : 0) +
+					 pages.allocated.size() * 32 + pages.owner.size() * 40 + pages.laid_out_at.size() * 48 +
+					 pages.rowless.size() * 32 + pages.laid_out.size() * 24 + units.size() * 32 +
+					 (row_count_base.size() + rows_logged.size()) * 48;
 	for (const auto &f : pages.formatted) {
 		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
 	}
@@ -1718,6 +1731,91 @@ static constexpr uint64_t PAGE_STATE_BYTES = 24ull << 10;
 //! Spec 090 PR 4c (D9 as amended): a PAGE-compressed unit's page holds its records in ROW form, about twice the PAGE
 //! form on E26's p_c (a dictionary symbol for a long value expands more): its state taken at twice the estimate.
 static constexpr uint64_t PAGED_PAGE_STATE_BYTES = 2 * PAGE_STATE_BYTES;
+
+//! What RecoverRows gives: the state (its `pages` empty) and the pages it recovered, rendered, in DuckDB's memory.
+struct RecoveredRows {
+	RecoveredState state;
+	std::shared_ptr<SpilledPages> pages;
+};
+
+//! The rows of units `key` (sorted), a table's or the version store's, recovered by `plan` over the copies `store`
+//! holds and the allocation of pass 1 (`stage`). `memory` holds what it has on the heap beside `beside`.
+static RecoveredRows RecoverRows(ClientContext &context, const RecoveryInput &input, const PageStore &store,
+								 const RecoveryPlan &plan, const std::vector<uint64_t> &key,
+								 const RecoveredPages &stage, const std::unordered_map<uint64_t, Lsn> *row_count_base,
+								 const std::string &name, ReservedBytes &memory, uint64_t beside) {
+	std::vector<uint64_t> read = key;
+	for (const auto &d : plan.defining) {
+		read.push_back(d.first);
+	}
+	const uint64_t reading = beside + ChainRecordCursor::MemoryBound(false);  // its sources' blocks, before it reads
+	memory.Hold(reading);
+	const auto cursor = input.Cursor(read, false);
+	const LogRecordSource next = [&cursor](LogRecord &r) { return cursor->Next(r); };
+	const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &page_out, bool whatever_allocated) {
+		return whatever_allocated ? store.FetchAsCopied(file, page, page_out) : store.Fetch(file, page, page_out);
+	};
+	RecoveryContext ctx;
+	ctx.map = input.map;
+	ctx.allocated = &stage.allocated;
+	ctx.row_count_base = row_count_base;  // spec 090 (row counts): the rows counted after it
+	// Step 1.5b: the path by the table's size (owner, 2026-12-07; measured). The pages the tail changed (the
+	// summary's estimate, by unit), their states at PAGE_STATE_BYTES each: within an eighth of the memory limit, redo
+	// in log order on the heap -- no copy of the records, nothing evicted --; past it, the records redo needs kept by
+	// page in DuckDB's buffer-managed memory and the pages redone one at a time (a hot table's records touch its pages
+	// at random: an LRU of their states thrashed), the heap holding the pages undo may reach.
+	// The instance's: the spilled pages go with the table into the entry (out->spilled), which outlives the statement
+	// and its connection (mssql_reserved_bytes.hpp).
+	BufferManager &buffers = BufferManager::GetBufferManager(*context.db);
+	uint64_t changed = 0;
+	uint64_t changed_bytes = 0;	 // their states' estimate: a PAGE unit's at PAGED_PAGE_STATE_BYTES
+	for (uint64_t u : key) {
+		const uint64_t pages = input.ChangedPages(u);  // estimated (PageSketch), each file's summed
+		changed += pages;
+		changed_bytes += pages * (plan.units.at(u).paged ? PAGED_PAGE_STATE_BYTES : PAGE_STATE_BYTES);
+	}
+	// MSSQL_TEST_BACKUP_BY_PAGE=1 (test-only): by page for every table, so the suites run through it too (read once
+	// per process).
+	static const bool forced = [] {
+		const char *v = std::getenv("MSSQL_TEST_BACKUP_BY_PAGE");
+		return v && std::string(v) == "1";
+	}();
+	// Past an eighth of the operator budget (spec 099 D9, the external hash join's analogue).
+	const uint64_t budget = mssql::OperatorBudget(context);
+	std::unique_ptr<RecoverySpill> spill;
+	if (forced || changed_bytes > std::max<uint64_t>(16ull << 20, budget / 8)) {
+		// Its buckets as many as keep one bucket's pages' states within budget: a page's records are streamed, so a
+		// page changed ten million times costs its state alone (review).
+		spill.reset(new RecoverySpill(buffers, budget, changed_bytes));
+		ctx.spill = spill.get();
+		DUCKDB_LOG_DEBUG(context, "mssql_backup: %s recovered by page (%llu changed pages, %llu buckets)", name,
+						 static_cast<unsigned long long>(changed), static_cast<unsigned long long>(spill->Buckets()));
+	}
+	auto grow = [&context, &memory, reading](uint64_t bytes) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		memory.Hold(reading + bytes);
+	};
+	RecoveredRows out;
+	out.state = RecoverRecords(next, fetch, input.bounds, plan, grow, &ctx);
+	// The recovered pages, rendered, in DuckDB's buffer-managed memory: handed there by RecoverRecords by page, else
+	// rendered from its heap here, each state given back as it goes (a page that did not fit made its unit
+	// unrecoverable: none of its pages kept).
+	if (spill) {
+		out.pages = spill->Pages();
+		return out;
+	}
+	out.pages = std::make_shared<SpilledPages>(buffers);
+	std::vector<uint8_t> rendered;
+	for (auto it = out.state.pages.begin(); it != out.state.pages.end(); it = out.state.pages.erase(it)) {
+		if (it->second.Render(rendered)) {
+			out.pages->Put(it->first, rendered.data(), rendered.size());
+		}
+	}
+	out.pages->Seal();
+	return out;
+}
 
 std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 	ClientContext &context, const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, bool *built,
@@ -1789,88 +1887,16 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 		try {
 			// Spec 090 C2a: a log version's, its path's files (D12, one record stream).
 			const RecoveryInput input = RecoveryInputOf(context);
-			const LogMap &map = *input.map;
 			const PageStore &store = *pages_->store;
-			const TailBounds &bounds = input.bounds;
 			RecoveryPlan plan;
 			for (uint64_t u : key) {
 				plan.units[u] = stage->rows->units.at(u);
 			}
 			plan.defining = stage->rows->defining;
-			std::vector<uint64_t> read = key;
-			for (const auto &d : plan.defining) {
-				read.push_back(d.first);
-			}
-			const uint64_t reading = ChainRecordCursor::MemoryBound(false);	 // its sources' blocks, before it reads
-			memory->Hold(reading);
-			const auto cursor = input.Cursor(read, false);
-			const LogRecordSource next = [&cursor](LogRecord &r) { return cursor->Next(r); };
-			const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &page_out, bool whatever_allocated) {
-				return whatever_allocated ? store.FetchAsCopied(file, page, page_out)
-										  : store.Fetch(file, page, page_out);
-			};
-			RecoveryContext ctx;
-			ctx.map = &map;
-			ctx.allocated = &stage->pages.allocated;
-			ctx.row_count_base = &stage->row_count_base;  // spec 090 (row counts): the rows counted after it
-			// Step 1.5b: the path by the table's size (owner, 2026-12-07; measured). The pages the tail changed (the
-			// summary's estimate, by unit), their states at PAGE_STATE_BYTES each: within an eighth of the memory
-			// limit, redo in log order on the heap -- no copy of the records, nothing evicted --; past it, the records
-			// redo needs kept by page in DuckDB's buffer-managed memory and the pages redone one at a time (a hot
-			// table's records touch its pages at random: an LRU of their states thrashed), the heap holding the pages
-			// undo may reach.
-			// The instance's: the spilled pages go with the table into the entry (out->spilled), which outlives the
-			// statement and its connection (mssql_reserved_bytes.hpp).
-			BufferManager &buffers = BufferManager::GetBufferManager(*context.db);
-			uint64_t changed = 0;
-			uint64_t changed_bytes = 0;	 // their states' estimate: a PAGE unit's at PAGED_PAGE_STATE_BYTES
-			for (uint64_t u : key) {
-				const uint64_t pages = input.ChangedPages(u);  // estimated (PageSketch), each file's summed
-				changed += pages;
-				changed_bytes += pages * (plan.units.at(u).paged ? PAGED_PAGE_STATE_BYTES : PAGE_STATE_BYTES);
-			}
-			// MSSQL_TEST_BACKUP_BY_PAGE=1 (test-only): by page for every table, so the suites run through it too
-			// (read once per process).
-			static const bool forced = [] {
-				const char *v = std::getenv("MSSQL_TEST_BACKUP_BY_PAGE");
-				return v && std::string(v) == "1";
-			}();
-			// Past an eighth of the operator budget (spec 099 D9, the external hash join's analogue).
-			const uint64_t budget = mssql::OperatorBudget(context);
-			const bool by_page = forced || changed_bytes > std::max<uint64_t>(16ull << 20, budget / 8);
-			std::unique_ptr<RecoverySpill> spill;
-			if (by_page) {
-				// Its buckets as many as keep one bucket's pages' states within budget: a page's records are streamed,
-				// so a page changed ten million times costs its state alone (review).
-				spill.reset(new RecoverySpill(buffers, budget, changed_bytes));
-				ctx.spill = spill.get();
-				DUCKDB_LOG_DEBUG(context, "mssql_backup: %s.%s recovered by page (%llu changed pages, %llu buckets)",
-								 t.schema_name, t.name, static_cast<unsigned long long>(changed),
-								 static_cast<unsigned long long>(spill->Buckets()));
-			}
-			auto grow = [&context, &memory, reading](uint64_t bytes) {
-				if (context.IsInterrupted()) {
-					throw InterruptException();
-				}
-				memory->Hold(reading + bytes);
-			};
-			RecoveredState state = RecoverRecords(next, fetch, bounds, plan, grow, &ctx);
-			// The recovered pages, rendered, in DuckDB's buffer-managed memory: handed there by RecoverRecords by page,
-			// else rendered from its heap here, each state given back as it goes (a page that did not fit made its unit
-			// unrecoverable: none of its pages kept).
-			std::shared_ptr<SpilledPages> spilled;
-			if (spill) {
-				spilled = spill->Pages();
-			} else {
-				spilled = std::make_shared<SpilledPages>(buffers);
-				std::vector<uint8_t> rendered;
-				for (auto it = state.pages.begin(); it != state.pages.end(); it = state.pages.erase(it)) {
-					if (it->second.Render(rendered)) {
-						spilled->Put(it->first, rendered.data(), rendered.size());
-					}
-				}
-				spilled->Seal();
-			}
+			RecoveredRows rows = RecoverRows(context, input, store, plan, key, stage->pages, &stage->row_count_base,
+											 t.schema_name + "." + t.name, *memory, 0);
+			RecoveredState &state = rows.state;
+			std::shared_ptr<SpilledPages> spilled = std::move(rows.pages);
 			out->spilled = spilled;
 			out->pages.source = std::move(spilled);
 			for (auto &f : state.formatted) {
@@ -1914,7 +1940,7 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 							 static_cast<unsigned long long>(state.undone),
 							 static_cast<unsigned long long>(out->unrecoverable.size()));
 			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
-			out->store->UseUndone(pages_->store->Undone());
+			out->store->UseUndone(stage->undone_transactions.get());
 		} catch (FileChangedError &e) {
 			throw FileChangedError(what + ": " + WithoutPrefix(e));
 		} catch (FormatError &e) {
@@ -1933,7 +1959,7 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 				out->unrecoverable.emplace(u, why);
 			}
 			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
-			out->store->UseUndone(pages_->store->Undone());
+			out->store->UseUndone(stage->undone_transactions.get());
 		}
 		// The table's heap reserved while it lives (its own: let go with it, step 1.5b); its verdict kept with the
 		// entry, in the verdicts' one reservation, at their exact sum.
@@ -2239,9 +2265,58 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			held = out->pages.pages.size() * (PAGE_SIZE + 64) + out->pages.owner.size() * 40 +
 				   out->pages.laid_out_at.size() * 48;
 			memory->Hold(LOG_CURSOR_BYTES + held);
+			std::map<uint64_t, std::string> versions_lost;	// the version store's units not recovered, each with why
+			if (bounds.row_versions) {
+				// Accelerated database recovery: the version store, before the final catalog, whose rows are resolved
+				// through it as any table's. Recovered as a table's rows are, its pages in DuckDB's buffer-managed
+				// memory: a long transaction's versions are as many as the rows it changed.
+				const RecoveryPlan versions = PlanVersionStore(model);
+				std::vector<uint64_t> key;
+				for (const auto &u : versions.units) {
+					if (map.units.count(u.first)) {
+						key.push_back(u.first);
+					}
+				}
+				for (const auto &g : versions.guarded) {
+					if (map.units.count(g.first)) {
+						versions_lost.emplace(g.first, g.second);
+					}
+				}
+				if (!key.empty()) {
+					std::sort(key.begin(), key.end());
+					RecoveredRows rows = RecoverRows(context, input, store, versions, key, out->pages, nullptr,
+													 "the version store", *memory, LOG_CURSOR_BYTES + held);
+					for (auto &f : rows.state.formatted) {
+						if (std::binary_search(key.begin(), key.end(), f.first)) {
+							out->pages.formatted[f.first] = std::move(f.second);
+						}
+					}
+					versions_lost.insert(rows.state.unrecoverable.begin(), rows.state.unrecoverable.end());
+					out->versions = rows.pages;
+					out->pages.source = std::move(rows.pages);
+					held += out->versions->IndexBytes();
+				}
+				memory->Hold(LOG_CURSOR_BYTES + held);
+			}
 			// The final catalog, read through the recovered pages.
 			PageStore over_catalog(pages_->index, *pages_->allocation, &out->pages);
-			over_catalog.UseUndone(pages_->store->Undone());
+			std::string undone_doubt;
+			if (bounds.row_versions) {
+				out->undone_transactions.reset(new UndoneTransactions());
+				for (const FuzzySummary *summary : input.summaries) {
+					out->undone_transactions->Merge(summary->aborted.Undone());
+					undone_doubt = undone_doubt.empty() ? summary->aborted.Doubt() : undone_doubt;
+				}
+				for (const auto &t : map.transactions) {
+					if (t.second.Open()) {
+						out->undone_transactions->Add(t.first);
+					}
+				}
+			}
+			if (undone_doubt.empty() && !versions_lost.empty()) {
+				undone_doubt = "the version store is not recovered: " + versions_lost.begin()->second;
+			}
+			over_catalog.UseUndone(out->undone_transactions.get());
 			Page boot_page;
 			over_catalog.ReadLive(1, 9, boot_page, "the boot page");
 			const BootPage boot = ReadBootPage(boot_page);
@@ -2276,6 +2351,7 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 				it = kept ? std::next(it) : plan.defining.erase(it);
 			}
 			out->unrecoverable = std::move(catalog.unrecoverable);	// an IAM's unit, a catalog table
+			out->unrecoverable.insert(versions_lost.begin(), versions_lost.end());
 			// Spec 090 (row counts): known only where pass 1 recovered sysrowsets -- its rcrows redone to the bases
 			// noted --, not where it was given up, guarded or read as copied (review).
 			const uint64_t counts_unit = catalog_plan.row_counts_unit;
@@ -2331,7 +2407,11 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 				}
 			}
 			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
-			out->store->UseUndone(pages_->store->Undone());
+			out->store->UseUndone(out->undone_transactions.get());
+			const std::string unresolved = over_catalog.Unresolved().empty() ? undone_doubt : over_catalog.Unresolved();
+			if (!unresolved.empty()) {
+				out->store->NoteUnresolved(unresolved);
+			}
 		} catch (FileChangedError &e) {
 			throw FileChangedError("backup file \"" + path + "\": its log tail: " + WithoutPrefix(e));
 		} catch (FormatError &e) {
@@ -3354,16 +3434,20 @@ static void TakeStages(ClientContext &context, OpenedCatalog &catalog) {
 	catalog.unit_pages = &opened.backup->UnitPages();
 }
 
-//! Accelerated database recovery: a catalog row whose earlier version was not found, or an aborted transactions' list
-//! not known, said once a statement: the tables may then be described, and read, as an aborted transaction left them.
-static void SayUnresolved(ClientContext &context, const OpenedCatalog &catalog, const std::string &fuzzy) {
-	const std::string why = catalog.pages->store->Unresolved();
-	if (!why.empty() && FuzzyModeOf(context, fuzzy, "mssql backup") != FuzzyMode::Ignore) {
+void SayUnresolvedRows(ClientContext &context, const OpenedCatalog &catalog, const std::string &why) {
+	if (!why.empty() && FuzzyModeOf(context, catalog.fuzzy, "mssql backup") != FuzzyMode::Ignore) {
 		DUCKDB_LOG_WARNING(context,
 						   "backup file \"%s\": rows of aborted transactions (accelerated database recovery) may be "
 						   "read as the pages have them: %s",
 						   catalog.headers->Path(catalog.headers->families.front()->file).c_str(), why.c_str());
 	}
+}
+
+//! Accelerated database recovery: a catalog row whose earlier version was not found, or an aborted transactions' list
+//! not known, said once a statement: the tables may then be described, and read, as an aborted transaction left them.
+static void SayUnresolved(ClientContext &context, OpenedCatalog &catalog, const std::string &fuzzy) {
+	catalog.fuzzy = fuzzy;
+	SayUnresolvedRows(context, catalog, catalog.pages->store->Unresolved());
 }
 
 std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const AttachedBackup &attached,

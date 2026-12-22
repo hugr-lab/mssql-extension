@@ -239,6 +239,9 @@ def main():
     parser.add_argument("--recovery", action="store_true",
                         help="spec 090 restore mode: read with recovery := true, every table recovered equal to the "
                              "RESTOREd one row for row (a table recovery names unrecoverable is reported, not compared)")
+    parser.add_argument("--row-counts-approximate", action="store_true",
+                        help="a listing's row_count that is not the server's is printed, not a difference: accelerated "
+                             "database recovery, whose aborted rows each side counts until its cleaner came by")
     parser.add_argument("--whole", default="",
                         help="tables (schema.table, comma-separated) the set must compare whole: listed, not skipped, "
                              "no column left out -- a version-gated cell that became unreadable fails, not passes with "
@@ -429,7 +432,10 @@ def main():
                 count_sql = ("SELECT CAST(COALESCE(SUM(row_count), 0) AS bigint) AS n FROM sys.dm_db_partition_stats "
                              f"WHERE object_id = OBJECT_ID(N'{object_name}') AND index_id IN (0, 1)")
                 ok, counted = session.query(f"SELECT n FROM mssql_scan('srv', {sql_string(count_sql)})")
-                if not ok or t["row_count"] is None or int(counted[0]["n"]) != int(t["row_count"]):
+                if ok and t["row_count"] is not None and args.row_counts_approximate:
+                    if int(counted[0]["n"]) != int(t["row_count"]):
+                        print(f"  note    {where}: row_count {t['row_count']} here, {counted[0]['n']} on the server")
+                elif not ok or t["row_count"] is None or int(counted[0]["n"]) != int(t["row_count"]):
                     status = "DIFF"
                     failures.append(f"{where}: row_count {t['row_count']} here, "
                                     f"{counted[0]['n'] if ok else counted} on the server (sys.dm_db_partition_stats)")

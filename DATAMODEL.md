@@ -1739,7 +1739,11 @@ flowchart BT
   record itself, the difference after it, or a row of `sys.persistent_version_store`, at a physical address, so no
   catalog is needed. No transaction's rows are held: a thread keeps the ids and at most 64 pages. A version not found is
   never silent: the row is read as stored with a WARNING, and refused under `fuzzy := 'error'`. A database without ADR
-  pays one test of a pointer a page.
+  pays one test of a pointer a page. Recovery (restore mode, a log version) redoes the tags with the rows -- a row's tag
+  and the bytes it keeps are part of its record in the page model --, and recovers the version store as a table's rows
+  are, between the catalog's first pass and its last (`PlanVersionStore`, `RecoveredBackup::versions`, spilled as a
+  table's pages are); the aborted transactions are the whole path's. The change functions put each page of a state in
+  that state's rows before they compare it (`PutInState`; a moved row's first place kept beside it, `Page::moved`).
 - **The log tail read ahead** (spec 097 task 5): `LogTailCursor` reads the tail in 4 MiB chunks, one after another,
   and asks its stream once to read it in order (`RandomAccess::ReadInOrder`, DuckDB-free; null by default), telling
   it where before each chunk (`InOrderReads::Before`). A container maps the chunk to the file bytes its chain's reads

@@ -1404,6 +1404,38 @@ log backups (R§8 phase 4 stays out).
       columns.
     - Before touching `backup_opened.{hpp,cpp}` or `generate.sh`, each tells the other.
 
+- **ADR** (owner, 2026-12-22: before the release, ahead of the chain mode's speed-ups; after #868's reader). Restore
+  mode, log versions and the change functions under accelerated database recovery, measured on 2019, 2022 and 2025.
+  - *The log.* A large rollback logs no compensation: LOP_ABORT_XACT in context 0x16, and the rows stay. Later a row is
+    put back by LOP 0x7B (the whole committed record; an empty one: the row removed), and the cleaner's LOP 0x7D strips
+    the tags of a page's rows by bitmaps of slots. A delete logs its tag after the row's image (element 1), a LOB
+    fragment's too; the row stays as a ghost with the tag. A delete with no tag of a row that has one is final. A
+    whole-record MODIFY_ROW (byte 61 = 0x40, on PAGE 0x60, and 0x20 on 2019) puts a row in a ghost's place.
+  - *The page.* A tag lies at a CD record's values' end, before the padding to 9 bytes; what it keeps follows it
+    (`form >> 5` bytes). A heap page's last empty slots are given back with no record of it.
+  - *The version store* is recovered like a table's rows, in DuckDB's spillable memory.
+  - *Checked.* `adr_chain` (14 tables: every row form, off-row values, columnstores, savepoints, DDL, transactions open
+    across a log backup and a differential, the cleaner) and `adr_on`: every version equal to `RESTORE`, every pair of
+    versions by `compare_feed.py`.
+  - *`row_count`* is not compared: the server's own depends on when its cleaner ran (measured: two runs, two answers).
+  - *What the fresh review found* (2026-12-22, each fixed with a check): ADR turned on by a log of the chain over a base
+    that never had it (the boot byte 0; `adr_on` had set it OFF first, which leaves 2) -- told by the log's change of the
+    byte, `FuzzySummary::row_versions` --; a transaction open at a full's end that commits before the differential
+    writes no page, so the change functions compare such a table's every page (`older_undone_`; `adr_chain`'s `e_com`,
+    `e_rb`; 2019 and 2022 show it, 2025's differential holds the pages); rows whose earlier versions no longer fit
+    8 KB (the `adr` sample's `a_heap`), laid out on a wider page; the version store's size counted, so it spills; under
+    READ_COMMITTED_SNAPSHOT alone a tagged ghost still gives up its room.
+  - *A second review* (2026-12-22): whether an open transaction's rows are undone by their versions or by the log is told
+    by ADR being on at LastLSN (`TailBounds::versions_on`: the boot page's bit, then the log's last change of it; it
+    changes with no transaction open), not by the rows' bytes alone -- with it off again, a key equal to the
+    transaction's id was taken for a version tag and 6,000 uncommitted rows were returned (`adr_on`'s `ao_log4`, 2019 and
+    2025; checked by the server's RESTORE); `mssql_backup_changed_tables` without recovery compares a table's every page
+    under the same condition as the change functions (`ChangedByOpen`); a doubt met while the recovered state is built
+    -- a log backup's list of aborted transactions of a form not known, the version store not recovered -- is said (a
+    WARNING), refused under `fuzzy := 'error'`, and makes `fuzzy_status` 'unknown' in place of 'recovered', as `mssql_backup_changed_tables`' status.
+    Under recovery the recovered state's own doubt decides, not the copy's. *Open:* a doubt met after the open (an index
+    listing's, a view definition's rows) is said by the next statement over the cached backup, not by the one that met it.
+
 ## Rules
 
 Log-format facts are E3§6 and 085's log-tail reader: sector parity, record header, opcodes, contexts,
@@ -1598,7 +1630,7 @@ lake, in `__mssql_sys.pending_pages` (DQ-09, accepted).
 |---|---|---|---|
 | ROW-compressed rowset with tail records | byte-range redo applies to CD records as they are (E6§5), but record lengths need 086's CD walk | `cmprlevel` 1 | built (PR 4b, 2026-12-14; E26: the stored form is the ROW form; no writer, no encoder): a MODIFY_COLUMNS or a byte 61 other than 0x00 stays refused |
 | PAGE-compressed rowset with tail records | `LOP_COMPRESSION_INFO` (a new CI, not logged re-encodings), PAGE-form split moves (E26) | `cmprlevel` 2 | PR 4c (the records kept in ROW form, rendered against the CI; § Rules' *Compressed rowsets*) |
-| ADR, RCSI, snapshot isolation | in-row version tags change record lengths; ADR reverts logically from the version store | version tags (statusA 0x40) in records the tail touches; a boot-page flag to locate | 3–4 wk |
+| ADR, RCSI, snapshot isolation | in-row version tags change record lengths; ADR reverts logically from the version store | version tags (statusA 0x40) in records the tail touches; a boot-page flag to locate | ADR built (§ PR plan, *ADR*) |
 | DDL in the tail | catalog pages would need redo | row operations on catalog base tables beyond the counters plain DML writes (which ones it writes is measured first, task 9) | 1–2 wk |
 | TDE | the log tail is encrypted (087 D9) | 087 | after E10 |
 | columnstore delta stores and delete bitmaps | rowstore records (the bitmap is CD) | 088's rowset roles | delta stores built (PR 4, 2026-12-10); the delete bitmap with the PAGE redo |

@@ -77,6 +77,10 @@ struct RecoveredPage {
 	//! bytes Render hands again, so the heap path that renders the page once more does not encode its records twice
 	//! (D8 as amended for 4c).
 	std::vector<uint8_t> rendered;
+	//! The database is under accelerated database recovery: a ghost whose version tag names a transaction may be a row
+	//! yet, and is kept where the page must be made to fit. Under READ_COMMITTED_SNAPSHOT alone a ghost with a tag is
+	//! as gone as one without.
+	bool keep_versions = false;
 
 	//! The page as `copy` holds it: each slot's record cut at its stored length (StoredRecordLength); a version ghost
 	//! an empty slot, and a slot whose record does not read a FormatError. `cd`: a ROW-compressed rowset's data page;
@@ -89,18 +93,23 @@ struct RecoveredPage {
 	//! does not fit with them. False when the records do not fit. A page with a CI: the CI at offset 96 and each record
 	//! encoded against it (backup_cd_writer's PageEncoder; a stub and a version ghost written whole), false too when
 	//! one does not encode -- `why`, when given, then says why (empty: the records do not fit).
-	bool Render(std::vector<uint8_t> &out, std::string *why = nullptr) const;
+	//! `size`: the bytes laid out, the slot array at their end (the change functions' wide pages: Page::bytes).
+	bool Render(std::vector<uint8_t> &out, std::string *why = nullptr, size_t size = PAGE_SIZE) const;
 	//! The bytes it holds (for the reservation).
 	uint64_t MemoryBytes() const;
 
 private:
-	bool RenderSlots(std::vector<uint8_t> &out, bool without_ghosts, const std::vector<std::string> &records) const;
+	bool RenderSlots(std::vector<uint8_t> &out, bool without_ghosts, const std::vector<std::string> &records,
+					 size_t size) const;
 };
 
 //! The length of the record at `offset` of the 8 KB page `page` (`slot_count` slots), as stored: 9 for a forwarding
 //! stub, a blob fragment's own u16 at +2, a FixedVar record's end (its version tag included); `cd`, a CD record's end
 //! by 086's walk (spec 090 PR 4b); 0 when it cannot be read, a version ghost among them.
 uint16_t StoredRecordLength(const uint8_t *page, uint16_t slot_count, uint16_t offset, bool cd = false);
+//! A record (`cd`: a CD one) without its version tag and what the tag keeps in the row (accelerated database recovery);
+//! one with no tag as it is. A FormatError naming `what` when it does not read.
+std::string RecordWithoutVersion(const std::string &record, bool cd, const char *what);
 
 //! One column of a clustered unit's key, as undo reads it from a record and from a modify's key element (spec 090
 //! PR 4a, E27).
@@ -269,6 +278,10 @@ RecoveryPlan PlanRecovery(const CatalogModel &model);
 //! 090 C4: and the boot page's row, a heap's of one slot (BOOT_PAGE_UNIT): an ALTER DATABASE changes the name, the
 //! compatibility level, the collation the final catalog's boot page is checked by.
 RecoveryPlan PlanCatalogRecovery(const CatalogModel &model);
+//! The version store of accelerated database recovery (the internal tables sys.persistent_version_store and its
+//! _long_term): recovered after pass 1 and before the final catalog is read, a row of any table, the catalog's too,
+//! being resolved through its pages by address.
+RecoveryPlan PlanVersionStore(const CatalogModel &model);
 
 //! Redo of one row record of a tail over the page under recovery `page` of `unit` (spec 090 D2), as RecoverTail
 //! applies it: a FORMAT_PAGE (the page laid out empty, or from the image it carries), INSERT_ROWS, DELETE_ROWS,
@@ -296,6 +309,13 @@ struct TailBounds {
 	Lsn first;
 	Lsn last;
 	Lsn checkpoint;
+	//! The database is under accelerated database recovery (BootPage::row_versions): a row that carries its versions is
+	//! not undone here but resolved as it is read, without the transactions open at LastLSN (UndoneTransactions).
+	bool row_versions = false;
+	//! It is on at LastLSN: only then do the rows of the transactions open there carry their versions. It is turned on
+	//! or off with no transaction open (the ALTER DATABASE takes the database alone), so with it off they are all
+	//! undone as ever, whatever a row's bytes look like.
+	bool versions_on = false;
 };
 
 //! Restore mode (spec 090 D1): every record of the tail before `bounds.last` that changes a row of a unit of

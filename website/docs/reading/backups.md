@@ -718,9 +718,13 @@ Under `fuzzy := 'ignore'` an unrecoverable table is read as copied with no WARNI
 recovered at all (a differential, a log backup, a log that does not read) is refused there, with why; attached without
 `recovery` it is read as copied.
 
-A database with accelerated database recovery (ADR), `READ_COMMITTED_SNAPSHOT` or snapshot isolation on writes version
-tags into its rows; recovery of such a database has not been measured yet and is not refused: compare a table with a
-`RESTORE` before relying on it.
+A database with accelerated database recovery (ADR, SQL Server 2019 and later) leaves the rows of aborted transactions
+on its pages, and finds the row before them in its version store. Recovery, the log versions of a history and the change
+functions read such a database as `RESTORE` gives it, whatever the order of committed and aborted transactions over a
+table, also where ADR was turned on or off between two backups of the chain.
+
+`row_count` is approximate there. It may count rows of aborted transactions that the server's version cleaner has not
+removed yet; the server's own `sys.partitions.rows` changes when its cleaner has run. `SELECT count(*)` is exact.
 
 A table recovery does not cover -- an internal table (an XML index's nodes, Query Store's), a clustered columnstore whose delete bitmap the tail changed -- is read as the
 backup copied it, in the copy's schema (an attached backup's entry describes it so), which is exact when the tail did
@@ -1074,7 +1078,7 @@ was written between the two states, or allocated or freed), `schema_events` (its
 `est_pages` (about how many pages it differs by: a reload's both states'; NULL, with why in `reason`, when its pages
 could not be listed) and, under `recovery := true`, `status` and
 `reason`: whether recovery makes it exact in each state it is read in (`recovered`, `unrecoverable`,
-`not_recovered`), and why. A table with neither row changes nor events is not listed. No row is decoded: the pages
+`not_recovered`, or `unknown` when rows of aborted transactions may be read), and why. A table with neither row changes nor events is not listed. No row is decoded: the pages
 both states list are read for their headers only -- a differential's own when it lies over the older state's full --
 and a page that one state lists and the other does not counts too; under recovery so does a table the newer state's
 log tail holds records of, and one the older state's does when its recovery may have rewritten pages a later copy

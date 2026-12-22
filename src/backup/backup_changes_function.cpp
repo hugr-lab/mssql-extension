@@ -476,6 +476,33 @@ shared_ptr<CachedTruncates> TruncatesOf(ClientContext &context, const std::vecto
 
 }  // namespace
 
+bool ChangedByOpen(ClientContext &context, const OpenedCatalog &catalog, const CatalogTable &table) {
+	const FuzzySummary *tail = nullptr;
+	try {
+		tail = &catalog.opened.backup->Fuzzy(context);
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &) {
+		return true;  // the tail does not read: not known, so every page is compared
+	} catch (MissingBackupKey &) {
+		return true;
+	}
+	// The table's units first: few tables are in the tail, and its transactions may be many.
+	bool changed = false;
+	for (const auto &u : table.units) {
+		changed = changed || tail->units.count(u.unit.auid) > 0;
+	}
+	if (!changed) {
+		return false;
+	}
+	for (const auto &t : tail->transactions) {
+		if (t.second.state == FuzzySummary::State::Open && t.second.row_operations > 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &paths,
 						const std::vector<std::string> &diff_paths, const Value &start_value, const Value &end_value,
 						const char *function, bool open_same, bool recovery, int8_t strict_layout, uint32_t position,

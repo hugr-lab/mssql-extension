@@ -478,6 +478,10 @@ done
 # backup WITH NO_TRUNCATE of a database whose data file is gone (HasIncompleteMetaData; C4b-2).
 # RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
 RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl chain_fulls chain_shapes chain_damaged vardecimal_chain}"
+# Accelerated database recovery (2019 on): adr_chain, aborted transactions whose rows stay on the pages, two transactions
+# open across a log backup and a differential, the version cleaner; adr_on, it turned on and off between log backups.
+RECOVERY_CHAIN_ADR="${RECOVERY_CHAIN_ADR-adr_chain adr_on}"
+[ -z "${RECOVERY_CHAIN}" ] || [ "${VERSION}" -lt 2019 ] || RECOVERY_CHAIN="${RECOVERY_CHAIN} ${RECOVERY_CHAIN_ADR}"
 for want in ${RECOVERY_CHAIN}; do
 	chain="$(awk -F'|' -v n="${want}" '$1 == n { print $2 }' "${DIR}/chains.txt" 2>/dev/null || true)"
 	if [ -z "${chain}" ]; then
@@ -504,6 +508,8 @@ for want in ${RECOVERY_CHAIN}; do
 		"${DIR}/${members[0]}.filelistonly.txt")"
 	versions=0
 	too_early=0
+	approximate=""
+	case " ${RECOVERY_CHAIN_ADR} " in *" ${want} "*) approximate="--row-counts-approximate" ;; esac
 	while IFS='|' read -r k kind path; do
 		versions=$((versions + 1))
 		echo ">> ${want} version ${k} (${kind}: ${path}, recovery)"
@@ -537,7 +543,7 @@ for want in ${RECOVERY_CHAIN}; do
 			ok=0
 		fi
 		if [ "${ok}" = 1 ] && python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --recovery --version "${k}" \
-			--unrecoverable "$(of_set "${want}_${k}" "${RECOVERY_UNRECOVERABLE}")" "${chain_files}"; then
+			${approximate} --unrecoverable "$(of_set "${want}_${k}" "${RECOVERY_UNRECOVERABLE}")" "${chain_files}"; then
 			compared=$((compared + 1))
 		else
 			failed=$((failed + 1))

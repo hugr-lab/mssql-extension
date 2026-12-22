@@ -26,6 +26,10 @@ namespace duckdb {
 namespace mssql {
 namespace backup {
 
+//! The boot record's byte that says whether the database is under accelerated database recovery (bit 1) or has been
+//! (bit 2); zero where it never was.
+constexpr size_t BOOT_ADR_AT = 1752;
+
 struct BootPage {
 	uint16_t version = 0;  // dbi_version: 869 2017, 904 2019, 957 2022, 998 2025
 	std::string database_name;
@@ -36,6 +40,7 @@ struct BootPage {
 	//! Accelerated database recovery is on (bit 1), or was (bit 2; measured on 2019, 2022 and 2025, byte 1752 of the
 	//! record): rows of aborted transactions may be on the pages. False on a version with no such byte.
 	bool row_versions = false;
+	bool versions_on = false;  // on now (bit 1)
 };
 
 //! The boot page `page` (1:9, of type 13) read.
