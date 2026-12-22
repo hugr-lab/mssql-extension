@@ -120,6 +120,10 @@ struct TwoStates {
 	};
 	std::vector<LoggedSet> logged_sets;
 	int8_t logged_layout = -1;
+	//! Spec 090 C3's speed-ups, PR 3b: how the states' files are validated -- the call's validate_external_file_cache
+	//! :=, else an attached backup's ATTACH option, else -1 (the setting); the step's logs and the TRUNCATEs' sets are
+	//! opened under it too (FindStepWritten, ReadLoggedTruncates), so their opens meet the ones kept for the statement.
+	int8_t validate_cache = -1;
 	//! Spec 090 C3 (review): the older state is a log version, whose transactions open at its end may have begun in
 	//! an earlier backup of its path: logged_sets hold its path's backups too (its base and log backups), and
 	//! ReadLoggedTruncates reads those reaching its W (old_watermark, which the caller sets to the recovered state's
@@ -172,7 +176,7 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 						const std::vector<std::string> &diff_paths, const Value &start_value, const Value &end_value,
 						const char *function, bool open_same, bool recovery, int8_t strict_layout = -1,
 						uint32_t position = 1, uint32_t diff_position = 1, bool position_given = false,
-						bool diff_position_given = false);
+						bool diff_position_given = false, int8_t validate_cache = -1);
 //! Spec 089 PR 1c (review of #823): the TRUNCATEs committed between the two states that `states.logged_sets` hold
 //! (LoggedTruncates), each backup's log streamed once (its records, a cursor's blocks and what the scan holds reserved
 //! with DuckDB) and its result kept beside its entry in the opened-file cache -- an unreadable log's too (a TDE log,

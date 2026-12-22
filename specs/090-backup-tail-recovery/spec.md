@@ -1331,6 +1331,25 @@ log backups (R§8 phase 4 stays out).
       DuckDB's per-file override, not the session's setting -- is PR 3b (owner; 089's applier takes the ATTACH's).
       `compare_remote.sh` (every function over s3:// and https:// against the local files): 3073 comparisons, 0
       differences.
+    - *PR 3b as built (owner: "turn it off selectively", per call; the name DuckDB's, owner's choice over
+      `validate_files`):* `validate_external_file_cache` -- a BOOLEAN parameter of every function that takes
+      `strict_layout :=` and of `mssql_backup_snapshots`, and an option of `ATTACH … (TYPE mssql_backup)` -- is DuckDB's
+      per-file option (`OpenFileInfo::extended_info`, which `ExternalFileCacheUtil::GetCacheValidationMode` asks before
+      the session's setting): false, a CachingFileHandle whose file's blocks the cache holds opens nothing, its size and
+      version tag the cached ones. Carried as `FileValidationScope`, a thread-local scope (as SerialSideBySide):
+      `OpenBackup` / `OpenBackupCatalog` set the call's (`BackupAt::validate_cache`), `OpenAttached` the call's over
+      the ATTACH's (`AttachedBackup::validate_cache`), the catalog's Opener / Reader and the ATTACH's history read the
+      ATTACH's -- `OpenAttachedBackup`'s only when no call's scope is set, so a version a call opens first (the catalog's
+      `Pin` / `BackupAt`, which set the call's) is opened as the call says (review) --, `OpenTwoStates` the pair's
+      (`TwoStates::validate_cache`, the call's else an attached name's), which `StepWritten` and
+      `ReadLoggedTruncates` set again where they run (at init); `ByteSource::Open` / `OpenSideBySide` read it on
+      the caller's thread and hand it to the opens they run side by side, and a kept handle's key carries it (a
+      statement that opens one file both ways keeps each). Serialized with a scan's plan. Measured over `chain` at
+      100 ms each way, every consecutive pair, attached with the option: table_changes 77.3 s to 2.0 s for its 260
+      calls (median 1 ms), changed_tables 7.2 to 0.4 s, schema_changes 4.8 to 0.05 s, no request; `compare_remote.py`
+      counts the requests of a second read (none with false, the call's and the ATTACH's; some with true, the call's
+      over an ATTACH's false; some with no option). For backups written once, documented: a file replaced in place
+      reads as a mix of both.
   - **C5, a point in time** (2-3 d): D12's item. Its PR records the change of `AT (TIMESTAMP)`'s meaning in
     CLAUDE_FUNCTIONS.md and the CHANGELOG.
   - **C6, a backup folder as a catalog** (3-4 d), after C2b: D12's last item. The TTL setting and ATTACH option,

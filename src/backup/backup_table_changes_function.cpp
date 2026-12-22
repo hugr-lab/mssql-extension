@@ -142,6 +142,7 @@ void ReadChangesArguments(ClientContext &context, TableChangesBindData &data, Ta
 	data.diff = DiffPathsOf(input.named_parameters, data.function);
 	const auto call = BackupAtOf(input.named_parameters, data.function);
 	data.strict_layout = call.strict_layout;
+	data.validate_cache = call.validate_cache;
 	data.position = call.position;
 	data.diff_position = call.diff_position;
 	data.position_given = call.position_given;
@@ -248,10 +249,11 @@ void RecoverStates(ClientContext &context, TableChangesBindData &data) {
 //! The two states opened, and the table found in each.
 void OpenChangesStates(ClientContext &context, TableChangesBindData &data) {
 	try {
-		data.states = OpenTwoStates(context, std::vector<std::string>(data.paths.begin(), data.paths.end()),
-									std::vector<std::string>(data.diff.begin(), data.diff.end()), data.start, data.end,
-									data.function, true, data.recovery, data.strict_layout, data.position,
-									data.diff_position, data.position_given, data.diff_position_given);
+		data.states =
+			OpenTwoStates(context, std::vector<std::string>(data.paths.begin(), data.paths.end()),
+						  std::vector<std::string>(data.diff.begin(), data.diff.end()), data.start, data.end,
+						  data.function, true, data.recovery, data.strict_layout, data.position, data.diff_position,
+						  data.position_given, data.diff_position_given, data.validate_cache);
 		if (data.recovery) {
 			RecoverStates(context, data);
 		}

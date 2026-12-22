@@ -107,6 +107,7 @@ struct ChangesBindData : public TableFunctionData {
 	vector<std::string> diff;
 	Value start, end;
 	int8_t strict_layout = -1;				   // spec 097 D2
+	int8_t validate_cache = -1;				   // spec 090 C3 PR 3b: validate_external_file_cache :=
 	uint32_t position = 1, diff_position = 1;  // spec 101 D1 / D3
 	bool position_given = false, diff_position_given = false;
 	//! Spec 090 PR 2 (D10, owner 2026-12-03): the states as RESTORE gives them -- one state's copy against its final
@@ -126,6 +127,7 @@ struct ChangesBindData : public TableFunctionData {
 		copy->start = start;
 		copy->end = end;
 		copy->strict_layout = strict_layout;
+		copy->validate_cache = validate_cache;
 		copy->position = position;
 		copy->diff_position = diff_position;
 		copy->position_given = position_given;
@@ -139,9 +141,9 @@ struct ChangesBindData : public TableFunctionData {
 			return a.IsNull() == b.IsNull() && (a.IsNull() || (a.type() == b.type() && a == b));
 		};
 		return paths == other.paths && diff == other.diff && same(start, other.start) && same(end, other.end) &&
-			   strict_layout == other.strict_layout && position == other.position &&
-			   diff_position == other.diff_position && recovery == other.recovery && has_keys == other.has_keys &&
-			   keys == other.keys;
+			   strict_layout == other.strict_layout && validate_cache == other.validate_cache &&
+			   position == other.position && diff_position == other.diff_position && recovery == other.recovery &&
+			   has_keys == other.has_keys && keys == other.keys;
 	}
 	//! Every EXECUTE binds again: the files, and a history's versions, are read at init.
 	bool SupportStatementCache() const override {
@@ -163,6 +165,7 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 	data->diff = DiffPathsOf(input.named_parameters, FUNCTION);
 	const auto call = BackupAtOf(input.named_parameters, FUNCTION);
 	data->strict_layout = call.strict_layout;
+	data->validate_cache = call.validate_cache;
 	data->position = call.position;
 	data->diff_position = call.diff_position;
 	data->position_given = call.position_given;
@@ -205,9 +208,10 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	auto state = make_uniq<ChangesState>();
 	const std::vector<std::string> paths(data.paths.begin(), data.paths.end());
 	try {
-		auto states = OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()),
-									data.start, data.end, FUNCTION, data.recovery, data.recovery, data.strict_layout,
-									data.position, data.diff_position, data.position_given, data.diff_position_given);
+		auto states =
+			OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()), data.start,
+						  data.end, FUNCTION, data.recovery, data.recovery, data.strict_layout, data.position,
+						  data.diff_position, data.position_given, data.diff_position_given, data.validate_cache);
 		// Spec 090 PR 2: the recovered states' stores, from which a view's definition is read.
 		std::shared_ptr<const RecoveredBackup> old_stage, new_stage;
 		std::shared_ptr<const CatalogModel> old_model;
@@ -475,10 +479,15 @@ shared_ptr<CachedTruncates> TruncatesOf(ClientContext &context, const std::vecto
 TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &paths,
 						const std::vector<std::string> &diff_paths, const Value &start_value, const Value &end_value,
 						const char *function, bool open_same, bool recovery, int8_t strict_layout, uint32_t position,
-						uint32_t diff_position, bool position_given, bool diff_position_given) {
+						uint32_t diff_position, bool position_given, bool diff_position_given, int8_t validate_cache) {
 	TwoStates states;
+	// PR 3b: the call's, else an attached backup's ATTACH option -- every file of the pair opened under it.
+	states.validate_cache =
+		validate_cache >= 0 || paths.size() != 1 ? validate_cache : AttachedValidateCache(context, paths.front());
+	FileValidationScope validation(states.validate_cache);
 	BackupAt layout;  // spec 097 D2: no version, the call's strict_layout := only
 	layout.strict_layout = strict_layout;
+	layout.validate_cache = validate_cache;
 	states.logged_layout = strict_layout;
 	if (!diff_paths.empty()) {
 		// The full, and the full with the differential (spec 101: the sets the call names).
@@ -616,7 +625,8 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 												paths.front());
 				}
 				RequireAttachedLayout(context, *backup, paths.front(), layout);
-				std::shared_ptr<OpenedCatalog> catalog(OpenAttachedCatalog(context, *backup).release());
+				std::shared_ptr<OpenedCatalog> catalog(
+					OpenAttachedCatalog(context, *backup, layout.validate_cache).release());
 				// Every object's model: what rowset owners are found in, between two states only.
 				if (backup->objects && start != end) {
 					(number == start ? states.old_whole : states.new_whole) =
@@ -744,6 +754,7 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 
 std::shared_ptr<const LoggedTruncates> ReadLoggedTruncates(ClientContext &context, const TwoStates &states,
 														   const char *function, const std::string &asking) {
+	FileValidationScope validation(states.validate_cache);	// PR 3b: as the states' files
 	if (states.same || states.history_break || !states.old_catalog || !states.new_catalog) {
 		return nullptr;
 	}
@@ -825,6 +836,7 @@ public:
 };
 
 std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const TwoStates &states, const Lsn &watermark) {
+	FileValidationScope validation(states.validate_cache);	// PR 3b: as the states' files
 	if (!states.by_logs) {
 		return nullptr;
 	}

@@ -1,0 +1,105 @@
+# name: test/sql/backup/mssql_backup_validate_cache.test
+# description: Spec 090 C3's speed-ups, PR 3b: validate_external_file_cache -- a call's parameter and an ATTACH option --
+#              is DuckDB's per-file option for the backup files the call or the catalog opens. Over object storage a
+#              file not validated whose blocks DuckDB's file cache holds is read with no request
+#              (test/backup/compare_remote.py counts them); here, local files, which DuckDB does not cache, read the
+#              same rows either way. Which functions take it, its values, and the ATTACH's. No SQL Server.
+# group: [sql]
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB';
+
+# Every function that opens backups takes it (beside strict_layout, and mssql_backup_snapshots).
+query I
+SELECT list(DISTINCT function_name ORDER BY function_name) FROM duckdb_functions()
+WHERE list_contains(parameters, 'validate_external_file_cache');
+----
+[mssql_backup_catalog, mssql_backup_changed_tables, mssql_backup_columns, mssql_backup_indexes, mssql_backup_info, mssql_backup_scan, mssql_backup_schema_changes, mssql_backup_schemas, mssql_backup_snapshots, mssql_backup_table_changes, mssql_backup_table_deletions, mssql_backup_table_insertions, mssql_backup_tables, mssql_backup_transaction_records, mssql_backup_transactions, mssql_backup_views]
+
+query I
+SELECT count(*) FROM duckdb_functions()
+WHERE list_contains(parameters, 'strict_layout') AND NOT list_contains(parameters, 'validate_external_file_cache');
+----
+0
+
+# The same rows whatever the call says, NULL (not said) too.
+foreach value false true NULL
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/full.bak', 'dbo', 'items') t)
+	= (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/full.bak', 'dbo', 'items', validate_external_file_cache := ${value}) t);
+----
+true
+
+query I
+SELECT (SELECT count(*) FROM mssql_backup_info('test/data/backup/full.bak', validate_external_file_cache := ${value})) = 1;
+----
+true
+
+query I
+SELECT (SELECT count(*) FROM mssql_backup_tables('test/data/backup/full.bak', diff := 'test/data/backup/diff.bak'))
+	= (SELECT count(*) FROM mssql_backup_tables('test/data/backup/full.bak', diff := 'test/data/backup/diff.bak', validate_external_file_cache := ${value}));
+----
+true
+
+query I
+SELECT (SELECT count(*) FROM mssql_backup_snapshots('test/data/backup/chain/*.[bt][ar][kn]'))
+	= (SELECT count(*) FROM mssql_backup_snapshots('test/data/backup/chain/*.[bt][ar][kn]', validate_external_file_cache := ${value}));
+----
+true
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_table_changes('test/data/backup/full.bak', 'dbo', 'items', diff := 'test/data/backup/diff.bak') t)
+	= (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_table_changes('test/data/backup/full.bak', 'dbo', 'items', diff := 'test/data/backup/diff.bak', validate_external_file_cache := ${value}) t);
+----
+true
+
+endloop
+
+# A BOOLEAN: what the cast cannot read is refused by the binder.
+statement error
+SELECT count(*) FROM mssql_backup_info('test/data/backup/full.bak', validate_external_file_cache := 'sometimes');
+----
+<REGEX>:.*Could not convert string 'sometimes' to BOOL.*
+
+# The ATTACH option: every version and refresh of a history follows it, and a call by the attached name too (unless
+# the call names its own). A string ('false', DuckLake's METADATA_PARAMETERS) reads as the boolean.
+statement ok
+ATTACH 'test/data/backup/chain/*.[bt][ar][kn]' AS ch (TYPE mssql_backup, history true, recovery true, validate_external_file_cache 'false');
+
+statement ok
+ATTACH 'test/data/backup/chain/*.[bt][ar][kn]' AS ch_checked (TYPE mssql_backup, history true, recovery true);
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM (SELECT * FROM ch.dbo.h_rebuild AT (VERSION => 4)) t)
+	= (SELECT count(*) || '/' || sum(hash(t)) FROM (SELECT * FROM ch_checked.dbo.h_rebuild AT (VERSION => 4)) t);
+----
+true
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 1, end_version := 6) t)
+	= (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_table_changes('ch_checked', 'dbo', 'k', start_version := 1, end_version := 6) t);
+----
+true
+
+query I
+SELECT (SELECT count(*) FROM mssql_backup_changed_tables('ch', start_version := 1, end_version := 21))
+	= (SELECT count(*) FROM mssql_backup_changed_tables('ch', start_version := 1, end_version := 21, validate_external_file_cache := true));
+----
+true
+
+statement ok
+CALL mssql_backup_refresh('ch');
+
+statement error
+ATTACH 'test/data/backup/full.bak' AS bad (TYPE mssql_backup, validate_external_file_cache 'sometimes');
+----
+<REGEX>:.*validate_external_file_cache.*
+
+statement ok
+DETACH ch;
+
+statement ok
+DETACH ch_checked;
