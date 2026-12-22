@@ -1,0 +1,38 @@
+# name: test/sql/backup/mssql_backup_init_over.test
+# description: backups made WITH INIT over files that are there: their BackupSize leaves the kept media header out
+# group: [mssql]
+#
+# The fixture is test/backup/gen/init_over.sql's, its golden HEADERONLY beside it. No SQL Server is needed.
+
+require mssql
+
+# A compressed full: 4 KB less than its layout gives.
+query TII
+SELECT backup_type, backup_size, compressed_size FROM mssql_backup_info('test/data/backup/init_over/init_over_full.bak');
+----
+full	3035136	487772
+
+# A plain differential.
+query TI
+SELECT backup_type, backup_size FROM mssql_backup_info('test/data/backup/init_over/init_over_diff.bak');
+----
+differential	806912
+
+# A log backup striped over two files: 4 KB less for each.
+query TI
+SELECT backup_type, backup_size
+FROM mssql_backup_info(['test/data/backup/init_over/init_over_log_1.trn', 'test/data/backup/init_over/init_over_log_2.trn']);
+----
+log	155648
+
+query III
+SELECT count(*), sum(id), sum(v) FROM mssql_backup_scan('test/data/backup/init_over/init_over_full.bak', 'dbo', 't');
+----
+101	5151	51510
+
+query III
+SELECT count(*), sum(id), sum(v)
+FROM mssql_backup_scan('test/data/backup/init_over/init_over_full.bak', 'dbo', 't',
+                       diff := 'test/data/backup/init_over/init_over_diff.bak');
+----
+102	5253	52530

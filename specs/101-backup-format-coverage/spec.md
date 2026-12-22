@@ -68,7 +68,11 @@ Results:
 - **BackupSize** (HEADERONLY's, measured as the reader computes it): the media's head filemark is the first set's
   alone. A plain set's is MSLS − SSET, plus one filemark for the first set (085's MSLS − filemark, its SSET two
   filemarks in); a container set's is its MSLS offset in its own data set, plus one filemark for the first. A later
-  set computed as the first is one block too large (seen on every later set of every form).
+  set computed as the first is one block too large (seen on every later set of every form). The head filemark is left
+  out of the first set's too when the backup is made WITH INIT over files that are there, without FORMAT: the media's
+  header is kept, and every family's filemark is missing from the number (2022; plain, compressed, CHECKSUM, COPY_ONLY,
+  differential, log, two files, a BLOCKSIZE of 64 KB, a small backup over a larger one). The server refuses INIT over a
+  media set of another file count (3231) and one with a file missing (3258), so it is all or none.
 - **HEADERONLY / FILELISTONLY `WITH FILE = n`** list set *n* alone; without it HEADERONLY lists every set. LABELONLY
   is the media's.
 - **A full list keeps the latest filemarks** (measured after the review, 2022: 260 log backups in one file). An SFMB

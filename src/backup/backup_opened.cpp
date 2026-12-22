@@ -304,20 +304,24 @@ static void FillHeaders(OpenedHeaders *opened, const StatementFiles &files, uint
 		ordered.push_back(std::move(families[entry.second]));
 	}
 	// The BackupSize the trailer records (the set's, alike in every family) against the one the files'
-	// layout gives (the families' MSLS offsets, task 3): two readings of one number.
+	// layout gives (the families' MSLS offsets, task 3): two readings of one number. A backup made WITH INIT over
+	// files that were there records it less every family's head filemark: the media's header stayed as it was, and
+	// the server counts what it wrote. All of them or none: it refuses INIT over a media set of another count.
 	uint64_t computed = 0;
+	uint64_t head_filemarks = 0;
 	for (const auto &f : ordered) {
 		computed += f->set.backup_size;
+		head_filemarks += f->set.head_filemark;
 		if (f->set.recorded_backup_size != ordered.front()->set.recorded_backup_size) {
 			throw FormatError("backup files \"" + opened->Path(ordered.front()->file) + "\" and \"" +
 							  opened->Path(f->file) + "\" record different sizes of their backup set (BackupSize)");
 		}
 	}
-	if (ordered.front()->set.recorded_backup_size != 0 && ordered.front()->set.recorded_backup_size != computed) {
+	const uint64_t recorded = ordered.front()->set.recorded_backup_size;
+	if (recorded != 0 && recorded != computed && recorded != computed - head_filemarks) {
 		throw FormatError("backup file \"" + opened->Path(ordered.front()->file) +
-						  "\": its trailer records a BackupSize of " +
-						  std::to_string(ordered.front()->set.recorded_backup_size) + " bytes, its layout gives " +
-						  std::to_string(computed));
+						  "\": its trailer records a BackupSize of " + std::to_string(recorded) +
+						  " bytes, its layout gives " + std::to_string(computed));
 	}
 	families = std::move(ordered);
 }
