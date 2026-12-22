@@ -167,6 +167,25 @@ bool StatementWarmUpsPay() {
 	return true;
 }
 
+bool StatementReadsAheadPay() {
+	if (IsSerialSideBySide() || !StatementWarmUpsPay()) {
+		return false;
+	}
+	if (ReadsAheadLocally()) {
+		return true;
+	}
+	for (const FileBinding *b : BindFiles::Current()) {
+		for (const FileBinding *f = b; f; f = f->also) {
+			for (size_t i = 0; f->files && i < f->files->Source().FileCount(); i++) {
+				if (f->files->Source().IsRemote(i)) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
 bool LogWarmUpError(std::exception_ptr error) {
 	const std::vector<const FileBinding *> bindings = BindFiles::Current();
 	if (!error || bindings.empty() || !bindings.back()->files) {
@@ -264,6 +283,14 @@ static uint64_t CacheBlockBytes(ClientContext &context) {
 		return value.GetValue<uint64_t>();
 	}
 	return 2ULL << 20;
+}
+
+ReadAheadWindow::ReadAheadWindow(ClientContext &context) {
+	const uint64_t block = std::max<uint64_t>(PAGES_PER_EXTENT * PAGE_SIZE, CacheBlockBytes(context));
+	const uint64_t budget = mssql::OperatorBudget(context);
+	stretch_pages = static_cast<uint32_t>(std::min<uint64_t>(block / PAGE_SIZE, 1ull << 20));
+	stretches = static_cast<size_t>(std::max<uint64_t>(2, std::min<uint64_t>(128ull << 20, budget / 16) / block));
+	most_at_once = static_cast<size_t>(std::max<uint64_t>(stretches, budget / 4 / block));
 }
 
 bool ReadsAheadLocally() {

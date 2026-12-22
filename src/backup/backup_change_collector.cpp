@@ -1634,8 +1634,85 @@ public:
 		const uint64_t from = static_cast<uint64_t>(unit) * UNIT_PAGES;
 		for (uint64_t i = from; i < std::min<uint64_t>(works_, from + UNIT_PAGES); i++) {
 			task.work = i;
+			ReadAhead(i);
 			Work(task, i);
 		}
+	}
+
+	//! Spec 090 C3: over a remote backup the units' pages were read one block after another, every task waiting for
+	//! the one search of their pass (measured at 100 ms each way: 46 requests in turn, 9 of a call's 12 s). The task
+	//! that first comes to a work past what was fetched fetches the next window's extents side by side
+	//! (LeavesAheadFor's read), the others that need it wait. What fails is dropped: the units read their pages and
+	//! meet it again.
+	void ReadAhead(uint64_t index) {
+		if (index < fetched_to_.load(std::memory_order_acquire)) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(fetch_lock_);
+		uint64_t at = fetched_to_.load(std::memory_order_relaxed);
+		if (index < at) {
+			return;
+		}
+		auto strict = [](const ChangeSide &side) { return side.data.catalog->opened.backup->StrictLayout(); };
+		if (at == 0 && (!StatementReadsAheadPay() || strict(now_) || (before_ && strict(*before_)))) {
+			fetched_to_.store(works_, std::memory_order_release);
+			return;
+		}
+		// From the last window's end, not from `index`: the works between are other tasks', claimed and not yet read.
+		try {
+			while (at <= index) {
+				at = FetchWindow(at);
+			}
+		} catch (...) {
+			at = works_;  // no more of it
+		}
+		fetched_to_.store(at, std::memory_order_release);
+	}
+
+	//! The pages the works from `at` on read, a window of them: the work after its last.
+	uint64_t FetchWindow(uint64_t at) const {
+		constexpr uint64_t WORKS_MOST = 1ull << 20;	 // looked at: a large table few pages of which changed
+		const ReadAheadWindow window(context_);
+		// The older version of a page is read once the newer one is seen written since: fetched ahead only where the
+		// pages written are known (MayHaveChanged by the step's log or the differential), not where every page may be.
+		const bool known = written_ || (data_.states.same_full && !older_undone_);
+		std::vector<PagePointer> newer, older;
+		size_t stretches = 0;
+		auto add = [&window, &stretches](const ChangeSide &side, std::vector<PagePointer> &pages,
+										 const PagePointer &p) {
+			if (side.data.recovered && RecoveryHolds(side.data, RecoveredPages::Key(p.file, p.page))) {
+				return;	 // its copy is read by nobody
+			}
+			stretches += pages.empty() || window.StretchOf(pages.back().file, pages.back().page) !=
+											  window.StretchOf(p.file, p.page)
+							 ? 1
+							 : 0;
+			pages.push_back(p);
+		};
+		const uint64_t end = std::min<uint64_t>(works_, at + WORKS_MOST);
+		for (; at < end && stretches < window.stretches; at++) {
+			CollectWork w;
+			if (!WorkAt(at, w)) {
+				continue;
+			}
+			if (!before_ || w.kind == WorkKind::InsertAll) {
+				add(now_, newer, w.page);
+			} else if (w.kind != WorkKind::Compare) {
+				add(*before_, older, w.page);
+			} else if (MayHaveChanged(w.page, true)) {
+				add(now_, newer, w.page);
+				if (known && old_owners_.Find(w.page.file, w.page.page) >= 0) {
+					add(*before_, older, w.page);
+				}
+			} else if (lob_changed_) {
+				add(now_, newer, w.page);
+			}
+		}
+		LeavesAheadFor(context_, new_store_).read(newer);
+		if (before_) {
+			LeavesAheadFor(context_, *old_store_).read(older);
+		}
+		return at;
 	}
 
 	//! A unit's rows left unpaired, kept by its task.
@@ -2495,6 +2572,9 @@ private:
 		const std::vector<PagePointer> *pages = nullptr;
 	};
 	std::vector<WorkSegment> segments_;
+	//! ReadAhead: the works below it had their pages fetched (or never will), one task fetching at a time.
+	std::atomic<uint64_t> fetched_to_{0};
+	std::mutex fetch_lock_;
 	uint64_t works_ = 0;  // the list's length
 
 	void AddSegment(bool old_side, size_t partition, WorkKind kind, ChangeCause cause) {

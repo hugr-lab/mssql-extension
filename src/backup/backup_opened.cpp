@@ -1920,20 +1920,102 @@ struct RecoveredRows {
 	std::shared_ptr<SpilledPages> pages;
 };
 
+namespace {
+
+//! Spec 090 C3: a table's redo over a remote backup met its pages' copies one at a time, a request each, one after
+//! another (measured at 100 ms each way: 85 requests, 19 of a read's 21 s). Their extents are fetched ahead of it side
+//! by side (LeavesAheadFor's read: DuckDB's ASYNC pool, into its external file cache), a window at a time: a second
+//! cursor over the same records, which the file cache then holds, runs before redo's and notes the pages they name.
+//! By page (a spill), redo gives each bucket's pages itself. What fails here is dropped: redo meets it again, in
+//! its own words.
+class RedoReadAhead {
+public:
+	RedoReadAhead(ClientContext &context, const PageStore &store, const TailBounds &bounds,
+				  const std::vector<uint64_t> &units)
+		: ahead_(LeavesAheadFor(context, store)), last_(bounds.last), units_(units), window_(context) {}
+
+	void Follow(std::unique_ptr<ChainRecordCursor> cursor) {
+		cursor_ = std::move(cursor);
+	}
+	//! Before redo reads its next record.
+	void Next() {
+		if (cursor_ && given_++ == seen_) {
+			Window();
+		}
+	}
+	//! A bucket's pages, in the file's order, before its redo: none where they lie in more of the file than the cache
+	//! can be counted on to keep until redo, which meets them in the log's order, comes to them.
+	void Read(std::vector<PagePointer> pages) const {
+		std::sort(pages.begin(), pages.end(), [](const PagePointer &a, const PagePointer &b) {
+			return a.file != b.file ? a.file < b.file : a.page < b.page;
+		});
+		size_t stretches = 0;
+		for (size_t i = 0; i < pages.size(); i++) {
+			stretches += i == 0 || window_.StretchOf(pages[i].file, pages[i].page) !=
+									   window_.StretchOf(pages[i - 1].file, pages[i - 1].page)
+							 ? 1
+							 : 0;
+		}
+		if (stretches <= window_.most_at_once) {
+			ahead_.read(pages);
+		}
+	}
+
+private:
+	// The records after those redo was given, until the pages they name first fill a window (or for RECORDS_MOST of
+	// them: a table changed over and over on few pages, its log not to leave the cache before redo reads it).
+	void Window() {
+		constexpr uint64_t RECORDS_MOST = 1ull << 17;
+		std::vector<PagePointer> pages;
+		std::unordered_set<uint64_t> stretches;
+		try {
+			LogRecord r;
+			for (uint64_t n = 0; n < RECORDS_MOST && stretches.size() < window_.stretches; n++) {
+				if (!cursor_->Next(r) || (!last_.IsZero() && last_ <= r.lsn)) {
+					cursor_.reset();
+					break;
+				}
+				seen_++;
+				if ((r.page == 0 && r.file == 0) ||
+					!std::binary_search(units_.begin(), units_.end(), r.allocation_unit)) {
+					continue;
+				}
+				const uint64_t key = RecoveredPages::Key(r.file, r.page);
+				if (key != last_page_ && named_.insert(key).second) {
+					stretches.insert(window_.StretchOf(r.file, r.page));
+					pages.push_back(PagePointer{r.page, r.file});
+				}
+				last_page_ = key;
+			}
+		} catch (...) {
+			cursor_.reset();
+		}
+		Read(std::move(pages));
+	}
+
+	const LobLeavesAhead ahead_;
+	const Lsn last_;
+	const std::vector<uint64_t> &units_;  // sorted
+	const ReadAheadWindow window_;
+	std::unique_ptr<ChainRecordCursor> cursor_;
+	uint64_t given_ = 0;  // the records redo asked for, and those the cursor read
+	uint64_t seen_ = 0;
+	uint64_t last_page_ = 0;
+	std::unordered_set<uint64_t> named_;
+};
+
+}  // namespace
+
 //! The rows of units `key` (sorted), a table's or the version store's, recovered by `plan` over the copies `store`
 //! holds and the allocation of pass 1 (`stage`). `memory` holds what it has on the heap beside `beside`.
 static RecoveredRows RecoverRows(ClientContext &context, const RecoveryInput &input, const PageStore &store,
 								 const RecoveryPlan &plan, const std::vector<uint64_t> &key,
 								 const RecoveredPages &stage, const std::unordered_map<uint64_t, Lsn> *row_count_base,
-								 const std::string &name, ReservedBytes &memory, uint64_t beside) {
+								 const std::string &name, ReservedBytes &memory, uint64_t beside, bool strict_layout) {
 	std::vector<uint64_t> read = key;
 	for (const auto &d : plan.defining) {
 		read.push_back(d.first);
 	}
-	const uint64_t reading = beside + ChainRecordCursor::MemoryBound(false);  // its sources' blocks, before it reads
-	memory.Hold(reading);
-	const auto cursor = input.Cursor(read, false);
-	const LogRecordSource next = [&cursor](LogRecord &r) { return cursor->Next(r); };
 	const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &page_out, bool whatever_allocated) {
 		return whatever_allocated ? store.FetchAsCopied(file, page, page_out) : store.Fetch(file, page, page_out);
 	};
@@ -1973,6 +2055,29 @@ static RecoveredRows RecoverRows(ClientContext &context, const RecoveryInput &in
 		DUCKDB_LOG_DEBUG(context, "mssql_backup: %s recovered by page (%llu changed pages, %llu buckets)", name,
 						 static_cast<unsigned long long>(changed), static_cast<unsigned long long>(spill->Buckets()));
 	}
+	// Spec 090 C3: the copies redo reads, fetched ahead side by side where they are remote. Not a container's under
+	// strict_layout, whose blocks its chain's walk finds as it decodes (PageIndex::PrefetchExtent).
+	std::unique_ptr<RedoReadAhead> ahead;
+	uint64_t reading = beside + ChainRecordCursor::MemoryBound(false);	// its sources' blocks, before it reads
+	if (changed > 1 && !strict_layout && StatementReadsAheadPay()) {
+		ahead.reset(new RedoReadAhead(context, store, input.bounds, key));
+		if (spill) {
+			ctx.read_ahead = [&ahead](std::vector<PagePointer> &&pages) { ahead->Read(std::move(pages)); };
+		} else {
+			reading += ChainRecordCursor::MemoryBound(false) + changed * 40;  // its cursor's blocks, the pages named
+		}
+	}
+	memory.Hold(reading);
+	if (ahead && !spill) {
+		ahead->Follow(input.Cursor(read, false));
+	}
+	const auto cursor = input.Cursor(read, false);
+	const LogRecordSource next = [&cursor, &ahead](LogRecord &r) {
+		if (ahead) {
+			ahead->Next();
+		}
+		return cursor->Next(r);
+	};
 	auto grow = [&context, &memory, reading](uint64_t bytes) {
 		if (context.IsInterrupted()) {
 			throw InterruptException();
@@ -2076,7 +2181,7 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			}
 			plan.defining = stage->rows->defining;
 			RecoveredRows rows = RecoverRows(context, input, store, plan, key, stage->pages, &stage->row_count_base,
-											 t.schema_name + "." + t.name, *memory, 0);
+											 t.schema_name + "." + t.name, *memory, 0, StrictLayout());
 			RecoveredState &state = rows.state;
 			std::shared_ptr<SpilledPages> spilled = std::move(rows.pages);
 			out->spilled = spilled;
@@ -2466,8 +2571,9 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 				}
 				if (!key.empty()) {
 					std::sort(key.begin(), key.end());
-					RecoveredRows rows = RecoverRows(context, input, store, versions, key, out->pages, nullptr,
-													 "the version store", *memory, LOG_CURSOR_BYTES + held);
+					RecoveredRows rows =
+						RecoverRows(context, input, store, versions, key, out->pages, nullptr, "the version store",
+									*memory, LOG_CURSOR_BYTES + held, StrictLayout());
 					for (auto &f : rows.state.formatted) {
 						if (std::binary_search(key.begin(), key.end(), f.first)) {
 							out->pages.formatted[f.first] = std::move(f.second);
