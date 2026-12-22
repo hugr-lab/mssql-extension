@@ -20,11 +20,13 @@ namespace duckdb {
 namespace mssql {
 namespace azure {
 
-CatalogToken::CatalogToken(std::string secret_name, SourcesFor sources, TokenWarning warn, TokenClock now)
+CatalogToken::CatalogToken(std::string secret_name, SourcesFor sources, TokenWarning warn, TokenClock now,
+						   std::string catalog_name)
 	: secret_name_(std::move(secret_name)),
 	  sources_(std::move(sources)),
 	  warn_(std::move(warn)),
-	  now_(std::move(now)) {}
+	  now_(std::move(now)),
+	  catalog_name_(std::move(catalog_name)) {}
 
 CatalogToken::~CatalogToken() {
 	WipeLocked();
@@ -43,6 +45,18 @@ void CatalogToken::WipeLocked() {
 		OPENSSL_cleanse(&token_[0], token_.size());
 	}
 	token_.clear();
+}
+
+void CatalogToken::NameRenewal(Attempt &attempt) const {
+	if (attempt.step != "interactive" || catalog_name_.empty()) {
+		return;
+	}
+	auto &message = attempt.result.error_message;
+	const std::string tail = INTERACTIVE_POOL_REFUSAL_TAIL;
+	if (message.size() >= tail.size() && message.compare(message.size() - tail.size(), tail.size(), tail) == 0) {
+		message.resize(message.size() - tail.size());
+		message += "; run mssql_azure_renew_token('" + catalog_name_ + "') to sign in again, or DETACH and ATTACH";
+	}
 }
 
 void CatalogToken::Warn(const std::string &message) const {
@@ -262,6 +276,7 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 	if (attempt.result.success) {
 		outcome->success = true;
 	} else {
+		NameRenewal(attempt);
 		outcome->error = attempt.result.error_message;
 	}
 	refill.End();
@@ -308,7 +323,57 @@ TokenResult CatalogToken::GetOutsideLane(std::unique_lock<std::mutex> &lock, std
 			 "' failed; a token another login acquired meanwhile is used: " + attempt.result.error_message);
 		return held;
 	}
+	NameRenewal(attempt);
 	return attempt.result;
+}
+
+TokenResult CatalogToken::Renew(const AcquireRequest &request, uint64_t statement) {
+	std::unique_lock<std::mutex> lock(mutex_);
+	if (!binding_.bound) {
+		return TokenResult::Failure("the catalog has not logged in yet; its first query acquires its token");
+	}
+	if (renewal_running_) {
+		if (renewal_statement_ != statement) {
+			return TokenResult::Failure("a renewal of this catalog is already running");
+		}
+		// The same statement: one sign-in for it, its other calls take the outcome.
+		renewal_done_.wait(lock, [this]() { return !renewal_running_; });
+		return renewal_result_;
+	}
+	if (renewal_kept_ && renewal_statement_ == statement) {
+		return renewal_result_;
+	}
+	renewal_running_ = true;
+	renewal_statement_ = statement;
+	Binding binding = binding_;
+	lock.unlock();
+
+	Attempt attempt = Run(request, binding);
+
+	lock.lock();
+	if (attempt.result.success) {
+		StoreLocked(attempt);
+	}
+	renewal_running_ = false;
+	renewal_kept_ = true;
+	renewal_result_ = attempt.result;
+	renewal_done_.notify_all();
+	return attempt.result;
+}
+
+CatalogToken::Held CatalogToken::HeldNow() const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	Held held;
+	held.held = !token_.empty();
+	held.step = binding_.step;
+	held.expires_at = expires_at_;
+	if (held.held) {
+		JwtClaims claims = ParseJwtClaims(token_);
+		held.jwt = claims.valid;
+		held.oid = claims.oid;
+		held.tid = claims.tid;
+	}
+	return held;
 }
 
 SourcesFor SecretSources(DatabaseInstance &db, const std::string &secret_name, const std::string &tenant_override) {
