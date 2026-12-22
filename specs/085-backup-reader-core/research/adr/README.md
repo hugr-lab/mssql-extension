@@ -105,8 +105,7 @@ The tags, the lists and the version store row's columns the prototype uses are l
 
 ## Not measured
 
-A clustered columnstore's delete bitmaps and delta stores (097's prototype reads them); `persistent_version_store_long_term`;
-a list over several records; transactions open at the backup's end; what the version
+`persistent_version_store_long_term`; a list over several records; transactions open at the backup's end; what the version
 store's reads cost on a remote backup.
 
 The prototypes (`adr_*.py`) read their backups from `work/`, a directory of the generated fixtures' copies.

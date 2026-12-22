@@ -1,0 +1,1 @@
+adr_columnstore_over|adr_columnstore_full|adr_columnstore_diff

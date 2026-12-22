@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on adr_columnstore in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -92,7 +92,11 @@
 # (table_kinds_diff, paired as table_kinds_over; 2025's committed under test/data/backup/table_kinds); adr.sql, a
 # database under accelerated database recovery (2019 on): aborted transactions whose rows stay on the pages, rows,
 # values off row and DDL (adr_full), then adr_changes.sql's and a differential (adr_diff, paired as adr_over; 2025's
-# committed under test/data/backup/adr); in_memory.sql, a database with a memory-optimized filegroup beside
+# committed under test/data/backup/adr); adr_columnstore.sql, clustered columnstores of such a database (delete
+# bitmaps, delta stores, a bulk load and DDL rolled back), a full and adr_columnstore_changes.sql's differential
+# (paired as adr_columnstore_over); adr_columnstore_drop.sql, one whose column an aborted transaction dropped, which SQL
+# Server itself cannot read afterwards (not run by default; 2025's of both committed under
+# test/data/backup/adr_columnstore); in_memory.sql, a database with a memory-optimized filegroup beside
 # disk-based tables, then in_memory_changes.sql's changes, a log backup and a differential (spec 101 part 2:
 # in_memory_full plain, in_memory_xpress compressed, in_memory_log, in_memory_diff paired as in_memory_over; every
 # version; 2025's committed under test/data/backup/in_memory); in_memory_alter.sql, rows
@@ -208,7 +212,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on in_memory in_memory_alter in_memory_cci}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -875,6 +879,17 @@ for fixture in ${FIXTURES}; do
 		run_sql adr_changes.sql
 		sets+=("adr_full|adr_full.bak" "adr_diff|adr_diff.bak")
 		overlays+=("adr_over|adr_full|adr_diff")
+		;;
+	adr_columnstore)
+		# Clustered columnstores under accelerated database recovery; then adr_columnstore_changes.sql and a differential.
+		golden bak_adr_columnstore adr_columnstore_full
+		run_sql adr_columnstore_changes.sql
+		sets+=("adr_columnstore_full|adr_columnstore_full.bak" "adr_columnstore_diff|adr_columnstore_diff.bak")
+		overlays+=("adr_columnstore_over|adr_columnstore_full|adr_columnstore_diff")
+		;;
+	adr_columnstore_drop)
+		# An aborted DROP COLUMN of a clustered columnstore, which a restored database cannot read (see the script).
+		sets+=("adr_columnstore_drop_full|adr_columnstore_drop_full.bak")
 		;;
 	table_kinds)
 		# Kinds of table no other fixture holds (owner, 2026-12-21; PR 1a): ledger tables (2022 on), the internal tables of

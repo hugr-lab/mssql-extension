@@ -953,6 +953,23 @@ Fixed in the PR:
 Task 8 (fixtures and the server's comparison): A1, A2, A4, A5 and B5 built (task 8 above). 7b: C (a CCI scan under `max_memory`: readers between calls, unwrapped and decoded sizes) -- built in task 7's follow-up (2026-12-08). B4:
 `fuzz_backup_cs_container` and `fuzz_backup_cs_delete_bitmap`, with task 8.
 
+## Accelerated database recovery (2026-12-22)
+
+A large rollback under ADR (2019 on) leaves its rows on the pages: a delete bitmap's, a delta store's, the catalog's rows
+of rowgroups, segments and rowsets. #868's `PageVersions` resolves them below every reader, so a columnstore needs
+nothing of its own. The fixture `adr_columnstore`, a full and a differential, equals its RESTORE on 2019, 2022 and 2025:
+rows deleted and updated in compressed rowgroups and delta stores, a committed transaction between two aborted ones over
+the same rows, savepoints, a bulk load, TRUNCATE (whole and one partition), SWITCH, REBUILD, an index made and dropped,
+a column added. Read without the versions, 13 of its 16 tables give wrong rows and one
+lists the column of the aborted ALTER.
+
+- A rowgroup's and a partition's stored row count is not put back: it counts aborted inserts and lacks aborted deletes.
+- After an aborted `DROP COLUMN` SQL Server cannot read the table: error 7105, "LOB data type node does not exist", in
+  the database itself (2022) and restored (2022, 2025). Its rows are whole in the backup and are read. The fixture
+  `adr_columnstore_drop` holds one, checked against the rows it had before.
+- The change functions between the full and the differential list what committed and nothing of the aborted transactions
+  (spec 090's part, #871), over delta stores and rowgroups, with `recovery :=` and without.
+
 ## Risks
 
 - **Version drift**: 2019 and 2022 measured (E5b), same as 2025 but for D5's two cases; 2017 only in the
