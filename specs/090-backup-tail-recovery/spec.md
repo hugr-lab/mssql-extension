@@ -1387,7 +1387,7 @@ log backups (R§8 phase 4 stays out).
       block of the full, each after the last; the log was read side by side already.
       - Redo (`RedoReadAhead`, RecoverRows): a second cursor over the table's records, which the file cache then holds,
         runs a window ahead -- of pages, or of log -- and notes the pages they name; their extents are fetched by
-        `LeavesAheadFor`'s read (up to 16 jobs on DuckDB's ASYNC pool, into its external file cache; no thread of ours).
+        `FetchAhead`, `LeavesAheadFor`'s read (up to 16 jobs on DuckDB's ASYNC pool, into its external file cache; no thread of ours).
         By page (a spill), each bucket's pages are noted as its records are kept (`RecoveryContext::read_ahead`), fetched
         before its redo.
       - The change collector (`ReadAhead`): its tasks waited for one another at the one search of a pass. The task that
@@ -1398,7 +1398,10 @@ log backups (R§8 phase 4 stays out).
         one extent brings whole (`ReadAheadWindow`; review); a bucket spread over more than a quarter of the budget is
         not fetched ahead. Only for a statement
         with a remote file and more than one thread (`StatementReadsAheadPay`), or under MSSQL_TEST_BACKUP_READ_AHEAD;
-        never under strict_layout. What fails in it is dropped: the reader meets it again, in its own words.
+        never under strict_layout. What fails in it is dropped: the reader meets it again, in its own words; an error
+        that is no damage or I/O is logged as a WARNING (`ReportWarmUpErrors`). The collector's first window is 8 blocks, each later one
+        twice the last (a LIMIT fetched a whole one). Each says its first window in the log, which the READ_AHEAD lane
+        asks for (the Lows of #884's review).
       - `PageIndex::LocateOwn`: a page asked for as one that must be there, and not found, had every searched pass mapped
         by its headers, the whole full read again (`lob_t` at version 3: 97 MB for one page a log backup took into use
         after the full). An extent the backup's own GAM marks free is one its pass 1 did not copy (E12): absent, the

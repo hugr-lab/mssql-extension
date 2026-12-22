@@ -1,5 +1,6 @@
 #include "backup/backup_iam.hpp"
 
+#include "backup/backup_gam.hpp"
 #include "backup/backup_record.hpp"
 
 #include <set>
@@ -16,8 +17,6 @@ static constexpr size_t IAM_START_AT = 40;
 static constexpr size_t IAM_SINGLE_AT = 46;
 static constexpr size_t IAM_HEADER_NEEDED = IAM_SINGLE_AT + 6 * IAM_SINGLE_PAGES;
 static constexpr size_t IAM_BITMAP_BYTES = 7988;
-static constexpr uint32_t GAM_INTERVAL_PAGES = 511232;
-static constexpr uint32_t GAM_INTERVAL_EXTENTS = GAM_INTERVAL_PAGES / 8;
 
 uint64_t AuPages::PageCount() const {
 	uint64_t n = single_pages.size();

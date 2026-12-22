@@ -110,10 +110,16 @@ bool ReadsAheadLocally();
 //! Its read: the extents a window's leaves lie in, each once, cut into runs read side by side (RunSideBySide: DuckDB's
 //! ASYNC pool, each run's thread bound to the calling thread's files), a run's extents located and read in turn as the
 //! decode locates them and not decoded (PageStore::PrefetchExtent), kept for the walk by DuckDB's external file cache.
-//! Its errors are dropped -- the walk meets them again -- and a run stops at an interrupt. Its runs and its window
-//! follow DuckDB's threads, or the call's `max_threads` where fewer (0: none asked). Where it pays is the caller's to
-//! decide.
+//! It fails nothing -- the walk meets its errors again (FetchAhead) -- and a run stops at an interrupt. Its runs and
+//! its window follow DuckDB's threads, or the call's `max_threads` where fewer (0: none asked). Where it pays is the
+//! caller's to decide.
 LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, idx_t max_threads = 0);
+//! LeavesAheadFor's read by itself: the extents `pages` lie in read ahead side by side, in `runs` jobs at most (0: as
+//! many as DuckDB's threads allow), each once; how many were read (none for a single extent, the reader's own read, nor
+//! for one whose pages are all recovered). What fails is the reader's to meet; of a call's errors that are no damage,
+//! I/O or interrupt the first is logged (ReportWarmUpErrors).
+uint64_t FetchAhead(ClientContext &context, const PageStore &store, const std::vector<PagePointer> &pages,
+					size_t runs = 0);
 //! Spec 097 task 5: WarmUpsPay's gate (registered at load) -- files bound on the calling thread, DuckDB's threads more
 //! than 1 (RunOnAsyncPool reads side by side) and every bound binding's files' reads kept (KeepsReads).
 bool StatementWarmUpsPay();
@@ -133,8 +139,9 @@ struct ReadAheadWindow {
 	size_t stretches;	  // a window's
 	size_t most_at_once;  // what is fetched before any of it is read: a quarter of the budget
 };
-//! SetWarmUpErrorSink's sink: a warm-up's error that is neither I/O (DuckDB's IO / HTTP) nor an interrupt, logged as
-//! a WARNING through the calling thread's statement files' context; whether it was (the second review of #725).
+//! SetWarmUpErrorSink's sink: a warm-up's error that is no damage (FormatError), I/O (DuckDB's IO / HTTP) or
+//! interrupt, logged as a WARNING through the calling thread's statement files' context; whether it was (the second
+//! review of #725).
 bool LogWarmUpError(std::exception_ptr error);
 
 //! One file of an opened backup, as its long-lived objects read it: through the binding of its backup

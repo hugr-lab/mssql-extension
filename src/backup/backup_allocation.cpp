@@ -2,6 +2,7 @@
 #include "backup/backup_record.hpp"
 
 #include "backup/backup_bytes.hpp"
+#include "backup/backup_gam.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -20,34 +21,14 @@ namespace backup {
 static constexpr uint32_t PFS_INTERVAL = 8088;
 static constexpr size_t PFS_BYTES_AT = 100;
 static constexpr uint8_t PFS_ALLOCATED = 0x40;
-static constexpr uint32_t GAM_INTERVAL_PAGES = 511232;
-static constexpr uint32_t GAM_INTERVAL_EXTENTS = GAM_INTERVAL_PAGES / PAGES_PER_EXTENT;
-static constexpr size_t GAM_BITMAP_AT = 194;
-static constexpr size_t GAM_BITMAP_BYTES = 7988;
 static constexpr uint16_t BOOT_FILE = 1;
 static constexpr uint32_t BOOT_PAGE = 9;
 static constexpr size_t PFS_CACHE_PAGES = 64;
-static constexpr uint8_t PAGE_TYPE_GAM = 8;
 static constexpr uint8_t PAGE_TYPE_PFS = 11;
 static constexpr uint8_t PAGE_TYPE_FILE_HEADER = 15;
 
 static std::string PageName(uint16_t file, uint32_t page) {
 	return std::to_string(file) + ":" + std::to_string(page);
-}
-
-//! `bytes`, the copy of allocation page (file, page), checked: a page, that page, of m_type `type`.
-static void CheckAllocationPage(const std::vector<uint8_t> &bytes, uint16_t file, uint32_t page, uint8_t type,
-								const char *what) {
-	ByteReader r(bytes.data(), bytes.size(), what, 0);
-	if (r.U8(0) != 1 || r.U32(32) != page || r.U16(36) != file) {
-		throw FormatError("backup: " + std::string(what) + " (page " + PageName(file, page) + ") is not that page");
-	}
-	// The page is where the format puts this allocation page: if it is of another type, the format's
-	// arithmetic does not hold here (as a later interval's +2 / +3 did not, E17).
-	if (r.U8(1) != type) {
-		throw FormatError("backup: " + std::string(what) + " (page " + PageName(file, page) + ") is a page of type " +
-						  std::to_string(r.U8(1)) + ", not " + std::to_string(type));
-	}
 }
 
 std::vector<uint8_t> AllocationMap::ReadPage(uint16_t file, uint32_t page, uint8_t type, const char *what) const {
@@ -122,7 +103,7 @@ bool AllocationMap::GamFree(const File &file, uint32_t extent) const {
 	const size_t interval = extent / GAM_INTERVAL_EXTENTS;
 	const uint32_t within = extent % GAM_INTERVAL_EXTENTS;
 	if (last_gam.map == id_ && last_gam.file == file.id && last_gam.interval == interval) {
-		return !last_gam.bits || ((last_gam.bits[within / 8] >> (within % 8)) & 1);
+		return !last_gam.bits || GamMarksFree(last_gam.bits, within);
 	}
 	auto &f = const_cast<File &>(file);
 	auto remember = [&]() {
@@ -144,14 +125,14 @@ bool AllocationMap::GamFree(const File &file, uint32_t extent) const {
 		if (f.gam_loaded[interval]) {
 			remember();
 			// An interval the backup carries no GAM for is cached as an empty bitmap: all free.
-			return f.gam_free[interval].empty() || ((f.gam_free[interval][within / 8] >> (within % 8)) & 1);
+			return f.gam_free[interval].empty() || GamMarksFree(f.gam_free[interval].data(), within);
 		}
 	}
 	// Read outside the lock, as PfsByte does: the read may search a pass or map one by its headers
 	// (PageIndex::ReadPage, expected), and the other threads' hits must not wait for it. Two threads
 	// missing one interval both read it; the first to finish keeps its bits.
 	// Page 2 of the first interval, the first page of every later one (E17).
-	const uint32_t gam_page = interval == 0 ? 2 : static_cast<uint32_t>(interval * GAM_INTERVAL_PAGES);
+	const uint32_t gam_page = GamPageOf(static_cast<uint32_t>(interval));
 	std::vector<uint8_t> bits;	// empty: no GAM, all free -- nothing kept for an interval past the data
 	const bool recorded = static_cast<uint64_t>(interval) * GAM_INTERVAL_PAGES < f.size;
 	std::vector<uint8_t> gam;
@@ -161,15 +142,11 @@ bool AllocationMap::GamFree(const File &file, uint32_t extent) const {
 	// mark a whole interval free, and its pages not live.
 	if (recorded) {
 		gam = ReadPage(f.id, gam_page, PAGE_TYPE_GAM, "a GAM page");
-	} else if (index_.ReadPage(f.id, gam_page, gam, true)) {
-		CheckAllocationPage(gam, f.id, gam_page, PAGE_TYPE_GAM, "a GAM page");
-	} else {
+	} else if (!index_.ReadPage(f.id, gam_page, gam, true)) {
 		gam.clear();
 	}
 	if (!gam.empty()) {
-		ByteReader g(gam.data(), gam.size(), "a GAM page", 0);
-		const uint8_t *b = g.Bytes(GAM_BITMAP_AT, GAM_BITMAP_BYTES);
-		bits.assign(b, b + GAM_BITMAP_BYTES);
+		bits = GamBitmapOf(gam, f.id, gam_page);
 	}
 	std::lock_guard<std::mutex> guard(lock_);
 	if (!f.gam_loaded[interval]) {
@@ -177,7 +154,7 @@ bool AllocationMap::GamFree(const File &file, uint32_t extent) const {
 		f.gam_loaded[interval] = true;
 	}
 	remember();
-	return f.gam_free[interval].empty() || ((f.gam_free[interval][within / 8] >> (within % 8)) & 1);
+	return f.gam_free[interval].empty() || GamMarksFree(f.gam_free[interval].data(), within);
 }
 
 const AllocationMap::File *AllocationMap::Find(uint16_t file) const {

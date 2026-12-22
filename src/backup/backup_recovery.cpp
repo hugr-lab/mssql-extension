@@ -5,6 +5,7 @@
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_cd_record.hpp"
 #include "backup/backup_cd_writer.hpp"
+#include "backup/backup_gam.hpp"
 #include "backup/backup_page_index.hpp"
 #include "backup/backup_record.hpp"
 #include "backup/backup_system_tables.hpp"
@@ -141,8 +142,6 @@ RecordKind RecordKindByContext(const LogRecord &r) {
 constexpr size_t MAX_RECORD_BYTES = PAGE_SIZE - PAGE_HEADER_SIZE - 2;
 // The pages of a PFS interval.
 constexpr uint32_t PFS_INTERVAL_PAGES = 8088;
-// The pages of a GAM interval (its GAM page first, its SGAM page after it; pages 2 and 3 of the first).
-constexpr uint32_t GAM_INTERVAL_PAGES = 511232;
 
 bool Less(const Lsn &a, const Lsn &b) {
 	return !(b <= a);
@@ -1192,7 +1191,7 @@ public:
 			}
 		}
 		for (uint64_t k : gam_read_) {
-			const uint32_t gam = static_cast<uint32_t>(k) == 0 ? 2 : static_cast<uint32_t>(k) * GAM_INTERVAL_PAGES;
+			const uint32_t gam = GamPageOf(static_cast<uint32_t>(k));  // its SGAM page after it
 			const uint16_t file = static_cast<uint16_t>(k >> 32);
 			if (carried(RecoveredState::PageKey(file, gam)) || carried(RecoveredState::PageKey(file, gam + 1))) {
 				return false;
