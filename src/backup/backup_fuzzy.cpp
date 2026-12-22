@@ -478,11 +478,10 @@ uint64_t PageSketch::Estimate() const {
 //!   its extents freed (PFS, GAM, its IAM), and read consistent with the copy's rows gone. An index rebuild frees
 //!   the old unit's extents the same way, and reads stale with its rows as the RESTORE's: the price of not missing
 //!   a TRUNCATE. The extents of index pages the server unlinks once emptied are not one (FreesUnlinked, the caller's:
-//!   it takes the transaction). Extents allocated (bits set)
-//!   are not counted: an allocation may commit on its own (AllocFirstPage, a transaction of the system's) while the
-//!   rows put there stay open, which a RESTORE undoes -- the table equal, read stale. Extents set where the same
-//!   transaction freed some widen that change instead (IsTailIamSet: a rolled-back TRUNCATE's compensation, review
-//!   of #619).
+//!   it asks the summary's set of transactions and units). Extents allocated (bits set) are not counted: an allocation
+//!   may commit on its own (AllocFirstPage, a transaction of the system's) while the rows put there stay open, which a
+//!   RESTORE undoes -- the table equal, read stale. Extents set where the same transaction freed some widen that change
+//!   instead (IsTailIamSet: a rolled-back TRUNCATE's compensation, review of #619).
 //! Still not counted, the table read consistent where a RESTORE differs: a large table's TRUNCATE (a deferred
 //! drop: the rowset replaced, its extents freed later, maybe past LastLSN), a partition switched in the tail, pages
 //! freed from a mixed extent (the IAM's single-page slots); a schema change shows on the system tables' rows only
