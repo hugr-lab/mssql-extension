@@ -1320,9 +1320,9 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      before its lake table is dropped or archived. The history stays when its table goes; dropped by hand then, the
      registry forgets it at the next step.
    - **A comparison (D7) logs a row by every column the lake has a value of**, one widened or promoted in the step too:
-     only one added in it is left out, and one of another type is told by its older value as the new type has it (review
-     of #881). A value the type change itself altered cannot be told from an update there and is logged, so that no
-     update is lost.
+     only one added in it is left out, and one of another type is told by its older value, compared in both
+     types: a value the new one does not take, or rounds, is an update (review of #881). A value the type change itself
+     altered cannot be told from an update there and is logged, so that no update is lost.
    - **"As of" across a type change reads both columns**: the older rows' values are in `x__v1`, NULL in `x`, so
      `coalesce(x, x__v1::<type>)` over the history (review of #881; the recipe in CLAUDE_FUNCTIONS.md).
    - **In a table with no key `_mssql_op` holds only as a multiset**: a slot a delete freed and an insert took reads as an

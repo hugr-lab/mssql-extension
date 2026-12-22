@@ -96,7 +96,7 @@ std::vector<std::string> FillSql(const std::string &lake, const std::string &sou
 //! or by the rid of a table keyless before and after; a pair
 //! found is only a proposal -- its values are compared and set. `log`: the table's history, given the changes first,
 //! cause 'reload'; a value of a column added in the step is none, one of a column of another type is told by the older
-//! value as the new type has it.
+//! value, compared in both types.
 std::vector<std::string> CompareSql(const std::string &lake, const std::string &source, int64_t version,
 									const SourceTable &table, const RegisteredTable &registered,
 									const TableEvolution &evolution, bool kept_key, const HistoryLog *log = nullptr);

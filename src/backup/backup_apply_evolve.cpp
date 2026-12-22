@@ -118,6 +118,21 @@ bool Convert(const std::string &from, const std::string &to, const std::string &
 	return true;
 }
 
+//! Whether P's `was`, of lake type `from`, and Q's `now`, of type `to`, are two values: in either type. In the new one
+//! alone a value it does not take reads as a NULL of Q's, and one it rounds as the rounded (review of #881).
+std::string RetypedDiffers(const std::string &from, const std::string &was, const std::string &to,
+						   const std::string &now) {
+	std::string was_there, now_back, unused;
+	if (Convert(from, to, was, was_there, unused) && Convert(to, from, now, now_back, unused)) {
+		return was_there + " IS DISTINCT FROM " + now + " OR " + now_back + " IS DISTINCT FROM " + was;
+	}
+	// By their text; a bit's is SQL Server's, 1 or 0.
+	auto text = [](const std::string &type, const std::string &value) {
+		return "CAST(" + (type == "BOOLEAN" ? "CAST(" + value + " AS INTEGER)" : value) + " AS VARCHAR)";
+	};
+	return text(from, was) + " IS DISTINCT FROM " + text(to, now);
+}
+
 //! Whether every row's value of lake column `was` converts to `type` and back (DQ-49): the live rows' too, any of which
 //! the step may archive. `planned`: the lake table is not as the plan has it, and is not read.
 bool ValuesConvert(ApplySession &session, const std::string &name, const RegisteredColumn &was, const std::string &type,
@@ -511,17 +526,13 @@ std::vector<std::string> CompareSql(const std::string &lake, const std::string &
 		for (const auto &c : table.columns) {
 			// A value a type change altered cannot be told from an update here: logged, never an update lost.
 			if (evolution.made.count(c.column_id)) {
-				// Of another type: P's value, held in the older column until the step's rows are done, as Q's type has
-				// it. One added in the step: P had none.
+				// Of another type: P's value, held in the older column until the step's rows are done. One added in the
+				// step: P had none.
 				auto held = evolution.during.find(c.column_id);
 				if (held != evolution.during.end()) {
-					const auto value = Column("l", held->second.first);
-					std::string there, back;
-					const bool converts = Convert(held->second.second, c.lake_type, value, there, back);
-					differ += (differ.empty() ? "" : " OR ") +
-							  (converts ? there + " IS DISTINCT FROM " + Column("s", c.lake_name)
-										: "CAST(" + value + " AS VARCHAR) IS DISTINCT FROM CAST(" +
-											  Column("s", c.lake_name) + " AS VARCHAR)");
+					differ += (differ.empty() ? "" : " OR ") + RetypedDiffers(held->second.second,
+																			  Column("l", held->second.first),
+																			  c.lake_type, Column("s", c.lake_name));
 				}
 				continue;
 			}

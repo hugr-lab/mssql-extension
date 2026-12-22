@@ -518,7 +518,7 @@ ATTACH 'ducklake:{TEST_DIR}/lh.ducklake' AS lake (DATA_PATH '{TEST_DIR}/lh/');
 # A table with a column named as one of the history's own is not applied, by name
 query IT
 SELECT version, unnest(tables_skipped, recursive := true) FROM (SELECT version, list_transform(tables_skipped, lambda s: s.table_name || ': ' || s.reason) AS tables_skipped
-  FROM mssql_backup_apply('lh', 'lake', keep_history := ['dbo.wide', 'dbo.t', 'dbo.own', 'dbo.named', 'dbo.retyped', 'dbo.retyped2'])) ORDER BY 1;
+  FROM mssql_backup_apply('lh', 'lake', keep_history := ['dbo.wide', 'dbo.t', 'dbo.own', 'dbo.named', 'dbo.retyped', 'dbo.retyped2', 'dbo.retyped3', 'dbo.retyped4'])) ORDER BY 1;
 ----
 1	dbo.own: its column _mssql_op is named as one of its history's own: not applied
 2	dbo.own: its column _mssql_op is named as one of its history's own: not applied
@@ -531,6 +531,8 @@ SELECT table_name, lake_table, status, history_table FROM mssql_backup_import_st
 named	named	live	named__history
 retyped	retyped	live	retyped__history
 retyped2	retyped2	live	retyped2__history
+retyped3	retyped3	live	retyped3__history
+retyped4	retyped4	live	retyped4__history
 t	t	live	t__history__v2
 t__history	t__history	dropped	NULL
 wide	wide	live	wide__history
@@ -563,17 +565,26 @@ SELECT version, _mssql_op, id, v FROM lake.dbo.t__history__v2 h JOIN w ON w.guid
 2	update_preimage	1	t1
 3	delete	2	t2
 
-# A column of another type in a compared step: a row changed in it alone is an update, one only converted is not
+# A column of another type in a compared step: a row changed in it alone is an update, one only converted is not;
+# one the new type does not take (retyped2's 4) or rounds (retyped3's 1) is
 query TTITT
 SELECT 'retyped', _mssql_op, id, x__v1::VARCHAR, x::VARCHAR FROM lake.dbo.retyped__history
-UNION ALL SELECT 'retyped2', _mssql_op, id, x__v1, x::VARCHAR FROM lake.dbo.retyped2__history ORDER BY ALL;
+UNION ALL SELECT 'retyped2', _mssql_op, id, x__v1, x::VARCHAR FROM lake.dbo.retyped2__history
+UNION ALL SELECT 'retyped3', _mssql_op, id, x__v1::VARCHAR, x::VARCHAR FROM lake.dbo.retyped3__history
+UNION ALL SELECT 'retyped4', _mssql_op, id, x__v1::VARCHAR, x FROM lake.dbo.retyped4__history ORDER BY ALL;
 ----
 retyped	update_postimage	1	NULL	99
 retyped	update_preimage	1	5	NULL
 retyped2	update_postimage	1	NULL	99
 retyped2	update_postimage	3	NULL	6
+retyped2	update_postimage	4	NULL	NULL
 retyped2	update_preimage	1	5	NULL
 retyped2	update_preimage	3	six	NULL
+retyped2	update_preimage	4	seven	NULL
+retyped3	update_postimage	1	NULL	1.23
+retyped3	update_preimage	1	1.2345	NULL
+retyped4	update_postimage	3	NULL	0
+retyped4	update_preimage	3	true	NULL
 
 # "As of" version 1 across the type change: the history's older column where the current one has nothing
 query IT

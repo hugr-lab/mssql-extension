@@ -7,7 +7,8 @@
 --             bigint, at datetime -> datetime2(3), an added column with a default; a row updated in s, one in n, one in
 --             nothing, one deleted, one added. named: x made a varchar, so its old column wants x__v1, which is taken.
 --             t and t__history changed. retyped built anew so too, x int -> varchar: one row updated in x alone, one not;
---             retyped2 the other way, varchar -> int
+--             retyped2 the other way, varchar -> int, a value no int is made NULL among them; retyped3 decimal(10,4) ->
+--             decimal(10,2), one value rounded, one not; retyped4 bit -> varchar, one row changed
 --   lh_log3   rows of every table deleted or updated; t__history dropped
 -- Every row is generated (spec 085 T4). Run by generate.sh with the sqlcmd variable DIR.
 SET NOCOUNT ON;
@@ -34,7 +35,11 @@ INSERT INTO dbo.named VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300);
 CREATE TABLE dbo.retyped (id int NOT NULL PRIMARY KEY, x int NULL);
 INSERT INTO dbo.retyped VALUES (1, 5), (2, 6), (3, NULL);
 CREATE TABLE dbo.retyped2 (id int NOT NULL PRIMARY KEY, x varchar(10) NULL);
-INSERT INTO dbo.retyped2 VALUES (1, '5'), (2, '6'), (3, 'six');
+INSERT INTO dbo.retyped2 VALUES (1, '5'), (2, '6'), (3, 'six'), (4, 'seven');
+CREATE TABLE dbo.retyped3 (id int NOT NULL PRIMARY KEY, x decimal(10, 4) NULL);
+INSERT INTO dbo.retyped3 VALUES (1, 1.2345), (2, 2.5);
+CREATE TABLE dbo.retyped4 (id int NOT NULL PRIMARY KEY, x bit NULL);
+INSERT INTO dbo.retyped4 VALUES (1, 1), (2, 0), (3, 1), (4, NULL);
 GO
 CHECKPOINT;
 GO
@@ -51,9 +56,17 @@ INSERT INTO dbo.retyped_new VALUES (1, '99'), (2, '6'), (3, NULL);
 DROP TABLE dbo.retyped;
 EXEC sp_rename 'dbo.retyped_new', 'retyped';
 CREATE TABLE dbo.retyped2_new (id int NOT NULL PRIMARY KEY, x int NULL);
-INSERT INTO dbo.retyped2_new VALUES (1, 99), (2, 6), (3, 6);
+INSERT INTO dbo.retyped2_new VALUES (1, 99), (2, 6), (3, 6), (4, NULL);
 DROP TABLE dbo.retyped2;
 EXEC sp_rename 'dbo.retyped2_new', 'retyped2';
+CREATE TABLE dbo.retyped3_new (id int NOT NULL PRIMARY KEY, x decimal(10, 2) NULL);
+INSERT INTO dbo.retyped3_new SELECT id, ROUND(x, 2) FROM dbo.retyped3;
+DROP TABLE dbo.retyped3;
+EXEC sp_rename 'dbo.retyped3_new', 'retyped3';
+CREATE TABLE dbo.retyped4_new (id int NOT NULL PRIMARY KEY, x varchar(10) NULL);
+INSERT INTO dbo.retyped4_new SELECT id, CASE WHEN id = 3 THEN '0' ELSE CAST(x AS varchar(10)) END FROM dbo.retyped4;
+DROP TABLE dbo.retyped4;
+EXEC sp_rename 'dbo.retyped4_new', 'retyped4';
 DELETE FROM dbo.named WHERE id = 1;
 ALTER TABLE dbo.named ALTER COLUMN x varchar(20) NULL;
 GO
