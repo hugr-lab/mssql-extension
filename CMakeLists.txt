@@ -414,6 +414,7 @@ set(EXTENSION_SOURCES
     src/azure/azure_token_source.cpp
     src/azure/azure_catalog_token.cpp
     src/azure/azure_test_function.cpp
+    src/azure/azure_renew_function.cpp
     src/azure/azure_device_code.cpp
     src/azure/azure_fedauth.cpp
     src/azure/jwt_parser.cpp

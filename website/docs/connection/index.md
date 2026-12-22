@@ -513,7 +513,7 @@ With `lazy_validation true`, ATTACH succeeds without the TCP+LOGIN7 round trip; 
 
 ### External access (`enable_external_access`)
 
-An MSSQL database is attached the way DuckDB attaches any database it reaches over the network. After `SET enable_external_access = false`, a new `ATTACH ... (TYPE mssql)` is refused by name, `lazy_validation` included. So are `mssql_azure_auth_test`, and `mssql_kerberos_auth_test(_secret)` / `mssql_winsspi_auth_test(_spn)` in builds with Kerberos / SSPI support; they ask Azure AD or a KDC for a token. (With external access disabled at startup, DuckDB does not load a loadable extension at all.)
+An MSSQL database is attached the way DuckDB attaches any database it reaches over the network. After `SET enable_external_access = false`, a new `ATTACH ... (TYPE mssql)` is refused by name, `lazy_validation` included. So are `mssql_azure_auth_test`, `mssql_azure_renew_token`, and `mssql_kerberos_auth_test(_secret)` / `mssql_winsspi_auth_test(_spn)` in builds with Kerberos / SSPI support; they ask Azure AD or a KDC for a token. (With external access disabled at startup, DuckDB does not load a loadable extension at all.)
 
 ```sql
 SET enable_external_access = false;

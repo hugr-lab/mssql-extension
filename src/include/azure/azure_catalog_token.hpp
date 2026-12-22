@@ -46,7 +46,10 @@ public:
 	//! not asked again for this long (Q18: fixed, no backoff).
 	static constexpr int PAUSE_SECONDS = 30;
 
-	CatalogToken(std::string secret_name, SourcesFor sources, TokenWarning warn = nullptr, TokenClock now = nullptr);
+	//! `catalog_name` names the catalog in the refusal a pool login of an
+	//! `interactive` catalog meets (mssql_azure_renew_token('<catalog>')).
+	CatalogToken(std::string secret_name, SourcesFor sources, TokenWarning warn = nullptr, TokenClock now = nullptr,
+				 std::string catalog_name = "");
 	~CatalogToken();
 
 	CatalogToken(const CatalogToken &) = delete;
@@ -58,6 +61,25 @@ public:
 
 	//! A pool login: the refill lane, no interrupt, no prompt (Get's table, § D0b).
 	TokenResult Get(std::chrono::milliseconds budget);
+
+	//! mssql_azure_renew_token (§ D0c): an acquisition now, whatever the held
+	//! token's age, in a lane of its own that never waits for or takes a
+	//! refill's result. Bound like any later acquisition. Refused by name before
+	//! the catalog's first token, and while another statement's renewal runs.
+	//! One statement renews once: a call with the `statement` of the last
+	//! renewal returns its outcome (waiting for it if it still runs).
+	TokenResult Renew(const AcquireRequest &request, uint64_t statement);
+
+	//! What the catalog holds now, for mssql_azure_renew_token's result: never the token.
+	struct Held {
+		bool held = false;
+		std::string step;
+		bool jwt = false;
+		std::string oid;
+		std::string tid;
+		std::chrono::system_clock::time_point expires_at;
+	};
+	Held HeldNow() const;
 
 	bool IsBound() const;
 	//! The bound step's name ("service_principal", "env", "cli", ...), or "".
@@ -83,8 +105,10 @@ private:
 	//! the bound step alone run, the principal checked.
 	Attempt Run(const AcquireRequest &request, const Binding &binding);
 	//! With the mutex held: keeps the token (wiping the one it replaces) and
-	//! binds the catalog if it is not yet.
-	void StoreLocked(const Attempt &attempt);
+	//! binds the catalog if it is not yet. A refill's token that expires before
+	//! the held one is dropped (a renewal stored it meanwhile); a renewal's
+	//! always replaces it (§ D0c).
+	void StoreLocked(const Attempt &attempt, bool from_refill);
 	std::chrono::system_clock::time_point Now() const;
 	bool HeldLocked(std::chrono::system_clock::time_point now, int more_than_seconds) const;
 	void WipeLocked();
@@ -93,6 +117,7 @@ private:
 	const SourcesFor sources_;
 	const TokenWarning warn_;
 	const TokenClock now_;
+	const std::string catalog_name_;
 
 	mutable std::mutex mutex_;
 	std::condition_variable refill_done_;
@@ -106,6 +131,13 @@ private:
 	bool refill_running_ = false;
 	uint64_t refill_generation_ = 0;
 	TokenResult refill_result_ = TokenResult::Failure("");
+	//! The renewal lane (§ D0c): at most one renewal runs; the last one's
+	//! statement and outcome are kept so one statement renews once.
+	std::condition_variable renewal_done_;
+	bool renewal_running_ = false;
+	bool renewal_kept_ = false;
+	uint64_t renewal_statement_ = 0;
+	TokenResult renewal_result_ = TokenResult::Failure("");
 };
 
 //! The production list for a secret: read it from `db` as it is now, apply the

@@ -96,6 +96,10 @@ struct Environment {
 using CommandRunner = std::function<bool(const std::string &command, std::string &output, int &exit_code)>;
 CommandRunner ProcessCommandRunner();
 
+//! How the interactive step's refusal from a pooled connection ends; a catalog
+//! replaces it with the way back, mssql_azure_renew_token (spec 096 § D0c).
+constexpr const char *INTERACTIVE_POOL_REFUSAL_TAIL = "; DETACH and ATTACH to authenticate again";
+
 //! A CHAIN string's items, trimmed; no CHAIN is today's default list.
 std::vector<std::string> ParseChain(const std::string &chain);
 

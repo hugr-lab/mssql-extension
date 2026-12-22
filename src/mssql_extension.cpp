@@ -1,4 +1,5 @@
 #include "mssql_extension.hpp"
+#include "azure/azure_renew_function.hpp"
 #include "azure/azure_test_function.hpp"
 #include "backup/backup_apply.hpp"
 #include "backup/backup_changes_function.hpp"
@@ -272,6 +273,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// 11. Register Azure authentication test function
 	mssql::azure::RegisterAzureTestFunction(loader);
+	mssql::azure::RegisterAzureRenewFunction(loader);
 
 	// 12. Register Kerberos authentication test function (spec 042).
 	//     Always registered; on builds without MSSQL_ENABLE_KRB5 it returns a

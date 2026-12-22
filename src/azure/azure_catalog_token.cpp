@@ -18,11 +18,13 @@ namespace duckdb {
 namespace mssql {
 namespace azure {
 
-CatalogToken::CatalogToken(std::string secret_name, SourcesFor sources, TokenWarning warn, TokenClock now)
+CatalogToken::CatalogToken(std::string secret_name, SourcesFor sources, TokenWarning warn, TokenClock now,
+						   std::string catalog_name)
 	: secret_name_(std::move(secret_name)),
 	  sources_(std::move(sources)),
 	  warn_(std::move(warn)),
-	  now_(std::move(now)) {}
+	  now_(std::move(now)),
+	  catalog_name_(std::move(catalog_name)) {}
 
 CatalogToken::~CatalogToken() {
 	WipeLocked();
@@ -106,7 +108,10 @@ CatalogToken::Attempt CatalogToken::Run(const AcquireRequest &request, const Bin
 	return attempt;
 }
 
-void CatalogToken::StoreLocked(const Attempt &attempt) {
+void CatalogToken::StoreLocked(const Attempt &attempt, bool from_refill) {
+	if (from_refill && !token_.empty() && attempt.result.expires_at < expires_at_) {
+		return;	 // a renewal stored a token meanwhile; it is the one the user asked for
+	}
 	WipeLocked();
 	token_ = attempt.result.access_token;
 	expires_at_ = attempt.result.expires_at;
@@ -131,7 +136,7 @@ TokenResult CatalogToken::Acquire(const AcquireRequest &request) {
 	Attempt attempt = Run(request, binding);
 	if (attempt.result.success) {
 		std::lock_guard<std::mutex> lock(mutex_);
-		StoreLocked(attempt);
+		StoreLocked(attempt, false);
 		// A login waiting on a refill looks at the held token when it wakes.
 	}
 	return attempt.result;
@@ -177,11 +182,19 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 
 	lock.lock();
 	refill_running_ = false;
+	if (attempt.result.success) {
+		StoreLocked(attempt, true);
+	} else if (attempt.step == "interactive" && !catalog_name_.empty()) {
+		// § D0c: the refusal a pool login of an interactive catalog meets names the way back.
+		auto &message = attempt.result.error_message;
+		const std::string tail = INTERACTIVE_POOL_REFUSAL_TAIL;
+		if (message.size() >= tail.size() && message.compare(message.size() - tail.size(), tail.size(), tail) == 0) {
+			message.resize(message.size() - tail.size());
+			message += "; run mssql_azure_renew_token('" + catalog_name_ + "') to sign in again, or DETACH and ATTACH";
+		}
+	}
 	refill_result_ = attempt.result;
 	refill_generation_++;
-	if (attempt.result.success) {
-		StoreLocked(attempt);
-	}
 	refill_done_.notify_all();
 
 	if (attempt.result.success) {
@@ -203,6 +216,55 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 		return TokenResult::Success(token, expires_at);
 	}
 	return attempt.result;
+}
+
+TokenResult CatalogToken::Renew(const AcquireRequest &request, uint64_t statement) {
+	std::unique_lock<std::mutex> lock(mutex_);
+	if (!binding_.bound) {
+		return TokenResult::Failure("the catalog has not logged in yet; its first query acquires its token");
+	}
+	if (renewal_running_) {
+		if (renewal_statement_ != statement) {
+			return TokenResult::Failure("a renewal of this catalog is already running");
+		}
+		// The same statement: one sign-in for it, its other calls take the outcome.
+		renewal_done_.wait(lock, [this]() { return !renewal_running_; });
+		return renewal_result_;
+	}
+	if (renewal_kept_ && renewal_statement_ == statement) {
+		return renewal_result_;
+	}
+	renewal_running_ = true;
+	renewal_statement_ = statement;
+	Binding binding = binding_;
+	lock.unlock();
+
+	Attempt attempt = Run(request, binding);
+
+	lock.lock();
+	if (attempt.result.success) {
+		StoreLocked(attempt, false);
+	}
+	renewal_running_ = false;
+	renewal_kept_ = true;
+	renewal_result_ = attempt.result;
+	renewal_done_.notify_all();
+	return attempt.result;
+}
+
+CatalogToken::Held CatalogToken::HeldNow() const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	Held held;
+	held.held = !token_.empty();
+	held.step = binding_.step;
+	held.expires_at = expires_at_;
+	if (held.held) {
+		JwtClaims claims = ParseJwtClaims(token_);
+		held.jwt = claims.valid;
+		held.oid = claims.oid;
+		held.tid = claims.tid;
+	}
+	return held;
 }
 
 SourcesFor SecretSources(DatabaseInstance &db, const std::string &secret_name, const std::string &tenant_override) {

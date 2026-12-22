@@ -1,0 +1,39 @@
+# name: test/sql/azure/azure_renew_token.test
+# description: Spec 096 PR 1c -- mssql_azure_renew_token's refusals (no server, no credentials)
+# group: [azure]
+#
+# The renewal itself needs an attached Azure catalog; its cases are C++
+# (test/cpp/test_catalog_token.cpp). These are the refusals by name a user meets
+# with no Azure at all.
+
+require mssql
+
+# A name that is not an attached catalog
+statement error
+SELECT mssql_azure_renew_token('no_such_catalog');
+----
+mssql_azure_renew_token: 'no_such_catalog' is not an attached catalog
+
+# A catalog of another type
+statement ok
+ATTACH ':memory:' AS renew_not_mssql;
+
+statement error
+SELECT mssql_azure_renew_token('renew_not_mssql');
+----
+mssql_azure_renew_token: catalog 'renew_not_mssql' is not an MSSQL catalog (type: duckdb)
+
+# The result's shape: never the token
+query I
+SELECT return_type FROM duckdb_functions() WHERE function_name = 'mssql_azure_renew_token';
+----
+STRUCT(step VARCHAR, oid VARCHAR, tenant VARCHAR, expires_at TIMESTAMP WITH TIME ZONE)
+
+# Without external access it starts no token request
+statement ok
+SET enable_external_access = false;
+
+statement error
+SELECT mssql_azure_renew_token('renew_not_mssql');
+----
+external access is disabled
