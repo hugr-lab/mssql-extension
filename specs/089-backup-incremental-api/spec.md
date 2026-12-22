@@ -389,7 +389,7 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   | column | meaning |
   |---|---|
   | `_mssql_op` | `insert` / `update_preimage` / `update_postimage` / `delete` (DQ-47's names) |
-  | `_mssql_cause` | NULL, or the event behind a change: `truncate` / `switch_out` as the feed marks the rows (§ The change feed), `reload` for a table the step compares by D7 (a `table_reload`, a history break) |
+  | `_mssql_cause` | NULL, or the event behind a change: `truncate` / `switch_out` as the feed marks the rows (§ The change feed), `reload` for a table the step compares by D7 (a `table_reload`, a history break), `drop` for the rows of a table gone at the source (PR 2d part 2) |
   | `_mssql_backup_set`, `_mssql_lsn`, `_mssql_time` | Q's backup set, LastLSN and finish time |
   | the table's columns | the new values for `insert` / `update_postimage`, the old ones for `update_preimage` / `delete` |
 
@@ -1274,7 +1274,7 @@ is applied by D7's comparison at each step that lists it: correct, slower)
    - A rule for a table that appears later in the call is recorded unchecked: a mistyped retain column then gives the
      WARNING below.
    - The WARNING (D3) is given when a table is given an archive mode, whatever `step` is; it names `step := 'each'` as a
-     way out under a coarser one, and not `keep_history`, which is not there yet.
+     way out under a coarser one, and `keep_history` since part 2.
    - The registry's `tables` gain `retain_column` (the lake's) and `retain_older_than`, its `columns` `lake_name` and
      `kept`; its version is 3, and one of version 2, made by a build of main between releases, is refused by name.
    - **An added column's default is not in the archived rows** (DQ-49 has SQL Server's backfill there): the listing gives
@@ -1310,6 +1310,42 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      it is made so when every value comes back exactly, else the column is `__v2`.
    - A table made again under its name in another case is carried on, unless a table at Q has the exact name; two that
      differ in case at the source stay two.
+
+   **PR 2d as built, part 2: `keep_history` (2026-12-22).** D10's log, `backup_apply_history`,
+   `ducklake_apply_history.test` over `lake_modes`: "as of" every earlier version from the live rows and the history equals
+   the source, in `mirror` and `accumulate`. What D10 leaves open or has otherwise:
+   - **The removed rows' values are the lake's own live rows**, logged before the step's statements touch them, so the
+     history and the live rows add up. The values a column's DDL gives (its default, a cast) are no row change: not logged.
+   - **`_mssql_cause` `drop`** (new): a table dropped at the source, or gone from the scope, logs every live row as deleted,
+     before its lake table is dropped or archived. The history stays when its table goes; dropped by hand then, the
+     registry forgets it at the next step.
+   - **A comparison (D7) logs a row by every column the lake has a value of**, one widened or promoted in the step too:
+     only a column made in it is left out. A value the type change itself altered (a `datetime` made a `datetime2` of the
+     same lake type) cannot be told from an update there and is logged, so that no update is lost (review).
+   - **A table made again under the name of one dropped before goes on in its history**, as does the same object back: the
+     rows it is loaded with are inserts. Any other first load logs nothing (no baseline).
+   - **The history's current columns are named as the lake table's**; an older one of a name gives it up and becomes
+     `<name>__v1`, `__v2`, … DQ-49's archive has it the other way (the newer is `__v2`), because there the kept column
+     holds the archived rows' values in place; a query over the history and the live rows takes the same names in both.
+     A type change is made in place only where the wider type holds every value; else a new column, the old one kept.
+   - With a history, a type change in `mirror` that may round is not a promotion in place either: the preimage would be
+     the rounded value. A column is dropped after the step's rows, so the preimages have it.
+   - The list is declarative: given, it replaces the registry's (`config`, `keep_history:<name>`); a table goes on keeping
+     its history under whatever name until a call takes the name it has off the list: one renamed since it was listed goes
+     on under any other list, so a call repeated through a rotation is stable. `[]` turns every one off, renamed or not.
+     A history turned off stays, and goes on when it is turned on again; `history_since`, the finish time
+     from which it has no gap, is then that step's.
+   - The name is `<lake table>__history`, following the table's renames; one taken makes it `<lake table>__history__v2`, ….
+     A source table of such a name keeps it when it was there first, else goes to `__v2` itself.
+   - Tables with a history go where archive tables go: one moved to another schema keeps its lake table (a history cannot
+     follow), one rebuilt beside and renamed over is carried on by comparison (`reload`), and where both have a history
+     both histories stay, `tables_skipped` saying so.
+   - A source column named as one of the history's own makes the table unreadable to `keep_history`: not applied, by name.
+   - The WARNING at configuration is given for a table with a history only under a step coarser than every version: under
+     `'each'` nothing is lost. An archive mode without a history has D3's under any step, now naming `keep_history`.
+   - The histories are the applier's tables: another writer's rows or columns in one are a foreign write (D13).
+   - The registry's version is 4: `tables` gain `history_table` and `history_since`, `history_columns` is new. One of
+     an earlier version is refused by name.
 
 9. DDL planner: events → DDL by mode (D5), the DuckLake profile's types (D6), the layout proposal (D12),
    the registry's columns and views — 6 d

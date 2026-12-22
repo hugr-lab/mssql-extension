@@ -91,6 +91,29 @@ struct RegisteredColumn {
 	std::string renamed_from;
 };
 
+//! D10's history of a table: its row changes, appended to a lake table beside its own.
+struct TableHistory {
+	//! keep_history: the steps log the table's changes. Turned off, the history stays as it is.
+	bool keep = false;
+	//! The registry names one the lake no longer has: dropped by hand, once no step wrote it.
+	bool lost = false;
+	//! Its lake table, in the schema of the table's own; empty: none made yet.
+	std::string lake_table;
+	//! The finish time of the first version logged without a gap up to now ("as of" reaches back to it).
+	std::string since;
+	//! The table's columns it holds, and those the table no longer has (or has in another type), which it keeps.
+	std::vector<RegisteredColumn> columns;
+	std::vector<RegisteredColumn> kept;
+
+	bool Exists() const {
+		return !lake_table.empty();
+	}
+	//! As the registry records it.
+	bool operator==(const TableHistory &o) const;
+};
+
+class HistoryLog;
+
 //! A user table of the source at Q, in the registry's scope.
 struct SourceTable {
 	int32_t object_id = 0;
@@ -140,6 +163,8 @@ struct SourceTable {
 	//! In an archive mode, the lake columns the source no longer has: dropped, or of a type its archived values do not
 	//! convert to.
 	std::vector<RegisteredColumn> kept;
+	//! D10's history after the step.
+	TableHistory history;
 };
 
 //! A table the registry follows (its `tables` row).
@@ -174,6 +199,7 @@ struct RegisteredTable {
 	std::string sorting;
 	std::string partitioning;
 	std::string layout_reason;
+	TableHistory history;
 };
 
 //! The registry's scope: patterns over `schema.table` and over schema names, matched case-insensitively as GLOBs;
@@ -268,16 +294,22 @@ std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::st
 //! The lake table's rows replaced by the source's at `version`: what CompareSql (D7) does where the lake holds no value
 //! to tell a row by. In an archive mode every live row is archived and Q's are inserted, those that did not change too.
 std::vector<std::string> ReloadSql(const std::string &lake, const std::string &source, int64_t version,
-								   const SourceTable &table, const RegisteredTable &registered);
+								   const SourceTable &table, const RegisteredTable &registered,
+								   const HistoryLog *log = nullptr);
 
 //! D3 in `mirror`: the step's change set of the table read once into a temporary table, the rows a TRUNCATE or a
 //! SWITCH OUT removed deleted first, then the deletes, then one MERGE of the updates and inserts -- by D4's key, or by
-//! `_mssql_rid` / `_mssql_old_rid` for a keyless table. `from` / `to`: the versions.
+//! `_mssql_rid` / `_mssql_old_rid` for a keyless table. `from` / `to`: the versions. `log`: the
+//! table's history, given the changes first.
 std::vector<std::string> RowChangesSql(const std::string &lake, const std::string &source, int64_t from, int64_t to,
-									   const SourceTable &table, const RegisteredTable &registered);
+									   const SourceTable &table, const RegisteredTable &registered,
+									   const HistoryLog *log = nullptr);
 
 //! The temporary table RowChangesSql fills; the applier counts its rows before the statements that use it run.
 extern const char *const CHANGES_TABLE;
+//! Its rows P had, and Q's.
+constexpr const char *REMOVED_ROWS = "change_type IN ('delete', 'update_preimage')";
+constexpr const char *ADDED_ROWS = "change_type IN ('insert', 'update_postimage')";
 
 //! The counts of a table's change set as D3 classifies it: inserted, updated (values differ), deleted.
 std::string RowCountsSql(const SourceTable &table, const RegisteredTable &registered);

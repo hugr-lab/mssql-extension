@@ -676,12 +676,12 @@ is 'mirror', 'accumulate' or 'retain', not 'keep'
 statement error
 FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.accc': 'accumulate'});
 ----
-modes / retain name dbo.accc, no user table of the source
+modes / retain / keep_history name dbo.accc, no user table of the source
 
 statement error
 FROM mssql_backup_apply('src', 'lake', modes := MAP {'acc': 'accumulate'});
 ----
-modes / retain name acc, no user table of the source
+modes / retain / keep_history name acc, no user table of the source
 
 statement error
 FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.ages': 'retain'});
@@ -761,12 +761,12 @@ UPDATE lake.__mssql_backup.config SET value = '2' WHERE key = 'registry_version'
 statement error
 FROM mssql_backup_apply('src', 'lake');
 ----
-is of layout 2, made by a build before the tables' modes
+is of layout 2, made by a build before keep_history
 
 statement error
 FROM mssql_backup_import_status('lake');
 ----
-is of layout 2, made by a build before the tables' modes
+is of layout 2, made by a build before keep_history
 
 statement ok
 DETACH lake;

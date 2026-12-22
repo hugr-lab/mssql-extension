@@ -18,6 +18,7 @@
 #include "backup/backup_apply_tables.hpp"
 
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -27,7 +28,7 @@ namespace backup {
 
 constexpr const char *REGISTRY_SCHEMA = "__mssql_backup";
 //! The registry's layout, in `config` (key 'registry_version'): what a later build reads to add what it lacks.
-constexpr int64_t REGISTRY_VERSION = 3;
+constexpr int64_t REGISTRY_VERSION = 4;
 
 //! `lake`.__mssql_backup.`table`, quoted.
 std::string RegistryTable(const std::string &lake, const std::string &table);
@@ -62,6 +63,13 @@ constexpr const char *MODE_KEY = "mode:";
 std::vector<std::string> ModeRulesSql(const std::string &lake, const std::map<std::string, ModeRequest> &recorded,
 									  const std::map<std::string, ModeRequest> &rules);
 
+//! The `config` key of a table name (`schema.table`, lower case) in keep_history.
+constexpr const char *HISTORY_KEY = "keep_history:";
+
+//! The statements that make keep_history's names in `config` `names` where the registry's (`recorded`) are others.
+std::vector<std::string> HistoryNamesSql(const std::string &lake, const std::set<std::string> &recorded,
+										 const std::set<std::string> &names);
+
 //! What the registry says, read in the step's transaction.
 struct RegistryState {
 	//! The lake holds the registry (its `config` table), and every table of it (a table dropped from it is refused).
@@ -88,6 +96,8 @@ struct RegistryState {
 	std::string json_type;
 	//! The mode of each table name a call gave one, the name in lower case (`config`, MODE_KEY).
 	std::map<std::string, ModeRequest> rules;
+	//! The table names the last call that gave keep_history listed, in lower case (`config`, HISTORY_KEY).
+	std::set<std::string> histories;
 };
 
 RegistryState ReadRegistry(ApplySession &session, const std::string &lake);

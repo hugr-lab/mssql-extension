@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "backup/backup_apply_tables.hpp"
+#include "backup/backup_apply_history.hpp"
 #include "backup/backup_apply_partitions.hpp"
 
 #include "backup/backup_apply_registry.hpp"
@@ -24,6 +25,18 @@ namespace mssql {
 namespace backup {
 
 const char *const CHANGES_TABLE = "__mssql_apply_changes";
+
+bool TableHistory::operator==(const TableHistory &o) const {
+	auto same = [](const std::vector<RegisteredColumn> &a, const std::vector<RegisteredColumn> &b) {
+		return a.size() == b.size() &&
+			   std::equal(a.begin(), a.end(), b.begin(), [](const RegisteredColumn &x, const RegisteredColumn &y) {
+				   return x.column_id == y.column_id && x.duckdb_name == y.duckdb_name && x.lake_type == y.lake_type &&
+						  x.lake_name == y.lake_name;
+			   });
+	};
+	return keep == o.keep && lake_table == o.lake_table && since == o.since && same(columns, o.columns) &&
+		   same(kept, o.kept);
+}
 
 std::string Id(const std::string &name) {
 	return SQLIdentifier::ToString(name);
@@ -212,8 +225,8 @@ std::string ChangesCall(const std::string &source, int64_t from, int64_t to, con
 		   ", recovery := true" + (rid_moves ? ", rid_moves := true" : "") + ")";
 }
 
-constexpr const char *REMOVED = "change_type IN ('delete', 'update_preimage')";
-constexpr const char *ADDED = "change_type IN ('insert', 'update_postimage')";
+constexpr const char *REMOVED = REMOVED_ROWS;
+constexpr const char *ADDED = ADDED_ROWS;
 
 }  // namespace
 
@@ -531,8 +544,13 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const s
 	const auto rows = session.Query(
 		"SELECT object_id, schema_name, table_name, lake_schema, lake_table, mode, key_columns, "
 		"applied_backup_set::VARCHAR, status, sorting, partitioning, layout_reason, retain_column, "
-		"retain_older_than FROM " +
+		"retain_older_than, keep_history, history_table, history_since::VARCHAR FROM " +
 		RegistryTable(lake, "tables") + " ORDER BY object_id");
+	std::set<std::pair<std::string, std::string>> present;
+	for (const auto &row :
+		 session.Query("SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = " + Str(lake))) {
+		present.emplace(Text(row[0]), Text(row[1]));
+	}
 	std::map<int32_t, size_t> by_id;
 	for (const auto &row : rows) {
 		RegisteredTable t;
@@ -550,6 +568,14 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const s
 		t.sorting = Text(row[9]);
 		t.partitioning = Text(row[10]);
 		t.layout_reason = Text(row[11]);
+		t.history.keep = Bool(row[14]);
+		// One no step writes any more may be dropped by hand.
+		if ((t.history.keep && t.InLake()) || present.count({t.lake_schema, Text(row[15])})) {
+			t.history.lake_table = Text(row[15]);
+			t.history.since = Text(row[16]);
+		} else {
+			t.history.lost = !Text(row[15]).empty();
+		}
 		by_id[t.object_id] = tables.size();
 		tables.push_back(std::move(t));
 	}
@@ -587,6 +613,23 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const s
 			continue;
 		}
 		t.described.push_back(ColumnDescription(c));
+	}
+	for (const auto &row :
+		 session.Query("SELECT object_id, column_id, duckdb_name, lake_type, history_name, kept FROM " +
+					   RegistryTable(lake, "history_columns") +
+					   " ORDER BY object_id, column_id, "
+					   "history_name")) {
+		auto found = by_id.find(Int(row[0]));
+		if (found == by_id.end() || !tables[found->second].history.Exists()) {
+			continue;
+		}
+		RegisteredColumn c;
+		c.column_id = Int(row[1]);
+		c.duckdb_name = Text(row[2]);
+		c.lake_type = Text(row[3]);
+		c.lake_name = Text(row[4]);
+		auto &history = tables[found->second].history;
+		(Bool(row[5]) ? history.kept : history.columns).push_back(std::move(c));
 	}
 	return tables;
 }
@@ -738,27 +781,45 @@ std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::st
 }
 
 std::vector<std::string> ReloadSql(const std::string &lake, const std::string &source, int64_t version,
-								   const SourceTable &table, const RegisteredTable &registered) {
+								   const SourceTable &table, const RegisteredTable &registered, const HistoryLog *log) {
 	const auto name = LakeTableName(lake, registered.lake_schema, registered.lake_table);
 	std::string select = LakeSelectList(table, "s");
 	if (table.key.empty()) {
 		select += std::string(table.columns.empty() ? "" : ", ") + "s._mssql_rid";
 	}
-	auto sql = table.mode.Archives() ? RemoveRowsSql(name, table, "true", false)
-									 : std::vector<std::string>{"DELETE FROM " + name};
+	std::vector<std::string> sql;
+	if (log) {
+		sql.push_back(log->Removed("delete", "'reload'", name + " AS l WHERE true" + AndLive(table, "l")));
+		sql.push_back(
+			log->Added("insert", "'reload'", table, LakeSelectList(table, "s"),
+					   SourceTableName(source, table) + " AS s AT (VERSION => " + std::to_string(version) + ")"));
+	}
+	if (table.mode.Archives()) {
+		for (auto &s : RemoveRowsSql(name, table, "true", false)) {
+			sql.push_back(std::move(s));
+		}
+	} else {
+		sql.push_back("DELETE FROM " + name);
+	}
 	sql.push_back("INSERT INTO " + name + " (" + JoinIds(LakeColumnNames(table)) + ") SELECT " + select + " FROM " +
 				  SourceTableName(source, table) + " AS s AT (VERSION => " + std::to_string(version) + ")");
 	return sql;
 }
 
 std::vector<std::string> RowChangesSql(const std::string &lake, const std::string &source, int64_t from, int64_t to,
-									   const SourceTable &table, const RegisteredTable &registered) {
+									   const SourceTable &table, const RegisteredTable &registered,
+									   const HistoryLog *log) {
 	std::vector<std::string> sql;
 	const auto name = LakeTableName(lake, registered.lake_schema, registered.lake_table);
 	const auto changes = Id(CHANGES_TABLE);
 	const bool keyless = table.key.empty();
 	sql.push_back("CREATE OR REPLACE TEMP TABLE " + changes + " AS SELECT * FROM " +
 				  ChangesCall(source, from, to, table, keyless));
+	if (log) {
+		for (auto &s : LogRowChangesSql(name, table, *log)) {
+			sql.push_back(std::move(s));
+		}
+	}
 	std::string set;
 	std::string insert_values;
 	for (const auto &c : table.columns) {
@@ -862,12 +923,17 @@ std::vector<std::string> RegisterTableSql(const std::string &lake, const SourceT
 	sql.push_back("INSERT INTO " + RegistryTable(lake, "tables") +
 				  " (object_id, schema_name, table_name, lake_schema, lake_table, mode, keep_history, key_columns, "
 				  "applied_backup_set, status, as_read, sorting, partitioning, layout_reason, reason, retain_column, "
-				  "retain_older_than) VALUES (" +
+				  "retain_older_than, history_table, history_since) VALUES (" +
 				  id + ", " + Str(table.schema_name) + ", " + Str(table.table_name) + ", " + Str(lake_schema) + ", " +
-				  Str(lake_table) + ", " + Str(table.mode.mode) + ", false, " + key + ", " +
-				  (backup_set.empty() ? std::string("NULL") : Str(backup_set) + "::UUID") + ", 'live', false, " +
-				  nullable(table.sorting) + ", " + nullable(table.partitioning) + ", " + nullable(table.layout_reason) +
-				  ", NULL, " + nullable(table.mode.retain_column) + ", " + nullable(table.mode.older_than) + ")");
+				  Str(lake_table) + ", " + Str(table.mode.mode) + (table.history.keep ? ", true, " : ", false, ") +
+				  key + ", " + (backup_set.empty() ? std::string("NULL") : Str(backup_set) + "::UUID") +
+				  ", 'live', false, " + nullable(table.sorting) + ", " + nullable(table.partitioning) + ", " +
+				  nullable(table.layout_reason) + ", NULL, " + nullable(table.mode.retain_column) + ", " +
+				  nullable(table.mode.older_than) + ", " + nullable(table.history.lake_table) + ", " +
+				  (table.history.since.empty() ? std::string("NULL") : Str(table.history.since) + "::TIMESTAMP") + ")");
+	for (auto &s : RegisterHistorySql(lake, table.object_id, table.history)) {
+		sql.push_back(std::move(s));
+	}
 	std::vector<const SourceColumn *> all;
 	for (const auto &c : table.columns) {
 		all.push_back(&c);
