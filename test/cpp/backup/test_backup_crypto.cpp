@@ -108,6 +108,15 @@ static void RotatedDek(const PrivateKey &enc_key) {
 	each(bytes, 2, [](uint8_t *page) { page[100] ^= 0xFF; });
 	Check(read(bytes, false, 19).find(earlier) != std::string::npos && read(bytes, false, 20).empty(),
 		  "rotated: the GAM page damaged, the SGAM page tells the flag");
+	// The four pages with no checksum and their ends changed, as TORN_PAGE_DETECTION leaves them: still the DEK's.
+	bytes = original;
+	for (const uint32_t page : {2, 3, 6, 7}) {
+		each(bytes, page, [](uint8_t *unit) {
+			unit[5] &= static_cast<uint8_t>(~0x02);
+			unit[8191] ^= 0x01;
+		});
+	}
+	Check(read(bytes, false, 19).empty(), "rotated: the allocation pages' ends changed, the flag told");
 	// Before the server re-encrypted the allocation pages: every page is under a DEK other than the one named.
 	bytes = original;
 	each(bytes, 19, [](uint8_t *page) { page[5] &= static_cast<uint8_t>(~0x02); });

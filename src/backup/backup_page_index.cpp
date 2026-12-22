@@ -2379,10 +2379,9 @@ void PageIndex::FindKeyFlag() {
 	if (!page_key_) {
 		return;
 	}
-	// The first record's status and size, 94 bytes, and the slots of the page's two records: the same in all four on
-	// 2017, 2019, 2022 and 2025 (measured).
+	// The first record's status and size, 94 bytes: the same in all four on 2017, 2019, 2022 and 2025 (measured). The
+	// page's end is not looked at: TORN_PAGE_DETECTION changes it.
 	static constexpr uint8_t RECORD[] = {0x00, 0x00, 0x5E, 0x00};
-	static constexpr uint8_t SLOTS[] = {0xBE, 0x00, 0x60, 0x00};
 	uint8_t earlier = 0;
 	for (const uint32_t id : {GAM_PAGE, SGAM_PAGE, DCM_PAGE, BCM_PAGE}) {
 		PageLocation at;
@@ -2398,8 +2397,7 @@ void PageIndex::FindKeyFlag() {
 		}
 		DecryptWhole(*page_key_, page.data());
 		if ((HasChecksum(page.data()) && ChecksumHolds(page.data())) ||
-			(std::memcmp(&page[PAGE_CLEAR_HEADER], RECORD, sizeof(RECORD)) == 0 &&
-			 std::memcmp(&page[PAGE_SIZE - sizeof(SLOTS)], SLOTS, sizeof(SLOTS)) == 0)) {
+			std::memcmp(&page[PAGE_CLEAR_HEADER], RECORD, sizeof(RECORD)) == 0) {
 			key_flag_ = flag;
 			return;
 		}
