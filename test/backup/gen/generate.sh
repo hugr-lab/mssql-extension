@@ -62,6 +62,8 @@
 # committed under test/data/backup/lake_identity, made by its generate.sh);
 # lake_ddl.sql, the schema changes the applier turns into a lake table's DDL and the steps it compares rows at (spec 089
 # PR 2c: ld_full1, ld_log2 ... ld_log5, ld_diff6; not run by default; committed under test/data/backup/lake_ddl);
+# lake_partitions.sql, the partition functions the applier proposes a lake table's partitioning from (spec 089 D12:
+# lp_full1, lp_log2, lp_log3; not run by default; committed under test/data/backup/lake_partitions);
 # clr.sql, CLR columns of every storage form: a Format.Native user type (test/clr's assembly) stored at a fixed
 # offset as binary, a user type past 8000 bytes, hierarchyid and geometry, uncompressed, ROW, PAGE and a heap
 # (clr_full; not run by default; committed under test/data/backup/clr, made by its generate.sh); clr_types.sql,
@@ -1608,6 +1610,10 @@ for fixture in ${FIXTURES}; do
 		# D5's DDL and D7's compares, a kind or several a log backup (spec 089 PR 2c).
 		sets+=("ld_full1|ld_full1.bak" "ld_log2|ld_log2.trn" "ld_log3|ld_log3.trn" "ld_log4|ld_log4.trn"
 			"ld_log5|ld_log5.trn" "ld_diff6|ld_diff6.bak")
+		;;
+	lake_partitions)
+		# Partitioned tables the applier proposes a DuckLake partitioning for (spec 089 D12).
+		sets+=("lp_full1|lp_full1.bak" "lp_log2|lp_log2.trn" "lp_log3|lp_log3.trn")
 		;;
 	clr)
 		# CLR columns of every storage form (a Format.Native user type at a fixed offset, described as binary).

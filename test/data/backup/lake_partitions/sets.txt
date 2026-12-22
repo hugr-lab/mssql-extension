@@ -1,0 +1,3 @@
+lp_full1|lp_full1.bak
+lp_log2|lp_log2.trn
+lp_log3|lp_log3.trn

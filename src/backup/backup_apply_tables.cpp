@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "backup/backup_apply_tables.hpp"
+#include "backup/backup_apply_partitions.hpp"
 
 #include "backup/backup_apply_registry.hpp"
 #include "backup/backup_apply_sql.hpp"
@@ -301,6 +302,32 @@ std::string LakeValueExpression(const SourceColumn &column, const std::string &q
 	return value;
 }
 
+//! Recovery's 'unknown' (accelerated database recovery, spec 090): which rows an aborted transaction left is not known,
+//! of every table of the version alike. Applied, they would be the lake's: the tables lag, as unrecoverable ones do.
+static const char *const UNKNOWN_STATE =
+	"the version's aborted transactions are not known, so no table recovered in it is "
+	"applied; the next full or differential backup whose log reads ends it";
+
+//! The transforms the partition function of a listing's row proposes (its parameter type, side and boundaries in
+//! BoundaryUnitOf's units); none when a boundary cannot be read.
+static std::vector<std::string> TransformsOf(const Value &type, const Value &range_right, const Value &ticks) {
+	if (type.IsNull() || range_right.IsNull() || ticks.IsNull()) {
+		return {};
+	}
+	PartitionBoundaries boundaries;
+	BoundaryUnitOf(Text(type), boundaries);
+	boundaries.range_right = Bool(range_right);
+	const auto &values = ListValue::GetChildren(ticks);
+	for (size_t i = 0; i < values.size(); i++) {
+		if (!values[i].IsNull()) {
+			boundaries.values.push_back(values[i].GetValue<int64_t>());
+		} else if (i > 0) {
+			return {};	// no NULL boundary, which is the lowest: a value the listing's types do not hold
+		}
+	}
+	return PartitionTransforms(boundaries);
+}
+
 std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::string &source, int64_t version,
 										  const TableScope &scope, bool json_variant) {
 	const auto at = ", version := " + std::to_string(version) + ", recovery := true)";
@@ -309,7 +336,15 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 		"{'column_id': c.column_id, 'name': c.name, 'duckdb_name': c.duckdb_name, 'sql_type': c.sql_type, "
 		"'max_length': c.max_length, 'precision': c.precision, 'scale': c.scale, 'collation': c.collation, "
 		"'code_page': c.code_page, 'is_nullable': c.is_nullable, 'is_identity': c.is_identity, 'is_computed': "
-		"c.is_computed, 'duckdb_type': c.duckdb_type, 'decodable': c.decodable}) FROM mssql_backup_tables(" +
+		"c.is_computed, 'duckdb_type': c.duckdb_type, 'decodable': c.decodable}), row_count, "
+		"partitioning.column_id, partitioning.parameter_type, partitioning.range_right, partitioning.reason, "
+		// The boundaries counted in BoundaryUnitOf's units; one TRY_CAST cannot read is NULL.
+		"list_transform(partitioning.boundaries, lambda b: CASE WHEN partitioning.parameter_type = 'date' THEN "
+		"epoch_us(CAST(TRY_CAST(b AS DATE) AS TIMESTAMP)) // 86400000000 WHEN partitioning.parameter_type LIKE "
+		"'datetimeoffset%' THEN epoch_us(TRY_CAST(b AS TIMESTAMPTZ)) WHEN partitioning.parameter_type = "
+		"'datetime2(7)' THEN epoch_ns(TRY_CAST(b AS TIMESTAMP_NS)) // 100 "
+		"WHEN partitioning.parameter_type LIKE '%datetime%' THEN epoch_us(TRY_CAST(b AS TIMESTAMP)) WHEN "
+		"partitioning.parameter_type LIKE '%int' THEN TRY_CAST(b AS BIGINT) END), shape FROM mssql_backup_tables(" +
 		Str(source) + at + " WHERE type = 'U' AND NOT is_ms_shipped AND " + ScopeFilter(scope) + " ORDER BY object_id");
 	std::vector<SourceTable> tables;
 	std::map<int32_t, size_t> by_id;
@@ -325,6 +360,9 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 			// A table the scan does not read at all (a memory-optimized one, spec 101 part 2): skipped, named, whatever
 			// the unrecoverable policy -- no later version recovers it.
 			t.unreadable = row[5].IsNull() ? std::string("the scan does not read it") : Text(row[5]);
+		} else if (Text(row[3]) == "unknown") {
+			t.unrecoverable = true;
+			t.reason = UNKNOWN_STATE;
 		}
 		for (const auto &child : ListValue::GetChildren(row[6])) {
 			const auto &f = StructValue::GetChildren(child);
@@ -353,6 +391,13 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 				c.lake_type = json_variant ? "VARIANT" : "VARCHAR";	 // the lake's json_type, whatever json_as read
 			}
 			t.columns.push_back(std::move(c));
+		}
+		t.row_count = row[7].IsNull() || Text(row[13]) == "columnstore" ? -1 : row[7].GetValue<int64_t>();
+		if (!row[8].IsNull()) {
+			t.partitioned = true;
+			t.partition_column_id = Int(row[8]);
+			t.partitions_unread = Text(row[11]);
+			t.partition_transforms = TransformsOf(row[9], row[10], row[12]);
 		}
 		// mssql_backup_table_changes adds these to a table's own columns, and a keyless table's lake form adds
 		// _mssql_rid: a column of the source so named would be listed twice.
@@ -498,8 +543,12 @@ std::map<int32_t, ChangedTable> ReadChangedTables(ApplySession &session, const s
 				c.events.push_back(Text(e));
 			}
 		}
-		c.unrecoverable = Text(row[3]) == "unrecoverable";
+		const auto status = Text(row[3]);
+		c.unrecoverable = status == "unrecoverable" || status == "unknown";
 		c.reason = Text(row[4]);
+		if (status == "unknown") {
+			c.reason = std::string(UNKNOWN_STATE) + (c.reason.empty() ? std::string() : ": " + c.reason);
+		}
 		changed[c.object_id] = std::move(c);
 	}
 	return changed;
