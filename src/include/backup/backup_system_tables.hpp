@@ -135,6 +135,8 @@ struct PhysicalColumn {
 	//! A decimal stored as a variable column of an uncompressed rowset: the vardecimal storage format
 	//! (sp_tableoption, sysrowsets.status 0x1000; measured on 2017 and 2025). Its value is in the form a ROW-compressed
 	//! one is in (E22), empty for zero; RowRecord::Locate gives it in the uncompressed form.
+	//! True for a compressed rowset's decimals too, which are stored variable whatever the table option: the
+	//! compression is the rowset's, not the column's. A caller to whom it matters asks RowsetLayout::compression.
 	bool Vardecimal() const {
 		return offset < 0 && (xtype == 106 || xtype == 108);
 	}
