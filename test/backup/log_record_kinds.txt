@@ -24,6 +24,10 @@ LOP_XACT_CKPT|LCX_CTR_ABORTED|ignored|a checkpoint's list of the aborted transac
 LOP_XACT_CKPT|LCX_CTR_NEST_ABORTED|ignored|the same of the rollbacks to a savepoint (no page)
 LOP_ABORT_XACT|LCX_CTR_ABORTED|ignored|a rollback that leaves its rows on the pages (accelerated database recovery; no page)
 LOP_CTR_NEST_ABORT|LCX_NULL|ignored|a rollback to a savepoint that leaves its rows on the pages (accelerated database recovery; no page)
+LOP_FORGET_XACT|LCX_CTR_XACT_CLEANUP|ignored|accelerated database recovery's transaction bookkeeping (adr_chain, adr_on: no allocation unit, no page of the database)
+LOP_FORGET_XACT|LCX_TRY_TRANSITION_TO_NON_CTR|ignored|the same (adr_chain)
+LOP_SLOG_CKPT|LCX_NULL|ignored|a checkpoint's record of the secondary log (accelerated database recovery; no page)
+LOP_CSI_DBMP_INVALIDATION|LCX_NULL|ignored|met under accelerated database recovery (adr_chain: no allocation unit, no page of the database)
 LOP_BUF_WRITE|LCX_NULL|ignored|a buffer written (no page change)
 LOP_INVALIDATE_CACHE|LCX_NULL|ignored|DDL's metadata cache invalidated (no page)
 LOP_SHRINK_NOOP|LCX_NULL|ignored|a no-op record (no page change)
@@ -57,6 +61,11 @@ LOP_MODIFY_COLUMNS|LCX_HEAP|redone|D2
 LOP_MODIFY_COLUMNS|LCX_CLUSTERED|redone|D2
 LOP_DELETE_SPLIT|LCX_CLUSTERED|redone|D2: a split's rows moved off the page
 LOP_EXPUNGE_ROWS|LCX_CLUSTERED|redone|D2: a ghost removed
+LOP_REVERT_ROW|LCX_HEAP|redone|a row put back as an aborted transaction found it (accelerated database recovery, 2022 on)
+LOP_REVERT_ROW|LCX_CLUSTERED|redone|the same of a clustered table's row
+LOP_REVERT_ROW|LCX_TEXT_MIX|redone|the same of a LOB fragment
+LOP_STRIP_VERSION_INFO|LCX_REMOVE_VERSION_INFO|redone|a page's rows cleaned of their versions (accelerated database recovery)
+LOP_INSERT_ROWS|LCX_OFF_ROW_PVS|redone|a row of the persistent version store (accelerated database recovery)
 LOP_COMPRESSION_INFO|LCX_CLUSTERED|redone|a PAGE page's compression information (spec 090 PR 4c)
 LOP_MODIFY_HEADER|LCX_HEAP|redone|D12 (C2a): a page header field at its offset (links, pminlen, type)
 LOP_FORMAT_PAGE|LCX_BULK_OPERATION_PAGE|redone|D12: a bulk operation's page laid out empty, its rows its unit's
@@ -78,6 +87,7 @@ LOP_MODIFY_ROW|LCX_INDEX_LEAF|ignored|a nonclustered index's row changed in plac
 LOP_DELETE_SPLIT|LCX_INDEX_LEAF|ignored|a nonclustered index's split
 LOP_DELETE_SPLIT|LCX_INDEX_INTERIOR|ignored|an index interior page's split (the oracle lane's load and fuzzy fixtures, 2017 - 2025)
 LOP_EXPUNGE_ROWS|LCX_INDEX_LEAF|ignored|a nonclustered index's ghost removed
+LOP_REVERT_ROW|LCX_INDEX_LEAF|ignored|a nonclustered index's row put back (accelerated database recovery)
 LOP_MODIFY_HEADER|LCX_INDEX_LEAF|ignored|a nonclustered index page's header
 LOP_MODIFY_HEADER|LCX_INDEX_INTERIOR|ignored|an index interior page's header
 LOP_INSYSXACT|LCX_INDEX_LEAF|ignored|a system transaction's marker
