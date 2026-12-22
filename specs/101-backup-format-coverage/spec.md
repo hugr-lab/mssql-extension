@@ -1125,13 +1125,14 @@ lane; the lane's stored 2017, 2019 and 2022 backups of `in_memory` read here to 
   catalog's.
 - **B6:** `mssql_backup_tables.is_memory_optimized`; `row_count` stays NULL (the catalog has none). `_mssql_rid` is
   0x04, BeginTs and seq; `_mssql_page`, `_mssql_page_lsn` and `_mssql_lob` are NULL.
-- **Not read, by name:** checkpoint files encrypted under TDE (B-2); a log version, and the change functions' rows (B-3).
+- **Not read, by name:** checkpoint files encrypted under TDE (B-2); a log version, and the change functions' rows (B-3). Until then
+  `mssql_backup_apply` skips every memory-optimized table by name, whatever its `unrecoverable` policy, never the step.
 - **TDE (measured on 2022 and 2025, not on 2017 / 2019; the review of #863):** only a backup WITH neither COMPRESSION nor CHECKSUM carries the
   checkpoint files encrypted, as they lie on disk. One WITH either carries them decrypted and flags those the server
   decrypted in the tree: kind 0x11, a file (1) with 0x10. Step A refused such a backup whole for that kind; its
   memory-optimized tables are read. So are those of a database whose TDE was turned off, its files decrypted.
   `mssql_backup_tables` says `decodable` false, with the reason, only where a live file is encrypted (its first
-  segment's u32 @28), so `mssql_backup_apply` skips the table, not the step. Fixture `in_memory_tde`.
+  segment's u32 @28), and `mssql_backup_apply` gives that reason. Fixture `in_memory_tde`.
 - **A conversion the reader does not have** reads as NULL with a warning naming the column, its rows read.
 
 Checked against the server, both ways: the fixtures `in_memory`, `in_memory_cci` and `in_memory_alter`; backups taken

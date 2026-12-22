@@ -1143,7 +1143,8 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      versions read anew.
    - A source table with a column named as one the change feed adds (`change_type`, `_mssql_rid`, `_mssql_old_rid`,
      `_mssql_cause`) is skipped with that reason whatever the policy: `mssql_backup_table_changes` would list the name
-     twice, which DuckDB refuses.
+     twice, which DuckDB refuses. So is a memory-optimized table, the changes of whose rows are not listed yet (spec 101
+     B-3).
    - D3 / D4 in `mirror`: a table with row changes reads its change set once into a temporary table (DuckDB lets the
      side transaction write it beside the lake). By key: the removed rows with `_mssql_cause` deleted, then the keys
      removed and not added again, then one `MERGE` of the added rows (`WHEN MATCHED AND` a value differs: a REBUILD's rows

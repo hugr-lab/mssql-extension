@@ -344,7 +344,8 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 		"'datetimeoffset%' THEN epoch_us(TRY_CAST(b AS TIMESTAMPTZ)) WHEN partitioning.parameter_type = "
 		"'datetime2(7)' THEN epoch_ns(TRY_CAST(b AS TIMESTAMP_NS)) // 100 "
 		"WHEN partitioning.parameter_type LIKE '%datetime%' THEN epoch_us(TRY_CAST(b AS TIMESTAMP)) WHEN "
-		"partitioning.parameter_type LIKE '%int' THEN TRY_CAST(b AS BIGINT) END), shape FROM mssql_backup_tables(" +
+		"partitioning.parameter_type LIKE '%int' THEN TRY_CAST(b AS BIGINT) END), shape, is_memory_optimized FROM "
+		"mssql_backup_tables(" +
 		Str(source) + at + " WHERE type = 'U' AND NOT is_ms_shipped AND " + ScopeFilter(scope) + " ORDER BY object_id");
 	std::vector<SourceTable> tables;
 	std::map<int32_t, size_t> by_id;
@@ -353,12 +354,17 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 		t.object_id = Int(row[0]);
 		t.schema_name = Text(row[1]);
 		t.table_name = Text(row[2]);
-		if (Text(row[3]) == "unrecoverable") {
+		if (Bool(row[14])) {
+			// Memory-optimized (spec 101 part 2): no change of its rows is listed yet (step B-3), so nothing could
+			// bring a lake's table on. Asked first: at a version of a log backup its fuzzy_status is unrecoverable, and
+			// it is skipped at every version, named, whatever the unrecoverable policy.
+			t.unreadable = row[5].IsNull() ? std::string("memory-optimized: the changes of its rows are not listed yet")
+										   : Text(row[5]);
+		} else if (Text(row[3]) == "unrecoverable") {
 			t.unrecoverable = true;
 			t.reason = row[5].IsNull() ? Text(row[3]) : Text(row[5]);
 		} else if (!Bool(row[4])) {
-			// A table the scan does not read at all (a memory-optimized one, spec 101 part 2): skipped, named, whatever
-			// the unrecoverable policy -- no later version recovers it.
+			// A table the scan does not read at all: skipped, named, whatever the unrecoverable policy.
 			t.unreadable = row[5].IsNull() ? std::string("the scan does not read it") : Text(row[5]);
 		} else if (Text(row[3]) == "unknown") {
 			t.unrecoverable = true;
