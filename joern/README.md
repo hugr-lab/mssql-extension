@@ -52,7 +52,7 @@ and has no flag to move it.
 
 | Scope | Input | Why |
 |---|---|---|
-| `tds` (default) | `src/tds/**`, `src/connection/instance_resolver.cpp`, `src/codec/staging/{row_stager,column_ops}.cpp` | The code that reads the wire. DuckDB-free — the same isolation finding the fuzz harnesses rely on — so it parses in seconds and the graph carries no DuckDB template noise. 183 files, 2.2k methods, 20k calls. |
+| `tds` (default) | `src/tds/**`, `src/connection/instance_resolver.cpp`, `src/codec/staging/{row_stager,column_ops}.cpp`, and `src/include` less the backup reader's headers (`backup/`, `catalog/backup/`: no file of the scope includes them, and their inline parsers, which `fuzz_backup_*` covers, read as unfuzzed wire parsers in q1 / q9) | The code that reads the wire. DuckDB-free — the same isolation finding the fuzz harnesses rely on — so it parses in seconds and the graph carries no DuckDB template noise. 183 files, 2.2k methods, 20k calls. |
 | `all` | `src/**` | Whole-extension questions (q6 in particular: credentials live in `src/azure/`, `src/connection/`, `mssql_connection_info.cpp`). 285 files, 3k methods, 65k calls. CDT resolves fewer callees inside DuckDB-templated code, so call-graph answers are less trustworthy here. |
 
 The `tds` scope is staged as a tree of symlinks under `joern/out/stage-tds/`,
@@ -66,15 +66,15 @@ are the **baseline**, not a target.
 
 | Id | Query | What it is for | tds | all |
 |---|---|---|---|---|
-| `q1` | Wire-parsing surface inventory | Every method taking a `uint8_t*` buffer or touching the `TokenParser` receive buffer. The set that must never trust a declared length. | 170 | 182 |
-| `q2` | Byte-buffer method that indexes without comparing anything | The convention here is that the parsing method checks `Available()` / its own length parameter itself (`TokenParser::ParseError` is the model). A hit is an exception to that convention — mostly the write path, where the caller sized the buffer. | 15 | 17 |
-| `q3` | Length arithmetic that can lose information | `[wrap]` 32-bit length arithmetic — the **issue #185** class, where `5 + token_length` wrapped and the wrapped sum passed a bounds check it should have failed (PoC `EE FB FF FF FF`). `[trunc]` a length narrowed by a cast to `uint8_t`/`uint16_t`/`uint32_t` — the **issue #181** class. | 28 | 39 |
-| `q4` | Allocation or append sized by a declared length | A server-declared 4 GB length reaching `resize`/`reserve`/`assign` is a remote OOM even when nothing is written out of bounds. | 40 | 58 |
-| `q5` | *(dataflow)* fuzz entry-point parameter → copy size or index | Taint from the harness entry points to a `memcpy` size or an array index. Candidate fuzz seeds, not bugs. | 14 | 16 |
+| `q1` | Wire-parsing surface inventory | Every method taking a `uint8_t*` buffer or touching the `TokenParser` receive buffer. The set that must never trust a declared length. | 207 | 474 |
+| `q2` | Byte-buffer method that indexes without comparing anything | The convention here is that the parsing method checks `Available()` / its own length parameter itself (`TokenParser::ParseError` is the model). A hit is an exception to that convention — mostly the write path, where the caller sized the buffer. | 19 | 48 |
+| `q3` | Length arithmetic that can lose information | `[wrap]` 32-bit length arithmetic — the **issue #185** class, where `5 + token_length` wrapped and the wrapped sum passed a bounds check it should have failed (PoC `EE FB FF FF FF`). `[trunc]` a length narrowed by a cast to `uint8_t`/`uint16_t`/`uint32_t` — the **issue #181** class. | 29 | 116 |
+| `q4` | Allocation or append sized by a declared length | A server-declared 4 GB length reaching `resize`/`reserve`/`assign` is a remote OOM even when nothing is written out of bounds. | 35 | 176 |
+| `q5` | *(dataflow)* fuzz entry-point parameter → copy size or index | Taint from the harness entry points (`harnessEntryNames` in `scan.sc`: the functions of `src/` each harness in `fuzz/` calls) to a `memcpy` size or an array index. Candidate fuzz seeds, not bugs. | 182 | 583 |
 | `q6` | Credential inside a log, exception or format expression | Spec 047 T028a ("the ATTACH error path must never echo a password") and the `mssql_pool_stats` redaction gate, as a query. Needs the `all` scope. | 0 | 2 |
-| `q7` | Socket/TLS call with a discarded return value | `recv`/`poll`/`SSL_*` return a count or an error that has to be read. | 16 | 16 |
-| `q8` | Type-punning cast to a multi-byte pointer | Reading wire bytes through a `uint32_t*`/`char16_t*` is unaligned-access UB that UBSan only reports if an input reaches the site. | 8 | 14 |
-| `q9` | Parsing method not reachable from any fuzz entry point | The call-graph answer to "what does `fuzz/` not cover". | 152 | 164 |
+| `q7` | Socket/TLS call with a discarded return value | `recv`/`poll`/`SSL_*` return a count or an error that has to be read. | 15 | 17 |
+| `q8` | Type-punning cast to a multi-byte pointer | Reading wire bytes through a `uint32_t*`/`char16_t*` is unaligned-access UB that UBSan only reports if an input reaches the site. | 8 | 16 |
+| `q9` | Parsing method not reachable from any fuzz entry point | The call-graph answer to "what does `fuzz/` not cover": a walk of the callees from the same entry points, a call Joern left unresolved followed by name. | 117 | 54 |
 
 A full run of either scope takes about six seconds once the CPG exists.
 
@@ -104,9 +104,14 @@ the entries themselves:
   `TCP_KEEPCNT`), which is plausibly deliberate best-effort but is the whole
   point of the lane: they appeared as four new lines when this branch was rebased
   onto a newer `main`, which is what a report diff is supposed to show.
-- **q9 = 152** is mostly honest: the BCP encoders and the row stager's append
+- **q9 = 117** is mostly honest: the BCP encoders and the row stager's append
   side never see wire bytes. What to look for is a *read*-path method in that
-  list.
+  list. What the walk still cannot follow is a constructor (`Huffman`,
+  `StringDictionary`, the `Reader` classes), a call through a virtual or a
+  `std::function`, and a template instance -- most of the `all` scope's 54.
+  Its entry list is `harnessEntryNames` in `scan.sc`: a harness added to
+  `fuzz/` goes there too, and the report's header names an entry it no longer
+  finds (`NOT FOUND -- renamed?`).
 
 ## Reviewing the results
 
