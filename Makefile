@@ -1709,6 +1709,11 @@ test-backup-golden:
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/in_memory_alter
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 60 $(PROJ_DIR)test/data/backup/in_memory_cci
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/init_over
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/adr
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/adr_on
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/adr_columnstore
+	python3 -I $(PROJ_DIR)test/backup/compare_catalog.py --duckdb build/release/duckdb --min-fields 1000 $(PROJ_DIR)test/data/backup/adr
+	python3 -I $(PROJ_DIR)test/backup/compare_catalog.py --duckdb build/release/duckdb --min-fields 1000 $(PROJ_DIR)test/data/backup/adr_columnstore
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 60 $(PROJ_DIR)test/data/backup/clr
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 60 $(PROJ_DIR)test/data/backup/clr_types
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 60 $(PROJ_DIR)test/data/backup/tail_window

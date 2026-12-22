@@ -889,6 +889,7 @@ for fixture in ${FIXTURES}; do
 		;;
 	adr_columnstore_drop)
 		# An aborted DROP COLUMN of a clustered columnstore, which a restored database cannot read (see the script).
+		extras+=("adr_columnstore_drop_full.before.txt")
 		sets+=("adr_columnstore_drop_full|adr_columnstore_drop_full.bak")
 		;;
 	table_kinds)

@@ -1,0 +1,5 @@
+ao_full|ao_full.bak
+ao_log1|ao_log1.trn
+ao_log2|ao_log2.trn
+ao_log3|ao_log3.trn
+ao_log4|ao_log4.trn

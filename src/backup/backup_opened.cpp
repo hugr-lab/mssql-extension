@@ -1725,7 +1725,8 @@ std::shared_ptr<const OpenedBackup::CheckpointDeks> OpenedBackup::ReadCheckpoint
 	const auto *file = FindCheckpointFile(files, guid);
 	// The root is in clear (measured). It names a DEK where its database had one; else no file is encrypted.
 	if (file && (headers_->Tde() || !ReadCheckpointSeal(*file).wrapped.empty())) {
-		for (const auto &entry : ReadCheckpointRoot(files, guid).files) {
+		const CheckpointRoot checkpoint = ReadCheckpointRoot(files, guid);
+		for (const auto &entry : checkpoint.files) {
 			file = entry.to == CHECKPOINT_NONE ? FindCheckpointFile(files, entry.guid) : nullptr;
 			if (!file) {
 				continue;
@@ -1735,7 +1736,12 @@ std::shared_ptr<const OpenedBackup::CheckpointDeks> OpenedBackup::ReadCheckpoint
 				continue;
 			}
 			if (seal.wrapped.empty()) {
-				continue;  // named by the read that meets it (CheckpointReader), a table without it being read
+				std::string &keyless =
+					entry.kind == CheckpointKind::LARGE_DATA ? found->keyless_large : found->keyless_rows;
+				if (keyless.empty()) {
+					keyless = file->path;
+				}
+				continue;
 			}
 			size_t at = 0;
 			while (at < found->deks.size() && found->deks[at].wrapped != seal.wrapped) {
@@ -1749,10 +1755,42 @@ std::shared_ptr<const OpenedBackup::CheckpointDeks> OpenedBackup::ReadCheckpoint
 			}
 			found->files[entry.guid] = at;
 		}
+		if (!found->keyless_rows.empty() || !found->keyless_large.empty()) {
+			std::set<uint32_t> large;
+			for (const auto &table : checkpoint.tables) {
+				if (table.fixed_schema == XTP_LARGE_SCHEMA) {
+					large.insert(table.xtp_id);
+				}
+			}
+			for (const auto &table : checkpoint.tables) {
+				if (table.fixed_schema != 0) {
+					continue;
+				}
+				if (!table.durable) {
+					found->schema_only.insert(table.object_id);
+				}
+				for (const auto &column : table.columns) {
+					if (large.count(column.off_row_table_id)) {
+						found->large.insert(table.object_id);
+					}
+				}
+			}
+		}
 	}
 	known = std::move(found);
 	std::atomic_store(&checkpoint_deks_, known);
 	return known;
+}
+
+std::string OpenedBackup::InMemoryKeyless(int32_t object_id) const {
+	const auto known = ReadCheckpointDeks();
+	if (known->schema_only.count(object_id)) {
+		return std::string();
+	}
+	const std::string &file =
+		known->keyless_rows.empty() && known->large.count(object_id) ? known->keyless_large : known->keyless_rows;
+	return file.empty() ? file
+						: "its rows are not read: checkpoint file " + file + " is encrypted under TDE and names no DEK";
 }
 
 void OpenedBackup::RequireCheckpointKeys(ClientContext &context) const {

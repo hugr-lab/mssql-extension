@@ -1096,12 +1096,17 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 			}
 			state.sealed_asked = true;
 		}
+		std::string unread;
+		if (state.sealed_asked && model.tables[state.next].memory_optimized && model.tables[state.next].decodable) {
+			unread = !state.in_memory_unread.empty()
+						 ? state.in_memory_unread
+						 : state.catalog->opened.backup->InMemoryKeyless(model.tables[state.next].object_id);
+		}
 		std::vector<Value> row =
-			data.listing == Listing::Tables
-				? TableRow(model.tables[state.next], tail, *state.catalog->pages->store,
-						   state.catalog->opened.backup->Fuzziness(), records, page_budget, hold, data.forms,
-						   state.catalog->opened.backup->Headers().Tde(),
-						   ListedStatus(context, state, model.tables[state.next]), state.in_memory_unread)
+			data.listing == Listing::Tables ? TableRow(model.tables[state.next], tail, *state.catalog->pages->store,
+													   state.catalog->opened.backup->Fuzziness(), records, page_budget,
+													   hold, data.forms, state.catalog->opened.backup->Headers().Tde(),
+													   ListedStatus(context, state, model.tables[state.next]), unread)
 			: data.listing == Listing::Views
 				// Under recovery a view's definition is the final catalog's, read through the recovered pages.
 				? ViewRow(state.stage ? *state.stage->store : *state.catalog->pages->store, model,

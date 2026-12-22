@@ -1,17 +1,22 @@
 // Fuzz harness: a memory-optimized table's bytes in a backup (spec 101 part 2 step B), DuckDB-free. The first byte
 // picks what the rest is: a LOP_HK record of the log (ForEachInMemoryOp), a DATA file's chunk of rows, a LARGE DATA
 // file's of pieces, a table's description (ParseTableDescription) and a row read through it as its own columns, or a
-// value converted between two types (InMemoryConversion). Checked beyond "no crash": what an operation, a row or a
-// piece points at lies inside the input, and a value is the same twice. A refusal is a FormatError. The input sits in a
-// buffer of its own size, so ASan sees a read past it. Seeds: the in_memory_alter fixture's
-// (fuzz/corpus/backup_in_memory).
+// value converted between two types (InMemoryConversion), or a checkpoint file in clear or under a DEK
+// (CheckpointFile). Checked beyond "no crash": what an operation, a row or a piece points at lies inside the input,
+// and a value is the same twice. A refusal is a FormatError. The input sits in a buffer of its own size, so ASan sees
+// a read past it. Seeds (fuzz/corpus/backup_in_memory): the in_memory_alter fixture's; file_*, made of its rows and
+// pieces.
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "backup/backup_bytes.hpp"
+#include "backup/backup_checkpoint.hpp"
+#include "backup/backup_crypto.hpp"
 #include "backup/backup_in_memory.hpp"
 
 using namespace duckdb::mssql::backup;
@@ -112,6 +117,87 @@ void Row(const std::vector<uint8_t> &input) {
 	}
 }
 
+static volatile size_t g_sink = 0;
+
+//! Its first and last byte read.
+void Touch(const uint8_t *data, size_t size) {
+	if (size > 0) {
+		g_sink = g_sink + data[0] + data[size - 1];
+	}
+}
+
+bool NextChunk(CheckpointReader &reader, const uint8_t *&data, size_t &size) {
+	try {
+		return reader.NextChunk(data, size);
+	} catch (FormatError &) {
+		return false;
+	}
+}
+
+//! A checkpoint file: a byte of its kind (bits 0 - 1) and whether it is under the DEK (bit 2), the first 512 bytes of
+//! its 4096-byte header block, its segments. The DEK is AES-256, its bytes 0 - 31.
+void CheckpointFile(const std::vector<uint8_t> &input) {
+	constexpr size_t HEAD = 512;
+	if (input.size() < 1 + HEAD) {
+		return;
+	}
+	std::vector<uint8_t> bytes(input.begin() + 1, input.begin() + 1 + HEAD);
+	bytes.resize(4096);
+	bytes.insert(bytes.end(), input.begin() + 1 + HEAD, input.end());
+	const MemoryAccess stream("the input", bytes.data(), bytes.size());
+	ContainerFile file;
+	file.path = "the file";
+	file.size = bytes.size();
+	ContainerPiece piece;
+	piece.length = bytes.size();
+	piece.stream = &stream;
+	file.pieces.push_back(piece);
+	ReadCheckpointSeal(file);
+	if (input[0] & 4) {
+		auto key = std::make_shared<ContentKey>();
+		key->key = SecretBytes(32);
+		for (uint8_t i = 0; i < 32; i++) {
+			key->key.data()[i] = i;
+		}
+		file.key = std::move(key);
+	}
+	const auto kind = static_cast<CheckpointKind>(1 + (input[0] & 3));
+	// Each chunk read alone is the chunk its segment gives: never refused, which is outside what is caught.
+	{
+		CheckpointReader reader(file, kind);
+		const uint8_t *data = nullptr;
+		size_t size = 0;
+		while (NextChunk(reader, data, size)) {
+			std::vector<uint8_t> alone(CHECKPOINT_CHUNK_HEADER + size);
+			try {
+				ReadCheckpointChunks(file, reader.SegmentOffset(), reader.ChunkOffset(), alone.data(), alone.size());
+			} catch (FormatError &) {
+				Require(false);
+			}
+			Require(std::memcmp(alone.data() + CHECKPOINT_CHUNK_HEADER, data, size) == 0);
+			if (kind == CheckpointKind::LARGE_DATA) {
+				try {
+					ForEachCheckpointPiece(data, size,
+										   [&](const CheckpointPiece &piece) { Touch(piece.data, piece.size); });
+				} catch (FormatError &) {
+				}
+			}
+		}
+	}
+	CheckpointReader reader(file, kind);
+	if (kind == CheckpointKind::DELTA) {
+		CheckpointDelta delta;
+		while (reader.NextDelta(delta)) {
+			g_sink = g_sink + delta.seq;
+		}
+	} else if (kind != CheckpointKind::LARGE_DATA) {
+		CheckpointRow row;
+		while (reader.NextRow(row)) {
+			Touch(row.row, row.size);
+		}
+	}
+}
+
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -120,7 +206,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 	}
 	const std::vector<uint8_t> input(data + 1, data + size);
 	try {
-		switch (data[0] % 5) {
+		switch (data[0] % 6) {
 		case 0:
 			ForEachInMemoryOp(input.data(), input.size(), "the record",
 							  [&](const InMemoryOp &op) { Inside(input, op.data, op.size); });
@@ -135,6 +221,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 			break;
 		case 3:
 			Row(input);
+			break;
+		case 5:
+			CheckpointFile(input);
 			break;
 		default:
 			Convert(input.data(), input.size());

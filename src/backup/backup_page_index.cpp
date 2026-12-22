@@ -36,6 +36,9 @@ static constexpr uint8_t PAGE_FLAG_ENCRYPTED_HIGH = 0x08 | 0x04;
 static constexpr size_t PAGE_CHECKSUM_AT = 60;
 static constexpr size_t PAGE_CLEAR_CHECKSUM_AT = 64;
 static constexpr uint32_t GAM_PAGE = 2;
+static constexpr uint32_t SGAM_PAGE = 3;
+static constexpr uint32_t DCM_PAGE = 6;
+static constexpr uint32_t BCM_PAGE = 7;
 static constexpr uint8_t PAGE_FLAG_CHECKSUM_HIGH = 0x02;  // m_flagBits 0x0200: PAGE_VERIFY CHECKSUM's
 // The fields of a page header the map reads: version @0, m_type @1, m_pageId @32, m_fileId @36.
 static constexpr size_t HEADER_READ = 40;
@@ -2349,34 +2352,62 @@ void PageIndex::DecryptUnits(ExtentCopy &out, bool verify, uint32_t family) cons
 	}
 }
 
-//! A TDE page's bytes past its header, decrypted in place.
-static void DecryptBody(const ContentKey &key, uint8_t *page) {
+//! A TDE page decrypted in place: its bytes past the header, then the header.
+static void DecryptWhole(const ContentKey &key, uint8_t *page) {
 	uint8_t iv[16] = {};
 	std::memcpy(iv, page + 32, 4);		// m_pageId's page number
 	std::memcpy(iv + 4, page + 36, 2);	// and its file id
 	DecryptCbc(key, iv, page + PAGE_CLEAR_HEADER, PAGE_SIZE - PAGE_CLEAR_HEADER);
+	// Then the header as the server writes a page it decrypted (E4c): so a page reads the same from either
+	// form of backup.
+	page[PAGE_FLAG_BITS_HIGH] &= static_cast<uint8_t>(~PAGE_FLAG_ENCRYPTED_HIGH);
+	std::memcpy(page + PAGE_CHECKSUM_AT, page + PAGE_CLEAR_CHECKSUM_AT, 4);
+	std::memset(page + PAGE_CLEAR_CHECKSUM_AT, 0, 4);
+}
+
+static bool HasChecksum(const uint8_t *page) {
+	return (page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_CHECKSUM_HIGH) != 0;
+}
+
+static bool ChecksumHolds(const uint8_t *page) {
+	const uint32_t stored = static_cast<uint32_t>(page[60]) | static_cast<uint32_t>(page[61]) << 8 |
+							static_cast<uint32_t>(page[62]) << 16 | static_cast<uint32_t>(page[63]) << 24;
+	return PageChecksum(page) == stored;
 }
 
 void PageIndex::FindKeyFlag() {
-	PageLocation at;
-	if (!page_key_ || !(base_ ? LocateOnce(1, GAM_PAGE, at) : Locate(1, GAM_PAGE, at, true)) ||
-		at.block != PageLocation::NO_BLOCK) {
+	if (!page_key_) {
 		return;
 	}
-	std::vector<uint8_t> page(PAGE_SIZE);
-	families_[at.family].stream->ReadAt(at.offset, page.data(), PAGE_SIZE);
-	const uint8_t flag = page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH;
-	if (page[0] != PAGE_HEADER_VERSION || (flag != 0x08 && flag != 0x04)) {
-		return;
-	}
-	DecryptBody(*page_key_, page.data());
-	// Its first record's status and size, 94 bytes, and the slots of its two records (2022 and 2025 measured).
+	// The first record's status and size, 94 bytes, and the slots of the page's two records: the same in all four on
+	// 2017, 2019, 2022 and 2025 (measured).
 	static constexpr uint8_t RECORD[] = {0x00, 0x00, 0x5E, 0x00};
 	static constexpr uint8_t SLOTS[] = {0xBE, 0x00, 0x60, 0x00};
-	// Not so: under an earlier DEK itself (the server re-encrypts it among the first), or another form: not known.
-	if (std::memcmp(&page[PAGE_CLEAR_HEADER], RECORD, sizeof(RECORD)) == 0 &&
-		std::memcmp(&page[PAGE_SIZE - sizeof(SLOTS)], SLOTS, sizeof(SLOTS)) == 0) {
-		key_flag_ = flag;
+	uint8_t earlier = 0;
+	for (const uint32_t id : {GAM_PAGE, SGAM_PAGE, DCM_PAGE, BCM_PAGE}) {
+		PageLocation at;
+		const bool expected = id == GAM_PAGE;
+		if (!(base_ ? LocateOnce(1, id, at) : Locate(1, id, at, expected)) || at.block != PageLocation::NO_BLOCK) {
+			continue;
+		}
+		std::vector<uint8_t> page(PAGE_SIZE);
+		families_[at.family].stream->ReadAt(at.offset, page.data(), PAGE_SIZE);
+		const uint8_t flag = page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH;
+		if (page[0] != PAGE_HEADER_VERSION || (flag != 0x08 && flag != 0x04)) {
+			continue;
+		}
+		DecryptWhole(*page_key_, page.data());
+		if ((HasChecksum(page.data()) && ChecksumHolds(page.data())) ||
+			(std::memcmp(&page[PAGE_CLEAR_HEADER], RECORD, sizeof(RECORD)) == 0 &&
+			 std::memcmp(&page[PAGE_SIZE - sizeof(SLOTS)], SLOTS, sizeof(SLOTS)) == 0)) {
+			key_flag_ = flag;
+			return;
+		}
+		earlier |= flag;
+	}
+	// Not one of them under the DEK: the server had not come to them yet, their flag is the earlier DEK's.
+	if (earlier == 0x08 || earlier == 0x04) {
+		key_flag_ = PAGE_FLAG_ENCRYPTED_HIGH ^ earlier;
 	}
 }
 
@@ -2402,19 +2433,12 @@ void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const {
 								  "re-encrypted the database after its DEK was regenerated)",
 							  file, id);
 	}
-	DecryptBody(*page_key_, page);
-	// Then the header as the server writes a page it decrypted (E4c): so a page reads the same from either
-	// form of backup.
-	page[PAGE_FLAG_BITS_HIGH] &= static_cast<uint8_t>(~PAGE_FLAG_ENCRYPTED_HIGH);
-	std::memcpy(page + PAGE_CHECKSUM_AT, page + PAGE_CLEAR_CHECKSUM_AT, 4);
-	std::memset(page + PAGE_CLEAR_CHECKSUM_AT, 0, 4);
+	DecryptWhole(*page_key_, page);
 	// CBC under no padding takes any key: a page under another DEK decrypts to bytes all the same. Its checksum
 	// tells (review of #670, D7: a wrong key is never garbage pages). A page with no checksum (PAGE_VERIFY NONE
 	// or TORN_PAGE_DETECTION) is taken as decrypted: nothing in it to check.
-	if (page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_CHECKSUM_HIGH) {
-		const uint32_t stored = static_cast<uint32_t>(page[60]) | static_cast<uint32_t>(page[61]) << 8 |
-								static_cast<uint32_t>(page[62]) << 16 | static_cast<uint32_t>(page[63]) << 24;
-		if (PageChecksum(page) != stored) {
+	if (HasChecksum(page)) {
+		if (!ChecksumHolds(page)) {
 			// Named as it was asked for: the header's own id is in the bytes that just failed (review of #670),
 			// added when it says otherwise.
 			const uint32_t claimed = static_cast<uint32_t>(page[32]) | static_cast<uint32_t>(page[33]) << 8 |

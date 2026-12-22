@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <string>
@@ -63,6 +64,56 @@ static std::string Trim(std::string s) {
 		s.pop_back();
 	}
 	return s;
+}
+
+//! Pages under two DEKs (spec 087, a backup taken while the server re-encrypts): the flag of the current one's told by
+//! the allocation pages (FindKeyFlag), a page with the other flag refused, one with no checksum too.
+static void RotatedDek(const PrivateKey &enc_key) {
+	const auto original = Load("test/data/backup/in_memory_tde/in_memory_tde_rotated.bak");
+	// Every copy of page 1:`page` the backup carries: a later data pass writes some again.
+	auto each = [&](std::vector<uint8_t> &bytes, uint32_t page, const std::function<void(uint8_t *)> &change) {
+		size_t copies = 0;
+		for (size_t at = 0; at + PAGE_SIZE <= bytes.size(); at += 512) {
+			uint32_t id = 0;
+			std::memcpy(&id, &bytes[at + 32], 4);
+			if (bytes[at] == 1 && (bytes[at + 5] & 0x0C) && id == page && bytes[at + 36] == 1 && bytes[at + 37] == 0) {
+				change(&bytes[at]);
+				copies++;
+			}
+		}
+		Check(copies > 0,
+			  "rotated: page 1:" + std::to_string(page) + ", " + std::to_string(copies) + " copies changed");
+	};
+	auto read = [&](const std::vector<uint8_t> &bytes, bool other_dek, uint32_t page) {
+		MemoryAccess file("rotated", bytes.data(), bytes.size());
+		PageIndex index = BuildPageIndex(file, WalkMtf(file), true);
+		std::vector<uint8_t> boot, out;
+		index.ReadPage(1, 9, boot, true);
+		uint32_t wrapped = 0;
+		std::memcpy(&wrapped, boot.data() + 936, 4);
+		auto dek = std::make_shared<ContentKey>(UnwrapContentKey(enc_key, boot.data() + 940, wrapped, "rotated"));
+		if (other_dek) {
+			dek->key.data()[0] ^= 0x5A;
+		}
+		index.SetPageKey(dek);
+		index.FindKeyFlag();
+		return ErrorOf([&]() { index.ReadPage(1, page, out, true); });
+	};
+	const std::string earlier = "is encrypted (TDE) under an earlier DEK";
+	Check(read(original, false, 19).empty(), "rotated: page 1:19 decrypted under the current DEK");
+	auto bytes = original;
+	each(bytes, 19, [](uint8_t *page) { page[5] ^= 0x0C; });
+	Check(read(bytes, false, 19).find(earlier) != std::string::npos,
+		  "rotated: a page with the other DEK's flag refused");
+	each(bytes, 2, [](uint8_t *page) { page[100] ^= 0xFF; });
+	Check(read(bytes, false, 19).find(earlier) != std::string::npos && read(bytes, false, 20).empty(),
+		  "rotated: the GAM page damaged, the SGAM page tells the flag");
+	// Before the server re-encrypted the allocation pages: every page is under a DEK other than the one named.
+	bytes = original;
+	each(bytes, 19, [](uint8_t *page) { page[5] &= static_cast<uint8_t>(~0x02); });
+	Check(read(bytes, false, 19).empty(), "rotated: a page with no checksum decrypted");
+	Check(read(bytes, true, 19).find(earlier) != std::string::npos,
+		  "rotated: no allocation page under the DEK, a page with no checksum refused");
 }
 
 int main() {
@@ -270,10 +321,11 @@ int main() {
 					}
 				}
 				Check(data_pages > 0 && refused == data_pages,
-					  "under a wrong DEK every encrypted page is refused by its checksum (" + std::to_string(refused) +
-						  " of " + std::to_string(data_pages) + "), none read as garbage");
+					  "under a wrong DEK every encrypted page is refused (" + std::to_string(refused) + " of " +
+						  std::to_string(data_pages) + "), none read as garbage");
 			}
 		}
+		RotatedDek(enc_key);
 		{
 			// tde_sample_xpress: a TDE database's compressed backup, the DEK in its container header (E4c).
 			const auto bytes = Load(dir + "/tde_sample_xpress.bak");

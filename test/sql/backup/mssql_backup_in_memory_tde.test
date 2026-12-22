@@ -75,6 +75,45 @@ d	true
 m	true
 s_only	true
 
+# --- a live checkpoint file encrypted, its header naming no DEK (its u32 20 zeroed) ---
+# The listing and the scan agree, table by table. First the file of the rows, then that of the MAX values, which m has.
+
+statement ok
+CREATE SECRET in_memory_tde_patched (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE '__TEST_DIR__/');
+
+statement ok
+COPY (SELECT content[1:4255846] || '\x00\x00\x00\x00'::BLOB || content[4255851:] FROM read_blob('test/data/backup/in_memory_tde/in_memory_tde_full.bak'))
+TO '__TEST_DIR__/keyless_rows.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content[1:4304998] || '\x00\x00\x00\x00'::BLOB || content[4305003:] FROM read_blob('test/data/backup/in_memory_tde/in_memory_tde_full.bak'))
+TO '__TEST_DIR__/keyless_large.bak' (FORMAT blob);
+
+foreach file keyless_rows keyless_large
+
+query TTT
+SELECT table_name, decodable, reason LIKE 'its rows are not read: checkpoint file %.hkckp is encrypted under TDE and names no DEK'
+FROM mssql_backup_tables('__TEST_DIR__/{file}.bak') WHERE schema_name = 'dbo' ORDER BY 1;
+----
+d	true	NULL
+m	false	true
+s_only	true	NULL
+
+statement error
+SELECT sum(length(s)) FROM mssql_backup_scan('__TEST_DIR__/{file}.bak', 'dbo', 'm');
+----
+encrypted under TDE, and its DEK was not selected
+
+query II
+SELECT (SELECT count(*) FROM mssql_backup_scan('__TEST_DIR__/{file}.bak', 'dbo', 'd')),
+	(SELECT count(*) FROM mssql_backup_scan('__TEST_DIR__/{file}.bak', 'dbo', 's_only'));
+----
+200	0
+
+endloop
+
 # --- the DEK regenerated (AES_256 to AES_128), then wrapped by a second certificate, rows written after each ---
 # Its checkpoint files lie under both DEKs and both certificates; its pages under the second DEK, marked by a flag of
 # its own (0x0400, the first's 0x0800). The first certificate's secret alone does not open it.
