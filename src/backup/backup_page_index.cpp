@@ -24,15 +24,18 @@ namespace backup {
 static constexpr uint64_t GROUP_BYTES = static_cast<uint64_t>(PAGE_SIZE) * PAGES_PER_EXTENT;
 static constexpr uint8_t PAGE_HEADER_VERSION = 1;
 static constexpr uint8_t PAGE_TYPE_PAD = 101;
-// Spec 087 (TDE): the 96-byte header every page keeps in clear; m_flagBits (u16 @4) bit 0x0800 marks a
+// Spec 087 (TDE): the 96-byte header every page keeps in clear; m_flagBits (u16 @4) bit 0x0800 or 0x0400 marks a
 // page TDE encrypted (every page but the boot page and the file header, 376 of 376 pages of tde_small;
 // E4c); the checksum of the page as stored @60, of the page in clear @64 (E4c: a TDE database's
 // compressed backup holds its pages in clear, flag clear, that checksum @60 and zero @64).
 static constexpr size_t PAGE_CLEAR_HEADER = 96;
 static constexpr size_t PAGE_FLAG_BITS_HIGH = 5;
-static constexpr uint8_t PAGE_FLAG_ENCRYPTED_HIGH = 0x08;
+// Two bits, one a DEK: a database's first DEK marks its pages 0x0800, ALTER DATABASE ENCRYPTION KEY REGENERATE's
+// 0x0400, the next 0x0800 again (spec 101 part 2 step B-2, 2022 and 2025 measured).
+static constexpr uint8_t PAGE_FLAG_ENCRYPTED_HIGH = 0x08 | 0x04;
 static constexpr size_t PAGE_CHECKSUM_AT = 60;
 static constexpr size_t PAGE_CLEAR_CHECKSUM_AT = 64;
+static constexpr uint32_t GAM_PAGE = 2;
 static constexpr uint8_t PAGE_FLAG_CHECKSUM_HIGH = 0x02;  // m_flagBits 0x0200: PAGE_VERIFY CHECKSUM's
 // The fields of a page header the map reads: version @0, m_type @1, m_pageId @32, m_fileId @36.
 static constexpr size_t HEADER_READ = 40;
@@ -2306,6 +2309,37 @@ void PageIndex::DecryptUnits(ExtentCopy &out, bool verify, uint32_t family) cons
 	}
 }
 
+//! A TDE page's bytes past its header, decrypted in place.
+static void DecryptBody(const ContentKey &key, uint8_t *page) {
+	uint8_t iv[16] = {};
+	std::memcpy(iv, page + 32, 4);		// m_pageId's page number
+	std::memcpy(iv + 4, page + 36, 2);	// and its file id
+	DecryptCbc(key, iv, page + PAGE_CLEAR_HEADER, PAGE_SIZE - PAGE_CLEAR_HEADER);
+}
+
+void PageIndex::FindKeyFlag() {
+	PageLocation at;
+	if (!page_key_ || !(base_ ? LocateOnce(1, GAM_PAGE, at) : Locate(1, GAM_PAGE, at, true)) ||
+		at.block != PageLocation::NO_BLOCK) {
+		return;
+	}
+	std::vector<uint8_t> page(PAGE_SIZE);
+	families_[at.family].stream->ReadAt(at.offset, page.data(), PAGE_SIZE);
+	const uint8_t flag = page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH;
+	if (page[0] != PAGE_HEADER_VERSION || (flag != 0x08 && flag != 0x04)) {
+		return;
+	}
+	DecryptBody(*page_key_, page.data());
+	// Its first record's status and size, 94 bytes, and the slots of its two records (2022 and 2025 measured).
+	static constexpr uint8_t RECORD[] = {0x00, 0x00, 0x5E, 0x00};
+	static constexpr uint8_t SLOTS[] = {0xBE, 0x00, 0x60, 0x00};
+	// Not so: under an earlier DEK itself (the server re-encrypts it among the first), or another form: not known.
+	if (std::memcmp(&page[PAGE_CLEAR_HEADER], RECORD, sizeof(RECORD)) == 0 &&
+		std::memcmp(&page[PAGE_SIZE - sizeof(SLOTS)], SLOTS, sizeof(SLOTS)) == 0) {
+		key_flag_ = flag;
+	}
+}
+
 void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const {
 	// The 96-byte header stays in clear: version 1, its flag saying the rest is encrypted; a zero unit
 	// (version 0) is no page.
@@ -2319,13 +2353,16 @@ void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const {
 							static_cast<uint32_t>(page[34]) << 16 | static_cast<uint32_t>(page[35]) << 24;
 		const uint32_t file = static_cast<uint32_t>(page[36]) | static_cast<uint32_t>(page[37]) << 8;
 		throw FormatError("page (" + std::to_string(file) + ":" + std::to_string(id) +
-						  ") is encrypted (TDE, its header's flag 0x0800) and the reader found no DEK for the "
+						  ") is encrypted (TDE, by its header's flags) and the reader found no DEK for the "
 						  "backup: neither its data files' SFIN nor its boot page names one in a form it knows");
 	}
-	uint8_t iv[16] = {};
-	std::memcpy(iv, page + 32, 4);		// m_pageId's page number
-	std::memcpy(iv + 4, page + 36, 2);	// and its file id
-	DecryptCbc(*page_key_, iv, page + PAGE_CLEAR_HEADER, PAGE_SIZE - PAGE_CLEAR_HEADER);
+	if (key_flag_ && (page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH) != key_flag_) {
+		throw PageVerifyError("backup: page (" + std::to_string(file) + ":" + std::to_string(id) +
+								  ") is encrypted (TDE) under an earlier DEK than the backup's (taken while the server "
+								  "re-encrypted the database after its DEK was regenerated)",
+							  file, id);
+	}
+	DecryptBody(*page_key_, page);
 	// Then the header as the server writes a page it decrypted (E4c): so a page reads the same from either
 	// form of backup.
 	page[PAGE_FLAG_BITS_HIGH] &= static_cast<uint8_t>(~PAGE_FLAG_ENCRYPTED_HIGH);

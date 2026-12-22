@@ -397,8 +397,8 @@ std::string CompressionOf(const CatalogTable &t) {
 std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, const PageStore &pages,
 							FuzzinessMemo &memo, const UnitRecords &records, uint64_t page_budget,
 							const std::function<void(uint64_t)> &hold, const TypeForms &forms, bool tde,
-							const std::string &recovered, const InMemorySealed &in_memory) {
-	const bool sealed = t.memory_optimized && t.decodable && in_memory.Unread(t.object_id);
+							const std::string &recovered, const std::string &in_memory_unread) {
+	const bool sealed = t.memory_optimized && t.decodable && !in_memory_unread.empty();
 	const std::string compression = CompressionOf(t);
 	vector<Value> columns, units;
 	for (const auto &c : t.columns) {
@@ -423,9 +423,7 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 	row.push_back(RecordDatetimeValue(t.created));
 	row.push_back(RecordDatetimeValue(t.modified));
 	row.push_back(Value::BOOLEAN(t.decodable && !sealed));
-	row.push_back(sealed ? Value("its checkpoint files are encrypted under TDE: not read yet (a backup WITH "
-								 "COMPRESSION or CHECKSUM carries them decrypted)")
-						 : OptionalText(t.reason));
+	row.push_back(sealed ? Value(in_memory_unread) : OptionalText(t.reason));
 	// D11 (task 27): the table's status from the tail over the copies, kept per unit. The tail not read: TailOrWarn
 	// said why. A TDE database's not read -- no secret holding its DEK (spec 101 part 5: its log is read under it) --:
 	// every table's status is 'unknown', which fuzzy := 'error' refuses.
@@ -676,11 +674,11 @@ struct CatalogListState : public GlobalTableFunctionState {
 	IndexCatalog indexes;
 	size_t next_index = 0;
 	RowKey key;	 // D4's pick for table `next`, made at its first index row
-	//! mssql_backup_tables: SealedInMemory, asked at the first memory-optimized table that is decodable but for it,
+	//! mssql_backup_tables: InMemoryUnread, asked at the first memory-optimized table that is decodable but for it,
 	//! when decodable or reason is asked for.
 	bool wants_decodable = true;
 	bool sealed_asked = false;
-	InMemorySealed in_memory;
+	std::string in_memory_unread;
 	//! mssql_backup_tables: whether a D11 status column is asked for (the log tail read, else not), and whether
 	//! fuzzy_status is under recovery (each table recovered, else not: review of #743).
 	bool wants_tail = true;
@@ -1092,7 +1090,7 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 		if (data.listing == Listing::Tables && state.wants_decodable && !state.sealed_asked &&
 			model.tables[state.next].memory_optimized && model.tables[state.next].decodable) {
 			try {
-				state.in_memory = SealedInMemory(state.catalog->opened);
+				state.in_memory_unread = InMemoryUnread(context, state.catalog->opened);
 			} catch (FileChangedError &e) {
 				throw InvalidInputException("%s: %s", FunctionName(data.listing), e.what());
 			}
@@ -1103,7 +1101,7 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 				? TableRow(model.tables[state.next], tail, *state.catalog->pages->store,
 						   state.catalog->opened.backup->Fuzziness(), records, page_budget, hold, data.forms,
 						   state.catalog->opened.backup->Headers().Tde(),
-						   ListedStatus(context, state, model.tables[state.next]), state.in_memory)
+						   ListedStatus(context, state, model.tables[state.next]), state.in_memory_unread)
 			: data.listing == Listing::Views
 				// Under recovery a view's definition is the final catalog's, read through the recovered pages.
 				? ViewRow(state.stage ? *state.stage->store : *state.catalog->pages->store, model,

@@ -29,38 +29,104 @@ FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_xpress.bak'
 ----
 191	11	20246	202460	20246
 
-# --- neither COMPRESSION nor CHECKSUM: the files as on disk, encrypted: listed as not read, the rest of the backup read ---
+# --- neither COMPRESSION nor CHECKSUM: the files as on disk, encrypted, read under the DEK each names (step B-2) ---
 
 query TTT
 SELECT table_name, decodable, reason FROM mssql_backup_tables('test/data/backup/in_memory_tde/in_memory_tde_full.bak')
 WHERE schema_name = 'dbo' ORDER BY 1;
 ----
 d	true	NULL
-m	false	its checkpoint files are encrypted under TDE: not read yet (a backup WITH COMPRESSION or CHECKSUM carries them decrypted)
+m	true	NULL
 s_only	true	NULL
 
-statement error
-SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_full.bak', 'dbo', 'm');
+query IIIII
+SELECT count(*), min(id), sum(id), sum(v), sum(length(s))
+FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_full.bak', 'dbo', 'm');
 ----
-encrypted under TDE, not read yet
+191	11	20246	202460	20246
+
+# The two backups hold the same rows.
+query I
+SELECT count(*) FROM (
+	(FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_full.bak', 'dbo', 'm')
+	 EXCEPT ALL FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_xpress.bak', 'dbo', 'm'))
+	UNION ALL
+	(FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_xpress.bak', 'dbo', 'm')
+	 EXCEPT ALL FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_full.bak', 'dbo', 'm')));
+----
+0
 
 query II
 SELECT count(*), sum(v) FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_full.bak', 'dbo', 'd');
 ----
 200	201000
 
-# A SCHEMA_ONLY table has no rows in a backup: read, whatever the files are.
+# A SCHEMA_ONLY table has no rows in a backup.
 query I
 SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_full.bak', 'dbo', 's_only');
 ----
 0
-
-# --- the applier's listing: recovered, the same answer ---
 
 query TT
 SELECT table_name, decodable FROM mssql_backup_tables('test/data/backup/in_memory_tde/in_memory_tde_full.bak', recovery := true)
 WHERE schema_name = 'dbo' ORDER BY 1;
 ----
 d	true
-m	false
+m	true
 s_only	true
+
+# --- the DEK regenerated (AES_256 to AES_128), then wrapped by a second certificate, rows written after each ---
+# Its checkpoint files lie under both DEKs and both certificates; its pages under the second DEK, marked by a flag of
+# its own (0x0400, the first's 0x0800). The first certificate's secret alone does not open it.
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_rotated.bak', 'dbo', 'd');
+----
+9C82C6069FDE173E437E9EDD304DC6F4111246EF
+
+statement ok
+CREATE SECRET in_memory_tde_key2 (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_enc_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_enc_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/in_memory_tde/');
+
+query IIII
+SELECT count(*), sum(id), sum(v), sum(length(s))
+FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_rotated.bak', 'dbo', 'm');
+----
+261	104131	241310	24131
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan('test/data/backup/in_memory_tde/in_memory_tde_rotated.bak', 'dbo', 'd');
+----
+260	219300
+
+statement ok
+ATTACH 'test/data/backup/in_memory_tde/in_memory_tde_rotated.bak' AS rotated (TYPE mssql_backup);
+
+query II
+SELECT count(*), sum(v) FROM rotated.dbo.m;
+----
+261	241310
+
+# The first certificate's secret gone: the tables in memory need its key (files, and log, from before), the others do
+# not. A kept key is not used for a statement with no secret for it (087 D4).
+statement ok
+DROP SECRET in_memory_tde_key;
+
+statement error
+SELECT count(*) FROM rotated.dbo.m;
+----
+0F77E08D6880342520D92875966594232846F9B6
+
+query II
+SELECT count(*), sum(v) FROM rotated.dbo.d;
+----
+260	219300
+
+query TTT
+SELECT table_name, decodable, reason LIKE 'its rows are encrypted under TDE: %0F77E08D6880342520D92875966594232846F9B6%'
+FROM mssql_backup_tables('test/data/backup/in_memory_tde/in_memory_tde_rotated.bak') WHERE schema_name = 'dbo' ORDER BY 1;
+----
+d	true	NULL
+m	false	true
+s_only	false	true

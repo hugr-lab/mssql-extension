@@ -484,6 +484,10 @@ public:
 	bool Encrypted() const {
 		return page_key_ != nullptr;
 	}
+	//! The flag of the pages under SetPageKey's DEK, told by the backup's first GAM page, whose first bytes are known:
+	//! a page with the other flag is under an earlier DEK (a backup taken while the server re-encrypts), refused by
+	//! DecryptPage with no checksum needed. Called once the pages are placed, before any other is read.
+	void FindKeyFlag();
 
 	size_t PassCount() const {
 		return passes_.size();
@@ -583,6 +587,7 @@ private:
 	//! is, refused under fuzzy := 'error' (owner, 2026-12-01; review of #699).
 	void VerifyChecksum(const uint8_t *page, uint16_t file, uint32_t id, uint32_t family) const;
 	std::shared_ptr<const ContentKey> page_key_;
+	uint8_t key_flag_ = 0;	// 0: not known, a page's checksum alone tells
 	bool verify_checksums_ = false;
 	const PageIndex *base_ = nullptr;
 };

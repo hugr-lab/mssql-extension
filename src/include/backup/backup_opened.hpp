@@ -59,6 +59,8 @@ class ClientContext;
 namespace mssql {
 namespace backup {
 
+class UnwrapCache;	// backup_key_secret.hpp
+
 //! One family of the set: its file, and for a container its chain and data set.
 struct OpenedFamily {
 	size_t file = 0;  // its number in the backup (OpenedHeaders::files)
@@ -442,6 +444,10 @@ public:
 	//! Every reader of the log asks it first -- before it serves what it keeps of the log, the summary or a recovered
 	//! state, as much as before it reads -- and it answers once a statement (DuckDB's query number).
 	void RequireLogKey(ClientContext &context) const;
+	//! Spec 101 part 2 step B-2: the DEKs its live checkpoint files are encrypted under, each file's header naming its
+	//! own (an older DEK's or certificate's files stay under it), selected or asked again as RequireLogKey's are.
+	//! Nothing for a backup carrying them in clear. InMemory asks it, every statement.
+	void RequireCheckpointKeys(ClientContext &context) const;
 	//! RequireLogKey of this backup and of each one before it on its log version's path (spec 090 D12): what a
 	//! recovered state of the path was made from (a stage reaches only a caller holding every key of its path).
 	void RequirePathLogKeys(ClientContext &context) const;
@@ -641,6 +647,26 @@ private:
 	//! latest few.
 	mutable std::mutex log_checked_lock_;
 	mutable std::vector<idx_t> log_checked_;
+	//! One key a wrapped DEK, added to `kept`: one already unwrapped -- for the log, the checkpoint files, the pages or
+	//! the container --, its secret asked again, as RequireKeysHeld asks the pages' (087 D4: no key is used for a
+	//! statement whose session holds no secret for it; D13: under the secret that unwrapped it), else selected now
+	//! (087 D3).
+	std::shared_ptr<const ContentKey> DekOf(ClientContext &context, const Thumbprint &thumbprint,
+											const std::vector<uint8_t> &wrapped,
+											std::vector<OpenedHeaders::HeldKey> &kept, UnwrapCache &cache) const;
+	//! D4 / D13 of keys a statement selected for what not every statement reads (the log, the checkpoint files): a key
+	//! moved is thrown, a secret gone is the refusal of the statement that needs it.
+	void RequireNotMoved(ClientContext &context, const std::vector<OpenedHeaders::HeldKey> &keys) const;
+	//! Spec 101 part 2 step B-2: the live checkpoint files that are encrypted, by GUID, each one's DEK by its place in
+	//! `deks`. Read once; the keys RequireCheckpointKeys selected for them, by the same places. std::atomic_load /
+	//! _store.
+	struct CheckpointDeks {
+		std::map<std::string, size_t> files;
+		std::vector<OpenedHeaders::HeldKey> deks;  // their keys null
+	};
+	std::shared_ptr<const CheckpointDeks> ReadCheckpointDeks() const;
+	mutable std::shared_ptr<const CheckpointDeks> checkpoint_deks_;
+	mutable std::shared_ptr<const std::vector<OpenedHeaders::HeldKey>> checkpoint_keys_;
 };
 
 //! `backup` put in the instance's ObjectCache under `key`, its estimate measured first when it still holds
@@ -690,18 +716,11 @@ std::shared_ptr<const columnstore::ColumnstoreMetadata> StatementColumnstore(Cli
 																			 const RecoveredBackup *stage = nullptr);
 //! `opened`'s memory-optimized tables (OpenedBackup::InMemory), weighed likewise.
 std::shared_ptr<const InMemoryTables> StatementInMemory(ClientContext &context, const OpenedForStatement &opened);
-//! Whether `opened`'s memory-optimized tables are not read since their checkpoint files are encrypted under TDE (spec
-//! 101 B-2 is to decrypt them): a TDE database's backup taken WITH neither COMPRESSION nor CHECKSUM.
-struct InMemorySealed {
-	bool sealed = false;
-	std::set<int32_t> schema_only;	// the tables with no rows to read, when the checkpoint's root is in clear
-
-	bool Unread(int32_t object_id) const {
-		return sealed && schema_only.count(object_id) == 0;
-	}
-};
-//! For a TDE database alone, the checkpoint's root and a live file's first segment header are read; never the log.
-InMemorySealed SealedInMemory(const OpenedForStatement &opened);
+//! Why `opened`'s memory-optimized tables are not read, empty when they are: a key they need, their log's or a live
+//! checkpoint file's (a TDE backup taken WITH neither COMPRESSION nor CHECKSUM; an earlier certificate's among them),
+//! that no secret gives, or a damaged root. A SCHEMA_ONLY table is as the others: one stage reads them all.
+//! The checkpoint's root and, where TDE was ever on, its live files' headers are read; never the log's records.
+std::string InMemoryUnread(ClientContext &context, const OpenedForStatement &opened);
 //! Its log, for a reader of the memory-optimized tables' records, through `tail` (kept by the caller).
 InMemoryLog InMemoryLogOf(const OpenedHeaders &headers, const LogTailReader &tail);
 

@@ -587,6 +587,13 @@ the secret type, the selection rule, the CI fixtures and the docs are the rest.
 - **Partially encrypted databases** (an encryption or decryption scan in progress, a DEK rotation): a page
   says whether it is encrypted (E4c: `m_flagBits` 0x0800, 374 of 374), and the reader decrypts by it, so a
   half-encrypted database reads page by page; not yet measured on a backup taken mid-scan.
+  **A regenerated DEK (2026-12-22, 2022 and 2025; spec 101 step B-2):** it marks its pages by a second bit, `m_flagBits`
+  0x0400; the next one by 0x0800 again. Everything else is the same (the IV, the checksums). The reader knew 0x0800 alone, so an
+  uncompressed backup taken after `REGENERATE` was read as if in clear, and failed on its catalog's first page. Both are
+  known now. A backup taken while the key change scan ran (2022) holds pages under both, 23,574 of the new and 30,912 of the
+  old. Its SFIN, boot page and MSTL blocks name the new DEK alone; the old one was found once, in the log's area. So the old
+  pages are not read (D7; a table whose PFS or IAM page is one is refused), told by their bit, with a checksum or without: the first GAM page, whose first bytes are known,
+  says which bit is the new DEK's (`PageIndex::FindKeyFlag`). **Open:** find the old DEK there and read them, the bit saying which.
 - **PFX**: produced on 17.0.5035.5 (E4b, PBES2 / AES-256); an old Windows export under RC2 / RC4 needs
   OpenSSL's legacy provider and is refused by name (D6).
 - **TDE with compression (E4c)**: decoded (2026-11-27). Open: `[24:28]` of a block header (unchecked) and

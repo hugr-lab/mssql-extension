@@ -1010,7 +1010,7 @@ them: equal to RESTORE under load.
 crash under this Mac's x64 emulation, on CREATE TABLE and on RESTORE alike, so those versions are compared by the oracle
 lane; the lane's stored 2017, 2019 and 2022 backups of `in_memory` read here to the same counts and sums.
 
-## Part 2 step B -- reading memory-optimized tables (B-1 built, § as built; B-2, B-3 to do)
+## Part 2 step B -- reading memory-optimized tables (B-1 and B-2 built, § as built; B-3 to do)
 
 - **B1 The checkpoint to read.**
   - The boot page names the root; in a differential, its own boot page, and its tree carries every file the root
@@ -1096,7 +1096,7 @@ lane; the lane's stored 2017, 2019 and 2022 backups of `in_memory` read here to 
 - **B-1.** Read memory-optimized tables from a full or a differential: the checkpoint files (root, DATA / DELTA,
   LARGE DATA) plus the tail's LOP_HK, always applied (only commits are logged, E5: exact), compared with RESTORE in the
   lane. Checkpoint files under TDE are not read yet, by name. **Built 2026-12-21** (§ as built), with the tail's ALTERs.
-- **B-2.** TDE's encrypted checkpoint files, decrypted.
+- **B-2.** TDE's encrypted checkpoint files, decrypted. **Built 2026-12-22** (§ as built).
 - **B-3.** Chain mode (a log version: the base's root plus the LOP_HK along the path) and the change functions over
   such tables.
 
@@ -1125,14 +1125,13 @@ lane; the lane's stored 2017, 2019 and 2022 backups of `in_memory` read here to 
   catalog's.
 - **B6:** `mssql_backup_tables.is_memory_optimized`; `row_count` stays NULL (the catalog has none). `_mssql_rid` is
   0x04, BeginTs and seq; `_mssql_page`, `_mssql_page_lsn` and `_mssql_lob` are NULL.
-- **Not read, by name:** checkpoint files encrypted under TDE (B-2); a log version, and the change functions' rows (B-3). Until then
+- **Not read, by name:** a log version, and the change functions' rows (B-3). Until then
   `mssql_backup_apply` skips every memory-optimized table by name, whatever its `unrecoverable` policy, never the step.
 - **TDE (measured on 2022 and 2025, not on 2017 / 2019; the review of #863):** only a backup WITH neither COMPRESSION nor CHECKSUM carries the
   checkpoint files encrypted, as they lie on disk. One WITH either carries them decrypted and flags those the server
   decrypted in the tree: kind 0x11, a file (1) with 0x10. Step A refused such a backup whole for that kind; its
   memory-optimized tables are read. So are those of a database whose TDE was turned off, its files decrypted.
-  `mssql_backup_tables` says `decodable` false, with the reason, only where a live file is encrypted (its first
-  segment's u32 @28), and `mssql_backup_apply` gives that reason. Fixture `in_memory_tde`.
+  Fixture `in_memory_tde`.
 - **A conversion the reader does not have** reads as NULL with a warning naming the column, its rows read.
 - **A two-digit year** in a text made a date is of 1950 to 2049, the server's default `two digit year cutoff`. The
   instance's setting is not in the backup: with another one, a row written before the `ALTER` can differ from RESTORE's.
@@ -1140,6 +1139,29 @@ lane; the lane's stored 2017, 2019 and 2022 backups of `in_memory` read here to 
 Checked against the server, both ways: the fixtures `in_memory`, `in_memory_cci` and `in_memory_alter`; backups taken
 under four writers (371,561 and 373,200 rows); a striped set; 1,739 conversions, each byte the server's
 (`test/data/backup/in_memory_conversions.txt`).
+
+## Part 2 step B-2 as built (2026-12-22): checkpoint files encrypted under TDE
+
+Measured on 2022 and 2025 (2019's image did not survive the experiment's first statements under Rosetta, twice; 2017 does not start there):
+- **A segment** is encrypted from its byte 32 to its end: CBC under the DEK, the IV 16 zero bytes, in every segment. Its
+  header is in clear, u32 @28 saying it is encrypted: 2 under a database's first DEK, 1 under a regenerated one, as its
+  pages' flag alternates (spec 087). A file is encrypted whole or not at all (329 files).
+- **The file's header block** names its DEK as an MSTL block does: @0x66 u32 20, the certificate's thumbprint, u32 the
+  wrapped key's length, the key. A file stays under the DEK and the certificate it was written with, whatever changed
+  since; RESTORE asks for the older certificate too (33111).
+- **The root** is in clear. So are the files of a database whose TDE was turned off: the server decrypted them.
+
+The reader:
+- `ReadCheckpointSeal` reads each live file's header; `OpenedBackup::RequireCheckpointKeys` selects one key per wrapped
+  DEK, as the log's are (087 D3, D4, D13), for every statement.
+- `CheckpointReader` decrypts a segment as it reads it. `ReadCheckpointChunks`, which fetches the block of an off-row
+  value, decrypts only that block, the cipher block before it being its IV.
+- With no key for a file, or for the log -- no secret, one that does not unwrap, a service that refuses --,
+  `mssql_backup_tables` says `decodable` false and why, a SCHEMA_ONLY table's too; the disk-based tables are read.
+
+Checked against the server: five backups each of 2022 and 2025 -- under AES_128, then a regenerated AES_256, then
+another certificate, a differential over it, and a last full -- count, sums and lengths equal; two fulls after TDE was turned
+off; the fixture `in_memory_tde`, its new `in_memory_tde_rotated` among them.
 
 ## Tasks
 
@@ -1150,8 +1172,8 @@ under four writers (371,561 and 373,200 rows); a striped set; 1,739 conversions,
    - D5: the cache key;
    - D3 per DQ-1;
    - the `sets` fixture, the oracle lane's FILE = n, the tests, and the docs ("What is refused", the function rows).
-2. Part 2: **measured 2026-12-21** (E4); step A and step B-1 **built 2026-12-21**;
-   B-2 and B-3 to do (their task list there).
+2. Part 2: **measured 2026-12-21** (E4); step A and step B-1 **built 2026-12-21**, step
+   B-2 **2026-12-22**; B-3 to do (their task list there).
 3. Part 3: measure, then build (≈ 2-3 d). **Measured 2026-12-19**: not written on Linux (§ Part 3 measured); waits for a
    sample from Windows.
 4. Part 4, after C2a (≈ 1 w). **Built 2026-12-19** (E2, § Part 4 as built).

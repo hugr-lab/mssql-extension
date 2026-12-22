@@ -2,7 +2,9 @@
 -- sample_tde_cert (test/data/backup/encryption, its password public by design: generate.sh copies it into $(GEN)
 -- first); $(MKPASS) the master key's password. A full WITH neither COMPRESSION nor CHECKSUM carries the checkpoint
 -- files as they lie on disk, encrypted; one WITH either (here COMPRESSION) carries them decrypted and flags them in the
--- PH6S block's tree. Not run by default: the lane holds no key. Committed under test/data/backup/in_memory_tde. Synthetic
+-- PH6S block's tree. Last, in_memory_tde_rotated (step B-2): the DEK regenerated under another algorithm, then wrapped by
+-- sample_enc_cert, rows written after each -- its checkpoint files under both DEKs and both certificates, its pages under
+-- the second DEK, which marks them by a flag of its own. Not run by default: the lane holds no key. Committed under test/data/backup/in_memory_tde. Synthetic
 -- rows only (T4).
 SET NOCOUNT ON;
 SET QUOTED_IDENTIFIER ON;
@@ -15,6 +17,10 @@ GO
 IF CERT_ID('sample_tde_cert') IS NULL
 	CREATE CERTIFICATE sample_tde_cert FROM FILE = '$(GEN)/sample_tde_cert.cer'
 		WITH PRIVATE KEY (FILE = '$(GEN)/sample_tde_cert.pvk', DECRYPTION BY PASSWORD = 'test-only sample key 087!');
+GO
+IF CERT_ID('sample_enc_cert') IS NULL
+	CREATE CERTIFICATE sample_enc_cert FROM FILE = '$(GEN)/sample_enc_cert.cer'
+		WITH PRIVATE KEY (FILE = '$(GEN)/sample_enc_cert.pvk', DECRYPTION BY PASSWORD = 'test-only sample key 087!');
 GO
 IF DB_ID('bak_in_memory_tde') IS NOT NULL DROP DATABASE bak_in_memory_tde;
 GO
@@ -62,4 +68,34 @@ BACKUP DATABASE bak_in_memory_tde TO DISK = '$(DIR)/in_memory_tde_full.bak' WITH
 	NO_COMPRESSION, NAME = 'in_memory_tde_full';
 BACKUP DATABASE bak_in_memory_tde TO DISK = '$(DIR)/in_memory_tde_xpress.bak' WITH FORMAT, INIT, CHECKSUM, COMPRESSION,
 	NAME = 'in_memory_tde_xpress';
+GO
+USE bak_in_memory_tde;
+GO
+ALTER DATABASE ENCRYPTION KEY REGENERATE WITH ALGORITHM = AES_128;
+GO
+DECLARE @tries int = 0;
+WHILE EXISTS (SELECT 1 FROM sys.dm_database_encryption_keys k WHERE k.database_id = DB_ID() AND k.encryption_state <> 3)
+		AND @tries < 120
+BEGIN
+	WAITFOR DELAY '00:00:01';
+	SET @tries += 1;
+END;
+IF EXISTS (SELECT 1 FROM sys.dm_database_encryption_keys k WHERE k.database_id = DB_ID() AND k.encryption_state <> 3)
+	THROW 50000, 'in_memory_tde.sql: the key change did not end within 120 s', 1;
+GO
+INSERT INTO dbo.m SELECT id + 1000, v, s FROM dbo.m WHERE id <= 60;
+INSERT INTO dbo.d SELECT id + 1000, v FROM dbo.d WHERE id <= 60;
+CHECKPOINT;
+GO
+ALTER DATABASE ENCRYPTION KEY ENCRYPTION BY SERVER CERTIFICATE sample_enc_cert;
+GO
+INSERT INTO dbo.m SELECT id + 1000, v, s FROM dbo.m WHERE id BETWEEN 61 AND 90;
+CHECKPOINT;
+GO
+DELETE FROM dbo.m WHERE id BETWEEN 11 AND 20;
+GO
+USE master;
+GO
+BACKUP DATABASE bak_in_memory_tde TO DISK = '$(DIR)/in_memory_tde_rotated.bak' WITH FORMAT, INIT, NO_CHECKSUM,
+	NO_COMPRESSION, NAME = 'in_memory_tde_rotated';
 GO

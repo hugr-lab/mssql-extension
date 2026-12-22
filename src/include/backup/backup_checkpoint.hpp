@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "backup/backup_crypto.hpp"
 #include "backup/backup_mtf.hpp"
 
 namespace duckdb {
@@ -69,8 +70,12 @@ void ForEachCheckpointRow(const uint8_t *chunk, size_t size, const std::function
 void ForEachCheckpointPiece(const uint8_t *chunk, size_t size,
 							const std::function<void(const CheckpointPiece &)> &visit);
 
-//! `count` bytes of `file` from `offset`, from the pieces the backup carries it in.
+//! `count` bytes of `file` from `offset`, from the pieces the backup carries it in, as stored.
 void ReadContainerFile(const ContainerFile &file, uint64_t offset, uint8_t *dest, size_t count);
+//! `count` bytes from `offset` within the chunks of the segment at `segment`, in clear.
+//! Under TDE a segment past its header is one CBC run, its IV zeros, so what lies before `offset` is not read but for
+//! the cipher block before it.
+void ReadCheckpointChunks(const ContainerFile &file, uint64_t segment, uint64_t offset, uint8_t *dest, size_t count);
 //! A backup's checkpoint files, each by its GUID as CheckpointGuid writes it.
 using ContainerFiles = std::map<std::string, ContainerFile>;
 
@@ -182,8 +187,15 @@ struct CheckpointRoot {
 std::string CheckpointGuid(const uint8_t *bytes);
 //! The file named by `guid` among `files`, or null.
 const ContainerFile *FindCheckpointFile(const ContainerFiles &files, const std::string &guid);
-//! Whether `file`'s segments are encrypted under TDE (its first says so; the server encrypts a file whole).
-bool CheckpointSealed(const ContainerFile &file);
+//! A checkpoint file's encryption (spec 101 part 2 step B-2): whether its segments are encrypted under TDE (its first
+//! says so; the server encrypts a file whole), and the DEK its header names, in a file the server wrote in clear or
+//! decrypted into the backup too. A DEK or certificate changed since leaves the older files under the older one.
+struct CheckpointSeal {
+	bool sealed = false;
+	Thumbprint thumbprint{};
+	std::vector<uint8_t> wrapped;  // empty: names none
+};
+CheckpointSeal ReadCheckpointSeal(const ContainerFile &file);
 //! The root `guid` (the boot page's), read whole. A FormatError when the backup does not carry it.
 CheckpointRoot ReadCheckpointRoot(const ContainerFiles &files, const std::string &guid);
 //! `table` from its description: a user table's XML, an off-row table's fixed schema.
