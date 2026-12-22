@@ -63,6 +63,24 @@ SELECT * FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alte
 2	-2.0000	1	2026-01-03 00:00:00	7	3	-2.5	2	7	NULL
 3	NULL	NULL	NULL	NULL	NULL	NULL	3	9	7
 
+# Texts made dates and times (2022 rewrote the rows; test_backup_in_memory reads the texts).
+query IIIIIII
+SELECT id, d, t, s, dt, dt2, dt0 FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_dates') WHERE id IN (1, 4, 7, 9) ORDER BY id
+----
+1	2026-01-02	14:51:07.123	2026-01-02 14:51:00	2026-01-02 14:51:07.123333	2026-01-02 14:51:07.123	2026-01-02 14:51:07
+4	2049-01-02	23:59:29.999	2049-01-03 00:00:00	2049-01-02 23:59:30	2049-01-02 23:59:29.999	2049-01-02 23:59:30
+7	1900-01-01	14:51:07.9	1900-01-01 14:51:00	1900-01-01 14:51:07.9	1900-01-01 14:51:07.9	1900-01-01 14:51:08
+9	NULL	NULL	NULL	NULL	NULL	NULL
+
+# A column added with a default and without WITH VALUES reads NULL in the rows before it.
+query IIII
+SELECT * FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_late') ORDER BY id
+----
+1	1	NULL	NULL
+2	2	NULL	NULL
+3	3	7	NULL
+4	4	7	8
+
 # With the differential.
 query IIII
 SELECT (SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_types', diff := 'test/data/backup/in_memory_alter/in_memory_alter_diff.bak')), (SELECT sum(added_null) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_types', diff := 'test/data/backup/in_memory_alter/in_memory_alter_diff.bak')), (SELECT count(*) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_text', diff := 'test/data/backup/in_memory_alter/in_memory_alter_diff.bak')), (SELECT sum(v) FROM mssql_backup_scan('test/data/backup/in_memory_alter/in_memory_alter_full.bak', 'dbo', 'a_key1', diff := 'test/data/backup/in_memory_alter/in_memory_alter_diff.bak'))
@@ -79,8 +97,10 @@ SELECT count(*), sum(added), count(added_null) FROM mssql_backup_scan('test/data
 query IIII
 SELECT table_name, decodable, is_memory_optimized, row_count FROM mssql_backup_tables('test/data/backup/in_memory_alter/in_memory_alter_full.bak', recovery := true) WHERE type = 'U' ORDER BY table_name
 ----
+a_dates	true	true	NULL
 a_guid	true	true	NULL
 a_key1	true	true	NULL
+a_late	true	true	NULL
 a_long	true	true	NULL
 a_steps	true	true	NULL
 a_text	true	true	NULL

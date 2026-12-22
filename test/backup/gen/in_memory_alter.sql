@@ -1,5 +1,5 @@
 -- Spec 101 part 2 step B: memory-optimized tables whose rows are of several versions of the table. ALTER COLUMN rewrites
--- no row (an old one is converted as it is read), ADD gives the old ones a default, only a move off row rewrites them.
+-- no row (an old one is converted as it is read) but for a move off row and, on 2022 and 2025, a text made a date.
 -- Some of it is in the checkpoint files, some, after the CHECKPOINT, in the backup's own log tail alone: the ALTERs,
 -- a row updated twice (its second UPDATE names the version the first made), keys of every length, a table dropped.
 SET NOCOUNT ON;
@@ -42,6 +42,13 @@ CREATE TABLE dbo.a_text (a nvarchar(60) NOT NULL, b int NOT NULL, v int NOT NULL
 -- A row past 8060 bytes: its longest columns off row, none of them (max).
 CREATE TABLE dbo.a_long (id int IDENTITY(1, 1) NOT NULL PRIMARY KEY NONCLUSTERED, v int NOT NULL, c char(6000) NULL,
 	b varbinary(5000) NULL, n nvarchar(2000) NULL) WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_AND_DATA);
+-- Texts made dates and times: SQL Server 2022 and 2025 rewrite the rows, 2017 and 2019 leave the texts to be converted as
+-- they are read. Apart, a_late's columns added with a default its older rows are not given.
+CREATE TABLE dbo.a_dates (id int IDENTITY(1, 1) NOT NULL PRIMARY KEY NONCLUSTERED, d varchar(40), t nvarchar(40),
+	s varchar(40), dt nvarchar(40), dt2 varchar(40), dt0 nvarchar(40))
+	WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_AND_DATA);
+CREATE TABLE dbo.a_late (id int NOT NULL PRIMARY KEY NONCLUSTERED, v int NULL)
+	WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_AND_DATA);
 CREATE TABLE dbo.a_dropped (id int NOT NULL PRIMARY KEY NONCLUSTERED)
 	WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_AND_DATA);
 GO
@@ -61,6 +68,9 @@ INSERT dbo.a_text SELECT TOP (200) CONCAT(N'ключ', n % 50), n, n, NULL FROM
 	(SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) n FROM sys.all_objects) x;
 INSERT dbo.a_long (v, c, b, n) SELECT TOP (60) n, 'c', CONVERT(varbinary(5000), REPLICATE('b', n * 80)), REPLICATE(N'n', n * 30) FROM
 	(SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) n FROM sys.all_objects) x;
+INSERT dbo.a_dates SELECT x, x, x, x, x, x FROM (VALUES ('2026-01-02 14:51:07.123'), ('20260102'), ('Jan 2 2026 2:51PM'),
+	('1/2/49 23:59:29.999'), ('2026-01-02T14:51:07'), (''), ('14:51:07.9'), ('2 January 2026 12:30 AM'), (NULL)) v (x);
+INSERT dbo.a_late VALUES (1, 1), (2, 2);
 INSERT dbo.a_dropped VALUES (1), (2);
 INSERT dbo.a_steps VALUES (1, 1.2345, 0xFFFFFFFF, '2026-01-02T03:04:05.6789012', 12345, N'12', 1.23456789, 1),
 	(2, -1.9999, 0x01, '2026-01-02T23:59:59.9999999', 7, N'3', -2.5, 2);
@@ -97,6 +107,16 @@ ALTER TABLE dbo.a_steps ADD late int NULL;
 GO
 ALTER TABLE dbo.a_steps ADD CONSTRAINT a_steps_2 DEFAULT 7 FOR late;
 GO
+ALTER TABLE dbo.a_dates ALTER COLUMN d date NULL;
+GO
+ALTER TABLE dbo.a_dates ALTER COLUMN t time(3) NULL;
+GO
+ALTER TABLE dbo.a_dates ALTER COLUMN s smalldatetime NULL;
+GO
+ALTER TABLE dbo.a_late ADD late1 int NULL DEFAULT 7;
+GO
+INSERT dbo.a_late (id, v) VALUES (3, 3);
+GO
 CHECKPOINT;
 GO
 -- The rest in the log's tail.
@@ -129,6 +149,16 @@ GO
 ALTER TABLE dbo.a_types DROP COLUMN gone;
 GO
 ALTER TABLE dbo.a_wide ADD last_one varchar(10) NOT NULL DEFAULT 'x';
+GO
+ALTER TABLE dbo.a_dates ALTER COLUMN dt datetime NULL;
+GO
+ALTER TABLE dbo.a_dates ALTER COLUMN dt2 datetime2(7) NULL;
+GO
+ALTER TABLE dbo.a_dates ALTER COLUMN dt0 datetime2(0) NULL;
+GO
+ALTER TABLE dbo.a_late ADD late2 int NULL DEFAULT 8;
+GO
+INSERT dbo.a_late (id, v) VALUES (4, 4);
 GO
 INSERT dbo.a_types (id, int_text, bytes_int, text_date) VALUES (3000, 'end', 5, '2026-12-21T10:11:12.345');
 UPDATE dbo.a_types SET added_null = id WHERE id % 10 = 0;

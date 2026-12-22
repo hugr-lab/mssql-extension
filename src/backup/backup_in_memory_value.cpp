@@ -930,6 +930,9 @@ bool WriteTemporal(const InMemoryType &to, int64_t days, int64_t units, std::str
 		if (ticks == DATETIME_TICKS_A_DAY) {
 			ticks = 0;
 			days++;
+			if (!InCalendar(days)) {
+				return false;
+			}
 		}
 		Put(out, static_cast<uint64_t>(ticks), 4);
 		Put(out, static_cast<uint64_t>(days), 4);
@@ -938,8 +941,171 @@ bool WriteTemporal(const InMemoryType &to, int64_t days, int64_t units, std::str
 	}
 }
 
-//! A datetime or a smalldatetime out of a number (days since 1900) or a binary (its own days, then its time), any of
-//! them out of another.
+//! Days since 1900-01-01 of a date; false where there is none. A year of two digits is of 1950 to 2049.
+bool DaysOfDate(uint64_t year, size_t year_digits, uint64_t month, uint64_t day, int64_t &out) {
+	if (year_digits < 4) {
+		year += year < 50 ? 2000 : 1900;
+	}
+	if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) {
+		return false;
+	}
+	// Counted from March, so that a leap day ends its year.
+	const int64_t y = static_cast<int64_t>(year) - (month <= 2);
+	const int64_t of_year = (153 * ((static_cast<int64_t>(month) + 9) % 12) + 2) / 5 + static_cast<int64_t>(day) - 1;
+	out = y * 365 + y / 4 - y / 100 + y / 400 + of_year - 693901;
+	int back_year, back_month, back_day;
+	CivilOf(out, back_year, back_month, back_day);
+	return static_cast<uint64_t>(back_day) == day;	// not a February 30
+}
+
+//! 1 to 12 for an English month's name or its first three letters, else 0.
+uint32_t MonthOfWord(const std::string &word) {
+	static const char *const MONTHS[] = {"january", "february", "march",	 "april",	"may",		"june",
+										 "july",	"august",	"september", "october", "november", "december"};
+	for (uint32_t i = 0; i < 12; i++) {
+		if (word == MONTHS[i] || word == std::string(MONTHS[i], 3)) {
+			return i + 1;
+		}
+	}
+	return 0;
+}
+
+//! A date and a time of a text, as T-SQL reads one under us_english (month, day, year). The server took the text once,
+//! at the ALTER, so what it refuses need not be refused here: only the values of the texts it takes matter (measured
+//! against 2022's CAST over 1119 texts and 8 types; where datetime's parser and datetime2's both take one, they agree).
+bool TemporalOfText(const std::string &text, bool sevenths, int64_t &days, int64_t &units) {
+	struct Token {
+		char kind;	// '0' a number, 'a' a word, else the character
+		uint64_t value;
+		size_t digits;
+		std::string word;
+	};
+	std::vector<Token> tokens;
+	for (size_t i = 0; i < text.size();) {
+		const char c = text[i];
+		Token t{c, 0, 0, std::string()};
+		if (c >= '0' && c <= '9') {
+			t.kind = '0';
+			for (; i < text.size() && text[i] >= '0' && text[i] <= '9'; i++, t.digits++) {
+				t.value = t.value * 10 + static_cast<uint64_t>(text[i] - '0');
+			}
+			if (t.digits > 9) {
+				return false;
+			}
+		} else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			t.kind = 'a';
+			for (; i < text.size() && ((text[i] | 0x20) >= 'a' && (text[i] | 0x20) <= 'z'); i++) {
+				t.word += static_cast<char>(text[i] | 0x20);
+			}
+		} else {
+			i++;
+			if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+				continue;
+			}
+		}
+		tokens.push_back(std::move(t));
+	}
+	auto kind = [&](size_t i) { return i < tokens.size() ? tokens[i].kind : '\0'; };
+	auto half = [&](size_t i) { return kind(i) == 'a' && (tokens[i].word == "am" || tokens[i].word == "pm"); };
+	std::vector<const Token *> numbers;
+	uint32_t month = 0;
+	bool timed = false;
+	days = 0;
+	units = 0;
+	for (size_t i = 0; i < tokens.size(); i++) {
+		const Token &t = tokens[i];
+		if ((t.kind == '+' || t.kind == '-') && (timed || numbers.size() == 3 || numbers.size() == 1) &&
+			kind(i + 1) == '0' && kind(i + 2) == ':' && kind(i + 3) == '0') {
+			i += 3;	 // an offset, which the value goes without
+			continue;
+		}
+		if (t.kind == 'a') {
+			const uint32_t named = MonthOfWord(t.word);
+			if (named ? month != 0 : t.word != "t" && t.word != "z") {
+				return false;
+			}
+			month = named ? named : month;
+			continue;
+		}
+		if (t.kind != '0') {
+			if (t.kind != '-' && t.kind != '/' && t.kind != '.' && t.kind != ',') {
+				return false;
+			}
+			continue;
+		}
+		if (kind(i + 1) != ':' && !half(i + 1)) {
+			numbers.push_back(&t);
+			continue;
+		}
+		// hour [: minute [: second [. fraction | : milliseconds]]] [AM | PM]
+		uint64_t part[3] = {t.value, 0, 0};
+		int64_t fraction = 0;
+		for (size_t p = 1; p < 3 && kind(i + 1) == ':' && kind(i + 2) == '0'; p++) {
+			i += 2;
+			part[p] = tokens[i].value;
+			if (p == 2 && (kind(i + 1) == '.' || kind(i + 1) == ':') && kind(i + 2) == '0') {
+				const Token &f = tokens[i + 2];
+				if (kind(i + 1) == ':') {
+					if (f.value > 999) {
+						return false;
+					}
+					fraction = static_cast<int64_t>(f.value) * 10000;
+				} else if (f.digits <= 7) {
+					fraction = static_cast<int64_t>(f.value) * Power(static_cast<uint32_t>(7 - f.digits));
+				} else {
+					// The digits past the seventh round it only where it keeps seven.
+					const int64_t past = Power(static_cast<uint32_t>(f.digits - 7));
+					fraction = (static_cast<int64_t>(f.value) + (sevenths ? past / 2 : 0)) / past;
+				}
+				i += 2;
+			}
+		}
+		if (half(i + 1)) {
+			i++;
+			if (tokens[i].word == "pm") {
+				part[0] += part[0] < 12 ? 12 : 0;
+			} else if (part[0] == 12) {
+				part[0] = 0;
+			}
+		}
+		if (timed || part[0] > 23 || part[1] > 59 || part[2] > 59) {
+			return false;
+		}
+		timed = true;
+		units = static_cast<int64_t>(part[0] * 3600 + part[1] * 60 + part[2]) * 10000000 + fraction;
+	}
+	const size_t n = numbers.size();
+	if (month) {
+		if (n == 1 && numbers[0]->digits == 4) {
+			return DaysOfDate(numbers[0]->value, 4, month, 1, days);
+		}
+		if (n != 2) {
+			return false;
+		}
+		const size_t year = numbers[0]->digits == 4 ? 0 : 1;
+		return DaysOfDate(numbers[year]->value, numbers[year]->digits, month, numbers[1 - year]->value, days);
+	}
+	if (n == 0) {
+		return true;  // a time alone, or nothing: 1900-01-01
+	}
+	if (n == 1) {
+		const uint64_t v = numbers[0]->value;
+		const size_t digits = numbers[0]->digits;
+		return digits == 4
+				   ? DaysOfDate(v, 4, 1, 1, days)
+				   : (digits == 6 || digits == 8) && DaysOfDate(v / 10000, digits - 4, v / 100 % 100, v % 100, days);
+	}
+	if (n != 3) {
+		return false;
+	}
+	// The year is where its four digits are, else last; the month is before the day.
+	const size_t year = numbers[0]->digits == 4 ? 0 : numbers[1]->digits == 4 ? 1 : 2;
+	return DaysOfDate(numbers[year]->value, numbers[year]->digits, numbers[year == 0 ? 1 : 0]->value,
+					  numbers[year == 2 ? 1 : 2]->value, days);
+}
+
+//! A date or a time out of a text; a datetime or a smalldatetime out of a number (days since 1900) or a binary (its own
+//! days, then its time), any of them out of another.
 bool ToTemporal(Family source, const InMemoryType &to, const AnyValue &v, std::string &out) {
 	int64_t days = v.days;
 	int64_t units = v.units;
@@ -953,6 +1119,14 @@ bool ToTemporal(Family source, const InMemoryType &to, const AnyValue &v, std::s
 		Put(out, time, small ? 2 : 4);
 		Put(out, day, small ? 2 : 4);
 		return true;
+	} else if (source == Family::Text) {
+		const bool sevenths = (to.kind == InMemoryKind::Time || to.kind == InMemoryKind::Datetime2) && to.scale == 7;
+		if (!TemporalOfText(Ascii(v.text), sevenths, days, units)) {
+			return false;
+		}
+		if (to.kind == InMemoryKind::SmallDatetime) {
+			units = ((units * 3 + 50000) / 100000 * 100000 + 1) / 3;  // on datetime's ticks first
+		}
 	} else if (source != Family::Temporal) {
 		const double value = source == Family::Float ? v.real : std::strtod(v.number.Digits().c_str(), nullptr);
 		const double whole = std::floor(value);
@@ -1058,9 +1232,11 @@ bool KnownPair(Family from, InMemoryKind to) {
 	case Family::Float:
 		return number || from == Family::Text;
 	case Family::Temporal:
-		// An ALTER of a text to a date or a time rewrites the rows, whatever the session's language (measured).
-		return from == Family::Temporal || ((number || from == Family::Bytes) &&
-											(to == InMemoryKind::Datetime || to == InMemoryKind::SmallDatetime));
+		// An ALTER of a text to a date or a time leaves the rows as they are on SQL Server 2017 and 2019; 2022 and 2025
+		// rewrite them, whatever the session's language (measured).
+		return from == Family::Temporal || from == Family::Text ||
+			   ((number || from == Family::Bytes) &&
+				(to == InMemoryKind::Datetime || to == InMemoryKind::SmallDatetime));
 	case Family::Guid:
 		return from == Family::Guid || from == Family::Bytes || from == Family::Text;
 	case Family::Text:

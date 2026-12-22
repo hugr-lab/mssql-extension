@@ -119,6 +119,53 @@ InMemoryType Checkpoint(const char *name, uint32_t precision = 0, uint32_t scale
 	return type;
 }
 
+//! SQL Server 2017 and 2019 leave a text's rows under an ALTER to a date or a time: read as the server's own CAST reads
+//! them.
+void TestTextDates() {
+	std::ifstream in("test/data/backup/in_memory_text_dates.txt");
+	const InMemoryType text = Checkpoint("HkVarChar", 0, 0, 80), unicode = Checkpoint("HkVarWChar", 0, 0, 160);
+	std::map<int, InMemoryType> to;
+	size_t cells = 0;
+	size_t wrong = 0;
+	std::string line;
+	while (std::getline(in, line)) {
+		std::istringstream f(line);
+		std::string first, expected;
+		f >> first;
+		if (first == "to") {
+			int n = 0, xtype = 0, precision = 0, scale = 0, length = 0;
+			f >> n >> xtype >> precision >> scale >> length;
+			to[n] = Catalog(static_cast<uint8_t>(xtype), precision, scale, length);
+		} else if (!first.empty() && first[0] != '#') {
+			f >> expected;
+			const size_t open = line.find('[');
+			const std::string value = line.substr(open + 1, line.rfind(']') - open - 1);
+			const std::vector<uint8_t> bytes(value.begin(), value.end());
+			std::vector<uint8_t> wide;
+			for (const uint8_t c : bytes) {
+				wide.push_back(c);
+				wide.push_back(0);
+			}
+			const auto &type = to[std::stoi(first)];
+			const std::string got = Converted(text, type, bytes);
+			cells++;
+			if ((got != expected || Converted(unicode, type, wide) != expected) && wrong++ < 10) {
+				std::cout << "       " << line << ": " << got << std::endl;
+			}
+		}
+	}
+	Check(cells > 1000, "the measured texts are read: " + std::to_string(cells));
+	Check(wrong == 0, "every one as the server's: " + std::to_string(wrong) + " wrong");
+	const auto datetime2 = Catalog(42, 27, 7, 8);
+	auto read = [&](const std::string &s) {
+		return Converted(text, datetime2, std::vector<uint8_t>(s.begin(), s.end()));
+	};
+	for (const char *none : {"abc", "2026-13-02", "2025-02-29", "0000-01-01", "24:00", "14:60", "2026-01", ":", "Jan",
+							 "Jan Feb 2026", "14:51 14:52", "99999999999999999999", "1/2/3/4", "am"}) {
+		Check(read(none) == "no value", std::string("no date: ") + none);
+	}
+}
+
 //! What an ALTER to a shorter type leaves (measured with ALTERs of a memory-optimized table).
 void TestShortened() {
 	const auto integer = Checkpoint("HkInt");
@@ -360,6 +407,7 @@ void TestSteps() {
 int main() {
 	std::cout << "=== a memory-optimized table's bytes (spec 101 part 2) ===" << std::endl;
 	TestMeasuredConversions();
+	TestTextDates();
 	TestShortened();
 	TestOperations();
 	TestRows();
