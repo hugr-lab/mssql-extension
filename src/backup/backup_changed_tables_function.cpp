@@ -139,6 +139,9 @@ struct ChangedTablesState : public GlobalTableFunctionState {
 	//! (same_full), a page the differential does not hold. Else its redo of committed changes is what every later
 	//! copy holds, at LSNs below W (review of #811).
 	bool old_tail_counts = false;
+	//! A log version's path (its base and log backups), when the step's written pages by unit are not known: its last
+	//! log backup's records alone do not say what the ones before it, past the older state, changed (TailUnits).
+	std::unique_ptr<RecoveryInput> old_path, new_path;
 	//! Each state's copy as the backup holds it (JudgeRecovery): a table one recovery does not cover found in its
 	//! whole model, which the state was opened with.
 	CopiedModel old_copy, new_copy;
@@ -372,7 +375,23 @@ std::vector<PagePointer> TablePages(const PageStore &store, const CatalogTable &
 //! have rewritten them (a transaction open at its LastLSN undone there and committed later: its pages the full's
 //! copies, which no differential over that full holds and no later record touches). Neither table's recovery is built
 //! here.
-void TailUnits(ClientContext &context, const OpenedCatalog &catalog, const CatalogTable &table, TableWork &t) {
+void TailUnits(ClientContext &context, const ChangedTablesState &state, const OpenedCatalog &catalog,
+			   const RecoveryInput *path, const CatalogTable &table, TableWork &t) {
+	if (path) {
+		for (uint64_t unit : BaseUnitsOf(table)) {
+			RecoveryInput past;	 // the unit's records past the older state: those files' summaries alone
+			for (size_t i = 0; i < path->files.size(); i++) {
+				if (!(path->files[i].until <= state.watermark) && path->files[i].map->units.count(unit)) {
+					past.summaries.push_back(path->summaries[i]);
+				}
+			}
+			if (!past.summaries.empty()) {
+				t.tail = true;
+				t.known += past.ChangedPages(unit);
+			}
+		}
+		return;
+	}
 	const LogMap &map = catalog.opened.backup->TailMap(context);
 	const FuzzySummary &summary = StatementTail(context, catalog.opened);
 	for (uint64_t unit : BaseUnitsOf(table)) {
@@ -487,12 +506,12 @@ void PrepareLists(ClientContext &context, ChangedTablesState &state, TableWork &
 	// A page one table lists and the other does not: allocated or freed between them (rows put on it, or taken off).
 	t.known = (new_pages.size() - both.size()) + (old_pages.size() - both.size());
 	if (state.recovery) {
-		TailUnits(context, *state.states.new_catalog, *t.new_table, t);
+		TailUnits(context, state, *state.states.new_catalog, state.new_path.get(), *t.new_table, t);
 		if (state.old_tail_counts) {
-			TailUnits(context, *state.states.old_catalog, *t.old_table, t);
+			TailUnits(context, state, *state.states.old_catalog, state.old_path.get(), *t.old_table, t);
 		}
 	}
-	if (state.states.written) {
+	if (state.states.written && state.states.written->units_known) {
 		// Spec 090 chain mode (C3): the step's own written set in place of the LSN read (the lists' difference, which
 		// a free that writes no data page makes, counted above).
 		for (uint64_t unit : BaseUnitsOf(*t.new_table)) {
@@ -713,6 +732,18 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 							state->watermark);	// spec 090 C3: a step with a log version, or across fulls
 			const Lsn &old_last = states.old_catalog->opened.backup->Headers().Set().last_lsn;
 			state->old_tail_counts = states.same_full || !(old_last <= state->watermark);
+			if (!states.written || !states.written->units_known) {
+				const auto path_of = [&](const OpenedCatalog &catalog) {
+					const auto &backup = *catalog.opened.backup;
+					if (!backup.IsLogVersion()) {
+						return std::unique_ptr<RecoveryInput>();
+					}
+					BindFiles bound(catalog.Binding());
+					return std::unique_ptr<RecoveryInput>(new RecoveryInput(backup.RecoveryInputOf(context)));
+				};
+				state->old_path = path_of(*states.old_catalog);
+				state->new_path = path_of(*states.new_catalog);
+			}
 			state->old_store = state->old_stage->store.get();
 			state->new_store = state->new_stage->store.get();
 		} else {

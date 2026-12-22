@@ -1,0 +1,129 @@
+# name: test/sql/backup/mssql_backup_chain_bulk.test
+# description: Spec 090 C3's speed-ups (PR 6): a step over a BULK_LOGGED window takes the pages its minimally logged operations wrote from the log backup's data; no SQL Server
+# group: [mssql]
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+CALL enable_logging(level = 'debug', storage = 'memory');
+
+# test/data/backup/chain_bulk: 1 cb_full1, 2 cb_log1 (loads of every kind, a rolled-back one, an index made and one
+# rebuilt, T open; striped, compressed), 3 cb_log2 (T's load), 4 cb_full2 (inside the window), 5 cb_log3 (ends past
+# cb_full2), 6 cb_log4 (FULL recovery again). Each version equals RESTORE's in the oracle lane (RECOVERY_CHAIN).
+statement ok
+ATTACH 'test/data/backup/chain_bulk/cb_*.[bt][ar][kn]' AS cb (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+CREATE MACRO feed_check(t, a, b) AS TABLE
+WITH p AS (SELECT *, _mssql_rid FROM mssql_backup_scan('cb', 'dbo', t, version := a)),
+	q AS (SELECT *, _mssql_rid FROM mssql_backup_scan('cb', 'dbo', t, version := b)),
+	del AS (SELECT * EXCLUDE (change_type, _mssql_old_rid, _mssql_cause) FROM mssql_backup_table_deletions('cb', 'dbo', t, start_version := a, end_version := b)),
+	ins AS (SELECT * EXCLUDE (change_type, _mssql_old_rid, _mssql_cause) FROM mssql_backup_table_insertions('cb', 'dbo', t, start_version := a, end_version := b)),
+	applied AS (SELECT * FROM p WHERE _mssql_rid NOT IN (SELECT _mssql_rid FROM del) UNION ALL SELECT * FROM ins)
+SELECT (SELECT count(*) FROM del) AS deleted, (SELECT count(*) FROM ins) AS inserted,
+	(SELECT count(*) FROM (FROM del EXCEPT ALL FROM p)) AS stray,
+	(SELECT count(*) FROM (FROM applied EXCEPT ALL FROM q)) + (SELECT count(*) FROM (FROM q EXCEPT ALL FROM applied)) AS differ
+
+statement ok
+CREATE TABLE results (t VARCHAR, a INTEGER, b INTEGER, deleted BIGINT, inserted BIGINT, stray BIGINT, differ BIGINT);
+
+foreach t grown reloaded indexed rebuilt rolled_back open_load lob_loaded appended keyed_load quiet quiet_heap
+
+foreach ab 1,2 2,3 3,4 4,5 5,6 1,4 2,4 2,5 1,6
+
+statement ok
+INSERT INTO results SELECT '{t}', {ab}, * FROM feed_check('{t}', {ab});
+
+endloop
+
+endloop
+
+# taken is dropped in 5; loaded is made in 2.
+foreach ab 1,2 2,3 3,4 1,4 2,4
+
+statement ok
+INSERT INTO results SELECT 'taken', {ab}, * FROM feed_check('taken', {ab});
+
+endloop
+
+foreach ab 2,3 3,4 2,5 5,6 2,6
+
+statement ok
+INSERT INTO results SELECT 'loaded', {ab}, * FROM feed_check('loaded', {ab});
+
+endloop
+
+query III
+SELECT count(*), sum(stray), sum(differ) FROM results;
+----
+109	0	0
+
+query TIIII
+SELECT t, a, b, deleted, inserted FROM results
+WHERE t IN ('grown', 'open_load', 'lob_loaded', 'rolled_back', 'loaded') AND b = a + 1 AND deleted + inserted > 0
+ORDER BY t, a;
+----
+grown	1	2	0	3000
+grown	2	3	35	0
+grown	4	5	0	3000
+loaded	2	3	7	7
+loaded	5	6	1	1
+lob_loaded	1	2	0	60
+open_load	2	3	0	3050
+
+# No step fell back to comparing every page: each knew its pages.
+query II
+SELECT count(*) FILTER (WHERE message LIKE '%the step''s pages not read from its log backups%'),
+	count(*) FILTER (WHERE message LIKE '%of the step''s pages from the data of%') > 0
+FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog';
+----
+0	true
+
+# So a table no operation touched is untouched across the window, neither state of it recovered.
+query I
+SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_%: dbo.quiet_heap untouched by the step%';
+----
+true
+
+# The pages from the data count for their unit: grown's loaded pages, which no record writes (40 without them: the pages
+# only one state lists).
+query I
+SELECT est_pages FROM mssql_backup_changed_tables('cb', start_version := 3, end_version := 5) WHERE name = 'grown';
+----
+78
+
+# 3 to 4: pages loaded before cb_full2 are another table's when cb_log3 carries them (taken dropped after the full, its
+# extents taken again), so no table is told untouched by its unit, and every changed one is listed.
+query II
+SELECT count(*) FILTER (WHERE message LIKE '%of the step''s pages from the data of%cb_log3.trn%; the unit of some not known') > 0,
+	(SELECT string_agg(name, ' ' ORDER BY name) FROM mssql_backup_changed_tables('cb', start_version := 3, end_version := 4)
+	 WHERE row_changes AND name IN ('taken', 'appended', 'loaded_before_full', 'quiet', 'quiet_heap'))
+FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog';
+----
+true	appended loaded_before_full taken
+
+# A history with a log backup missing: the step's pages are not known, and the newer version's path is two log backups.
+# indexed changed in the first of them alone (its last log backup's records were the only ones asked: it was not listed).
+query II
+SELECT name, row_changes FROM mssql_backup_changed_tables(['test/data/backup/chain_bulk/cb_full1.bak',
+	'test/data/backup/chain_bulk/cb_full2.bak', 'test/data/backup/chain_bulk/cb_log3.trn',
+	'test/data/backup/chain_bulk/cb_log4.trn'], start_version := 1, end_version := 4, recovery := true)
+WHERE name IN ('indexed', 'quiet', 'quiet_heap');
+----
+indexed	true
+
+# A window whose only log backup is the compressed copy-only one: its data read through the container.
+query I
+SELECT count(*) FROM mssql_backup_table_changes(['test/data/backup/bulk_logged/bl_full.bak',
+	'test/data/backup/bulk_logged/bl_log_bulk_copy.trn'], 'dbo', 'heap', start_version := 1, end_version := 2, recovery := true);
+----
+2500
+
+query I
+SELECT count(*) FROM duckdb_logs
+WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%113 of the step''s pages from the data of%bl_log_bulk_copy.trn%';
+----
+1
