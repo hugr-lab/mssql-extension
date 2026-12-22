@@ -40,7 +40,7 @@ struct TableEvolution {
 	std::set<int32_t> filled;
 	//! Those of `filled` that hold a value before the fill: a type DuckLake promoted, a key column cast.
 	std::set<int32_t> converted;
-	//! Those of `filled` made in the step, a key column cast among them: the lake holds none of P's values to compare.
+	//! Those of `filled` made in the step, a key column cast among them: P's values, if it had any, are in `during`'s.
 	std::set<int32_t> made;
 	//! The names of the lake columns dropped (one made again in another type among them), as the registry has them.
 	std::vector<std::string> dropped;
@@ -95,7 +95,8 @@ std::vector<std::string> FillSql(const std::string &lake, const std::string &sou
 //! paired with one of the source holding the same values, then those left over by the key where one lake row holds it,
 //! or by the rid of a table keyless before and after; a pair
 //! found is only a proposal -- its values are compared and set. `log`: the table's history, given the changes first,
-//! cause 'reload'; one only of columns made in the step is none (the source's DDL gave the values).
+//! cause 'reload'; a value of a column added in the step is none, one of a column of another type is told by the older
+//! value as the new type has it.
 std::vector<std::string> CompareSql(const std::string &lake, const std::string &source, int64_t version,
 									const SourceTable &table, const RegisteredTable &registered,
 									const TableEvolution &evolution, bool kept_key, const HistoryLog *log = nullptr);

@@ -518,7 +518,7 @@ ATTACH 'ducklake:{TEST_DIR}/lh.ducklake' AS lake (DATA_PATH '{TEST_DIR}/lh/');
 # A table with a column named as one of the history's own is not applied, by name
 query IT
 SELECT version, unnest(tables_skipped, recursive := true) FROM (SELECT version, list_transform(tables_skipped, lambda s: s.table_name || ': ' || s.reason) AS tables_skipped
-  FROM mssql_backup_apply('lh', 'lake', keep_history := ['dbo.wide', 'dbo.t', 'dbo.own', 'dbo.named'])) ORDER BY 1;
+  FROM mssql_backup_apply('lh', 'lake', keep_history := ['dbo.wide', 'dbo.t', 'dbo.own', 'dbo.named', 'dbo.retyped', 'dbo.retyped2'])) ORDER BY 1;
 ----
 1	dbo.own: its column _mssql_op is named as one of its history's own: not applied
 2	dbo.own: its column _mssql_op is named as one of its history's own: not applied
@@ -529,6 +529,8 @@ query TTTT
 SELECT table_name, lake_table, status, history_table FROM mssql_backup_import_status('lake') ORDER BY ALL;
 ----
 named	named	live	named__history
+retyped	retyped	live	retyped__history
+retyped2	retyped2	live	retyped2__history
 t	t	live	t__history__v2
 t__history	t__history	dropped	NULL
 wide	wide	live	wide__history
@@ -560,3 +562,68 @@ SELECT version, _mssql_op, id, v FROM lake.dbo.t__history__v2 h JOIN w ON w.guid
 2	update_postimage	1	t1, updated
 2	update_preimage	1	t1
 3	delete	2	t2
+
+# A column of another type in a compared step: a row changed in it alone is an update, one only converted is not
+query TTITT
+SELECT 'retyped', _mssql_op, id, x__v1::VARCHAR, x::VARCHAR FROM lake.dbo.retyped__history
+UNION ALL SELECT 'retyped2', _mssql_op, id, x__v1, x::VARCHAR FROM lake.dbo.retyped2__history ORDER BY ALL;
+----
+retyped	update_postimage	1	NULL	99
+retyped	update_preimage	1	5	NULL
+retyped2	update_postimage	1	NULL	99
+retyped2	update_postimage	3	NULL	6
+retyped2	update_preimage	1	5	NULL
+retyped2	update_preimage	3	six	NULL
+
+# "As of" version 1 across the type change: the history's older column where the current one has nothing
+query IT
+SELECT id, x FROM (
+  (SELECT id, x FROM lake.dbo.retyped
+   UNION ALL SELECT id, coalesce(x, x__v1::VARCHAR) FROM lake.dbo.retyped__history
+     WHERE _mssql_op IN ('delete', 'update_preimage') AND _mssql_time > (SELECT snapshot_time FROM mssql_backup_snapshots('lh') WHERE snapshot_id = 1))
+  EXCEPT ALL SELECT id, coalesce(x, x__v1::VARCHAR) FROM lake.dbo.retyped__history
+     WHERE _mssql_op IN ('insert', 'update_postimage') AND _mssql_time > (SELECT snapshot_time FROM mssql_backup_snapshots('lh') WHERE snapshot_id = 1))
+ORDER BY id;
+----
+1	5
+2	6
+3	NULL
+
+statement ok
+DETACH lake;
+
+# A table held at an earlier version than the lake's (as one unrecoverable there leaves it; dbo.alt did not change at 3)
+# has the versions between as one step in its history: said when it moves
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/lags.ducklake' AS lake (DATA_PATH '{TEST_DIR}/lags/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v3'), tables := ['dbo.alt', 'dbo.acc'], keep_history := ['dbo.alt', 'dbo.acc']);
+
+statement ok
+UPDATE lake.__mssql_backup.tables SET applied_backup_set = getvariable('v2')::UUID WHERE table_name = 'alt';
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', foreign_writes := 'ignore');
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%was held at an earlier version%';
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%table dbo.alt was held at an earlier version than the lake''s%';
+----
+1
+
+statement ok
+CALL disable_logging();
+
+statement ok
+DETACH lake;

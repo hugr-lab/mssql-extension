@@ -511,6 +511,18 @@ std::vector<std::string> CompareSql(const std::string &lake, const std::string &
 		for (const auto &c : table.columns) {
 			// A value a type change altered cannot be told from an update here: logged, never an update lost.
 			if (evolution.made.count(c.column_id)) {
+				// Of another type: P's value, held in the older column until the step's rows are done, as Q's type has
+				// it. One added in the step: P had none.
+				auto held = evolution.during.find(c.column_id);
+				if (held != evolution.during.end()) {
+					const auto value = Column("l", held->second.first);
+					std::string there, back;
+					const bool converts = Convert(held->second.second, c.lake_type, value, there, back);
+					differ += (differ.empty() ? "" : " OR ") +
+							  (converts ? there + " IS DISTINCT FROM " + Column("s", c.lake_name)
+										: "CAST(" + value + " AS VARCHAR) IS DISTINCT FROM CAST(" +
+											  Column("s", c.lake_name) + " AS VARCHAR)");
+				}
 				continue;
 			}
 			// Parquet changes a VARIANT's tags (T7): by its text.

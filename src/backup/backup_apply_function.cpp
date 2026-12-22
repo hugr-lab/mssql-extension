@@ -2617,6 +2617,12 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		HistoryLog history_log(history_name_after, stamp);
 		if (m.keep_history) {
 			live_history(table.history, r.history.keep);
+			if (m.lagging && m.own < step.q && r.history.keep) {
+				work.warnings.push_back(StringUtil::Format(
+					"%s: table %s was held at an earlier version than the lake's: its history has the changes since as "
+					"one step's, a row made and deleted between in neither (spec 089 D8, D10)",
+					APPLY, QualifiedName(table.schema_name, table.table_name)));
+			}
 			for (auto &s : EvolveHistorySql(history_name_after, r, &evolution, table, &history_log)) {
 				sql.push_back({std::move(s), ""});
 			}

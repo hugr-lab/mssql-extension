@@ -1320,8 +1320,15 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      before its lake table is dropped or archived. The history stays when its table goes; dropped by hand then, the
      registry forgets it at the next step.
    - **A comparison (D7) logs a row by every column the lake has a value of**, one widened or promoted in the step too:
-     only a column made in it is left out. A value the type change itself altered (a `datetime` made a `datetime2` of the
-     same lake type) cannot be told from an update there and is logged, so that no update is lost (review).
+     only one added in it is left out, and one of another type is told by its older value as the new type has it (review
+     of #881). A value the type change itself altered cannot be told from an update there and is logged, so that no
+     update is lost.
+   - **"As of" across a type change reads both columns**: the older rows' values are in `x__v1`, NULL in `x`, so
+     `coalesce(x, x__v1::<type>)` over the history (review of #881; the recipe in CLAUDE_FUNCTIONS.md).
+   - **In a table with no key `_mssql_op` holds only as a multiset**: a slot a delete freed and an insert took reads as an
+     update (D3's limit), and of rows with equal values which one was updated is not told. "As of" is right.
+   - A table that lagged (D8) moves over several versions in one step, which its history has as one: a WARNING says so
+     when it moves. `history_since` stays, as every version it was applied at is told.
    - **A table made again under the name of one dropped before goes on in its history**, as does the same object back: the
      rows it is loaded with are inserts. Any other first load logs nothing (no baseline).
    - **The history's current columns are named as the lake table's**; an older one of a name gives it up and becomes
