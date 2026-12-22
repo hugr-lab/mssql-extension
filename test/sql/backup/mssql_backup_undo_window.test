@@ -1,0 +1,60 @@
+# name: test/sql/backup/mssql_backup_undo_window.test
+# description: D11's status where the tail changes a table and a RESTORE leaves it as the copy has it
+# group: [mssql]
+#
+# test/data/backup/undo_window (test/backup/gen/undo_window.sql, SQL Server 2025, UNDO_WINDOW_ROWS=2000), a backup held
+# inside its last data pass while
+#   emptied          1800 rows deleted before the pass are committed and the server unlinks the pages they emptied: 11
+#                    system transactions ShrinkD free an extent of the table each, no row with them. Read stale, by 11
+#                    transactions, until 2026-12-22
+#   big, small_*     changed before the pass by a transaction rolled back inside it: the copy holds its changes
+#   truncated        is truncated: its extents freed too, and its rows gone
+# and undo_window_whole, taken after another such rollback. A rollback still under way at LastLSN takes a large
+# transaction: the oracle lane's (compare_rows.sh FUZZY, RECOVERY), its rule in test_backup_log_tail.cpp. No SQL Server
+# is needed.
+
+require mssql
+
+statement ok
+SET VARIABLE uw = 'test/data/backup/undo_window/undo_window_full.bak';
+
+query TTII
+SELECT table_name, fuzzy_status, open_transactions, stale_transactions FROM mssql_backup_tables(getvariable('uw'))
+WHERE type = 'U' ORDER BY 1;
+----
+big	stale	0	1
+emptied	consistent	0	0
+filler	consistent	0	0
+small_heap	stale	0	1
+small_tree	stale	0	1
+static	consistent	0	0
+truncated	stale	0	1
+
+# What the log holds of it: extents freed by ShrinkD transactions, which count no row operation.
+query III
+SELECT count(*), count(DISTINCT transaction_id), (SELECT max(row_operations) FROM mssql_backup_transactions(getvariable('uw'))
+	WHERE name = 'ShrinkD')
+FROM mssql_backup_transaction_records(getvariable('uw'))
+WHERE table_name = 'emptied' AND operation = 'LOP_SET_BITS' AND context = 'LCX_IAM';
+----
+11	11	0
+
+query II
+SELECT count(*), sum(id) FROM mssql_backup_scan(getvariable('uw'), 'dbo', 'emptied', fuzzy := 'error');
+----
+200	200100
+
+# The others: the copy's rows, and a RESTORE's.
+query IIII
+SELECT (SELECT sum(v) FROM mssql_backup_scan(getvariable('uw'), 'dbo', 'big', fuzzy := 'ignore')),
+	(SELECT sum(v) FROM mssql_backup_scan(getvariable('uw'), 'dbo', 'big', recovery := true)),
+	(SELECT count(*) FROM mssql_backup_scan(getvariable('uw'), 'dbo', 'truncated', fuzzy := 'ignore')),
+	(SELECT count(*) FROM mssql_backup_scan(getvariable('uw'), 'dbo', 'truncated', recovery := true));
+----
+2000	0	100	0
+
+query TI
+SELECT fuzzy_status, count(*) FROM mssql_backup_tables('test/data/backup/undo_window/undo_window_whole.bak')
+WHERE type = 'U' GROUP BY ALL;
+----
+consistent	7

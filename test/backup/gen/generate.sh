@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -125,6 +125,10 @@
 # (ddl_window_full, compared in restore mode as compare_rows.sh's RECOVERY; a table past 128 extents for a TRUNCATE's
 # deferred drop unless DDL_WINDOW_DEFERRED=0 -- the sqlcmd variable DDL_DEFERRED --, as the committed
 # test/data/backup/ddl_window is made: 20 MB with it);
+# undo_window.sql, a rollback still under way at the backup's end, index pages emptied and freed and a TRUNCATE inside its
+# last data pass, held as ddl_window's (spec 085 D11: undo_window_full, then undo_window_whole, a whole backup inside another
+# rollback, once it undid the small tables; compared as compare_rows.sh's FUZZY and RECOVERY;
+# UNDO_WINDOW_ROWS rows, 300000 by default; committed under test/data/backup/undo_window with 2000, its rollback ended);
 # columnstore_window.sql, clustered columnstore tables changed in a backup's tail (spec 090 PR 4) -- held as
 # ddl_window's: delta-store rows, a REORGANIZE, a rowgroup compressed directly, a delta store made, a delete bitmap's
 # rows committed inside the last data pass, columnstore_window_open.sql's delta-store rows, bulk load and delete-bitmap
@@ -195,7 +199,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on in_memory in_memory_cci}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on in_memory in_memory_cci}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -322,7 +326,7 @@ for f in "${HERE}"/*.sql; do
 	fi
 done
 run_sql() {	# $1 = a script of /tmp/gen
-	sql -v DIR="${DIR}" GEN=/tmp/gen LARGE_ROWS="${LARGE_ROWS}" DDL_DEFERRED="${DDL_WINDOW_DEFERRED:-1}" \
+	sql -v DIR="${DIR}" GEN=/tmp/gen LARGE_ROWS="${LARGE_ROWS}" DDL_DEFERRED="${DDL_WINDOW_DEFERRED:-1}" UNDO_ROWS="${UNDO_WINDOW_ROWS:-300000}" \
 		LONG_TAIL_MB="${LONG_TAIL_MB:-256}" LONG_TAIL_ROWS="${LONG_TAIL_ROWS:-200000}" \
 		CS_WINDOW_RECOVERY="${COLUMNSTORE_WINDOW_RECOVERY:-FULL}" WINDOW=row_window WINDOW_COMPRESSION=ROW \
 		-s '|' -W -i "/tmp/gen/$1"
@@ -1178,6 +1182,166 @@ for fixture in ${FIXTURES}; do
 			dw_failed "open transaction did not end 60 s after it was asked to"
 		docker exec "${CONTAINER}" rm -f "${DIR}/dw.fifo" "${DIR}/dw.h1" "${DIR}/dw.g1" "${DIR}/dw.h2" "${DIR}/dw.g2"
 		sets+=("ddl_window_full|ddl_window_full.bak")
+		;;
+	undo_window)
+		# Spec 085 D11: a rollback under way at the backup's end, and index pages emptied and freed while it copies, held as
+		# ddl_window's (undo_window.sql says what each table is). Run by default, compared as compare_rows.sh's FUZZY and
+		# RECOVERY; the committed set's rollback, of UNDO_WINDOW_ROWS=2000 rows, may end inside the backup.
+		uw_failed() {	# $1 = what went wrong
+			echo "ERROR: the undo_window fixture $1; its logs:" >&2
+			docker exec "${CONTAINER}" sh -c 'cat /tmp/undo_window_*.log 2>/dev/null' >&2 || true
+			exit 1
+		}
+		uw_wait() {	# $1 = a query answering 1 when what is waited for holds
+			local _
+			for _ in $(seq 1 300); do
+				[ "$(scalar "$1" || true)" = 1 ] && return 0
+				sleep 0.2
+			done
+			return 1
+		}
+		uw_lsn() {	# the log's end, as tail_window's tw_lsn reads it (RESTORE HEADERONLY's numeric form)
+			scalar "SELECT CAST(CONVERT(bigint, CONVERT(varbinary(4), LEFT(l, 8), 2)) AS decimal(25, 0))
+				* 1000000000000000 + CONVERT(bigint, CONVERT(varbinary(4), SUBSTRING(l, 10, 8), 2)) * 100000
+				+ CONVERT(int, CONVERT(varbinary(2), RIGHT(l, 4), 2))
+				FROM (SELECT log_end_lsn AS l FROM sys.dm_db_log_stats(DB_ID(N'bak_undo_window'))) d"
+		}
+		uw_lsn_le() {	# $1 <= $2, two LSNs of that form (digits: past bash's integers)
+			[ "${#1}" -lt "${#2}" ] || { [ "${#1}" -eq "${#2}" ] && [[ ! "$1" > "$2" ]]; }
+		}
+		uw_undo() {	# starts the rollback, then $1 (a shell command) or $2 (T-SQL) the moment the small tables are undone: the
+			# rollback has a second or two left, so from the same docker exec, or the same batch
+			docker exec -e SQLCMDPASSWORD -e THEN="$1" "${CONTAINER}" sh -c '"$@" >/tmp/undo_window_hold.log 2>&1 && eval "${THEN}"' sh \
+				"${SQLCMD[@]}" -S localhost -U sa -b -Q "SET NOCOUNT ON; UPDATE uw_control.dbo.phase SET n = 2; DECLARE @n int = 0;
+					WHILE (SELECT SUM(v) FROM bak_undo_window.dbo.small_heap WITH (READUNCOMMITTED)) <> 0
+						OR (SELECT SUM(v) FROM bak_undo_window.dbo.small_tree WITH (READUNCOMMITTED)) <> 0
+					BEGIN
+						SET @n += 1;
+						IF @n > 3000 THROW 50000, 'the small tables were not undone in 30 s', 1;
+						WAITFOR DELAY '00:00:00.010';
+					END; ${2:-}" || uw_failed "small tables were not undone"
+		}
+		uw_field() {	# $1 = a backup, $2 = a column of its RESTORE HEADERONLY
+			sql -Q "SET NOCOUNT ON; RESTORE HEADERONLY FROM DISK = '${DIR}/$1.bak'" -s '|' -W |
+				awk -F'|' -v f="$2" 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == f) c = i } NR == 3 && c { print $c }'
+		}
+		uw_open() {	# $1 = a script of the background transactions'
+			docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/undo_window_'"$1"'.log 2>&1' sh \
+				"${SQLCMD[@]}" -S localhost -U sa -b -i "/tmp/gen/undo_window_$1.sql"
+			uw_wait "SELECT n FROM uw_control.dbo.opened WITH (READUNCOMMITTED) WHERE who = '$1'" ||
+				uw_failed "open transactions did not make their changes in 60 s"
+		}
+		uw_under_way() {	# whether $1's log ends inside the rollback, which is waited for
+			uw_wait "SELECT CASE WHEN (SELECT n FROM uw_control.dbo.opened WHERE who = 'open') = 2 THEN 1 ELSE 0 END" ||
+				uw_failed "rollback did not end 60 s after the backup"
+			uw_undone="$(scalar "SELECT undone FROM uw_control.dbo.phase")"
+			uw_last="$(uw_field "$1" LastLSN)"
+			[[ "${uw_undone}" =~ ^[0-9]+$ && "${uw_last}" =~ ^[0-9]+$ ]] ||
+				uw_failed "an LSN of its rollback is not a number: '${uw_undone}', '${uw_last}'"
+			! uw_lsn_le "${uw_undone}" "${uw_last}"
+		}
+		for attempt in $(seq 1 "${WINDOW_ATTEMPTS:-3}"); do
+			uw_open open
+			uw_open delete
+			uw_with="CHECKSUM, BUFFERCOUNT = 2, MAXTRANSFERSIZE = 65536, NAME = 'undo_window_full'"
+			sql -Q "BACKUP DATABASE bak_undo_window TO DISK = '${DIR}/undo_window_trial.bak' WITH FORMAT, INIT, COPY_ONLY, ${uw_with}" >/dev/null
+			pass2="$(docker exec "${CONTAINER}" sh -c "grep -obUa MSDA '${DIR}/undo_window_trial.bak' | awk -F: '\$1 % 512 == 0 { n++; if (n == 2) print \$1 }'")"
+			log_at="$(docker exec "${CONTAINER}" sh -c "grep -obUa MQTL '${DIR}/undo_window_trial.bak' | awk -F: '\$1 % 4 == 0 { print \$1; exit }'")"
+			docker exec "${CONTAINER}" rm -f "${DIR}/undo_window_trial.bak"
+			# Two holds, as tail_window's: 512 KiB in (the first data pass), where the filler is changed so the second pass
+			# copies its extents again, then 256 KiB past the second pass's start, the changed tables' pages copied
+			# already. 2017 copies the data once: one hold, 512 KiB before its log.
+			if [ -n "${pass2}" ]; then
+				hold1=8
+				hold2=$(((pass2 + 65535) / 65536 + 4 - hold1))
+				[ "${hold2}" -gt 0 ] || uw_failed "second data pass at ${pass2}, before the first hold"
+			else
+				[ -n "${log_at}" ] || uw_failed "trial backup has neither a second data pass nor a log stream"
+				hold1=$(((log_at - 524288) / 65536))
+				hold2=0
+				[ "${hold1}" -gt 8 ] || uw_failed "log stream at ${log_at}, too close to the data's start"
+			fi
+			echo ">> undo_window: the reader holds at ${hold1} and $((hold1 + hold2)) blocks of 64 KiB"
+			docker exec "${CONTAINER}" sh -c "rm -f ${DIR}/uw.fifo ${DIR}/uw.h1 ${DIR}/uw.g1 ${DIR}/uw.h2 ${DIR}/uw.g2 && mkfifo ${DIR}/uw.fifo"
+			docker exec -d "${CONTAINER}" sh -c "{ dd bs=65536 count=${hold1} iflag=fullblock 2>/dev/null; touch ${DIR}/uw.h1;
+				while [ ! -e ${DIR}/uw.g1 ]; do sleep 0.2; done; dd bs=65536 count=${hold2} iflag=fullblock 2>/dev/null;
+				touch ${DIR}/uw.h2; while [ ! -e ${DIR}/uw.g2 ]; do sleep 0.02; done; cat; } <${DIR}/uw.fifo >${DIR}/undo_window_full.bak"
+			docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/undo_window_backup.log 2>&1' sh \
+				"${SQLCMD[@]}" -S localhost -U sa -Q "BACKUP DATABASE bak_undo_window TO DISK = '${DIR}/uw.fifo' WITH FORMAT, INIT, ${uw_with}"
+			backing_up="SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests WHERE command LIKE 'BACKUP%') THEN 1 ELSE 0 END"
+			for hold in 1 2; do
+				for _ in $(seq 1 300); do
+					docker exec "${CONTAINER}" test -e "${DIR}/uw.h${hold}" && break
+					sleep 0.2
+				done
+				docker exec "${CONTAINER}" test -e "${DIR}/uw.h${hold}" || uw_failed "reader did not reach hold ${hold} in 60 s"
+				[ "$(scalar "${backing_up}" || true)" = 1 ] || uw_failed "backup was not running at hold ${hold}"
+				if [ "${hold}" = 2 ] || [ -z "${pass2}" ]; then
+					uw_before_hold="$(uw_lsn)" || uw_failed "could not read the log's end before the hold's changes"
+					sql -Q "UPDATE uw_control.dbo.phase SET n = 1" >/dev/null
+					# The deleted rows' removal is the server's ghost cleanup, every 5 to 10 s (sp_clean_db_free_space would
+					# wait for the open transaction's page locks).
+					for _ in $(seq 1 60); do
+						left="$(scalar "SELECT reserved_page_count FROM bak_undo_window.sys.dm_db_partition_stats WHERE object_id = OBJECT_ID('bak_undo_window.dbo.emptied')" || true)"
+						[ "${left:-999}" -lt 60 ] && break
+						sleep 1
+					done
+					[ "${left:-999}" -lt 60 ] || uw_failed "emptied pages were not freed in 60 s (${left:-?} left)"
+					sql -Q "TRUNCATE TABLE bak_undo_window.dbo.truncated" >/dev/null
+					uw_undo "touch '${DIR}/uw.g1' '${DIR}/uw.g2'"
+				else
+					sql -Q "USE bak_undo_window; UPDATE dbo.filler SET n = n + 1; CHECKPOINT" >/dev/null
+				fi
+				docker exec "${CONTAINER}" touch "${DIR}/uw.g${hold}"
+				[ -n "${pass2}" ] || docker exec "${CONTAINER}" touch "${DIR}/uw.g2"
+				[ -n "${pass2}" ] || break
+			done
+			uw_wait "SELECT 1 - (${backing_up#SELECT })" || uw_failed "backup did not end 60 s after the reader went on"
+			if docker exec "${CONTAINER}" grep -v -e DiskChangeFileSize -e '^Processed ' -e '^Msg 3634' -e '^Msg 3013' -e 'successfully processed' -e 'terminating abnormally' -e '^ *$' /tmp/undo_window_backup.log; then
+				uw_failed "backup said more than its FIFO's size error"
+			fi
+			sql -Q "RESTORE VERIFYONLY FROM DISK = '${DIR}/undo_window_full.bak'" >/dev/null || uw_failed "backup does not verify"
+			# The window, as tail_window's check reads it: the last data pass checkpoints where it starts (CheckpointLSN),
+			# and the hold's changes must come after it; and the rollback must outlast the backup when it has the rows for
+			# it. Refused: a lane that missed it would pass without the case.
+			uw_checkpoint="$(uw_field undo_window_full CheckpointLSN)"
+			undoing=0
+			! uw_under_way undo_window_full || undoing=1
+			for v in "${uw_checkpoint}" "${uw_before_hold}"; do
+				[[ "${v}" =~ ^[0-9]+$ ]] || uw_failed "an LSN of its window check is not a number: '${v}'"
+			done
+			missed="its rollback ended before the backup did"
+			uw_lsn_le "${uw_checkpoint}" "${uw_before_hold}" ||
+				missed="its last data pass checkpointed at ${uw_checkpoint}, after the hold's changes began (${uw_before_hold})"
+			if [ "${attempt}" -gt "${WINDOW_FORCE_MISSES:-0}" ] && uw_lsn_le "${uw_checkpoint}" "${uw_before_hold}" &&
+				{ [ "${undoing}" = 1 ] || [ "${UNDO_WINDOW_ROWS:-300000}" -lt 100000 ]; }; then
+				break
+			fi
+			[ "${attempt}" -gt "${WINDOW_FORCE_MISSES:-0}" ] || missed="WINDOW_FORCE_MISSES takes attempt ${attempt} for a miss"
+			[ "${attempt}" -lt "${WINDOW_ATTEMPTS:-3}" ] ||
+				uw_failed "missed its window in every one of ${attempt} attempts, the last: ${missed}; generate it again"
+			window_again "undo_window" "bak_undo_window" "uw_control" "uw" "${missed}" "${attempt}"
+		done
+		echo ">> undo_window: the window held (CheckpointLSN ${uw_checkpoint}; its rollback $([ "${undoing}" = 1 ] && echo "under way" || echo "ended"))"
+		docker exec "${CONTAINER}" rm -f "${DIR}/uw.fifo" "${DIR}/uw.h1" "${DIR}/uw.g1" "${DIR}/uw.h2" "${DIR}/uw.g2"
+		sets+=("undo_window_full|undo_window_full.bak")
+		# The rollback again, a whole backup taken once the small tables are undone: their pages' copies hold every change
+		# and its undo, big's do not.
+		for attempt in $(seq 1 "${WINDOW_ATTEMPTS:-3}"); do
+			sql -Q "UPDATE uw_control.dbo.phase SET n = 0, undone = NULL; UPDATE uw_control.dbo.opened SET n = 0" >/dev/null
+			uw_open open
+			uw_undo true "BACKUP DATABASE bak_undo_window TO DISK = '${DIR}/undo_window_whole.bak' WITH FORMAT, INIT, COMPRESSION, NAME = 'undo_window_whole'"
+			if uw_under_way undo_window_whole; then
+				echo ">> undo_window: undo_window_whole's rollback under way"
+				break
+			fi
+			[ "${UNDO_WINDOW_ROWS:-300000}" -ge 100000 ] || break
+			[ "${attempt}" -lt "${WINDOW_ATTEMPTS:-3}" ] && continue
+			# Compared all the same (every table consistent): undo_window_full has the rollback under way.
+			echo ">> undo_window: WARNING: the rollback ended before undo_window_whole's backup in ${attempt} attempts"
+			[ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning::undo_window_whole missed its rollback under way"
+		done
+		sets+=("undo_window_whole|undo_window_whole.bak")
 		;;
 	columnstore_window)
 		# Spec 090 PR 4 (the columnstore part): clustered columnstore tables changed in a backup's tail, made as ddl_window's

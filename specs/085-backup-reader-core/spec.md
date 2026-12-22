@@ -1834,7 +1834,15 @@ before the next opens.
       missing); a Pending or unreadable page always. A rolled-back one only when the copy is between its
       oldest change on the page and its newest (the copy holds what its undo, after it, took back); never
       on a page the backup does not hold (review of #591: counted as committed, a table equal to the
-      RESTORE read stale). One rule, `ChangeShows`, for the tables' status and the transactions' effects.
+      RESTORE read stale). One rule, `ShowingOf`, for the tables' status and the transactions' effects.
+      **Since 2026-12-22** off the IAM pages an open transaction's changes, and a rolled-back one's when it logged
+      compensations, are matched with their undos over the unit (a compensation's undo-next LSN is the previous LSN
+      of the record it undoes): dirty when the copies hold a change without its undo -- a rollback under way at
+      LastLSN read dirty on every table, the undone ones too --, stale when they lack an undo and not its change, one
+      from before the tail among them. A load logged as page images is stale when an image is in a copy and the
+      extents' free came after the IAM page's. Extents freed as the server unlinks an emptied index page (system
+      transaction `ShrinkD`, told by its name and the key it deletes above) are no change of rows. Fixture
+      undo_window, on 2017 to 2025 against a RESTORE;
       The tail must hold the record at CheckpointLSN, or it is not read (D13): an empty one read as
       consistent (review of #591).
     `mssql_backup_info`: `consistent` / `open_transactions` / `committed_after_checkpoint` /

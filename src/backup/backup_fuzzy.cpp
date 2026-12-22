@@ -54,6 +54,16 @@ bool FreesExtents(const LogRecord &r) {
 	return r.bytes[SET_BITS_FIXED - 2] == 0 && r.bytes[SET_BITS_FIXED - 1] == 0;
 }
 
+//! The system transaction that unlinks an emptied page of an index (2017 to 2025), and frees its extent when it is the
+//! extent's last.
+const char *const UNLINK_TRANSACTION = "ShrinkD";
+
+//! Extents freed by such a transaction of the index it unlinked a page of: no row went with them. By its name and by
+//! the key it deleted, not the name alone, which a user's transaction may have (its TRUNCATE deletes no key).
+bool FreesUnlinked(const FuzzySummary::Transaction &t, const LogRecord &r) {
+	return r.op == log_op::SET_BITS && t.unlinks != 0 && t.unlinks == r.allocation_unit;
+}
+
 bool HoldsPageImage(const LogRecord &r) {
 	try {
 		for (const auto &e : RowLogElements(r, "a FORMAT_PAGE")) {
@@ -111,8 +121,12 @@ public:
 			t.end = r.lsn;
 		} else if (IsTailRowChange(r)) {
 			NoteRowChange(t, r);
+			t.compensated = t.compensated || (r.flags & LogRecord::COMPENSATION) != 0;
 		} else if (IsTailIamSet(r)) {
 			NoteIamSet(t, r);
+		} else if (r.op == log_op::DELETE_ROWS && r.context == log_context::INDEX_INTERIOR && r.has_allocation_unit &&
+				   t.state == FuzzySummary::State::Open && t.name == UNLINK_TRANSACTION) {
+			t.unlinks = r.allocation_unit;
 		}
 	}
 
@@ -244,8 +258,9 @@ private:
 	}
 
 	void NoteRowChange(FuzzySummary::Transaction &t, const LogRecord &r) {
-		t.row_operations++;
-		t.after_checkpoint = t.after_checkpoint || Newer(r.lsn, summary_.checkpoint);
+		const bool rows = !FreesUnlinked(t, r);
+		t.row_operations += rows;
+		t.after_checkpoint = t.after_checkpoint || (rows && Newer(r.lsn, summary_.checkpoint));
 		const uint64_t page = PageKeyOf(r);
 		auto made = summary_.units.emplace(r.allocation_unit, FuzzySummary::Unit());
 		auto &unit = made.first->second;
@@ -259,7 +274,7 @@ private:
 		if (r.op == log_op::SET_BITS && unit.iam_pages.insert(page).second) {
 			unit_bytes_ += FuzzySummary::IAM_PAGE_BYTES;
 		}
-		if (Newer(r.lsn, summary_.checkpoint)) {
+		if (rows && Newer(r.lsn, summary_.checkpoint)) {
 			after_checkpoint_.insert(r.transaction);
 		}
 	}
@@ -415,7 +430,8 @@ uint64_t PageSketch::Estimate() const {
 //! - extents freed from the unit (a SET_BITS clearing bits of its IAM page): a small table's TRUNCATE logs only
 //!   its extents freed (PFS, GAM, its IAM), and read consistent with the copy's rows gone. An index rebuild frees
 //!   the old unit's extents the same way, and reads stale with its rows as the RESTORE's: the price of not missing
-//!   a TRUNCATE; so would a ghost cleanup freeing an extent emptied before the copy. Extents allocated (bits set)
+//!   a TRUNCATE. The extents of index pages the server unlinks once emptied are not one (FreesUnlinked, the caller's:
+//!   it takes the transaction). Extents allocated (bits set)
 //!   are not counted: an allocation may commit on its own (AllocFirstPage, a transaction of the system's) while the
 //!   rows put there stay open, which a RESTORE undoes -- the table equal, read stale. Extents set where the same
 //!   transaction freed some widen that change instead (IsTailIamSet: a rolled-back TRUNCATE's compensation, review
@@ -529,6 +545,8 @@ const char *TableFuzziness::Status() const {
 
 bool ChangeShows(bool open, const FuzzySummary::Change &c, PageState state, const Lsn &copy_lsn,
 				 const Lsn &checkpoint) {
+	// Off the IAM pages ShowingOf asks neither an open transaction's rows nor those of a rollback with compensations
+	// here: it matches each change with its undo (ShowingPass::Pair).
 	if (open) {
 		// (iii): its oldest row operation on the page no newer than the copy: the copy holds what a RESTORE
 		// undoes. One made after the copy (or on a page the image does not have) is not in it; a Pending or
@@ -584,7 +602,9 @@ public:
 
 	//! What it holds, roughly, in bytes (its pages' copy states, its pairs, its committed rows).
 	uint64_t Bytes() const {
-		return (copies_seen_.size() + rolled_.size() + committed_rows_.size()) * 64 + iam_changes_.size() * 112;
+		return (copies_seen_.size() + rolled_.size() + unpaired_.size() + images_.size() + committed_rows_.size()) *
+				   64 +
+			   iam_changes_.size() * 112;
 	}
 
 	//! Its page states let go once its pass is done: only the IAM pages' changes wait for FinishIam (their copies
@@ -616,6 +636,9 @@ public:
 		const uint64_t page = PageKeyOf(r);
 		const bool iam_page = summary_.IsIamPage(r.allocation_unit, page);
 		if (iam_page ? pass_ != 0 : (passes_ > 1 && Mix(page) % passes_ != pass_)) {
+			return;
+		}
+		if (row && FreesUnlinked(t->second, r)) {
 			return;
 		}
 		UnitShowing &shows = out_[r.allocation_unit];
@@ -651,15 +674,33 @@ public:
 		Lsn copy_lsn;
 		const PageState copy = Copy(page, copy_lsn);
 		if (open) {
-			// (iii): a record no newer than the copy is in it.
-			if (copy == PageState::Present ? !Newer(r.lsn, copy_lsn) : copy == PageState::Pending) {
+			// (iii): a record no newer than the copy is in it -- and so may be its compensation (PairedInto).
+			if (copy == PageState::Present && !Newer(r.lsn, copy_lsn)) {
+				Pair(r);
+			} else if (copy == PageState::Pending) {
 				shows.dirty.insert(r.transaction);
+			}
+			return;
+		}
+		if (rolled_back && r.op == log_op::FORMAT_PAGE && copy == PageState::Present && !Newer(r.lsn, copy_lsn)) {
+			images_.insert(ChangeKey{r.allocation_unit, 0, r.transaction});
+		}
+		if (rolled_back && t->second.compensated && !summary_.aborted.Undone().Names(r.transaction)) {
+			// What the copies lack: a rollback that began before the log read has changes there is no record of, all of
+			// them in the copies (they are from before CheckpointLSN).
+			const bool lacks = Newer(r.lsn, copy == PageState::Present ? copy_lsn : summary_.checkpoint);
+			if (r.op == log_op::FORMAT_PAGE) {
+				// A page's image has no compensation of its own: its extent is freed (FinishIam, by images_).
+				Side(r, page, copy, lacks, 4);
+			} else {
+				if (lacks) {
+					Pair(r);
+				}
+				Side(r, page, copy, lacks, 0);
 			}
 		} else if (rolled_back) {
 			// Stale when the copy is between its oldest record on the page and its newest.
-			if (copy == PageState::Present) {
-				rolled_[ChangeKey{r.allocation_unit, page, r.transaction}] |= Newer(r.lsn, copy_lsn) ? 2 : 1;
-			}
+			Side(r, page, copy, copy == PageState::Present && Newer(r.lsn, copy_lsn), 4);
 		} else if (copy == PageState::Present	? Newer(r.lsn, copy_lsn)
 				   : copy == PageState::NotLive ? Newer(r.lsn, summary_.checkpoint)
 												: true) {
@@ -671,13 +712,14 @@ public:
 	//! holds rows another committed transaction put on the unit is every page's to say.
 	void Finish() {
 		for (const auto &r : rolled_) {
-			if (r.second == 3) {
+			if (r.second == 7) {
 				out_[r.first.unit].stale.insert(r.first.transaction);
 			}
 		}
 	}
 
-	void FinishIam(const std::unordered_map<uint64_t, std::vector<uint64_t>> &committed_rows) {
+	void FinishIam(const std::unordered_map<uint64_t, std::vector<uint64_t>> &committed_rows,
+				   const std::unordered_set<ChangeKey, ChangeKeyHash> &images) {
 		const auto others = [&](uint64_t unit, uint64_t transaction) {
 			auto it = committed_rows.find(unit);
 			if (it == committed_rows.end()) {
@@ -701,11 +743,30 @@ public:
 			c.regained = c.regained && c.foreign_page;
 			Lsn copy_lsn;
 			const PageState copy = Copy(p.first.page, copy_lsn);
-			if (ChangeShows(open, c, copy, copy_lsn, summary_.checkpoint)) {
+			// Page images a rolled-back load left in the copies, their extents freed after the IAM page's: the copy
+			// reads their rows (ChangeShows sees the free alone, a change the copy lacks with its undo).
+			const bool loaded = c.rolled_back && copy == PageState::Present && Newer(c.newest, copy_lsn) &&
+								images.count(ChangeKey{p.first.unit, 0, c.transaction});
+			if (loaded || ChangeShows(open, c, copy, copy_lsn, summary_.checkpoint)) {
 				UnitShowing &shows = out_[p.first.unit];
 				(open ? shows.dirty : shows.stale).insert(c.transaction);
 			}
 		}
+	}
+
+	//! What the pass's copies hold of an open transaction's changes, or lack of a rolled-back one's, less their
+	//! compensations, by unit and transaction, added into `into`: a sum of 0 (of 64-bit hashes) is every change with
+	//! its undo, on whatever pages the two are (a split moves a row between them).
+	void PairedInto(std::unordered_map<ChangeKey, uint64_t, ChangeKeyHash> &into) {
+		for (const auto &u : unpaired_) {
+			into[u.first] += u.second;
+		}
+		std::unordered_map<ChangeKey, uint64_t, ChangeKeyHash>().swap(unpaired_);
+	}
+
+	//! The rolled-back transactions with a page's image in a copy, by unit (the key's page 0): what FinishIam asks.
+	void ImagesInto(std::unordered_set<ChangeKey, ChangeKeyHash> &into) const {
+		into.insert(images_.begin(), images_.end());
 	}
 
 	//! The committed transactions with rows on each unit, two at most: what FinishIam asks.
@@ -731,6 +792,22 @@ public:
 	}
 
 private:
+	//! A change by its previous record's LSN, a compensation, which undoes the record after its undo-next LSN, by that.
+	void Pair(const LogRecord &r) {
+		const uint64_t undone = Mix(((static_cast<uint64_t>(r.previous.vlf) << 32) | r.previous.block) +
+									Mix(static_cast<uint64_t>(r.previous.slot) + 1));
+		unpaired_[ChangeKey{r.allocation_unit, 0, r.transaction}] +=
+			(r.flags & LogRecord::COMPENSATION) ? 0 - undone : undone;
+	}
+
+	//! A rolled-back transaction's record on a page, older or newer than its copy; `judged` 4: the page is judged by
+	//! which sides its records are on.
+	void Side(const LogRecord &r, uint64_t page, PageState copy, bool newer, uint8_t judged) {
+		if (copy == PageState::Present) {
+			rolled_[ChangeKey{r.allocation_unit, page, r.transaction}] |= (newer ? 2 : 1) | judged;
+		}
+	}
+
 	static void Widen(FuzzySummary::Change &c, const Lsn &lsn) {
 		if (Newer(lsn, c.newest)) {
 			c.newest = lsn;
@@ -768,7 +845,10 @@ private:
 	const std::function<void()> &poll_;
 	uint64_t seen_ = 0;
 	std::unordered_map<uint64_t, std::pair<PageState, Lsn>> copies_seen_;
-	std::unordered_map<ChangeKey, uint8_t, ChangeKeyHash> rolled_;	// 1: a record no newer than the copy, 2: newer
+	//! 1: a record no newer than the copy, 2: a newer one, 4: judged so (Side).
+	std::unordered_map<ChangeKey, uint8_t, ChangeKeyHash> rolled_;
+	std::unordered_map<ChangeKey, uint64_t, ChangeKeyHash> unpaired_;  // PairedInto's, its page 0
+	std::unordered_set<ChangeKey, ChangeKeyHash> images_;			   // ImagesInto's, its page 0
 	std::unordered_map<ChangeKey, FuzzySummary::Change, ChangeKeyHash> iam_changes_;
 	std::unordered_map<uint64_t, std::vector<uint64_t>> committed_rows_;
 };
@@ -813,12 +893,15 @@ std::unordered_map<uint64_t, UnitShowing> ShowingOf(const FuzzySummary &summary,
 	std::unique_ptr<ShowingPass> first;
 	ShowingPass *current = nullptr;
 	std::unordered_map<uint64_t, std::vector<uint64_t>> committed_rows;
+	std::unordered_map<ChangeKey, uint64_t, ChangeKeyHash> unpaired;
+	std::unordered_set<ChangeKey, ChangeKeyHash> images;
 	// What the judgement holds: the pass under way, the first one's IAM changes kept, the answers so far.
 	const std::function<void()> poll = [&]() {
 		if (!hold) {
 			return;
 		}
-		uint64_t bytes = (current ? current->Bytes() : 0) + (first ? first->Bytes() : 0) + committed_rows.size() * 64;
+		uint64_t bytes = (current ? current->Bytes() : 0) + (first ? first->Bytes() : 0) +
+						 (committed_rows.size() + unpaired.size() + images.size()) * 64;
 		for (const auto &u : out) {
 			bytes += 96 + (u.second.dirty.size() + u.second.stale.size() + u.second.touched.size()) * 32;
 		}
@@ -829,6 +912,8 @@ std::unordered_map<uint64_t, UnitShowing> ShowingOf(const FuzzySummary &summary,
 		current = p.get();
 		records([&p](const LogRecord &r) { p->Add(r); });
 		p->Finish();
+		p->PairedInto(unpaired);
+		p->ImagesInto(images);
 		p->CommittedRowsInto(committed_rows);
 		p->LetPagesGo();  // a pass's page states gone before the next (review: pass 0's were kept to the end)
 		current = nullptr;
@@ -837,7 +922,14 @@ std::unordered_map<uint64_t, UnitShowing> ShowingOf(const FuzzySummary &summary,
 		}
 		poll();
 	}
-	first->FinishIam(committed_rows);
+	first->FinishIam(committed_rows, images);
+	for (const auto &u : unpaired) {
+		if (u.second) {
+			auto t = summary.transactions.find(u.first.transaction);
+			UnitShowing &shows = out[u.first.unit];
+			(t->second.state == FuzzySummary::State::Open ? shows.dirty : shows.stale).insert(u.first.transaction);
+		}
+	}
 	return out;
 }
 
