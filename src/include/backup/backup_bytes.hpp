@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -196,10 +197,12 @@ void SetWarmUpGate(WarmUpGate gate);
 //! unseen, so its errors are handed to the DuckDB layer (SetWarmUpErrorSink), on the calling
 //! thread, in turn until the sink logs one (it returns whether it did: a format error, an I/O error or an interrupt it
 //! does not, so a failed fetch does not hide the error after it). Nothing the sink throws escapes: a warm-up fails
-//! nothing. Unset (a DuckDB-free test, a fuzz harness): dropped. The second review of #725.
+//! nothing. Unset (a DuckDB-free test, a fuzz harness): dropped. The second review of #725. With `said`, a caller
+//! that reads ahead a window at a time has one logged for all of its windows: set once one is, and no more are
+//! handed over (review of #893: an error that recurs was a WARNING a window).
 typedef bool (*WarmUpErrorSink)(std::exception_ptr error);
 void SetWarmUpErrorSink(WarmUpErrorSink sink);
-void ReportWarmUpErrors(const std::vector<std::exception_ptr> &errors);
+void ReportWarmUpErrors(const std::vector<std::exception_ptr> &errors, std::atomic<bool> *said = nullptr);
 
 }  // namespace backup
 }  // namespace mssql

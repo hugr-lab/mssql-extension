@@ -1089,6 +1089,15 @@ int main() {
 			ReportWarmUpErrors({std::make_exception_ptr(IOException("warm-up test: an I/O error first")),
 								std::make_exception_ptr(InvalidInputException("warm-up test: after an I/O error")),
 								std::make_exception_ptr(InvalidInputException("warm-up test: a third"))});
+			// Windows that share a latch: an error that is not logged leaves it, the first logged sets it, and no
+			// later window's is.
+			std::atomic<bool> said{false};
+			ReportWarmUpErrors({std::make_exception_ptr(IOException("warm-up test: an I/O error"))}, &said);
+			Check(!said, "an error that is not logged leaves the latch");
+			for (int window = 0; window < 3; window++) {
+				ReportWarmUpErrors({std::make_exception_ptr(OutOfMemoryException("latched, a window's"))}, &said);
+			}
+			Check(said, "a logged error sets the latch");
 			SetWarmUpErrorSink(&ThrowingSink);
 			bool escaped = false;
 			try {
@@ -1110,6 +1119,10 @@ int main() {
 		const int64_t memory = ScalarInt(con,
 										 "SELECT count(*) FROM duckdb_logs WHERE message LIKE '%a warm-up gave "
 										 "up%a refused reservation%'");
+		Check(ScalarInt(con,
+						"SELECT count(*) FROM duckdb_logs WHERE message LIKE '%a warm-up gave up%latched, a "
+						"window%'") == 1,
+			  "an error of every window is logged once");
 		const int64_t after_io = ScalarInt(con,
 										   "SELECT count(*) FROM duckdb_logs WHERE message LIKE '%a warm-up gave "
 										   "up%after an I/O error%'");

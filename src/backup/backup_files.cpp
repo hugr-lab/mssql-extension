@@ -446,8 +446,8 @@ static size_t AheadRuns(size_t threads) {
 	return std::min<size_t>(16, std::max<size_t>(1, threads * 2));
 }
 
-uint64_t FetchAhead(ClientContext &context, const PageStore &store, const std::vector<PagePointer> &pages,
-					size_t runs) {
+uint64_t FetchAhead(ClientContext &context, const PageStore &store, const std::vector<PagePointer> &pages, size_t runs,
+					std::atomic<bool> *said_error) {
 	if (runs == 0) {
 		runs = AheadRuns(static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads()));
 	}
@@ -500,11 +500,12 @@ uint64_t FetchAhead(ClientContext &context, const PageStore &store, const std::v
 		});
 	}
 	RunSideBySide(jobs);
-	ReportWarmUpErrors(errors);
+	ReportWarmUpErrors(errors, said_error);
 	return fetched;
 }
 
-LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, idx_t max_threads) {
+LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, idx_t max_threads,
+							  std::shared_ptr<std::atomic<bool>> said_error) {
 	LobLeavesAhead ahead;
 	const uint64_t block = CacheBlockBytes(context);
 	// DuckDB's threads, or the call's max_threads where fewer (the review of #744: as the columnstore's blob runner).
@@ -525,7 +526,12 @@ LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, id
 	ahead.window_pages = static_cast<size_t>(std::max<uint64_t>(2, window / PAGE_SIZE));
 	ahead.runs = runs;
 	ClientContext *ctx = &context;
-	ahead.read = [ctx, &store, runs](const std::vector<PagePointer> &pages) { FetchAhead(*ctx, store, pages, runs); };
+	if (!said_error) {
+		said_error = std::make_shared<std::atomic<bool>>(false);
+	}
+	ahead.read = [ctx, &store, runs, said_error](const std::vector<PagePointer> &pages) {
+		FetchAhead(*ctx, store, pages, runs, said_error.get());
+	};
 	return ahead;
 }
 

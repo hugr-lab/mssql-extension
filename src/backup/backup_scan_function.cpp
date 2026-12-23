@@ -568,6 +568,8 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	//! Spec 097 task 10 (1): a value's or a blob's leaves read ahead of its walk (LeavesAheadFor, over the store the
 	//! walk reads); not where it does not pay (LeavesAheadPay).
 	bool leaves_ahead = false;
+	//! One WARNING a scan for its reads ahead that fail, whatever its threads and rowgroups (ReportWarmUpErrors).
+	std::shared_ptr<std::atomic<bool>> said_leaves_error = std::make_shared<std::atomic<bool>>(false);
 	bool off_row_units = false;	 // the table has units its values off row lie in (Init)
 	//! Spec 097 task 10 (5, A): the automatic sweep asked with the table's extents once `sweep_after` units are taken
 	//! and a task comes back for its second (ScheduleSweepForScan), once (`sweep_asked`); 0: never asked. The LOB
@@ -1637,7 +1639,8 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 	};
 	local->stager->MapOffRow(global.lob_output != DConstants::INVALID_INDEX);
 	if (global.leaves_ahead) {
-		local->stager->ReadLeavesAhead(LeavesAheadFor(execution.client, store, data.max_threads));
+		local->stager->ReadLeavesAhead(
+			LeavesAheadFor(execution.client, store, data.max_threads, global.said_leaves_error));
 	}
 	// A value stored off row on a Pending page, as the policy treats an in-row one: NULL under 'warn'
 	// (said once a table and scan) and 'ignore', the scan refused under 'error' (review of #591).
@@ -2736,7 +2739,8 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 				local.rowgroup.reset(new columnstore::RowgroupReader(
 					store, *data.catalog->tables, *data.entry, ip, g, global.staged, data.Forms(), local.bitmap,
 					std::move(fetch), std::move(run),
-					global.leaves_ahead ? LeavesAheadFor(context, store, data.max_threads) : LobLeavesAhead(),
+					global.leaves_ahead ? LeavesAheadFor(context, store, data.max_threads, global.said_leaves_error)
+										: LobLeavesAhead(),
 					&global.primaries));
 				if (global.chunk_allowance != 0) {
 					// A vector of the table's widest rows passes the chunk's reservation: its encoding-5 values cut

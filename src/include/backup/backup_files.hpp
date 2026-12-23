@@ -112,14 +112,15 @@ bool ReadsAheadLocally();
 //! decode locates them and not decoded (PageStore::PrefetchExtent), kept for the walk by DuckDB's external file cache.
 //! It fails nothing -- the walk meets its errors again (FetchAhead) -- and a run stops at an interrupt. Its runs and
 //! its window follow DuckDB's threads, or the call's `max_threads` where fewer (0: none asked). Where it pays is the
-//! caller's to decide.
-LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, idx_t max_threads = 0);
+//! caller's to decide. `said_error`: the latch its reads share with the scan's others (FetchAhead), its own if none.
+LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, idx_t max_threads = 0,
+							  std::shared_ptr<std::atomic<bool>> said_error = nullptr);
 //! LeavesAheadFor's read by itself: the extents `pages` lie in read ahead side by side, in `runs` jobs at most (0: as
 //! many as DuckDB's threads allow), each once; how many were read (none for a single extent, the reader's own read, nor
 //! for one whose pages are all recovered). What fails is the reader's to meet; of a call's errors that are no damage,
-//! I/O or interrupt the first is logged (ReportWarmUpErrors).
+//! I/O or interrupt the first is logged (ReportWarmUpErrors), of all the calls that share `said_error` one.
 uint64_t FetchAhead(ClientContext &context, const PageStore &store, const std::vector<PagePointer> &pages,
-					size_t runs = 0);
+					size_t runs = 0, std::atomic<bool> *said_error = nullptr);
 //! Spec 097 task 5: WarmUpsPay's gate (registered at load) -- files bound on the calling thread, DuckDB's threads more
 //! than 1 (RunOnAsyncPool reads side by side) and every bound binding's files' reads kept (KeepsReads).
 bool StatementWarmUpsPay();
