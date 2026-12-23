@@ -366,13 +366,39 @@ run_sql() {	# $1 = a script of /tmp/gen
 # :OUT. The path goes in whole, as ONE -v variable: in an :OUT path sqlcmd substitutes no variable
 # :setvar defines, and of -v variables only the first ("$(DIR)/$(SET).x" kept "$(SET)" literally;
 # measured, mssql-tools18 on 2022).
-golden() {	# $1 = database, $2 = set
+golden_query() {	# $1 = database, $2 = set
 	sql -d "$1" -v OUTPREFIX="${DIR}/$2" -s '|' -W -i /tmp/gen/catalog_golden.sql
+}
+golden_files() {	# $1 = set: golden_query's files, among those copied out
 	local kind
-	for kind in tables columns views modules partitioning boundaries partitions schemas indexes; do extras+=("$2.${kind}.txt"); done
+	for kind in tables columns views modules partitioning boundaries partitions schemas indexes; do extras+=("$1.${kind}.txt"); done
+}
+golden() {	# $1 = database, $2 = set
+	golden_query "$1" "$2"
+	golden_files "$2"
 }
 scalar() {	# $1 = a query answering one value
 	sql -h -1 -W -Q "SET NOCOUNT ON; $1" | head -1 | tr -d ' \r'
+}
+# golden for a database under accelerated database recovery. A rollback leaves the row counts it changed as they were at
+# its end, and a background task of the server, once a minute, puts them right: run between the backup and the golden, it
+# made the two differ (measured on 2022: 1445 rows, then 1500, in the backup-oracle run of #905). $3 keeps the counts it
+# saw just before its backup in tempdb.dbo.row_counts (heaps and clustered indexes: a columnstore's are not compared);
+# where they have changed since, $3 is run again.
+steady_golden() {	# $1 = database, $2 = set, $3 = the script that made it
+	local try changed
+	for try in 1 2 3; do
+		golden_query "$1" "$2"
+		changed=$(scalar "SELECT COUNT(*) FROM tempdb.dbo.row_counts c FULL JOIN (SELECT p.* FROM [$1].sys.partitions p JOIN [$1].sys.tables t ON t.object_id = p.object_id JOIN [$1].sys.indexes i ON i.object_id = p.object_id AND i.index_id = p.index_id WHERE i.type IN (0, 1)) p ON p.partition_id = c.partition_id WHERE c.rows <> p.rows OR c.rows IS NULL OR p.rows IS NULL")
+		if [ "${changed}" = 0 ]; then
+			golden_files "$2"
+			return
+		fi
+		echo ">> $2: ${changed} row counts changed after its backup (try ${try})"
+		[ "${try}" = 3 ] || run_sql "$3"
+	done
+	echo "ERROR: $2: the server's row counts changed after its backup three times" >&2
+	exit 1
 }
 sets=()
 extras=()
@@ -933,14 +959,14 @@ for fixture in ${FIXTURES}; do
 	adr)
 		# Rows of aborted transactions under accelerated database recovery, resolved through their versions; then
 		# adr_changes.sql and a differential.
-		golden bak_adr adr_full
+		steady_golden bak_adr adr_full adr.sql
 		run_sql adr_changes.sql
 		sets+=("adr_full|adr_full.bak" "adr_diff|adr_diff.bak")
 		overlays+=("adr_over|adr_full|adr_diff")
 		;;
 	adr_columnstore)
 		# Clustered columnstores under accelerated database recovery; then adr_columnstore_changes.sql and a differential.
-		golden bak_adr_columnstore adr_columnstore_full
+		steady_golden bak_adr_columnstore adr_columnstore_full adr_columnstore.sql
 		run_sql adr_columnstore_changes.sql
 		sets+=("adr_columnstore_full|adr_columnstore_full.bak" "adr_columnstore_diff|adr_columnstore_diff.bak")
 		overlays+=("adr_columnstore_over|adr_columnstore_full|adr_columnstore_diff")
