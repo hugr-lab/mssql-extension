@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -91,6 +92,10 @@ HistoryFamily Log(const std::string &path, uint8_t set, MtfDate finish, uint32_t
 	f.set.last_lsn = L(last);
 	f.set.is_copy_only = copy_only;
 	return f;
+}
+
+bool SameLsn(const Lsn &a, const Lsn &b) {
+	return a <= b && b <= a;
 }
 
 std::vector<std::string> PathOf(const BackupHistory &h, const HistoryVersion &v) {
@@ -337,6 +342,117 @@ int main() {
 		Check(h.versions.size() == 2 && h2.versions.size() == 2 &&
 				  Reason(h2, "s_1.trn").find("2 files, 1 of them") != std::string::npos,
 			  "a striped log backup missing a family left out");
+	}
+
+	{
+		// Spec 090 C5: a point in time (PointAt), its stop looked for in the log backups by a finder standing for the
+		// log: `log` stops at `stops[its path]`, the first record left out, when that is at or past `from`.
+		const std::vector<HistoryFamily> files = {
+			Backup("f1.bak", BackupKind::Full, 10, At(0), 10),
+			Log("l1.trn", 11, At(1), 5, 20),
+			Log("c1.trn", 12, At(1), 5, 18, true),
+			Log("l2.trn", 13, At(2), 20, 30),
+			Backup("d1.bak", BackupKind::Differential, 14, At(3), 35, 10),
+			Log("l3.trn", 15, At(4), 30, 40),
+			Log("l4.trn", 16, At(5), 40, 50),
+			Log("l6.trn", 17, At(7), 60, 70),
+		};
+		std::map<std::string, Lsn> stops;
+		std::vector<std::string> asked;
+		const FindStop find = [&](const HistoryBackup &log, const Lsn &from, Lsn &stop) {
+			asked.push_back(log.paths.front());
+			auto at = stops.find(log.paths.front());
+			if (at == stops.end()) {
+				return false;
+			}
+			stop = at->second <= from ? from : at->second;
+			return true;
+		};
+		auto h = BuildHistory(files);
+		h.logs_readable = true;
+		auto base = [](const BackupHistory &history, const HistoryVersion &v) {
+			return history.backups[v.full].paths.front() +
+				   (v.IsDifferential() ? "+" + history.backups[v.diff].paths.front() : std::string());
+		};
+		stops = {{"l2.trn", L(25)}, {"l3.trn", L(33)}, {"l4.trn", L(40, 1)}};
+		auto p = PointAt(h, At(1, 30), find);
+		Check(p.state.IsPoint() && SameLsn(p.state.stop, L(25)) && base(h, p.state) == "f1.bak" && p.inexact.empty() &&
+				  PathOf(h, p.state) == std::vector<std::string>({"l1.trn", "l2.trn"}) &&
+				  h.Last(h.versions[p.state.number - 1]).paths.front() == "l1.trn",
+			  "a point inside the second log backup, over the full, numbered by the last version finished by it");
+		Check(asked == std::vector<std::string>({"l1.trn", "l2.trn"}),
+			  "the log backup finished within the hour before it asked too (a clock set back), no later one");
+		stops = {{"l4.trn", L(45)}};
+		asked.clear();
+		p = PointAt(h, At(4, 30), find);
+		Check(SameLsn(p.state.stop, L(45)) && base(h, p.state) == "f1.bak+d1.bak" &&
+				  PathOf(h, p.state) == std::vector<std::string>({"l3.trn", "l4.trn"}) &&
+				  asked == std::vector<std::string>({"l3.trn", "l4.trn"}),
+			  "over the latest differential finished before it");
+		// Stops at the edges: every record of l3 kept, then none past l4's start.
+		stops = {{"l3.trn", L(40)}};
+		p = PointAt(h, At(4), find);
+		Check(!p.state.IsPoint() && h.Last(p.state).paths.front() == "l3.trn" && p.inexact.empty(),
+			  "a stop at a log backup's end is its version");
+		stops = {{"l4.trn", L(40)}};
+		p = PointAt(h, At(4, 30), find);
+		Check(!p.state.IsPoint() && h.Last(p.state).paths.front() == "l3.trn" && p.inexact.empty(),
+			  "a stop at a log backup's first record is the version before it");
+		// Past the hole, and past the end.
+		stops = {};
+		p = PointAt(h, At(6), find);
+		Check(!p.state.IsPoint() && h.Last(p.state).paths.front() == "l4.trn" &&
+				  p.inexact.find("no log backup among the files holds what followed version") == 0,
+			  "a hole before the stop: the last version finished by it, said so");
+		// A base finished in the time's own second: asked from the log's start, one that ends past the time said so.
+		stops = {{"l1.trn", L(7)}};
+		p = PointAt(h, At(0), find);
+		Check(!p.state.IsPoint() && h.Last(p.state).paths.front() == "f1.bak" &&
+				  p.inexact.find("ends after it") != std::string::npos,
+			  "a full that ends after the time, in its second");
+		// Two fulls in one second, the second past the time: the first is the base.
+		{
+			auto same =
+				BuildHistory({Backup("f1.bak", BackupKind::Full, 10, At(0), 10), Log("l1.trn", 11, At(0), 5, 20),
+							  Backup("f2.bak", BackupKind::Full, 12, At(0), 25), Log("l2.trn", 13, At(0), 20, 30)});
+			same.logs_readable = true;
+			stops = {{"l2.trn", L(22)}};
+			p = PointAt(same, At(0), find);
+			Check(SameLsn(p.state.stop, L(22)) && base(same, p.state) == "f1.bak" && p.inexact.empty(),
+				  "of two fulls finished in the time's second, the one before the stop");
+		}
+		// Bulk-logged changes: refused with the versions around it; past its last record its version is read.
+		{
+			auto bulk = files;
+			bulk[3].set.has_bulk_logged_data = true;
+			auto b = BuildHistory(bulk);
+			b.logs_readable = true;
+			stops = {{"l2.trn", L(25)}};
+			const auto error = ErrorOf([&]() { PointAt(b, At(1, 30), find); });
+			Check(error.find("\"l2.trn\" holds bulk-logged changes") != std::string::npos &&
+					  error.find("version 3 (finished at") != std::string::npos &&
+					  error.find("version 4 (finished at") != std::string::npos,
+				  "a point inside a log backup with bulk-logged changes refused: " + error);
+			stops = {{"l3.trn", L(33)}};
+			p = PointAt(b, At(2, 30), find);
+			Check(SameLsn(p.state.stop, L(33)) && PathOf(b, p.state).size() == 3,
+				  "past such a log backup, redone whole");
+		}
+		// CarryPoint: the same backups in a later reading, whatever their places; one gone, the point goes.
+		stops = {{"l2.trn", L(25)}};
+		p = PointAt(h, At(1, 30), find);
+		auto more = files;
+		more.insert(more.begin(), Backup("f0.bak", BackupKind::Full, 9, MtfDate(At(0)), 1));
+		more.front().set.backup_finish_date.hour = 9;
+		auto after = BuildHistory(more);
+		HistoryVersion carried;
+		Check(CarryPoint(h, p.state, after, carried) && SameLsn(carried.stop, L(25)) &&
+				  base(after, carried) == "f1.bak" &&
+				  PathOf(after, carried) == std::vector<std::string>({"l1.trn", "l2.trn"}) &&
+				  carried.number == p.state.number + 1,
+			  "a point carried over a refresh, renumbered with its version");
+		more.erase(more.begin() + 2);
+		Check(!CarryPoint(h, p.state, BuildHistory(more), carried), "one whose log backup is gone is not");
 	}
 
 	if (failures) {

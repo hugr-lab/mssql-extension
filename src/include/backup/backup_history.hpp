@@ -17,6 +17,7 @@
 #include "backup/backup_set.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -77,6 +78,14 @@ struct HistoryVersion {
 	//! previous one's: the database was restored or recreated meanwhile, and the two compare only as a
 	//! reload (DQ-48). False for the first.
 	bool history_break = false;
+	//! Spec 090 C5: a point in time inside the last of `logs`: the record its state stops at, left out (RESTORE ...
+	//! WITH STOPAT); zero for a version, the state at its last backup's end. A point is none of
+	//! BackupHistory::versions: its `number` is the last version's finished by its time.
+	Lsn stop;
+
+	bool IsPoint() const {
+		return !stop.IsZero();
+	}
 
 	//! A differential's state, or a log version's over a differential base.
 	bool IsDifferential() const {
@@ -145,6 +154,29 @@ public:
 //! without a hole -- a copy-only one is on no other's path. A NoStateError when they hold no full backup.
 //! `previous`: the history a refresh reads again, whose database it keeps.
 BackupHistory BuildHistory(std::vector<HistoryFamily> families, const BackupHistory *previous = nullptr);
+
+//! Spec 090 C5 (D12, *A point in time*): finds the first record a STOPAT leaves out of log backup `log`, looked for
+//! from `from` on, into `stop` (the log's LastLSN when it stops having kept all of it); false when it does not stop
+//! there.
+using FindStop = std::function<bool(const HistoryBackup &log, const Lsn &from, Lsn &stop)>;
+
+struct HistoryPoint {
+	HistoryVersion state;  // a point (IsPoint), or a version of the history whose state it is
+	//! Why the state is not the time's own, as far as the files tell; empty when it is.
+	std::string inexact;
+};
+
+//! The state `RESTORE ... WITH STOPAT` gives at a time of second `when` (its fraction is `find`'s), over the files of
+//! `history` : from the full or differential with the highest LastLSN finished before it, on the recovery fork of the
+//! last version finished by it, the log backups run on without a hole to the first that holds the stop. Without one,
+//! the last version finished by it. A FormatError where RESTORE refuses it: a stop inside a log backup with bulk-logged
+//! changes (4341). `history` has a version finished by `when`.
+HistoryPoint PointAt(const BackupHistory &history, const MtfDate &when, const FindStop &find);
+
+//! `point` of `before` in `after`, a later reading of its files: the same backups (by their set GUIDs, wherever their
+//! files are) and stop. False when one of them is not there.
+bool CarryPoint(const BackupHistory &before, const HistoryVersion &point, const BackupHistory &after,
+				HistoryVersion &out);
 
 //! The order of two dates, year to second: negative, 0, positive.
 int CompareDates(const MtfDate &a, const MtfDate &b);

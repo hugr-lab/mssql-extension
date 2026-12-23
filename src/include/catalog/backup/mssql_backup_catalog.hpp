@@ -27,6 +27,7 @@
 #include "duckdb/transaction/transaction.hpp"
 #include "duckdb/transaction/transaction_manager.hpp"
 
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -57,14 +58,18 @@ public:
 	struct Versions {
 		std::shared_ptr<const mssql::backup::BackupHistory> history;
 		uint64_t default_version = 0;
+		//! The state read without AT: `default_version`'s, or (spec 090 C5) the point in time snapshot_time chose,
+		//! `default_version` then the last version finished by it.
+		mssql::backup::HistoryVersion default_state;
 	};
 
 	//! `default_at`: the version read without AT (none: the latest), `default_backup` its backup, opened
 	//! by the ATTACH.
 	MSSQLBackupCatalog(AttachedDatabase &db, std::string name,
 					   std::shared_ptr<const mssql::backup::BackupHistory> history, mssql::backup::BackupAt default_at,
-					   uint64_t default_version, std::shared_ptr<const mssql::backup::AttachedBackup> default_backup,
-					   Opener opener, Reader reader, mssql::backup::TypeFormOptions form_options);
+					   mssql::backup::HistoryVersion default_state,
+					   std::shared_ptr<const mssql::backup::AttachedBackup> default_backup, Opener opener,
+					   Reader reader, mssql::backup::TypeFormOptions form_options);
 	~MSSQLBackupCatalog() override;
 
 	void Initialize(bool load_builtin) override;
@@ -130,6 +135,10 @@ public:
 	bool LayoutGiven() const {
 		return layout_given_;
 	}
+	//! Spec 090 C5: the ATTACH's snapshot_time (a TIMESTAMP), read as an earlier version than the time names.
+	void SetPinnedTime(Value time) {
+		pinned_time_ = std::move(time);
+	}
 	//! Spec 090 C3's speed-ups, PR 3b: its ATTACH's validate_external_file_cache (-1 none, else 0 / 1).
 	void SetValidateCache(int8_t validate) {
 		validate_cache_ = validate;
@@ -160,9 +169,10 @@ public:
 		return name_;
 	}
 	//! The backup of the version `at` names (by its key when pinned; else AT's VERSION a number, TIMESTAMP
-	//! the last version finished by it; none: the default), opened now when it was not. A BinderException
-	//! naming the catalog when there is no such version; an InvalidInputException when the pinned one is
-	//! no longer among the files (a refresh dropped it: the query is to run again).
+	//! the last version finished by it or, under recovery, the state at it (ResolveState); none: the default), opened
+	//! now when it was not. A BinderException naming the catalog when there is no such version; an
+	//! InvalidInputException when the pinned one is no longer among the files (a refresh dropped it: the query is to
+	//! run again).
 	std::shared_ptr<const mssql::backup::AttachedBackup> BackupAt(optional_ptr<ClientContext> context,
 																  const mssql::backup::BackupAt &at);
 	//! Task 24b (owner, 2026-11-17): the files the ATTACH named read again -- the headers of new or
@@ -194,16 +204,19 @@ public:
 	};
 
 private:
-	//! The version `at` names in `versions` (its default when none).
-	uint64_t Resolve(const Versions &versions, optional_ptr<ClientContext> context,
-					 const mssql::backup::BackupAt &at) const;
+	//! The state `at` names in `versions` (its default when none): a version, or a point in time (spec 090 C5), the
+	//! latest of which are kept by their time, so that a statement's lookups search the log once.
+	mssql::backup::HistoryVersion Resolve(const std::shared_ptr<const Versions> &versions,
+										  optional_ptr<ClientContext> context, const mssql::backup::BackupAt &at);
 	//! The entries of `version` of `versions`: the ones `context`'s query read, else the catalog's, else
 	//! built now -- opened outside the lock (two lookups may open one version together; the first kept). A
 	//! query keeps what it reads to its end (MSSQLBackupQueryStates), so the entries its plan holds outlive
 	//! a refresh that drops them from the catalog (review of #579). `call_layout`: the strict_layout := of the call
 	//! that asks (-1 none), for the Opener.
-	std::shared_ptr<State> StateOf(optional_ptr<ClientContext> context, const Versions &versions, uint64_t version,
-								   int8_t call_layout = -1);
+	std::shared_ptr<State> StateOf(optional_ptr<ClientContext> context, const Versions &versions,
+								   const mssql::backup::HistoryVersion &version, int8_t call_layout = -1);
+	//! The points past MAX_POINTS go, with their states; under lock_.
+	void DropOldPoints();
 	unique_ptr<State> MakeState(std::shared_ptr<const mssql::backup::AttachedBackup> backup);
 	//! The default version's entries, held by the caller while it reads them: a refresh may drop them from
 	//! the catalog meanwhile (review of #579).
@@ -228,6 +241,22 @@ private:
 	//! By StateKey. A refresh drops the states of versions the history no longer has; a query that read one
 	//! keeps it (MSSQLBackupQueryStates) to its end (review of #579).
 	std::map<std::string, std::shared_ptr<State>> states_;
+	//! Spec 090 C5: the points in time read last, the newest at the back, each of `points_of_`'s history; MAX_POINTS of
+	//! them, and their states in states_, are kept (a history has as many versions as files, but any number of times).
+	struct Point {
+		std::string time;
+		std::string key;
+		mssql::backup::HistoryVersion state;
+	};
+	static constexpr size_t MAX_POINTS = 4;
+	//! The point snapshot_time chose, of the history the ATTACH read: every refresh looks for it anew, so one whose
+	//! files were away for a while is the default again once they are back. Null: none.
+	std::shared_ptr<const mssql::backup::BackupHistory> pinned_history_;
+	mssql::backup::HistoryVersion pinned_point_;
+	//! snapshot_time, while the files do not reach it: every refresh asks for it again.
+	Value pinned_time_;
+	std::deque<Point> points_;
+	std::shared_ptr<const Versions> points_of_;
 };
 
 //! A schema of one version of the backup: its user tables the ATTACH's filters keep, and the file

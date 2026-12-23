@@ -565,9 +565,9 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 		// Spec 090 C3: under the call's recovery a log version is a bound as any other -- named by its number, or the
 		// default (unset); without it a log version named by its number is refused by ResolveVersion, which says how
 		// to read it, and the default is the full or differential version before it. A time is resolved among the full
-		// and differential versions until C5 makes it a point in time. The history is read as the call reads it (C2b,
-		// review of #814: a history over files is read with no recovery whatever the call's), copied only when that
-		// differs.
+		// and differential versions: a bound is a version, not a point in time (C5). The history is read as the call
+		// reads it (C2b, review of #814: a history over files is read with no recovery whatever the call's), copied
+		// only when that differs.
 		std::unique_ptr<BackupHistory> by_number, data_only;
 		auto as_read = [&history](bool readable, std::unique_ptr<BackupHistory> &copy) -> const BackupHistory & {
 			if (history->logs_readable == readable) {

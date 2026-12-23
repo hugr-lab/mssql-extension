@@ -299,9 +299,10 @@ void RegisterBackupSnapshotsFunction(ExtensionLoader &loader) {
 		 "backup, and each differential over a full among the files, a state of the database at its finish, "
 		 "numbered in that order. Each log backup a base reaches is a version too (backup_type 'log'): its base "
 		 "the nearest full or differential at or before its end (full_files, diff_files), then the log backups "
-		 "from there to it (log_files), continuous by LSN; such a version is listed, not yet read. Takes the "
+		 "from there to it (log_files), continuous by LSN; such a version is read under recovery. Takes the "
 		 "name of a backup attached with ATTACH … (TYPE mssql_backup) -- whose AT (VERSION => n) / AT "
-		 "(TIMESTAMP => t) read these versions -- or the files (a glob or a list), each read for its header "
+		 "(TIMESTAMP => t) read these versions, or under recovery the database at that time -- or the files (a glob or "
+		 "a list), each read for its header "
 		 "only.",
 		 {"SELECT snapshot_id, snapshot_time, backup_type FROM mssql_backup_snapshots('bk')",
 		  "SELECT * FROM mssql_backup_snapshots('s3://backups/sales/*.bak')"},

@@ -60,13 +60,16 @@ void CheckBootAgainstSet(const BootPage &boot, const BackupSetHeader &set) {
 		throw FormatError("backup: the boot page and the backup set's trailer disagree on the database's " + field +
 						  " (" + boot_value + " against " + set_value + ")");
 	};
-	if (!set.database_name.empty() && boot.database_name != set.database_name) {
+	// Read to a point in time (spec 090 C5) the set still describes its log backup's end: what changes after the
+	// point -- the name, the level, the collation by an ALTER DATABASE, the version by an upgrade -- may differ.
+	const bool point = !set.whole_last_lsn.IsZero();
+	if (!point && !set.database_name.empty() && boot.database_name != set.database_name) {
 		refuse("name", boot.database_name, set.database_name);
 	}
-	if (set.database_version != 0 && boot.version != set.database_version) {
+	if (!point && set.database_version != 0 && boot.version != set.database_version) {
 		refuse("version", std::to_string(boot.version), std::to_string(set.database_version));
 	}
-	if (set.compatibility_level != 0 && boot.compatibility_level != set.compatibility_level) {
+	if (!point && set.compatibility_level != 0 && boot.compatibility_level != set.compatibility_level) {
 		refuse("compatibility level", std::to_string(boot.compatibility_level),
 			   std::to_string(set.compatibility_level));
 	}
@@ -76,7 +79,7 @@ void CheckBootAgainstSet(const BootPage &boot, const BackupSetHeader &set) {
 	// A CollationId the table lacks (a server newer than the reader's tables) cannot be compared: not
 	// a disagreement. A varchar column under it is refused when its values are decoded (D13).
 	const CollationRow *row = CollationById(boot.collation_id);
-	if (row && (set.collation_info != 0 || set.collation_sort_id != 0) &&
+	if (!point && row && (set.collation_info != 0 || set.collation_sort_id != 0) &&
 		!CollationMatchesTds(*row, set.collation_info, set.collation_sort_id)) {
 		std::string named = CollationNameOfTds(set.collation_info, set.collation_sort_id);
 		if (named.empty()) {

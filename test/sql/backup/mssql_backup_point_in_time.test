@@ -1,0 +1,218 @@
+# name: test/sql/backup/mssql_backup_point_in_time.test
+# description: Spec 090 C5: a history with log backups read at a time gives the state RESTORE ... WITH STOPAT does
+# group: [mssql]
+#
+# test/data/backup/chain_shapes (SQL Server 2025; mssql_backup_chain_shapes.test lists its backups): changes, a pause
+# of a second, a log backup, over and over. Its commits, all on 2026-12-20 at 22:54, read from the log: h's DELETE of
+# 21 rows at 28.650, in one tick with its BEGIN; lob's UPDATE begun at 28.657, committed at 28.660; csh_log2's
+# ddl_t.c2 filled, ren_old renamed, made created from 29.827 on, made's 50 rows and h's v + 200 from 30.203 to 30.210;
+# T, open since before csh_log1, TRUNCATEs tr and commits after 31.453. Every time below was compared with RESTORE's
+# database at that STOPAT, every table row for row (compare_rows.py --as-of).
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+CALL enable_logging(level := 'warning');
+
+statement ok
+ATTACH 'test/data/backup/chain_shapes/csh_*.[bt][ar][kn]' AS ch (TYPE mssql_backup, history true, recovery true);
+
+# A transaction that began and committed within the time's own 1/300 s is left out, as RESTORE leaves it out.
+query II
+SELECT (SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:28.650')),
+       (SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:28.657'));
+----
+2000	1979
+
+# One that began before it is undone while it is open, and after its commit kept. lob's commit at 28.660 is not the
+# first of that 1/300 s: RESTORE stops at the first (a system transaction's), so at 28.660 lob's is left out too.
+query III
+SELECT (SELECT count(*) FROM ch.dbo.lob AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:28.657') WHERE doc LIKE '%grown%'),
+       (SELECT count(*) FROM ch.dbo.lob AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:28.660') WHERE doc LIKE '%grown%'),
+       (SELECT count(*) FROM ch.dbo.lob AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:28.663') WHERE doc LIKE '%grown%');
+----
+0	0	10
+
+# The catalog is the time's: a table renamed, another created, between two statements of one log backup.
+query T
+SELECT string_agg(table_name || ' ' || row_count, ', ' ORDER BY table_name)
+FROM ch.tables(as_of := TIMESTAMP '2026-12-20 22:54:29.827') WHERE schema_name = 'dbo';
+----
+ddl_t 300, h 1979, k 2000, lob 100, phase 1, ren_old 100, tr 500
+
+query T
+SELECT string_agg(table_name || ' ' || row_count, ', ' ORDER BY table_name)
+FROM ch.tables(as_of := TIMESTAMP '2026-12-20 22:54:30.203') WHERE schema_name = 'dbo';
+----
+ddl_t 300, h 1979, k 2000, lob 100, made 0, phase 1, ren_new 100, tr 500
+
+statement error
+SELECT count(*) FROM ch.dbo.ren_old AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:30.203');
+----
+ren_old
+
+# A transaction begun before the time and committed exactly at it, the first of that 1/300 s: kept (ddl_t.v's ALTER).
+query TT
+SELECT (SELECT duckdb_type FROM ch.columns(as_of := TIMESTAMP '2026-12-20 22:54:33.847') WHERE table_name = 'ddl_t' AND column_name = 'v'),
+       (SELECT duckdb_type FROM ch.columns(as_of := TIMESTAMP '2026-12-20 22:54:33.850') WHERE table_name = 'ddl_t' AND column_name = 'v');
+----
+INTEGER	BIGINT
+
+# T open across two log backups: undone until its commit, whose TRUNCATE, rows and column come at once.
+query III
+SELECT (SELECT count(*) FROM ch.dbo.tr AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:31.452')),
+       (SELECT count(*) FROM ch.dbo.tr AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:32')),
+       (SELECT count(*) FROM ch.dbo.k AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:31.452') WHERE id > 5000);
+----
+500	10	0
+
+# Points beside each other and beside versions in one query; a version's own rows are what they were.
+query IIII
+SELECT (SELECT count(*) FROM ch.dbo.k AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:33.845')),
+       (SELECT count(*) FROM ch.dbo.k AT (VERSION => 4)), (SELECT count(*) FROM ch.dbo.k AT (VERSION => 5)),
+       (SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:28.650'));
+----
+1991	2002	1991	2000
+
+# More times than a catalog keeps the states of (4), then a prepared statement run again for the first.
+statement ok
+PREPARE at_first AS SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:28.650');
+
+query I
+EXECUTE at_first;
+----
+2000
+
+query IIIII
+SELECT (SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:28.657')),
+       (SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:29.827')),
+       (SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:30.203')),
+       (SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:30.210')),
+       (SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:33.850'));
+----
+1979	1979	1979	1979	1979
+
+query I
+EXECUTE at_first;
+----
+2000
+
+# No WARNING of an inexact state so far.
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%is read as version%';
+----
+0
+
+# Over files, the same.
+query I
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/chain_shapes/csh_*.[bt][ar][kn]', 'dbo', 'h',
+	as_of := TIMESTAMP '2026-12-20 22:54:28.650', recovery := true);
+----
+2000
+
+# Without recovery no log version is read: the last full or differential finished by it, as before.
+query I
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/chain_shapes/csh_*.[bt][ar][kn]', 'dbo', 'h',
+	as_of := TIMESTAMP '2026-12-20 22:54:34.5');
+----
+2000
+
+# snapshot_time chooses the state read without AT, and a refresh keeps it.
+statement ok
+ATTACH 'test/data/backup/chain_shapes/csh_*.[bt][ar][kn]' AS st (TYPE mssql_backup, history true, recovery true,
+	snapshot_time TIMESTAMP '2026-12-20 22:54:30.203');
+
+query II
+SELECT (SELECT count(*) FROM st.dbo.made), (SELECT snapshot_id FROM st.snapshots() WHERE is_default);
+----
+0	2
+
+statement ok
+CALL st.refresh();
+
+query II
+SELECT (SELECT count(*) FROM st.dbo.made), (SELECT snapshot_id FROM st.snapshots() WHERE is_default);
+----
+0	2
+
+# Past the last backup: the latest state, with a WARNING; 'infinity' asks for it.
+query I
+SELECT count(*) FROM ch.dbo.fork_t AT (TIMESTAMP => 'infinity'::TIMESTAMP);
+----
+40
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%is read as version%';
+----
+0
+
+query I
+SELECT count(*) FROM ch.dbo.fork_t AT (TIMESTAMP => TIMESTAMP '2027-01-01');
+----
+40
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE '%the state at 2027-01-01 00:00:00 is read as version 13: no log backup among the files holds what followed version 13 %';
+----
+true
+
+# Before the first backup: refused.
+statement error
+SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:00');
+----
+no version finished by 2026-12-20 22:54:00 (the first finished at 2026-12-20 22:54:28)
+
+# A log backup missing: the last version finished by the time, with a WARNING.
+query I
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/chain_shapes/csh_full1.bak',
+	'test/data/backup/chain_shapes/csh_log1.trn', 'test/data/backup/chain_shapes/csh_log3.trn'], 'dbo', 'h',
+	as_of := TIMESTAMP '2026-12-20 22:54:30.5', recovery := true);
+----
+1979
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE '%the state at 2026-12-20 22:54:30.5 is read as version 2: no log backup among the files holds what followed version 2 %';
+----
+true
+
+# Inside a log backup with bulk-logged changes RESTORE refuses a STOPAT (4341), and so does this, naming the versions
+# around it; past its last record its own version is read.
+statement error
+SELECT count(*) FROM mssql_backup_tables('test/data/backup/bulk_logged/*.[bt][ar][kn]',
+	as_of := TIMESTAMP '2026-12-03 09:25:51.6', recovery := true);
+----
+bl_log_bulk.trn" holds bulk-logged changes, so no point in time inside it is read (as RESTORE refuses a STOPAT in it): the nearest are version 1 (finished at 2026-12-03 09:25:51) and version 3 (finished at 2026-12-03 09:25:51)
+
+statement error
+ATTACH 'test/data/backup/bulk_logged/*.[bt][ar][kn]' AS bl (TYPE mssql_backup, history true, recovery true,
+	snapshot_time TIMESTAMP '2026-12-03 09:25:51.6');
+----
+holds bulk-logged changes
+
+# The log functions read the last log backup up to the time.
+query II
+SELECT count(*) > 0, max(lsn) < 45000000068800001 FROM ch.transaction_records(as_of := TIMESTAMP '2026-12-20 22:54:30.203');
+----
+true	true
+
+# Between the changes ALTER DATABASE makes of the boot page and the end of their log backup, whose trailer names the
+# database as it is there: the name, the collation and the level are not compared.
+query II
+SELECT (SELECT count(*) > 0 FROM mssql_backup_tables('test/data/backup/boot_change/bc_*.[bt][ar][kn]',
+	        as_of := TIMESTAMP '2026-12-19 17:37:12', recovery := true)),
+       (SELECT count(*) > 0 FROM mssql_backup_tables('test/data/backup/boot_change/bc_*.[bt][ar][kn]',
+	        as_of := TIMESTAMP '2026-12-19 17:37:14', recovery := true));
+----
+true	true
+
+# row_count where a checkpoint wrote the count of a TRUNCATEd table while its transaction, open at the time, ran.
+query II
+SELECT row_count, (SELECT count(*) FROM mssql_backup_scan('test/data/backup/chain_open_ddl/cod_*.[bt][ar][kn]', 'dbo', 'tr',
+	as_of := TIMESTAMP '2026-12-20 08:43:35.4', recovery := true))
+FROM mssql_backup_tables('test/data/backup/chain_open_ddl/cod_*.[bt][ar][kn]', as_of := TIMESTAMP '2026-12-20 08:43:35.4',
+	recovery := true) WHERE table_name = 'tr';
+----
+820	820

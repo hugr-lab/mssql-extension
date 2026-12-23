@@ -1757,6 +1757,40 @@ int main() {
 			Check(false, "the full's DEK from its SFIN");
 		}
 	}
+	{
+		// Spec 090 C5: a transaction's times, and where a STOPAT stops (StopsAt).
+		std::vector<uint8_t> bytes(80, 0);
+		LogRecord r;
+		r.bytes = bytes.data();
+		r.length = r.fixed_length = 80;
+		auto put = [&](size_t at, uint32_t ticks, uint32_t days) {
+			std::fill(bytes.begin(), bytes.end(), uint8_t(0));
+			for (size_t i = 0; i < 4; i++) {
+				bytes[at + i] = static_cast<uint8_t>(ticks >> (8 * i));
+				bytes[at + 4 + i] = static_cast<uint8_t>(days >> (8 * i));
+			}
+		};
+		const int64_t t = int64_t(46374) * 24 * 3600 * 300 + 1000;
+		auto kind = [&](uint8_t op, uint32_t ticks) {
+			r.op = op;
+			put(op == log_op::BEGIN_XACT ? 40 : 24, ticks, 46374);
+			return StopsAt(r, t);
+		};
+		int64_t ticks = 0;
+		put(24, 1000, 46374);
+		r.op = log_op::COMMIT_XACT;
+		Check(TransactionTime(r, ticks) && ticks == t, "a commit's time, 1/300 s since 1900");
+		Check(kind(log_op::COMMIT_XACT, 999) == StopKind::None && kind(log_op::COMMIT_XACT, 1000) == StopKind::After &&
+				  kind(log_op::COMMIT_XACT, 1001) == StopKind::Before,
+			  "STOPAT keeps a commit at its time and stops after it, before a later one");
+		Check(kind(log_op::BEGIN_XACT, 999) == StopKind::None && kind(log_op::BEGIN_XACT, 1000) == StopKind::Before &&
+				  kind(log_op::ABORT_XACT, 999) == StopKind::None && kind(log_op::ABORT_XACT, 1000) == StopKind::Before,
+			  "and before a BEGIN or a rollback of that time");
+		Check(kind(log_op::INSERT_ROWS, 5000) == StopKind::None, "no other record stops it");
+		r.length = r.fixed_length = 28;
+		r.op = log_op::COMMIT_XACT;
+		Check(!TransactionTime(r, ticks), "a record too short for its time has none");
+	}
 	std::cout << (failures ? "FAILED" : "all passed") << std::endl;
 	return failures ? 1 : 0;
 }

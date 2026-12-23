@@ -1571,6 +1571,62 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 	return *fuzzy_;
 }
 
+bool OpenedBackup::FindStop(ClientContext &context, int64_t ticks, const Lsn &from, Lsn &stop) const {
+	const std::string key = std::to_string(ticks) + "/" + from.ToDecimal();
+	{
+		std::lock_guard<std::mutex> guard(stops_lock_);
+		auto kept = stops_.find(key);
+		if (kept != stops_.end()) {
+			stop = kept->second;
+			return !stop.IsZero();
+		}
+	}
+	RequireLogKey(context);
+	const auto &set = headers_->Set();
+	Lsn found;
+	try {
+		ReservedBytes memory(BufferManager::GetBufferManager(*context.db),
+							 "backup file \"" + headers_->Path(headers_->families.front()->file) + "\": its log");
+		memory.Hold(LOG_CURSOR_BYTES);
+		LogTailReader tail = headers_->LogTail();
+		LogTailCursor cursor(tail);
+		LogRecord r;
+		uint64_t read = 0;
+		StopKind kind = StopKind::None;
+		while (cursor.Next(r)) {
+			if (read++ % 4096 == 0 && context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			if (set.last_lsn <= r.lsn) {
+				break;
+			}
+			if (kind == StopKind::After) {
+				found = r.lsn;	// what follows the commit kept last
+				break;
+			}
+			if (from <= r.lsn && (kind = StopsAt(r, ticks)) == StopKind::Before) {
+				found = r.lsn;
+				break;
+			}
+		}
+		if (kind == StopKind::After && found.IsZero()) {
+			found = set.last_lsn;
+		}
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &e) {
+		throw FormatError("backup file \"" + headers_->Path(headers_->families.front()->file) +
+						  "\": its log: " + WithoutPrefix(e));
+	}
+	std::lock_guard<std::mutex> guard(stops_lock_);
+	if (stops_.size() >= 64) {
+		stops_.clear();
+	}
+	stops_[key] = found;
+	stop = found;
+	return !found.IsZero();
+}
+
 bool OpenedBackup::HoldsReservations() const {
 	{
 		std::lock_guard<std::mutex> guard(fuzzy_lock_);
@@ -3232,6 +3288,24 @@ void CheckVersionFiles(const OpenedBackup &opened, const BackupHistory &history,
 	}
 }
 
+//! `when` to its second, as a backup's header dates.
+static MtfDate MtfDateOf(timestamp_t when) {
+	date_t day;
+	dtime_t time;
+	Timestamp::Convert(when, day, time);
+	int32_t year, month, mday, hour, minute, second, micros;
+	Date::Convert(day, year, month, mday);
+	Time::Convert(time, hour, minute, second, micros);
+	MtfDate date;
+	date.year = year;
+	date.month = month;
+	date.day = mday;
+	date.hour = hour;
+	date.minute = minute;
+	date.second = second;
+	return date;
+}
+
 uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext> context, const BackupAt &at,
 						const std::string &what) {
 	const uint64_t count = history.versions.size();
@@ -3300,25 +3374,58 @@ uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext
 		throw BinderException("%s: no version finished by %s (the first finished at %s)", what, cast.ToString(),
 							  first.ToString());
 	}
-	date_t day;
-	dtime_t time;
-	Timestamp::Convert(when, day, time);
-	int32_t year, month, mday, hour, minute, second, micros;
-	Date::Convert(day, year, month, mday);
-	Time::Convert(time, hour, minute, second, micros);
-	MtfDate by;
-	by.year = year;
-	by.month = month;
-	by.day = mday;
-	by.hour = hour;
-	by.minute = minute;
-	by.second = second;
-	const HistoryVersion *found = history.FinishedBy(by);
+	const HistoryVersion *found = history.FinishedBy(MtfDateOf(when));
 	if (!found) {
 		throw BinderException("%s: no version finished by %s (the first finished at %s)", what, cast.ToString(),
 							  first.ToString());
 	}
 	return found->number;
+}
+
+HistoryVersion ResolveState(ClientContext &context, const BackupHistory &history, const BackupAt &at,
+							const std::string &what, bool strict_layout, bool *inexact) {
+	const HistoryVersion &version = history.versions[ResolveVersion(history, context, at, what) - 1];
+	if (!history.logs_readable || StringUtil::Lower(at.unit) != "timestamp") {
+		return version;
+	}
+	const timestamp_t when = at.value.CastAs(context, LogicalType::TIMESTAMP).GetValue<timestamp_t>();
+	if (!when.IsFinite()) {
+		return version;	 // infinity: the latest
+	}
+	// STOPAT is a datetime: the time at its nearest 1/300 s.
+	// One past the year 9999, its last, is after every record: held there, so that nothing below overflows.
+	const int64_t since_1900 =
+		std::min<int64_t>(Timestamp::GetEpochMicroSeconds(when), 2932897LL * Interval::MICROS_PER_DAY) +
+		25567LL * Interval::MICROS_PER_DAY;
+	const int64_t ticks = (since_1900 * 3 + 5000) / 10000;
+	const auto point = PointAt(history, MtfDateOf(when), [&](const HistoryBackup &log, const Lsn &from, Lsn &stop) {
+		auto opened = OpenBackupFiles(context, log.paths, std::vector<std::string>(), strict_layout, log.position, 1);
+		BindFiles bound(opened.binding);
+		return opened.backup->FindStop(context, ticks, from, stop);
+	});
+	if (!point.inexact.empty()) {
+		if (inexact) {
+			*inexact = true;
+		}
+		DUCKDB_LOG_WARNING(context, "%s: the state at %s is read as version %llu: %s", what.c_str(),
+						   Timestamp::ToString(when).c_str(), (unsigned long long)point.state.number,
+						   point.inexact.c_str());
+	}
+	return point.state;
+}
+
+LogSteps LogStepsOf(const BackupHistory &history, const HistoryVersion &version) {
+	LogSteps logs;
+	for (size_t step : version.logs) {
+		LogStep log;
+		log.paths = history.backups[step].paths;
+		log.position = history.backups[step].position;
+		logs.push_back(std::move(log));
+	}
+	if (version.IsPoint()) {
+		logs.back().stop = version.stop;
+	}
+	return logs;
 }
 
 BackupAt BackupAtOf(const named_argument_map_t &named, const char *function) {
@@ -3442,17 +3549,14 @@ static ChosenVersion PathsOfVersion(ClientContext &context, std::vector<std::str
 	chosen.history = ReadBackupHistory(context, paths);
 	chosen.history.logs_readable = at.recovery == 1;  // spec 090 C2a: a log version under recovery only
 	LogHistorySkipped(context, chosen.name, chosen.history);
-	const auto number = ResolveVersion(chosen.history, context, at, chosen.name);
-	chosen.version = chosen.history.versions[number - 1];
+	chosen.version = ResolveState(context, chosen.history, at, chosen.name, StrictLayoutOf(context, at));
 	paths = chosen.history.backups[chosen.version.full].paths;
 	chosen.position = chosen.history.backups[chosen.version.full].position;
 	if (chosen.version.IsDifferential()) {
 		diff = chosen.history.backups[chosen.version.diff].paths;
 		chosen.diff_position = chosen.history.backups[chosen.version.diff].position;
 	}
-	for (size_t step : chosen.version.logs) {
-		logs.push_back({chosen.history.backups[step].paths, chosen.history.backups[step].position});
-	}
+	logs = LogStepsOf(chosen.history, chosen.version);
 	return chosen;
 }
 
@@ -3744,6 +3848,9 @@ static OpenedForStatement OpenLogOver(ClientContext &context, OpenedForStatement
 	const std::string log_key = CacheKey(*opened.files, strict, log.position);
 	if (!below.cache_key.empty() && !log_key.empty()) {
 		opened.cache_key = "mssql_backup_log:" + below.cache_key + '\x1d' + log_key;
+		if (!log.stop.IsZero()) {
+			opened.cache_key += "stop=" + log.stop.ToDecimal();	 // spec 090 C5: another state of the same files
+		}
 		opened.backup = cache.Get<OpenedBackup>(opened.cache_key);
 		if (opened.backup && !KeysStillHeld(context, cache, opened.cache_key, *opened.backup)) {
 			opened.backup = nullptr;
@@ -3759,6 +3866,14 @@ static OpenedForStatement OpenLogOver(ClientContext &context, OpenedForStatement
 	}
 	if (!opened.backup) {
 		auto headers = ReadBackupHeaders(*opened.files, log.position);
+		if (!log.stop.IsZero()) {
+			// Spec 090 C5: the log ends at the record it stops at, as a log backup taken there would: a transaction
+			// open there is undone, and every reader of its LastLSN stops with it.
+			for (auto &family : headers->families) {
+				family->set.whole_last_lsn = family->set.last_lsn;
+				family->set.last_lsn = log.stop;
+			}
+		}
 		CheckLogOver(below.backup->Headers(), *headers);
 		opened.backup = make_shared_ptr<OpenedBackup>(std::move(headers), below.backup, strict);
 		if (!opened.cache_key.empty()) {

@@ -950,7 +950,8 @@ the pages its minimally logged operations wrote (`SELECT … INTO`, `INSERT … 
 has no record of: they are read from it, as a differential's pages are over its full. `AT (VERSION => n)` reads
 the n-th -- a place among the versions of the files listed now, not a name to keep (to name a state
 later keep its backups, as `snapshot_version` does: below); `AT (TIMESTAMP => t)` the last one finished
-at or before `t`, in whole seconds, compared with the backups' times as `RESTORE HEADERONLY` gives them:
+at or before `t`, or under recovery, with log backups, the state at `t` itself (below). Times are compared
+with the backups' as `RESTORE HEADERONLY` gives them:
 the server's local time, so a `TIMESTAMPTZ` is taken in the session's time zone, and the hour a clock is
 set back in is ambiguous. Two versions can be read in one query. A version this catalog does not have is an error, also when the catalog is only on
 the `search_path`. A version's catalog is built at its first read and kept while the history has the
@@ -1015,7 +1016,27 @@ versions that arrived late, does not. The headers are read 64 files at a time.
 |---|---|
 | `history` | Every backup the path names, as the catalog's versions |
 | `snapshot_version` | The version read without `AT` (the latest by default) |
-| `snapshot_time` | The version read without `AT`: the last one finished by this time |
+| `snapshot_time` | The state read without `AT`: the one `AT (TIMESTAMP => t)` reads |
+
+**A point in time.** Under recovery a history with log backups is read at any moment they cover:
+`AT (TIMESTAMP => t)`, `as_of := t` and `snapshot_time` give the state `RESTORE … WITH STOPAT = 't'` gives,
+between two backups as well as at one. A transaction that began before `t` and had not committed by it is
+undone. `t` is rounded to 1/300 of a second, as `STOPAT`'s `datetime` is.
+
+```sql
+ATTACH 's3://backups/sales/*' AS b (TYPE mssql_backup, history true, recovery true);
+-- the rows a statement deleted at 15:30:12
+SELECT * FROM b.dbo.orders AT (TIMESTAMP => TIMESTAMP '2026-11-17 15:30:11')
+EXCEPT SELECT * FROM b.dbo.orders;
+```
+
+- Where the files do not reach `t` (past the last log backup, or a log backup missing before it), the last
+  version finished by `t` is read, with a WARNING. A `t` before the first backup is an error.
+- Inside a log backup that holds bulk-logged changes no point can be read, as `RESTORE` refuses it; the error
+  names the versions before and after.
+- A version's `snapshot_time` is in whole seconds, so given as `t` it names a moment up to a second before that
+  version: name the version itself with `AT (VERSION => n)`.
+- The change functions take a time as the last full or differential version finished by it.
 
 Without `history` the backup attached is a history of its own: a full is version 1; a full with its
 `diff` is version 1, the full, and version 2, with the differential.

@@ -1,0 +1,29 @@
+# name: test/sql/backup/mssql_backup_point_in_time_zone.test
+# description: Spec 090 C5: a point in time given as a TIMESTAMPTZ, in two time zones over one catalog
+# group: [mssql]
+
+require mssql
+
+require icu
+
+statement ok
+ATTACH 'test/data/backup/chain_shapes/csh_*.[bt][ar][kn]' AS ch (TYPE mssql_backup, history true, recovery true);
+
+# A TIMESTAMPTZ is the time it is in the session's time zone, whatever it was read as in another zone (the points a catalog
+# keeps are by that time).
+statement ok
+SET TimeZone = 'UTC';
+
+query I
+SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMPTZ '2026-12-20 22:54:28.650+00');
+----
+2000
+
+statement ok
+SET TimeZone = 'Europe/Berlin';
+
+query I
+SELECT count(*) = (SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMP '2026-12-20 23:54:28.650'))
+FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMPTZ '2026-12-20 22:54:28.650+00');
+----
+true

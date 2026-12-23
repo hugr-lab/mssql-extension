@@ -343,6 +343,190 @@ BackupHistory BuildHistory(std::vector<HistoryFamily> families, const BackupHist
 	return history;
 }
 
+//! `d` in seconds, days counted from the civil calendar.
+static int64_t Seconds(const MtfDate &d) {
+	const int64_t y = d.month <= 2 ? d.year - 1 : d.year;
+	const int64_t days = y * 365 + y / 4 - y / 100 + y / 400 + (153 * ((d.month + 9) % 12) + 2) / 5 + d.day;
+	return ((days * 24 + d.hour) * 60 + d.minute) * 60 + d.second;
+}
+
+//! Whether log backup `set` can hold a record of a time of second `when` or later. Its finish is past its records'
+//! times, but a clock set back while it was open (the end of daylight saving time) leaves records up to an hour past
+//! it.
+static bool MayReach(const BackupSetHeader &set, const MtfDate &when) {
+	return set.backup_finish_date.IsZero() || Seconds(set.backup_finish_date) + 3600 >= Seconds(when);
+}
+
+static bool SameChain(const BackupSetHeader &a, const BackupSetHeader &b) {
+	return a.recovery_fork_id.bytes == b.recovery_fork_id.bytes &&
+		   (a.family_guid.IsZero() || b.family_guid.IsZero() || a.family_guid.bytes == b.family_guid.bytes);
+}
+
+//! The log backup that continues a path of `chain` ending at `from`: the regular one, else the copy-only one that ends
+//! last. `first`: the path has no log backup yet, so it need only hold `from`.
+static size_t NextLog(const BackupHistory &history, const BackupSetHeader &chain, const Lsn &from, bool first) {
+	size_t next = HistoryVersion::NONE;
+	for (size_t i = 0; i < history.backups.size(); i++) {
+		const auto &set = history.backups[i].set;
+		if (set.kind != BackupKind::Log || set.HasForkPoint() || !SameChain(chain, set) ||
+			!LsnLess(from, set.last_lsn) || LsnLess(from, set.first_lsn) || (!first && LsnLess(set.first_lsn, from))) {
+			continue;
+		}
+		if (next != HistoryVersion::NONE) {
+			const auto &kept = history.backups[next].set;
+			if (!kept.is_copy_only || (set.is_copy_only && !LsnLess(kept.last_lsn, set.last_lsn))) {
+				continue;
+			}
+		}
+		next = i;
+	}
+	return next;
+}
+
+static const HistoryVersion *VersionOfLog(const BackupHistory &history, size_t log) {
+	for (const auto &v : history.versions) {
+		if (v.IsLog() && v.logs.back() == log) {
+			return &v;
+		}
+	}
+	return nullptr;
+}
+
+HistoryPoint PointAt(const BackupHistory &history, const MtfDate &when, const FindStop &find) {
+	HistoryPoint point;
+	const HistoryVersion &by = *history.FinishedBy(when);
+	point.state = by;
+	const auto &chain = history.Last(by).set;
+	// The bases: the latest finished before the time's second, whose log up to its end is before the time; then, a
+	// finish having no fraction, those finished in that second, the earliest first -- a later one may hold what
+	// followed the time, and is asked only where no log backup leads to the stop from the ones before it.
+	const HistoryVersion *before = nullptr;
+	std::vector<const HistoryVersion *> bases;
+	auto last = [&](const HistoryVersion *v) { return history.Last(*v).set.last_lsn; };
+	for (const auto &v : history.versions) {
+		const auto &set = history.Last(v).set;
+		if (v.IsLog() || !SameChain(chain, set) || set.backup_finish_date.IsZero()) {
+			continue;
+		}
+		const int order = CompareDates(set.backup_finish_date, when);
+		if (order == 0) {
+			bases.push_back(&v);
+		} else if (order < 0 && (!before || LsnLess(last(before), set.last_lsn))) {
+			before = &v;
+		}
+	}
+	std::stable_sort(bases.begin(), bases.end(),
+					 [&](const HistoryVersion *a, const HistoryVersion *b) { return LsnLess(last(a), last(b)); });
+	if (before) {
+		bases.insert(bases.begin(), before);
+	}
+	// Whether the log backups from `base` on lead to the state, into `point`.
+	auto reach = [&](const HistoryVersion &base) {
+		HistoryVersion path;
+		path.full = base.full;
+		path.diff = base.diff;
+		path.number = by.number;
+		Lsn from = history.Last(base).set.last_lsn;
+		const HistoryVersion *reached = &base;
+		for (;;) {
+			const size_t log = NextLog(history, chain, from, path.logs.empty());
+			const HistoryVersion *whole = log == HistoryVersion::NONE ? nullptr : VersionOfLog(history, log);
+			if (!whole) {
+				return false;
+			}
+			const auto &backup = history.backups[log];
+			Lsn stop;
+			// A base finished in the time's second may end past the time: its first log backup is asked from its start
+			// on.
+			const bool unsure = &base != before && path.logs.empty();
+			if (MayReach(backup.set, when) && find(backup, unsure ? Lsn() : from, stop)) {
+				if (!LsnLess(from, stop)) {
+					point.state = *reached;
+					if (LsnLess(stop, from)) {
+						point.inexact =
+							"that version ends after it, in the same second, and no earlier one leads to it";
+					}
+					return true;
+				}
+				if (!LsnLess(stop, backup.set.last_lsn)) {
+					point.state = *whole;
+					return true;
+				}
+				if (backup.set.has_bulk_logged_data) {
+					throw FormatError("the log backup \"" + backup.Name() +
+									  "\" holds bulk-logged changes, so no point in time inside it is read (as RESTORE "
+									  "refuses a STOPAT in it): the nearest are version " +
+									  std::to_string(reached->number) + " (finished at " +
+									  history.Last(*reached).set.backup_finish_date.ToString() + ") and version " +
+									  std::to_string(whole->number) + " (finished at " +
+									  backup.set.backup_finish_date.ToString() + ")");
+				}
+				path.logs.push_back(log);
+				path.stop = stop;
+				point.state = std::move(path);
+				return true;
+			}
+			path.logs.push_back(log);
+			reached = whole;
+			from = backup.set.last_lsn;
+			if (CompareDates(backup.set.backup_finish_date, when) > 0) {
+				point.state = *whole;  // nothing it holds is past the time, and it finished after it
+				return true;
+			}
+			if (backup.set.is_copy_only) {
+				return false;  // on no other's path
+			}
+		}
+	};
+	for (const auto *base : bases) {
+		if (reach(*base)) {
+			return point;
+		}
+	}
+	const auto &end = history.Last(by).set.backup_finish_date;
+	if (history.logs_readable && CompareDates(end, when) < 0) {
+		point.inexact = "no log backup among the files holds what followed version " + std::to_string(by.number) +
+						" (finished at " + end.ToString() + ") up to it";
+	}
+	return point;
+}
+
+bool CarryPoint(const BackupHistory &before, const HistoryVersion &point, const BackupHistory &after,
+				HistoryVersion &out) {
+	auto carried = [&](size_t i, size_t &to) {
+		const auto &b = before.backups[i];
+		for (size_t k = 0; k < after.backups.size(); k++) {
+			if (after.backups[k].set.backup_set_guid.bytes == b.set.backup_set_guid.bytes) {
+				to = k;
+				return true;
+			}
+		}
+		return false;
+	};
+	out = HistoryVersion();
+	out.stop = point.stop;
+	if (!carried(point.full, out.full) || (point.IsDifferential() && !carried(point.diff, out.diff))) {
+		return false;
+	}
+	for (const size_t log : point.logs) {
+		size_t to = 0;
+		if (!carried(log, to)) {
+			return false;
+		}
+		out.logs.push_back(to);
+	}
+	// The version it was numbered by, wherever it is now; one gone leaves the point's own log backup's.
+	const auto &by = before.Last(before.versions[point.number - 1]).set.backup_set_guid;
+	const HistoryVersion *whole = VersionOfLog(after, out.logs.back());
+	out.number = whole ? whole->number : after.versions.size();
+	for (const auto &v : after.versions) {
+		if (after.Last(v).set.backup_set_guid.bytes == by.bytes) {
+			out.number = v.number;
+		}
+	}
+	return true;
+}
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb

@@ -1939,6 +1939,10 @@ flowchart BT
   no pass. Its recovery reads its path (`RecoveryInputOf`): each file through its own log map, one record
   stream in LSN order (`ChainRecordCursor`, each record once across the overlap with the base's tail), the
   maps merged for the context (`MergeChainMaps`, with the carried pages taken as laid out -- `ChainMap`).
+  A **point in time** (C5, `HistoryVersion::stop`) is a log version whose last log backup is opened with the record
+  a STOPAT stops at for its LastLSN (`BackupSetHeader::whole_last_lsn` keeps its own), so every reader above stops
+  there; `PointAt` picks its path, `OpenedBackup::FindStop` the record, and the stop is part of the entry's and the
+  state's keys. It is in no history's list of versions; the catalog keeps the last 4 read (`points_`).
   Read under recovery only (`BackupHistory::logs_readable`); a table recovery cannot make exact in it is
   refused by name, never read as its base's copy. Each log version keeps a **redo stage** (C2b): pass 1's
   state after its records and before its undo (`RecoveryRun::Save`: the catalog's and the IAM pages under
