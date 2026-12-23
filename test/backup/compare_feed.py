@@ -1,5 +1,5 @@
-"""Spec 089 PR 1a / 1c, spec 090 C3: the change feed's check on one version's chain, chain_fulls, bulk_logged and moves
-fixtures (test/backup/gen/chain*.sql, bulk_logged.sql, moves*.sql), DuckDB only.
+"""Spec 089 PR 1a / 1c, spec 090 C3: the change feed's check on one version's chain, chain_fulls, chain_bulk, bulk_logged and
+moves fixtures (test/backup/gen/chain*.sql, bulk_logged.sql, moves*.sql), DuckDB only.
 
     python3 -I test/backup/compare_feed.py --duckdb build/release/duckdb /tmp/bak/2022
 
@@ -46,6 +46,7 @@ import sys
 FIXTURES = (
     ("chain", "chain_c00_full.bak", "chain_c*.[bt][ar][kn]", "k", ("false", "true"), 21),
     ("chain_fulls", "cf_full1.bak", "cf_*.[bt][ar][kn]", "k", ("false", "true"), 7),
+    ("chain_bulk", "cb_full1.bak", "cb_*.[bt][ar][kn]", "grown", ("false", "true"), 6),
     ("bulk_logged", "bl_full.bak", "bl_*.[bt][ar][kn]", "base", ("false", "true"), 4),
     ("moves", "moves_full.bak", "moves_*.[bt][ar][kn]", "h_rebuild", ("false", "true"), 3),
     ("chain_shapes", "csh_full1.bak", "csh_*.[bt][ar][kn]", "k", ("false", "true"), 13),

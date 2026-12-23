@@ -119,6 +119,7 @@ struct CarriedPage {
 	uint32_t page = 0;
 	uint16_t file = 0;
 	uint8_t type = 0;
+	bool unformatted = false;  // caught while it was formatted: its id alone, no type, unit or LSN
 	uint64_t unit = 0;
 	Lsn lsn;
 };

@@ -92,8 +92,8 @@ SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_%: dbo.c
 ----
 0
 
-# Across a step whose pages are not known -- c12's log backup carries bulk-logged data -- nothing is short-circuited:
-# quiet is compared as before.
+# Across c12's log backup, which carries bulk-logged data, the step's pages are known too (C3's speed-ups, PR 6: its
+# loaded pages from that data): quiet is untouched, recovered in neither state.
 query I
 SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'quiet', start_version := 17, end_version := 18);
 ----
@@ -102,7 +102,7 @@ SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'quiet', start_vers
 query I
 SELECT count(*) - (SELECT n FROM said) FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_%: dbo.quiet untouched by the step%';
 ----
-0
+1
 
 # Spec 090 C3's speed-ups, PR 2: the step's pages are read at init, not at bind -- an EXPLAIN reads no log --, and once
 # a pair: kept in the instance's cache, a second call over the same pair reads its log backups no more.

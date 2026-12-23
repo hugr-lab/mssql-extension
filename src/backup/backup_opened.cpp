@@ -984,6 +984,39 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	return pages;
 }
 
+std::vector<CarriedPage> CarriedPagesOf(const OpenedHeaders &headers, const std::function<void(uint64_t)> &hold) {
+	std::vector<FamilyStream> streams;
+	uint64_t units = 0;
+	for (const auto &f : headers.families) {
+		FamilyStream s;
+		s.stream = &f->Stream();
+		s.layout = &f->layout;
+		streams.push_back(s);
+		for (const auto &block : f->layout.blocks) {
+			if (block.type != "MSDA") {
+				continue;
+			}
+			for (const auto &stream : block.streams) {
+				units += stream.length / PAGE_SIZE;
+			}
+		}
+	}
+	hold(2 * units * sizeof(CarriedPage));	// the maps' lists and the one returned
+	PageIndexOptions options;
+	options.full_backup = false;
+	options.by_headers = true;
+	PassScanOptions scan;
+	scan.keep_pages = true;
+	options.mapper = BoundPassMapper(scan);
+	const PageIndex index = BuildPageIndex(streams, options);
+	std::vector<CarriedPage> pages;
+	for (size_t p = 0; p < index.PassCount(); p++) {
+		const auto &carried = index.Pass(p).map.pages;
+		pages.insert(pages.end(), carried.begin(), carried.end());
+	}
+	return pages;
+}
+
 static std::string WithoutPrefix(const FormatError &e) {
 	// The readers' messages start "backup: "; under the file's name that is said already.
 	std::string why = e.what();
@@ -1297,6 +1330,9 @@ const LogMap &OpenedBackup::ChainMap(ClientContext &context, const std::vector<c
 		for (size_t p = 0; p < index.PassCount(); p++) {
 			// Each page as its header named it when the pass was mapped (spec 090 C2b, review of #814: not read again).
 			for (const CarriedPage &c : index.Pass(p).map.pages) {
+				if (c.unformatted) {
+					continue;  // no header to lay it out by
+				}
 				const PagePointer id{c.page, c.file};
 				if (!(c.lsn <= set.last_lsn)) {
 					// D12: a copy is the page as at its log backup's end; one past it would hold changes after its

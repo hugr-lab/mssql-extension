@@ -197,6 +197,12 @@ struct OpenedPages {
 	std::unique_ptr<PageStore> store;
 };
 
+//! Spec 090 C3's speed-ups (PR 6): the pages a log backup's data section carries (BULK_LOGGED's extents, whole ones,
+//! E25), as their headers name them -- its allocation pages too --, with no backup under it: what a minimally logged
+//! operation wrote, which no record of the log says. The section is read once, through the statement's files bound to
+//! the thread; `hold` is given the bytes the lists take before they are built. None for one with no data section.
+std::vector<CarriedPage> CarriedPagesOf(const OpenedHeaders &headers, const std::function<void(uint64_t)> &hold);
+
 struct OpenPagesOptions {
 	//! DQ-41: a container's pass searched by resync from any offset (trusted row data only).
 	bool trust_layout = false;

@@ -26,6 +26,8 @@ OUT="${HERE}/open_tail" VERSION="${VERSION}" FIXTURES=open_tail "${HERE}/../../b
 OUT="${HERE}/undo_keys" VERSION="${VERSION}" FIXTURES=undo_keys "${HERE}/../../backup/gen/generate.sh"
 # Log backups whose log holds bulk-logged changes: a data stream in a log backup (E25).
 OUT="${HERE}/bulk_logged" VERSION="${VERSION}" FIXTURES=bulk_logged "${HERE}/../../backup/gen/generate.sh"
+# Minimally logged operations of every kind in a log chain across two fulls (spec 090 C3's speed-ups, PR 6).
+OUT="${HERE}/chain_bulk" VERSION="${VERSION}" FIXTURES=chain_bulk "${HERE}/../../backup/gen/generate.sh"
 # A full restored over its database between two fulls: a history break (review of #612).
 OUT="${HERE}/history_break" VERSION="${VERSION}" FIXTURES=history_break "${HERE}/../../backup/gen/generate.sh"
 # A column dropped and added again under its name, a table dropped and back after a RESTORE: the applier's (#851).

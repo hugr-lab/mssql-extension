@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on adr_columnstore in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on adr_columnstore in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -219,7 +219,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -1723,6 +1723,28 @@ for fixture in ${FIXTURES}; do
 		fi
 		sets+=("bl_full|bl_full.bak" "bl_log_bulk_copy|bl_log_bulk_copy.trn" "bl_log_bulk|bl_log_bulk.trn" "bl_log|bl_log.trn")
 		chains+=("bulk_logged|bl_full,bl_log_bulk_copy,bl_log_bulk,bl_log")	# spec 090 C4: a copy-only log beside the path
+		;;
+	chain_bulk)
+		# Spec 090 C3's speed-ups (PR 6): minimally logged operations in a chain across two fulls, one transaction's open
+		# across cb_log1 (chain_bulk.sql; committed under test/data/backup/chain_bulk; run by default). T's output goes
+		# to /tmp.
+		cb_failed() {	# $1 = the step
+			echo "ERROR: the chain_bulk fixture failed at $1; T's log:" >&2
+			docker exec "${CONTAINER}" cat /tmp/chain_bulk_t.log >&2 || true
+			exit 1
+		}
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/chain_bulk_t.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/chain_bulk_t.sql
+		run_sql chain_bulk_l1.sql || cb_failed "cb_log1"
+		run_sql chain_bulk_l2.sql || cb_failed "cb_log2 to cb_log4"
+		bulk="$(scalar "SELECT count(DISTINCT name) FROM msdb.dbo.backupset WHERE database_name = 'bak_chain_bulk'
+			AND name IN ('cb_log1', 'cb_log2', 'cb_log3') AND has_bulk_logged_data = 1")"
+		if [ "${bulk}" != 3 ]; then
+			cb_failed "its check: ${bulk:-no} of cb_log1 / cb_log2 / cb_log3 hold bulk-logged data, not 3"
+		fi
+		sets+=("cb_full1|cb_full1.bak" "cb_log1|cb_log1_1.trn,cb_log1_2.trn" "cb_log2|cb_log2.trn"
+			"cb_full2|cb_full2.bak" "cb_log3|cb_log3.trn" "cb_log4|cb_log4.trn")
+		chains+=("chain_bulk|cb_full1,cb_log1,cb_log2,cb_full2,cb_log3,cb_log4")
 		;;
 	chain_fulls)
 		# Spec 090 C3 (owner, 2026-12-20): a log chain across two fulls, T open across the second (chain_fulls.sql up

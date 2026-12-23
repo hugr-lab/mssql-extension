@@ -1,0 +1,6 @@
+cb_full1|cb_full1.bak
+cb_log1|cb_log1_1.trn,cb_log1_2.trn
+cb_log2|cb_log2.trn
+cb_full2|cb_full2.bak
+cb_log3|cb_log3.trn
+cb_log4|cb_log4.trn

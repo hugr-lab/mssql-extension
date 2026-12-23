@@ -377,14 +377,18 @@ static void ScanGroup(const std::string &name, uint64_t group_at, const uint8_t 
 		}
 		out.extent = e;
 		out.found = true;
-		if (pages && unit[0] == PAGE_HEADER_VERSION) {	// not a unit caught while it was formatted: no header yet
-			const PageHeader header = ReadPageHeader(unit);
+		if (pages) {
 			CarriedPage c;
 			c.page = page;
 			c.file = file;
-			c.type = header.type;
-			c.unit = header.AllocationUnit();
-			c.lsn = header.lsn;
+			if (unit[0] == PAGE_HEADER_VERSION) {
+				const PageHeader header = ReadPageHeader(unit);
+				c.type = header.type;
+				c.unit = header.AllocationUnit();
+				c.lsn = header.lsn;
+			} else {
+				c.unformatted = true;
+			}
 			pages->push_back(c);
 		}
 	}

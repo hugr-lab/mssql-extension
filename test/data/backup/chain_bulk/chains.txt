@@ -1,0 +1,1 @@
+chain_bulk|cb_full1,cb_log1,cb_log2,cb_full2,cb_log3,cb_log4

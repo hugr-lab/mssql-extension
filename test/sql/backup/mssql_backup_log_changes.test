@@ -118,14 +118,14 @@ UNION ALL SELECT 20 AS a, 21 AS b, name FROM mssql_backup_changed_tables('ch', s
 UNION ALL SELECT 1 AS a, 21 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 1, end_version := 21) WHERE row_changes
 
 # Each of those 25 steps has a log version at one end, so each read its pages from the log backups -- one DEBUG
-# message per call (review of C3: a step off the log path passes the checks above) --, but the two over c12's log
-# backup (17 to 18, 1 to 21): its BULK_LOGGED window's load (HasBulkLoggedData) compares every page past W.
+# message per call (review of C3: a step off the log path passes the checks above) --, the two over c12's log backup
+# (17 to 18, 1 to 21) too: its BULK_LOGGED window's loaded pages from its data (C3's speed-ups, PR 6).
 query II
 SELECT count(*) FILTER (WHERE message LIKE '%the step''s pages from%') - (SELECT n_read FROM before_chain),
 	count(*) FILTER (WHERE message LIKE '%not read from its log backups%') - (SELECT n_unread FROM before_chain)
 FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog';
 ----
-23	2
+25	0
 
 query I
 SELECT count(*) FROM chain_results r
@@ -331,12 +331,12 @@ SELECT (SELECT count(*) FROM mssql_backup_table_changes(['test/data/backup/chain
 
 # ---- bulk_logged (test/data/backup/bulk_logged): 1 bl_full, 2 bl_log_bulk_copy (copy-only), 3 bl_log_bulk (a
 # minimally logged load and index build, its extents the log backup's data), 4 bl_log. A step over bl_log_bulk or its
-# copy is not read from the logs (HasBulkLoggedData: its loaded pages are written by no record): every page compared.
+# copy takes its loaded pages, which no record writes, from the log backup's data (C3's speed-ups, PR 6).
 statement ok
 ATTACH 'test/data/backup/bulk_logged/*.[bt][ar][kn]' AS bl (TYPE mssql_backup, history true, recovery true);
 
 statement ok
-CREATE TABLE before_bulk AS SELECT count(*) FILTER (WHERE message LIKE '%holds a minimally logged operation%') AS n,
+CREATE TABLE before_bulk AS SELECT count(*) FILTER (WHERE message LIKE '%of the step''s pages from the data of%') AS n,
 	count(*) FILTER (WHERE message LIKE '%the step''s pages from 1 log backups%') AS one
 FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog';
 
@@ -369,7 +369,7 @@ FROM bulk_results WHERE deleted > 0 OR inserted > 0 OR t = 'loaded';
 
 query T
 SELECT count(*) > (SELECT n FROM before_bulk) FROM duckdb_logs
-WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%holds a minimally logged operation%';
+WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%of the step''s pages from the data of%';
 ----
 true
 

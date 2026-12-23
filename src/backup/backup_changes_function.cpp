@@ -841,6 +841,37 @@ static bool WritesNoPageOfItsUnit(uint8_t context) {
 	}
 }
 
+//! The page types that are no unit's (m_type): GAM, SGAM, PFS, the boot page, the file header, the differential and the
+//! bulk-changed map.
+static bool IsAllocationMapPage(uint8_t type) {
+	return type == 8 || type == 9 || type == 11 || type == 13 || type == 15 || type == 16 || type == 17;
+}
+static constexpr uint8_t PAGE_TYPE_IAM = 10;
+
+//! Spec 090 C3's speed-ups (PR 6): the extents a SET_BITS of a bulk-changed map page (page 7 of its file's interval, of
+//! 511,232 pages) sets, by key ((file << 32) | extent): from @48 of its fixed part u16 the first bit, u16 their count,
+//! u16 the value (0: cleared, none). A bit is 32 past its extent's place in the interval (measured on 2019, 2022 and
+//! 2025: every extent marked, so read, is in the log backup's data). False when it does not read.
+static bool AddMarkedExtents(const LogRecord &r, std::unordered_set<uint64_t> &marked) {
+	constexpr uint32_t INTERVAL_PAGES = 511232, FIRST_BIT = 32;
+	if (!r.bytes || r.fixed_length < 54) {
+		return false;
+	}
+	auto u16 = [&](size_t at) { return static_cast<uint32_t>(r.bytes[at] | r.bytes[at + 1] << 8); };
+	const uint32_t first = u16(48), count = u16(50);
+	if (u16(52) == 0) {
+		return true;
+	}
+	if (first < FIRST_BIT || count == 0 || first - FIRST_BIT + count > INTERVAL_PAGES / PAGES_PER_EXTENT) {
+		return false;
+	}
+	const uint32_t base = r.page / INTERVAL_PAGES * (INTERVAL_PAGES / PAGES_PER_EXTENT) + first - FIRST_BIT;
+	for (uint32_t k = 0; k < count; k++) {
+		marked.insert((static_cast<uint64_t>(r.file) << 32) | (base + k));
+	}
+	return true;
+}
+
 //! Spec 090 C3's speed-ups (PR 2): the pages a step wrote (WrittenPages), or why they are not known, kept in the
 //! instance's object cache by the step -- its log backups' sets, the older state's W, the newer state's LastLSN, the
 //! layout they are opened under: the files of a set do not change under one key (a replaced file is another set,
@@ -892,17 +923,6 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 						 "mssql_backup: the step's pages not read from its log backups: none of them starts at LSN %s",
 						 reached.ToDecimal().c_str());
 		return nullptr;
-	}
-	for (const TwoStates::StepLog *l : chosen) {
-		if (l->bulk) {
-			// A minimally logged operation (BULK_LOGGED): its pages' images are in the log backup's data, written by
-			// no record (E25): the step's pages not known.
-			DUCKDB_LOG_DEBUG(context,
-							 "mssql_backup: the step's pages not read from its log backups: \"%s\" holds a minimally "
-							 "logged operation (HasBulkLoggedData)",
-							 l->paths.front().c_str());
-			return nullptr;
-		}
 	}
 	// The layout the logs are opened under (the call's, else the setting's: StrictLayoutOf), as OpenBackup takes it.
 	BackupAt layout;
@@ -991,7 +1011,16 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 											"the pages a step between two versions wrote (spec 090 C3)"));
 	std::unordered_map<uint64_t, std::unordered_set<uint64_t>> unit_pages;	// by_unit's, each page once per unit
 	uint64_t bytes = 0;
-	bool bulk = false;
+	auto write_page = [&](uint64_t page_key, bool has_unit, uint64_t unit) {
+		if (written->pages.insert(page_key).second) {
+			bytes += 48;
+		}
+		if (has_unit && unit_pages[unit].insert(page_key).second) {
+			written->by_unit[unit].push_back(
+				PagePointer{static_cast<uint32_t>(page_key), static_cast<uint16_t>(page_key >> 32)});
+			bytes += 48;
+		}
+	};
 	try {
 		for (const TwoStates::StepLog *l : chosen) {
 			OpenedForStatement opened = open_log(*l);
@@ -1011,6 +1040,9 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 			ReservedBytes scanning(BufferManager::GetBufferManager(context),
 								   "the TRUNCATEs of a log between the states, read with the step's pages");
 			uint64_t read = 0;
+			std::unordered_set<uint64_t> marked;  // the extents its minimally logged operations marked, by key
+			ReservedBytes marking(BufferManager::GetBufferManager(context),
+								  "the extents a log's minimally logged operations marked");
 			BindFiles bound(opened.binding);
 			opened.backup->TailRecordsOf(context)([&](const LogRecord &r) {
 				if (scanner) {
@@ -1019,31 +1051,33 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 						scanning.Hold(scanner->Bytes());
 					}
 				}
-				if (!r.has_page || less(r.lsn, watermark) || !less(r.lsn, states.new_last)) {
+				if (!r.has_page || !less(r.lsn, states.new_last)) {
+					return;
+				}
+				if (r.context == 0x19 && r.op == 0x07) {
+					// LOP_SET_BITS in LCX_ML_MAP: a minimally logged operation marks its extents in the bulk-changed
+					// map: its pages are in the log backup's data (below). One marked before W too: a later operation
+					// may write it with no mark of its own. A log backup clearing the map (LOP_CLEAR_GAM_BITS) writes
+					// no page of a unit.
+					if (!AddMarkedExtents(r, marked)) {
+						throw FormatError("a record of the bulk-changed map at LSN " + r.lsn.ToDecimal() +
+										  " does not read");
+					}
+					marking.Hold(marked.size() * 48);
+				}
+				if (less(r.lsn, watermark)) {
 					return;
 				}
 				const uint64_t key = (static_cast<uint64_t>(r.file) << 32) | r.page;
 				if (r.op == log_op::FORMAT_PAGE && written->formatted.insert(key).second) {
 					bytes += 48;  // an IAM page's too: before the allocation maps' records are left out
 				}
-				if (r.context == 0x19 && r.op == 0x07) {
-					// LOP_SET_BITS in LCX_ML_MAP: a minimally logged operation marks its extents in the bulk-changed
-					// map (a log backup's HasBulkLoggedData, above, says it too); a log backup clearing the map
-					// (LOP_CLEAR_GAM_BITS) writes no page of a unit.
-					bulk = true;
-				}
 				// A write of a page of the unit it names -- its rows, an index's pages, a bulk operation's page --,
 				// not an allocation map's that names it, nor a system transaction's marker.
 				if (WritesNoPageOfItsUnit(r.context) || r.op == 0x16) {
 					return;
 				}
-				if (written->pages.insert(key).second) {
-					bytes += 48;
-				}
-				if (r.has_allocation_unit && unit_pages[r.allocation_unit].insert(key).second) {
-					written->by_unit[r.allocation_unit].push_back(PagePointer{r.page, r.file});
-					bytes += 48;
-				}
+				write_page(key, r.has_allocation_unit, r.allocation_unit);
 				if (bytes >= written->memory->Held() + (1u << 20)) {
 					written->memory->Hold(bytes);
 				}
@@ -1053,8 +1087,53 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 								 BackupSetName(l->paths.front(), l->position));
 				cache.Put(truncates_key, make_shared_ptr<CachedTruncates>(scanner->Finish()));
 			}
-			if (bulk) {
-				return unknown("\"" + l->paths.front() + "\" holds a minimally logged operation", true);
+			if (l->bulk || !marked.empty()) {
+				// Spec 090 C3's speed-ups (PR 6): what a minimally logged operation wrote no record says: the extents
+				// it marked are the log backup's data (E25), each page's header naming its unit and its LSN -- one
+				// below W holds what the older state does (an extent is carried whole, and again by the next log backup
+				// after a copy-only one). A page written past the newer state's end is kept, its content in the step
+				// not told; in an extent marked before that end its unit in the step is not either (a table dropped
+				// since, its extent another's now): units_known. An extent marked and not carried: the step's pages not
+				// known.
+				marking.Hold(2 * marked.size() * 48);  // and those not seen carried yet
+				ReservedBytes listing(BufferManager::GetBufferManager(context),
+									  "the pages of a log backup's data (BULK_LOGGED)");
+				const auto carried =
+					CarriedPagesOf(opened.backup->Headers(), [&](uint64_t hold) { listing.Hold(hold); });
+				uint64_t taken = 0;
+				std::unordered_set<uint64_t> missing(marked);
+				for (const CarriedPage &c : carried) {
+					const uint64_t page_key = (static_cast<uint64_t>(c.file) << 32) | c.page;
+					const uint64_t extent = (static_cast<uint64_t>(c.file) << 32) | (c.page / PAGES_PER_EXTENT);
+					missing.erase(extent);
+					if (!c.unformatted && (IsAllocationMapPage(c.type) || less(c.lsn, watermark))) {
+						continue;
+					}
+					const bool later = c.unformatted || !less(c.lsn, states.new_last);
+					if (later && marked.count(extent)) {
+						written->units_known = false;
+					}
+					// Laid out by the operation, with no FORMAT_PAGE.
+					if (written->formatted.insert(page_key).second) {
+						bytes += 48;
+					}
+					if (c.type != PAGE_TYPE_IAM) {
+						write_page(page_key, !c.unformatted, c.unit);
+					}
+					taken++;
+					if (bytes >= written->memory->Held() + (1u << 20)) {
+						written->memory->Hold(bytes);
+					}
+				}
+				if (!missing.empty()) {
+					return unknown("\"" + l->paths.front() + "\" does not carry " + std::to_string(missing.size()) +
+									   " of the extents its minimally logged operations marked",
+								   true);
+				}
+				DUCKDB_LOG_DEBUG(context,
+								 "mssql_backup: %llu of the step's pages from the data of \"%s\" (minimally logged)%s",
+								 (unsigned long long)taken, l->paths.front().c_str(),
+								 written->units_known ? "" : "; the unit of some not known");
 			}
 		}
 		written->memory->Hold(bytes);  // inside the try: an OutOfMemoryException here falls back too
@@ -1183,7 +1262,7 @@ void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &water
 StepTouch TouchOf(const WrittenPages *written_pages, const RecoveredBackup *old_stage, const RecoveredBackup *new_stage,
 				  const CatalogTable &old_t, const CatalogTable &new_t) {
 	StepTouch touch;
-	touch.known = written_pages != nullptr;
+	touch.known = written_pages && written_pages->units_known;
 	touch.catalogs_exact = old_stage && new_stage && StorageRowsExact(*old_stage) && StorageRowsExact(*new_stage);
 	std::unordered_map<uint64_t, const SysAllocUnit *> old_units;
 	for (const auto &u : old_t.units) {

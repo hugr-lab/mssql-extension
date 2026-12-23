@@ -35,13 +35,17 @@ void RegisterBackupChangedTablesFunction(ExtensionLoader &loader);
 //! the change functions read the differential's own pages and the newer state's page LSNs instead. The set holds every
 //! page whose content differs between the two recovered states: a page a transaction open at the older state wrote
 //! (undone there) and the newer state keeps committed is in it -- its records lie at or past W -- even when the newer
-//! state's redo writes it no more (review of #811). Not made when a log backup there holds a minimally logged
-//! operation, whose pages no record writes (FindStepWritten).
+//! state's redo writes it no more (review of #811). A minimally logged operation's pages, which no record writes, are
+//! taken from its log backup's data (PR 6).
 struct WrittenPages {
 	std::unordered_map<uint64_t, std::vector<PagePointer>> by_unit;
 	//! Spec 090 C3: the same pages by key ((file << 32) | page), whatever their unit -- a page a REBUILD freed and
 	//! another unit took is the table's either way.
 	std::unordered_set<uint64_t> pages;
+	//! `by_unit` names every unit the step wrote a page of. False when a page a minimally logged operation may have
+	//! written in the step was written again past the newer state's end, before the log backup carried it: its header
+	//! names the unit it has then (PR 6). `pages` holds it either way.
+	bool units_known = true;
 	//! #826 (d): the pages a FORMAT_PAGE in the range laid out, by key, whatever their context (an IAM page's too):
 	//! taken into use in the step -- a reload that took back the first page a TRUNCATE freed lays it out again.
 	std::unordered_set<uint64_t> formatted;
@@ -151,7 +155,8 @@ struct TwoStates {
 //! page of the newer state then compared past the watermark, as between two fulls before). `watermark`: the older
 //! state's W (RecoveredBackup::watermark). C3's speed-ups (PR 2): kept in the instance's object cache by the step
 //! (CachedStepWritten), so a call per table of one pair reads the step's logs once; and the same pass reads each log's
-//! TRUNCATEs into ReadLoggedTruncates' cache. Read at a function's init, not its bind (a DESCRIBE reads no log).
+//! TRUNCATEs into ReadLoggedTruncates' cache. A log backup of a BULK_LOGGED window gives the pages its minimally logged
+//! operations wrote by its data section (PR 6). Read at a function's init, not its bind (a DESCRIBE reads no log).
 std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const TwoStates &states, const Lsn &watermark);
 //! `states.written` = StepWritten, when not set yet.
 void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &watermark);

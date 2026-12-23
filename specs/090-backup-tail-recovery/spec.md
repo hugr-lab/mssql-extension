@@ -1409,6 +1409,34 @@ log backups (R§8 phase 4 stays out).
       21.3 to 5.5 s (109 to 63 requests, 222 to 125 MB), its changes 2 to 3 21.5 to 6 s; `big` at version 2 10.6 to
       4.3 s, its changes 1 to 2 11.3 to 4.5 s, 1 to 7 12.0 to 5 s; `heap_t` 1 to 2 3.5 to 2.1 s; `big` at version 5 and
       4 to 5 as before. At 20 ms `lob_t` at version 3 7.4 to 2.5 s.
+    - *PR 6 as built (measured first, on 2019, 2022 and 2025): a BULK_LOGGED step's pages from the log backup's data.*
+      A log backup with HasBulkLoggedData left the whole step's pages unknown: every table compared page by page, the
+      ones nothing touched too. The pages its minimally logged operations wrote are in its data section (E25), and
+      `StepWritten` now takes them from there (`CarriedPagesOf`: each page's header, its unit, type and LSN; read once a
+      step, its result kept with it), beside the ones the log's records write:
+      - a carried page counts as written, and as laid out (no FORMAT_PAGE says so: #826's candidates rule), unless its LSN
+        is below the older state's W -- an extent is carried whole, and again by the log backup after a copy-only one;
+        one written past the newer state's end (a full or a differential inside the window) counts, but in an extent
+        marked before that end its unit in the step is not told by its header (the table dropped since, its extent
+        another's): no table is then called untouched, and `changed_tables` reads the pages' LSNs
+        (`WrittenPages::units_known`); so for a page caught while it was formatted; the allocation maps' pages are no unit's, an IAM page is laid out and no more;
+      - the extents the operations marked before the newer state's end (LOP_SET_BITS in LCX_ML_MAP: the bit, less 32, is the extent's place in the
+        map page's interval) must all be carried, else the step's pages are unknown as before, said in the log.
+      A first call over a window reads each of its log backups' data whole (its headers alone are kept): the price of a
+      step that was not read at all before.
+      In no pair of the fixture do the *rows* need the carried pages -- a load's pages are new to the table, or its
+      catalog row moves --; they are what says a table was not touched, and `est_pages`.
+      Fixed with it: with the step's pages not known (a log backup missing, say), `mssql_backup_changed_tables` asked
+      only the newer log version's last log backup for its records, and a table changed only in an earlier one of its
+      path was not listed; now every log backup of the path past the older state (`TailUnits`).
+      Measured on two tables of 1,000,000 rows (2025, local, four threads) across a window that loads a third one: a
+      repeated call over either 18 - 19 to 1 - 2 ms, the untouched one recovered in neither state; each call
+      in a process of its own over the latency lab (100 ms each way), the untouched one 0.94 - 0.98 to 0.24 s and 9
+      requests of 12 MB to 3 of under 1 MB, over the longer step 2.0 - 2.8 to 0.4 - 0.6 s; the loaded one as before.
+      Fixture `chain_bulk` (loads into a new table, a heap with rows, of large values, after a TRUNCATE, rolled back; an
+      index made, one rebuilt; .WRITE appends; a load into a keyed table with rows; a transaction open across; a full inside the window; a striped log backup): every version
+      equal to RESTORE's on 2017, 2019, 2022 and 2025, every pair by compare_feed.py. A table a transaction still open at
+      a log version's end was bulk-loading stays not recovered in that version, as before (D12).
   - **C5, a point in time** (2-3 d): D12's item. Its PR records the change of `AT (TIMESTAMP)`'s meaning in
     CLAUDE_FUNCTIONS.md and the CHANGELOG.
   - **C6, a backup folder as a catalog** (3-4 d), after C2b: D12's last item. The TTL setting and ATTACH option,
