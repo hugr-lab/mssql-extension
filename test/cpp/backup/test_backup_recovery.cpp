@@ -2214,9 +2214,9 @@ static void RowCountBaseStageChecks() {
 		  "resumed over the stage with T still open at the later LastLSN: no base");
 }
 
-// Spec 090 (row counts): the rows' pass counts the rows a unit's records insert and delete -- a primary record a row,
-// a forwarded record not --, a compensation's imageless delete a row unless it undoes an insert of no row (its
-// undo-next LSN is the record before that insert's), the records undone taken back.
+// Spec 090 (row counts): the rows' pass counts the rows a unit's records insert and delete, but those whose record says
+// it changes no count (byte 60's 0x80): a forwarded record inserted, a stub deleted, a row a LOP_HOBT_DELTA counts, and
+// the compensation of each; the records undone are taken back.
 static void RowCountChecks() {
 	std::cout << "Recovery of a built tail: the rows a unit's records count" << std::endl;
 	RecoveryPlan plan;
@@ -2228,15 +2228,22 @@ static void RowCountChecks() {
 		auto it = s.row_delta.find(UNIT);
 		return it == s.row_delta.end() ? 0 : it->second;
 	};
-	// T60: a row inserted (3), a forwarded record inserted (4: a row moved, no row), both rolled back -- the
-	// compensations log no image: 6 undoes 4 (its undo-next 3, the record before 4), 7 undoes 3 (undo-next 2).
+	auto insert = [](uint16_t slot, int32_t value) {
+		return Row(log_op::INSERT_ROWS, 0x01, slot, {AsBytes(IntRow(value))});
+	};
+	auto undo_insert = [](uint16_t slot) { return Row(log_op::DELETE_ROWS, 0x01, slot, {}); };
+	auto uncounted = [](BuiltRecord b) {
+		b.bytes[60] |= 0x80;
+		return b;
+	};
+	// T60: a row inserted (3), a forwarded record inserted (4: a row moved, no row), both rolled back (their
+	// compensations log no image).
 	BuiltTail rolled;
 	rolled.Mark(2, log_op::BEGIN_XACT, 60);
-	rolled.Add(3, Row(log_op::INSERT_ROWS, 0x01, 0, {AsBytes(IntRow(1))}), 60, 0, At(2));
-	BuiltRecord moved = Row(log_op::INSERT_ROWS, 0x01, 1, {AsBytes(forwarded)});
-	rolled.Add(4, std::move(moved), 60, 0, At(3));
-	rolled.Add(6, Row(log_op::DELETE_ROWS, 0x01, 1, {}), 60, LogRecord::COMPENSATION, At(3));
-	rolled.Add(7, Row(log_op::DELETE_ROWS, 0x01, 0, {}), 60, LogRecord::COMPENSATION, At(2));
+	rolled.Add(3, insert(0, 1), 60, 0, At(2));
+	rolled.Add(4, uncounted(Row(log_op::INSERT_ROWS, 0x01, 1, {AsBytes(forwarded)})), 60, 0, At(3));
+	rolled.Add(6, uncounted(undo_insert(1)), 60, LogRecord::COMPENSATION, At(3));
+	rolled.Add(7, undo_insert(0), 60, LogRecord::COMPENSATION, At(2));
 	rolled.Mark(8, log_op::ABORT_XACT, 60);
 	const RecoveredState r = RecoverBuilt(rolled, {}, plan);
 	Check(count(r) == 0,
@@ -2244,19 +2251,90 @@ static void RowCountChecks() {
 	// T61: two rows inserted and left open at LastLSN: undone, taken back.
 	BuiltTail open;
 	open.Mark(2, log_op::BEGIN_XACT, 61);
-	open.Add(3, Row(log_op::INSERT_ROWS, 0x01, 0, {AsBytes(IntRow(1))}), 61, 0, At(2));
-	open.Add(4, Row(log_op::INSERT_ROWS, 0x01, 1, {AsBytes(IntRow(2))}), 61, 0, At(3));
+	open.Add(3, insert(0, 1), 61, 0, At(2));
+	open.Add(4, insert(1, 2), 61, 0, At(3));
 	const RecoveredState o = RecoverBuilt(open, {}, plan);
 	Check(count(o) == 0, "rows inserted by a transaction open at LastLSN are taken back: " + std::to_string(count(o)));
-	// T62: committed -- a row deleted (a primary record), one made a ghost, two inserted.
+	// T62: committed -- a row deleted (a primary record), two inserted.
 	BuiltTail done;
 	done.Mark(2, log_op::BEGIN_XACT, 62);
-	done.Add(3, Row(log_op::INSERT_ROWS, 0x01, 0, {AsBytes(IntRow(1))}), 62, 0, At(2));
-	done.Add(4, Row(log_op::INSERT_ROWS, 0x01, 1, {AsBytes(IntRow(2))}), 62, 0, At(3));
+	done.Add(3, insert(0, 1), 62, 0, At(2));
+	done.Add(4, insert(1, 2), 62, 0, At(3));
 	done.Add(5, Row(log_op::DELETE_ROWS, 0x01, 0, {AsBytes(IntRow(1))}), 62, 0, At(4));
 	done.Mark(6, log_op::COMMIT_XACT, 62);
 	const RecoveredState d = RecoverBuilt(done, {}, plan);
 	Check(count(d) == 1, "two rows inserted and one deleted, committed: +1, " + std::to_string(count(d)));
+	// T63 - T65: an INSERT ... SELECT whose rows, after the first page's, its LOP_HOBT_DELTA counts.
+	auto load = [&](BuiltTail &tail, uint64_t t) {
+		tail.Mark(2, log_op::BEGIN_XACT, t);
+		tail.Add(3, insert(0, 1), t, 0, At(2));
+		tail.Add(4, uncounted(insert(1, 2)), t, 0, At(3));
+		tail.Add(5, uncounted(insert(2, 3)), t, 0, At(4));
+	};
+	BuiltTail loaded;
+	load(loaded, 63);
+	loaded.Mark(8, log_op::COMMIT_XACT, 63);
+	const RecoveredState l = RecoverBuilt(loaded, {}, plan);
+	Check(count(l) == 1, "a load's rows its HOBT_DELTA counts are not counted here: +1, " + std::to_string(count(l)));
+	BuiltTail left_open;
+	load(left_open, 64);
+	const RecoveredState p = RecoverBuilt(left_open, {}, plan);
+	Check(count(p) == 0, "nor taken back when the load is open at LastLSN: " + std::to_string(count(p)));
+	BuiltTail undone;
+	load(undone, 65);
+	undone.Add(9, uncounted(undo_insert(2)), 65, LogRecord::COMPENSATION, At(4));
+	undone.Add(10, uncounted(undo_insert(1)), 65, LogRecord::COMPENSATION, At(3));
+	undone.Add(11, undo_insert(0), 65, LogRecord::COMPENSATION, At(2));
+	undone.Mark(20, log_op::ABORT_XACT, 65);
+	const RecoveredState u = RecoverBuilt(undone, {}, plan);
+	Check(count(u) == 0, "a load rolled back counts nothing: " + std::to_string(count(u)));
+	// T66: a forwarded row's DELETE -- its forwarded record the row's, its stub none -- rolled back.
+	std::string stub(9, '\0');
+	stub[0] = static_cast<char>(RECORD_FORWARDING_STUB << 1);
+	BuiltTail moved;
+	moved.Mark(2, log_op::BEGIN_XACT, 66);
+	moved.Add(3, insert(0, 1), 66, 0, At(2));
+	moved.Add(4, uncounted(Row(log_op::INSERT_ROWS, 0x01, 1, {AsBytes(stub)})), 66, 0, At(3));
+	moved.Add(5, Row(log_op::DELETE_ROWS, 0x01, 0, {AsBytes(IntRow(1))}), 66, 0, At(4));
+	moved.Add(6, uncounted(Row(log_op::DELETE_ROWS, 0x01, 1, {AsBytes(stub)})), 66, 0, At(5));
+	moved.Add(7, uncounted(Row(log_op::INSERT_ROWS, 0x01, 1, {AsBytes(stub)})), 66, LogRecord::COMPENSATION, At(5));
+	moved.Add(8, insert(0, 1), 66, LogRecord::COMPENSATION, At(4));
+	moved.Mark(9, log_op::COMMIT_XACT, 66);
+	const RecoveredState m = RecoverBuilt(moved, {}, plan);
+	Check(count(m) == 1, "a forwarded row deleted and put back is the one row it was: " + std::to_string(count(m)));
+	// T67: a shrink's SwapPage: a page's rows put on another as one insert, no delete logged; and a user's insert.
+	for (const char *name : {"SwapPage", "MoveRowsLeft"}) {
+		std::vector<uint8_t> utf16;
+		for (const char *c = name; *c; c++) {
+			utf16.push_back(static_cast<uint8_t>(*c));
+			utf16.push_back(0);
+		}
+		BuiltTail swapped;
+		BuiltRecord begin = Row(log_op::BEGIN_XACT, 0, 0, {utf16});
+		begin.record.has_page = begin.record.has_slot = begin.record.has_allocation_unit = false;
+		swapped.Add(2, std::move(begin), 67);
+		swapped.Add(3, insert(0, 1), 67, 0, At(2));
+		swapped.Mark(4, log_op::COMMIT_XACT, 67);
+		swapped.Mark(5, log_op::BEGIN_XACT, 68);
+		swapped.Add(6, insert(1, 2), 68, 0, At(5));
+		swapped.Mark(7, log_op::COMMIT_XACT, 68);
+		const RecoveredState w = RecoverBuilt(swapped, {}, plan);
+		Check(count(w) == 1,
+			  std::string(name) + "'s insert moves rows, the user's is one: " + std::to_string(count(w)));
+	}
+	// A recovery under row versions is given the transactions it undoes, or is refused.
+	bool refused = false;
+	try {
+		TailBounds bounds;
+		bounds.row_versions = true;
+		const PageFetch no_pages;
+		const LogMap no_map;
+		RecoveryRun run(no_pages, plan, nullptr, no_map);
+		run.Redo([](LogRecord &) { return false; }, bounds);
+	} catch (const std::logic_error &) {
+		refused = true;
+	}
+	Check(refused, "row versions without the undone transactions: refused");
 }
 
 // Review of #743: the log map takes nothing at or past LastLSN, as the fuzzy summary does -- a COMMIT there would end

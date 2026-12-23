@@ -616,6 +616,10 @@ private:
 	const LogMap &ChainMap(ClientContext &context, const std::vector<const OpenedBackup *> &path) const;
 	mutable std::mutex chain_lock_;
 	mutable std::unique_ptr<LogMap> chain_map_;
+	//! Under accelerated database recovery, the transactions its state is without (TailBounds::undone), of its path's
+	//! logs: built by the first recovery's input and kept.
+	mutable std::mutex undone_lock_;
+	mutable std::shared_ptr<const UndoneTransactions> undone_;
 	//! The pages its log backups' data sections carry whose last layout is that copy, by the unit their header names:
 	//! laid out for that unit's rows with no record of it (RecoveredPages::formatted), as a FORMAT_PAGE's page is.
 	mutable std::unordered_map<uint64_t, std::vector<PagePointer>> chain_extents_;

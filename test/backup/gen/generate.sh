@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on adr_columnstore in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on adr_columnstore in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -182,6 +182,10 @@
 # automatic checkpoint between (trace flag 3505, this container's), so a version read over the redo stage of the one
 # before it decides the counts that transaction set again; every version; committed under
 # test/data/backup/chain_open_ddl;
+# bulk_rows.sql + bulk_rows_t.sql + bulk_rows_l1.sql + bulk_rows_l2.sql, loads whose rows the log both holds one by one
+# and counts in a LOP_HOBT_DELTA (spec 090 row counts): committed, rolled back whole and to a savepoint, failed, open
+# across a log backup, with and without a checkpoint after them; every version; committed under
+# test/data/backup/bulk_rows;
 # encrypted.sql, spec 087's matrix -- backup encryption of every algorithm, compression and CHECKSUM, striped, a
 # second certificate, a differential; TDE under AES_256 / AES_128, uncompressed and compressed (E4c), an encrypted
 # backup of a TDE database, the DEK rotated; a tiny TDE database three ways -- with the certificates exported
@@ -215,7 +219,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -673,6 +677,22 @@ for fixture in ${FIXTURES}; do
 		run_sql chain_open_ddl_l2.sql || cod_failed "cod_log2"
 		sets+=("cod_full|cod_full.bak" "cod_log1|cod_log1.trn" "cod_log2|cod_log2.trn")
 		chains+=("chain_open_ddl|cod_full,cod_log1,cod_log2")
+		;;
+	bulk_rows)
+		# Spec 090 (row counts): INSERT ... SELECTs counted by their LOP_HOBT_DELTA, one transaction's open across br_log1
+		# (bulk_rows.sql; committed under test/data/backup/bulk_rows; run by default). T's output goes to /tmp.
+		br_failed() {	# $1 = the step
+			echo "ERROR: the bulk_rows fixture failed at $1; T's log:" >&2
+			docker exec "${CONTAINER}" cat /tmp/bulk_rows_t.log >&2 || true
+			exit 1
+		}
+		run_sql bulk_rows.sql || br_failed "its tables and full"
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/bulk_rows_t.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/bulk_rows_t.sql
+		run_sql bulk_rows_l1.sql || br_failed "br_log1"
+		run_sql bulk_rows_l2.sql || br_failed "br_log2"
+		sets+=("br_full|br_full.bak" "br_log1|br_log1.trn" "br_log2|br_log2.trn")
+		chains+=("bulk_rows|br_full,br_log1,br_log2")
 		;;
 	undo_keys)
 		# Spec 090 PR 4a: one transaction on tables of every key form held open across a full (committed under

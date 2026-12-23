@@ -30,17 +30,34 @@ uint64_t LogMap::MemoryBytes() const {
 	return bytes;
 }
 
-bool IsSplitBegin(const LogRecord &r) {
-	static const char SPLIT[] = {'S', 0, 'p', 0, 'l', 0, 'i', 0, 't', 0, 'P', 0, 'a', 0, 'g', 0, 'e', 0};
+// Whether `r` is a BEGIN_XACT whose name (UTF-16) is `name` (ASCII).
+static bool BeginsNamed(const LogRecord &r, const char *name) {
 	if (r.op != log_op::BEGIN_XACT) {
 		return false;
 	}
 	try {
 		const auto els = RowLogElements(r, "a BEGIN_XACT of the log tail");
-		return !els.empty() && els[0].length == sizeof(SPLIT) && std::memcmp(els[0].data, SPLIT, sizeof(SPLIT)) == 0;
+		const size_t n = std::strlen(name);
+		if (els.empty() || els[0].length != 2 * n) {
+			return false;
+		}
+		for (size_t i = 0; i < n; i++) {
+			if (els[0].data[2 * i] != static_cast<uint8_t>(name[i]) || els[0].data[2 * i + 1] != 0) {
+				return false;
+			}
+		}
+		return true;
 	} catch (FormatError &) {
 		return false;
 	}
+}
+
+bool IsSplitBegin(const LogRecord &r) {
+	return BeginsNamed(r, "SplitPage");
+}
+
+bool IsRowMoveBegin(const LogRecord &r) {
+	return IsSplitBegin(r) || BeginsNamed(r, "SwapPage") || BeginsNamed(r, "MoveRowsLeft");
 }
 
 void LogMapBuilder::Add(const LogRecord &r) {
@@ -62,6 +79,7 @@ void LogMapBuilder::Add(const LogRecord &r) {
 		if (r.op == log_op::BEGIN_XACT) {
 			t.begin = r.lsn;
 			t.split = IsSplitBegin(r);
+			t.moves_rows = IsRowMoveBegin(r);
 		} else if (r.op == log_op::COMMIT_XACT || r.op == log_op::ABORT_XACT) {
 			t.end = r.lsn;
 			t.committed = r.op == log_op::COMMIT_XACT;
@@ -410,6 +428,7 @@ LogMap MergeChainMaps(const std::vector<const LogMap *> &maps, const std::vector
 			if (into.begin.IsZero() && !from.begin.IsZero()) {
 				into.begin = from.begin;
 				into.split = from.split;
+				into.moves_rows = from.moves_rows;
 			}
 			if (!from.end.IsZero()) {
 				into.end = from.end;

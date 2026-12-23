@@ -1251,6 +1251,11 @@ RecoveryInput OpenedBackup::RecoveryInputOf(ClientContext &context) const {
 	}
 	input.map = path.size() == 1 ? input.files.front().map : &ChainMap(context, path);
 	if (input.bounds.row_versions) {
+		std::lock_guard<std::mutex> guard(undone_lock_);
+		if (undone_) {
+			input.bounds.undone = undone_;
+			return input;
+		}
 		auto undone = std::make_shared<UndoneTransactions>();
 		for (const FuzzySummary *summary : input.summaries) {
 			undone->Merge(summary->aborted.Undone());
@@ -1260,7 +1265,8 @@ RecoveryInput OpenedBackup::RecoveryInputOf(ClientContext &context) const {
 				undone->Add(t.first);
 			}
 		}
-		input.bounds.undone = std::move(undone);
+		undone_ = std::move(undone);
+		input.bounds.undone = undone_;
 	}
 	return input;
 }

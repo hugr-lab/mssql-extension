@@ -176,19 +176,27 @@ log backups (R§8 phase 4 stays out).
     allocation records. The base and the counts stand only where pass 1 recovered sysrowsets (not given up, guarded
     or read as copied: `RecoveredBackup::row_counts`), and a kind-1 COUNT_DELTA in a transaction is passed over;
   - a table's recovery counts, by in-row unit, the rows its records insert and delete after its rowset's base
-    (`row_delta`): an INSERT_ROWS / DELETE_ROWS of a primary record or a forwarding stub is a row, of a forwarded
-    record, a ghost or an index record not, a MARK_AS_GHOST delete a row deleted when what it ghosts is one; a
-    compensation's DELETE_ROWS logs no image and is a row deleted unless it undoes an insert of no row (its undo-next
-    LSN is the record before that insert: the insert noted by its own previous LSN, before the base too); a split's
-    moves count nothing; each record undone takes its rows back, whether counted or in the count a checkpoint wrote
-    while its transaction ran;
+    (`row_delta`): one an INSERT_ROWS, a DELETE_ROWS or a MARK_AS_GHOST of a heap's or a clustered index's page, unless
+    the record says it changes no count (bit 0x80 of byte 60, below); the inserts of a transaction that only moves rows to another page
+    count nothing -- a split's, and SwapPage and MoveRowsLeft (DBCC SHRINKFILE, REORGANIZE), which log one insert of a
+    page's rows and no delete (2026-12-22: a log backup taken inside a shrink listed 468 - 1,046 rows too many of
+    150,000, 2019 and 2025; `IsRowMoveBegin`); each record undone takes its rows back, whether counted or in the count a checkpoint wrote while its
+    transaction ran;
   - the listing's `row_count` is the final catalog's rcrows plus both (`RecoveredRowCount`), for a table recovery
     covers; a clustered columnstore's stays its rowgroups'. Pass 1's bases and logged rows are in the redo stage (C2b),
     and so is a base set by a transaction open at the stage's LastLSN, decided again at each later LastLSN: a later
     version resumed over the stage reads the transaction's end, not its records (review of #827, roborev 3045;
     test_backup_recovery's RowCountBaseStageChecks, the base the same resumed as read whole; test_backup_log_version
-    compares the bases and logged rows of every split of `chain` and `bulk_logged`). Not yet: a partition's
-    `rows` in `partitions`, an indexed view's `row_count` and an attached table's cardinality stay the catalog's.
+    compares the bases and logged rows of every split of `chain` and `bulk_logged`);
+  - bit 0x80 of byte 60 of a row record: it changes no count (2026-12-22; measured on 2017, 2019, 2022 and 2025, the
+    same records on each). On an INSERT ... SELECT's rows after its first page, which it logs one by one under FULL
+    recovery too and counts in a HOBT_DELTA at its end (5,615 of 6,000, 1,963 of 2,000, 312 of 500); on a forwarded
+    record inserted (its stub stays the row); on a stub deleted (its forwarded record's delete, without the bit, is the
+    row's); and on the compensation of each, which logs no image to tell it by. Until then the counts were told by the
+    records' types and the compensations by undo-next LSNs: a load's rows were counted twice (11,615 listed for 6,000),
+    and an open load's taken back uncounted (-5,615). Fixture `bulk_rows`.
+
+  Not yet: a partition's `rows` in `partitions`, an indexed view's `row_count` and an attached table's cardinality stay the catalog's.
   Checked: the fixtures' recovered tables (restore mode, differentials, every log version of `chain` and
   `bulk_logged`) list the rows they read; a rolled-back TABLOCK load and REBUILD equal RESTORE's (2025); RESTORE's
   `sys.dm_db_partition_stats` in the oracle lane (`compare_rows.py --recovery`), and locally on 2025 for `chain`'s
