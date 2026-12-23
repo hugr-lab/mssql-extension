@@ -249,10 +249,12 @@ struct RecoveredPages {
 		return base && base->PageBytes(key, out);
 	}
 	//! Whether page `key` is the base's although the table's redo may hold it too: a page of the table's rows, freed in
-	//! the tail and laid out again for no rows -- as its IAM page, by SHRINKFILE (measured on 2017). The table's state
-	//! of it is of the earlier use.
+	//! the tail and laid out again for no rows -- as its IAM page, by SHRINKFILE (measured on 2017), or as an index's
+	//! interior page. The table's state of it is of the earlier use, its rows elsewhere by now, whether the base holds
+	//! a state of the later one or not (review of the follow-up of #894): with none, its copy is read, Pending when
+	//! older than the layout, and a page of no rows is passed over.
 	bool BaseHasIt(uint64_t key) const {
-		return base && base->rowless.count(key) && (base->pages.count(key) || base->laid_out.count(key));
+		return base && base->rowless.count(key);
 	}
 	//! Whether page `key` is recovered here (kept, or in the source) or in the base: PageBytes with no copy made
 	//! (review of #811: a page compared by membership alone).
@@ -261,6 +263,10 @@ struct RecoveredPages {
 			return base->Holds(key);
 		}
 		return pages.count(key) || (source && source->HoldsPage(key)) || (base && base->Holds(key));
+	}
+	//! Whether recovery rewrote page `key`: it holds a state of it, or laid it out for no rows and holds none.
+	bool Rewrote(uint64_t key) const {
+		return BaseHasIt(key) || Holds(key);
 	}
 	//! The pages the tail laid out for unit `unit`, here or in the base; null when none.
 	const std::vector<PagePointer> *Formatted(uint64_t unit) const {

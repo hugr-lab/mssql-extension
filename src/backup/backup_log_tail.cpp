@@ -218,6 +218,48 @@ size_t LogBlockHeaderBytes(uint8_t software_major) {
 																		  : LONGEST_BLOCK_HEADER;
 }
 
+namespace {
+
+//! Whether an operation's records name no page, whatever their fixed part's length: a transaction's, a checkpoint's, a
+//! rowset's in memory. What they hold where a page's record has its page, slot and unit is their own -- a commit's
+//! time, the LSN of the change a LOP_COPY_VERSION_INFO follows. fn_dump_dblog gives them no Page ID, Slot ID or
+//! AllocUnitId (measured with 2025's on 76 log backups of the committed fixtures); 0xe1, 0xe9, 0xf2 and 0xf4, not met
+//! there, are of their kinds. LOP_MIGRATE_LOCKS (0x8f) names a page; an operation not met keeps what its length says.
+bool NamesNoPage(uint8_t op) {
+	switch (op) {
+	case log_op::BEGIN_XACT:
+	case log_op::COMMIT_XACT:
+	case log_op::ABORT_XACT:
+	case 0x83:	// LOP_PREP_XACT
+	case 0x84:	// LOP_MARK_SAVEPOINT
+	case 0x85:	// LOP_FORGET_XACT
+	case log_op::HOBT_DDL:
+	case 0x8c:	// LOP_HOBT_DELTA
+	case 0x8d:	// LOP_LOCK_XACT
+	case 0x92:	// LOP_MODIFY_STREAMFILE_HDR
+	case 0x95:	// LOP_COPY_VERSION_INFO
+	case 0x96:	// LOP_BEGIN_CKPT
+	case log_op::XACT_CKPT:
+	case 0x99:	// LOP_END_CKPT
+	case 0x9a:	// LOP_BUF_WRITE
+	case 0xb0:	// LOP_CREATE_ALLOCCHAIN
+	case 0xd3:	// LOP_SHRINK_NOOP
+	case 0xd6:	// LOP_BULK_EXT_ALLOCATION
+	case 0xdd:	// LOP_INVALIDATE_CACHE
+	case 0xdf:	// LOP_CSI_ROWGROUP
+	case 0xe1:	// LOP_CSI_DBMP_INVALIDATION
+	case 0xe6:	// LOP_HK
+	case 0xe9:	// LOP_HK_DEPLOYED
+	case 0xf2:	// LOP_SLOG_CKPT
+	case 0xf4:	// LOP_CTR_NEST_ABORT
+		return true;
+	default:
+		return false;
+	}
+}
+
+}  // namespace
+
 void DecodeLogRecord(const uint8_t *r, uint16_t length, LogRecord &record) {
 	const uint16_t fixed = U16(r + 2);
 	record.bytes = r;
@@ -230,12 +272,13 @@ void DecodeLogRecord(const uint8_t *r, uint16_t length, LogRecord &record) {
 	record.transaction = (static_cast<uint64_t>(U16(r + 20)) << 32) | U32(r + 16);
 	record.op = r[22];
 	record.context = r[23];
-	record.has_page = fixed >= RECORD_WITH_PAGE;
+	const bool names_page = !NamesNoPage(record.op);
+	record.has_page = names_page && fixed >= RECORD_WITH_PAGE;
 	record.page = record.has_page ? U32(r + 24) : 0;
 	record.file = record.has_page ? U16(r + 28) : 0;
-	record.has_slot = fixed >= RECORD_WITH_SLOT;
+	record.has_slot = names_page && fixed >= RECORD_WITH_SLOT;
 	record.slot = record.has_slot ? U16(r + 30) : 0;
-	record.has_allocation_unit = fixed >= RECORD_WITH_UNIT;
+	record.has_allocation_unit = names_page && fixed >= RECORD_WITH_UNIT;
 	record.allocation_unit = record.has_allocation_unit ? (static_cast<uint64_t>(U16(r + 46)) << 48) |
 															  (static_cast<uint64_t>(U32(r + 32)) << 16)
 														: 0;

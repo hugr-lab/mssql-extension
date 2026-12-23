@@ -854,6 +854,16 @@ public:
 		// recovery, this unit's earlier rows, is dropped, and the owner the tail gave it kept.
 		for (auto it = state_.pages.begin(); it != state_.pages.end();) {
 			const uint64_t unit = it->second.allocation_unit;
+			// An IAM page (pass 1's) freed and laid out again since as another page, of its own unit's among them (an
+			// interior page): its state is of the earlier use (review of #894). Laid out as an IAM page again, it is
+			// made anew (NoteLaidOutIam), no older than its layout.
+			if (it->second.header[1] == 10) {
+				auto at = state_.laid_out_at.find(it->first);
+				if (at != state_.laid_out_at.end() && Less(it->second.lsn, at->second)) {
+					it = state_.pages.erase(it);
+					continue;
+				}
+			}
 			auto o = state_.owner.find(it->first);
 			if (o != state_.owner.end() && unit && o->second != unit) {
 				it = state_.pages.erase(it);
@@ -3064,8 +3074,8 @@ private:
 			state_.pages.erase(it);
 		}
 		const uint8_t *start = r.bytes + FORMAT_IAM_START_AT;
-		if (!r.has_allocation_unit || r.length < FORMAT_IAM_BYTES || U16(start + 4) == 0 ||
-			U32(start) % IAM_INTERVAL_PAGES != 0) {
+		if (!r.has_allocation_unit || r.fixed_length < FORMAT_IAM_BYTES || r.length < FORMAT_IAM_BYTES ||
+			U16(start + 4) == 0 || U32(start) % IAM_INTERVAL_PAGES != 0) {
 			state_.laid_out_iam.insert(key);
 			return;
 		}

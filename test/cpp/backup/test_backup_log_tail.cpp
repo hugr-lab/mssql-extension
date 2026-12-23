@@ -478,6 +478,25 @@ int main() {
 									 : "neither"));
 		}
 	}
+	std::cout << "an operation that names no page has none, whatever its fixed part holds there" << std::endl;
+	{
+		// Measured with fn_dump_dblog (2025): a LOP_COPY_VERSION_INFO of 48 bytes, a commit of 80 -- no page, slot or
+		// unit; an operation not met is taken by its length.
+		for (const auto &c : {std::make_pair(uint8_t(0x95), false), std::make_pair(log_op::COMMIT_XACT, false),
+							  std::make_pair(uint8_t(0x99), false), std::make_pair(log_op::MODIFY_ROW, true),
+							  std::make_pair(uint8_t(0x8f), true), std::make_pair(uint8_t(0xfe), true)}) {
+			std::vector<uint8_t> bytes(80, 0x11);
+			bytes[2] = 80;
+			bytes[3] = 0;
+			bytes[22] = c.first;
+			LogRecord r;
+			DecodeLogRecord(bytes.data(), 80, r);
+			const bool named = r.page || r.file || r.slot || r.allocation_unit;
+			Check(r.has_page == c.second && r.has_slot == c.second && r.has_allocation_unit == c.second &&
+					  named == c.second,
+				  LogOperationName(c.first) + (c.second ? ": a page, a slot, a unit" : ": none"));
+		}
+	}
 	std::cout << "D11's rule for one transaction's changes on one page (ChangeShows)" << std::endl;
 	{
 		auto lsn = [](uint32_t block) {
