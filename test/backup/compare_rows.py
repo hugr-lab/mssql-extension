@@ -334,7 +334,10 @@ def main():
                 failures.append(f"{where}: to be compared whole, and skipped: {t['reason']}")
             continue
         columns = json.loads(t["columns"]) if isinstance(t["columns"], str) else t["columns"]
-        cols = [c["name"] for c in columns if c["decodable"] and c["reason"] is None]
+        # A column under Always Encrypted (spec 101, E10) reads as its ciphertext, which the server returns to a client
+        # that does not ask for its decryption: compared too, through a query (TYPE mssql reads its declared type).
+        encrypted = {c["name"] for c in columns if "under Always Encrypted" in (c["reason"] or "")}
+        cols = [c["name"] for c in columns if c["decodable"] and (c["reason"] is None or c["name"] in encrypted)]
         # A column the scan cannot read is left out of SELECT * and refuses a query that names it, by
         # name (owner, review of #552): checked on the first such column of each table.
         # A graph table's internal columns are left out of SELECT *, as the server leaves them, and read when named (the
@@ -361,7 +364,7 @@ def main():
                 unrecoverable.append(where)
                 print(f"  unrecoverable {where}: {str(result).splitlines()[0]}")
                 continue
-        left_out = {c["name"]: c["reason"] for c in columns if not (c["decodable"] and c["reason"] is None)}
+        left_out = {c["name"]: c["reason"] for c in columns if c["name"] not in cols}
         if where in whole and left_out:
             failures.append(f"{where}: to be compared whole, and columns are left out ({left_out})")
         while True:
@@ -371,7 +374,7 @@ def main():
             select = ", ".join(ident(c) for c in cols)
             scan = f"mssql_backup_scan({paths}, {sql_string(schema)}, {sql_string(table)}{scan_opts})"
             server = f"srv.{ident(schema)}.{ident(table)}"
-            if t["is_ms_shipped"] in (True, "true"):
+            if t["is_ms_shipped"] in (True, "true") or encrypted:
                 # Not in TYPE mssql's catalog (it lists no table the server ships): the server's own query of it.
                 server = "mssql_scan('srv', " + sql_string(f"SELECT * FROM {tsql_ident(schema)}.{tsql_ident(table)}") + ")"
             ok, result = session.query(

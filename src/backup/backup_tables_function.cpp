@@ -290,20 +290,20 @@ Value PointerValue(const PagePointer &p) {
 }
 
 Value ColumnValue(const CatalogColumn &c, const TypeForms &forms) {
-	const CollationRow *collation = c.collation_id ? CollationById(static_cast<int32_t>(c.collation_id)) : nullptr;
+	const ColumnType d = c.Declared();
+	const CollationRow *collation = d.collation_id ? CollationById(static_cast<int32_t>(d.collation_id)) : nullptr;
 	const uint32_t code_page = collation ? collation->code_page : 0;
 	const ColumnReading reading = ReadingOf(c, forms);
 	child_list_t<Value> f;
 	f.emplace_back("column_id", Value::INTEGER(c.column_id));
 	f.emplace_back("name", Text(c.name));
 	f.emplace_back("duckdb_name", Text(c.DuckDBName()));
-	f.emplace_back("sql_type", Text(SqlTypeText(c.type_name, c.system_type_name, c.system_type_id, c.max_length,
-												c.precision, c.scale, c.user_type_id)));
+	f.emplace_back("sql_type", Text(SqlTypeText(c)));
 	f.emplace_back("type_schema", OptionalText(c.type_schema));
-	f.emplace_back("system_type_id", Value::INTEGER(c.system_type_id));
-	f.emplace_back("max_length", Value::INTEGER(c.max_length));
-	f.emplace_back("precision", Value::INTEGER(c.precision));
-	f.emplace_back("scale", Value::INTEGER(c.scale));
+	f.emplace_back("system_type_id", Value::INTEGER(d.system_type_id));
+	f.emplace_back("max_length", Value::INTEGER(d.max_length));
+	f.emplace_back("precision", Value::INTEGER(d.precision));
+	f.emplace_back("scale", Value::INTEGER(d.scale));
 	f.emplace_back("collation", collation ? Value(collation->name) : Value(LogicalType::VARCHAR));
 	f.emplace_back("code_page",
 				   collation ? Value::INTEGER(static_cast<int32_t>(code_page)) : Value(LogicalType::INTEGER));
@@ -548,14 +548,13 @@ std::vector<Value> ViewRow(const PageStore &store, const CatalogModel &model, co
 std::vector<Value> ColumnRow(const CatalogTable &t, const CatalogColumn &c, const TypeForms &forms) {
 	const ColumnReading reading = ReadingOf(c, forms);
 	const ColumnState state = StateOf(t, c, forms);
+	const ColumnType d = c.Declared();
 	return {Text(t.schema_name), Text(t.name), Value::INTEGER(c.column_id), Text(c.name), Text(c.DuckDBName()),
-			Text(SqlTypeText(c.type_name, c.system_type_name, c.system_type_id, c.max_length, c.precision, c.scale,
-							 c.user_type_id)),
-			OptionalText(c.type_schema),
+			Text(SqlTypeText(c)), OptionalText(c.type_schema),
 			// The system type underneath, declared (an alias type's base: Name -> nvarchar(50)); NULL for a
 			// user-defined CLR type, which has none.
-			OptionalText(SqlTypeText(c.system_type_name, c.system_type_name, c.system_type_id, c.max_length,
-									 c.precision, c.scale, 0)),
+			OptionalText(SqlTypeText(d.system_type_name, d.system_type_name, d.system_type_id, d.max_length,
+									 d.precision, d.scale, 0)),
 			Value(reading.type.ToString()), Value(state.state), OptionalText(state.reason)};
 }
 

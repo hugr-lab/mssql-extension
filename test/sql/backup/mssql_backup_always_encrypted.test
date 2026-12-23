@@ -1,0 +1,194 @@
+# name: test/sql/backup/mssql_backup_always_encrypted.test
+# description: columns under Always Encrypted read as their ciphertext, in every storage form; the others as usual
+# group: [mssql]
+#
+# test/data/backup/always_encrypted (test/backup/gen/always_encrypted.sql, always_encrypted_tables.sql,
+# always_encrypted_changes.sql): SQL Server 2025, and 2017's full, whose sysrscols describes an encrypted column as the
+# varbinary it is instead of marking it. dbo.src holds every table's rows, their ciphertext as plain varbinary(max).
+# No SQL Server is needed.
+
+require mssql
+
+# --- the tables of a full, on 2025 and 2017: every value is dbo.src's ---
+
+foreach dir always_encrypted always_encrypted/2017
+
+foreach tbl ae_heap ae_key ae_row ae_cs
+
+query III
+WITH t AS (SELECT id, i_det, i_ran, s_det, bt, c10, dc, g, d2, v8000, b_max, n_max, plain
+           FROM mssql_backup_scan('test/data/backup/${dir}/always_encrypted_full.bak', 'dbo', '${tbl}')),
+     s AS (SELECT id, i_det, i_ran, s_det, bt, c10, dc, g, d2, v8000, b_max, n_max, plain
+           FROM mssql_backup_scan('test/data/backup/${dir}/always_encrypted_full.bak', 'dbo', 'src'))
+SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM (FROM t EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM t));
+----
+120	0	0
+
+endloop
+
+foreach tbl ae_det_key ae_page ae_part
+
+query III
+WITH t AS (SELECT id, i_det, i_ran, s_det, bt, c10, plain
+           FROM mssql_backup_scan('test/data/backup/${dir}/always_encrypted_full.bak', 'dbo', '${tbl}')),
+     s AS (SELECT id, i_det, i_ran, s_det, bt, c10, plain
+           FROM mssql_backup_scan('test/data/backup/${dir}/always_encrypted_full.bak', 'dbo', 'src'))
+SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM (FROM t EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM t));
+----
+120	0	0
+
+endloop
+
+# A column added under encryption over 60 rows (NULL in them), one dropped.
+query III
+WITH t AS (SELECT id, i_det, s_det, i_new
+           FROM mssql_backup_scan('test/data/backup/${dir}/always_encrypted_full.bak', 'dbo', 'ae_alter')),
+     s AS (SELECT id, i_det, s_det, CASE WHEN id > 60 THEN i_ran END
+           FROM mssql_backup_scan('test/data/backup/${dir}/always_encrypted_full.bak', 'dbo', 'src'))
+SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM (FROM t EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM t));
+----
+120	0	0
+
+# The source's values are what a client makes: 65 bytes for a fixed-width type (81 for a decimal), off row where long.
+query IIIIII
+SELECT max(octet_length(i_det)), max(octet_length(dc)), max(octet_length(s_det)), max(octet_length(v8000)),
+       max(octet_length(b_max)), count(*) FILTER (WHERE i_ran IS NULL)
+FROM mssql_backup_scan('test/data/backup/${dir}/always_encrypted_full.bak', 'dbo', 'ae_heap');
+----
+65	81	177	8065	70065	17
+
+# --- the listing: the declared type, the type read, why ---
+
+query IIIII
+SELECT column_name, sql_type, duckdb_type, state, reason
+FROM mssql_backup_columns('test/data/backup/${dir}/always_encrypted_full.bak', 'dbo', 'ae_heap') ORDER BY column_id;
+----
+id	int	INTEGER	converted	NULL
+i_det	int	BLOB	stored_bytes	its stored bytes, not converted: the column is under Always Encrypted (deterministic), and they are its ciphertext
+i_ran	int	BLOB	stored_bytes	its stored bytes, not converted: the column is under Always Encrypted (randomized), and they are its ciphertext
+s_det	nvarchar(60)	BLOB	stored_bytes	its stored bytes, not converted: the column is under Always Encrypted (deterministic), and they are its ciphertext
+bt	bit	BLOB	stored_bytes	its stored bytes, not converted: the column is under Always Encrypted (randomized), and they are its ciphertext
+c10	char(10)	BLOB	stored_bytes	its stored bytes, not converted: the column is under Always Encrypted (randomized), and they are its ciphertext
+dc	decimal(18,4)	BLOB	stored_bytes	its stored bytes, not converted: the column is under Always Encrypted (randomized), and they are its ciphertext
+g	uniqueidentifier	BLOB	stored_bytes	its stored bytes, not converted: the column is under Always Encrypted (randomized), and they are its ciphertext
+d2	datetime2(7)	BLOB	stored_bytes	its stored bytes, not converted: the column is under Always Encrypted (randomized), and they are its ciphertext
+v8000	varbinary(8000)	BLOB	stored_bytes	its stored bytes, not converted: the column is under Always Encrypted (randomized), and they are its ciphertext
+b_max	varbinary(max)	BLOB	stored_bytes	its stored bytes, not converted: the column is under Always Encrypted (randomized), and they are its ciphertext
+n_max	nvarchar(max)	BLOB	stored_bytes	its stored bytes, not converted: the column is under Always Encrypted (randomized), and they are its ciphertext
+plain	nvarchar(60)	VARCHAR	converted	NULL
+
+query I
+SELECT count(*) FROM mssql_backup_tables('test/data/backup/${dir}/always_encrypted_full.bak') WHERE type = 'U' AND NOT decodable;
+----
+0
+
+endloop
+
+# The declared type's length, scale and collation too, as sys.columns has them.
+query IIIIII
+SELECT c.name, c.system_type_id, c.max_length, c.precision, c.scale, c.collation
+FROM (SELECT unnest(columns) AS c FROM mssql_backup_tables('test/data/backup/always_encrypted/always_encrypted_full.bak')
+      WHERE table_name = 'ae_heap') WHERE c.name IN ('s_det', 'dc') ORDER BY 1;
+----
+dc	106	9	18	4	NULL
+s_det	231	120	0	0	Latin1_General_BIN2
+
+# --- a memory-optimized table ---
+
+query III
+WITH t AS (SELECT id, i_det, i_ran, s_det, dc, v8000, b_max, plain
+           FROM mssql_backup_scan('test/data/backup/always_encrypted/always_encrypted_mem_full.bak', 'dbo', 'm_ae')),
+     s AS (SELECT id, i_det, i_ran, s_det, dc, v8000, b_max, plain
+           FROM mssql_backup_scan('test/data/backup/always_encrypted/always_encrypted_mem_full.bak', 'dbo', 'm_load'))
+SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM (FROM t EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM t));
+----
+120	0	0
+
+# --- a differential over the full, as copied and recovered ---
+
+foreach tbl ae_heap ae_key ae_row ae_cs
+
+foreach recovery false true
+
+query III
+WITH t AS (SELECT id, i_det, i_ran, b_max, plain
+           FROM mssql_backup_scan('test/data/backup/always_encrypted/always_encrypted_full.bak', 'dbo', '${tbl}',
+                                  diff := 'test/data/backup/always_encrypted/always_encrypted_diff.bak', recovery := ${recovery})),
+     s AS (SELECT id, i_det, i_ran, b_max, plain
+           FROM mssql_backup_scan('test/data/backup/always_encrypted/always_encrypted_full.bak', 'dbo', 'src',
+                                  diff := 'test/data/backup/always_encrypted/always_encrypted_diff.bak', recovery := ${recovery}))
+SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM (FROM t EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM t));
+----
+111	0	0
+
+endloop
+
+endloop
+
+# --- the row changes: an UPDATE of an encrypted column is a change of its ciphertext ---
+
+foreach tbl ae_heap ae_row ae_key ae_det_key ae_page ae_part ae_cs
+
+# What is added against the newer state's rows, what is removed against the older one's: every value.
+query IIIII
+WITH d AS (SELECT * FROM mssql_backup_table_changes('test/data/backup/always_encrypted/always_encrypted_full.bak', 'dbo', '${tbl}',
+                                                    diff := 'test/data/backup/always_encrypted/always_encrypted_diff.bak')),
+     added AS (SELECT id, i_det, i_ran, s_det, plain FROM d WHERE change_type IN ('insert', 'update_postimage')),
+     removed AS (SELECT id, i_det, i_ran, s_det, plain FROM d WHERE change_type IN ('delete', 'update_preimage')),
+     older AS (SELECT id, i_det, i_ran, s_det, plain
+               FROM mssql_backup_scan('test/data/backup/always_encrypted/always_encrypted_full.bak', 'dbo', 'src')),
+     newer AS (SELECT id, i_det, i_ran, s_det, plain
+               FROM mssql_backup_scan('test/data/backup/always_encrypted/always_encrypted_full.bak', 'dbo', 'src',
+                                      diff := 'test/data/backup/always_encrypted/always_encrypted_diff.bak'))
+SELECT (SELECT count(*) FROM added), (SELECT count(*) FROM (FROM added EXCEPT ALL FROM newer)),
+       (SELECT count(*) FROM removed), (SELECT count(*) FROM (FROM removed EXCEPT ALL FROM older)),
+       (SELECT count(*) FROM d WHERE typeof(i_ran) <> 'BLOB');
+----
+11	0	20	0	0
+
+endloop
+
+# The schema changes: an encrypted column added; its type says so.
+query IIII
+SELECT change_type, name, column_name, sql_type
+FROM mssql_backup_schema_changes('test/data/backup/always_encrypted/always_encrypted_full.bak',
+                                 diff := 'test/data/backup/always_encrypted/always_encrypted_diff.bak')
+WHERE change_type LIKE 'column%';
+----
+column_added	ae_alter	i_late	int ENCRYPTED
+
+# --- ciphertext a client made (SQL Server 2022, a compressed full), against what the server returned ---
+
+query II
+WITH t AS (SELECT id::VARCHAR AS id, i_det, i_ran, s_det, s_ran, d_det, d_ran
+           FROM mssql_backup_scan('test/data/backup/always_encrypted/client/ae_full_xpress.bak', 'dbo', 'enc')),
+     s AS (SELECT id, unhex(substr(nullif(i_det, ''), 3)) AS i_det, unhex(substr(nullif(i_ran, ''), 3)) AS i_ran, unhex(substr(nullif(s_det, ''), 3)) AS s_det,
+                  unhex(substr(nullif(s_ran, ''), 3)) AS s_ran, unhex(substr(nullif(d_det, ''), 3)) AS d_det, unhex(substr(nullif(d_ran, ''), 3)) AS d_ran
+           FROM read_csv('test/data/backup/always_encrypted/client/ciphertext.csv', all_varchar := true))
+SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM (FROM t EXCEPT ALL FROM s));
+----
+8	0
+
+# --- an attached backup: a lookup by a deterministic column's ciphertext ---
+
+statement ok
+ATTACH 'test/data/backup/always_encrypted/always_encrypted_full.bak' AS ae (TYPE mssql_backup);
+
+query II
+SELECT id, plain FROM ae.dbo.ae_det_key WHERE i_det = (SELECT i_det FROM ae.dbo.src WHERE id = 5);
+----
+5	строка 5
+
+query II
+SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = 'ae' AND table_name = 'ae_part' ORDER BY column_index;
+----
+id	INTEGER
+i_det	BLOB
+i_ran	BLOB
+s_det	BLOB
+bt	BLOB
+c10	BLOB
+plain	VARCHAR
+
+statement ok
+DETACH ae;

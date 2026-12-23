@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -90,9 +91,10 @@ struct PhysicalColumn {
 	uint8_t precision = 0;
 	uint8_t scale = 0;
 	uint32_t collation = 0;	 // a CollationId
-	uint32_t status = 0;	 // 0x2 dropped, 0x10 uniquifier, 0x80 NOT NULL, 0x100 sparse, 0x200 has a default
-	int16_t offset = 0;		 // > 0 a fixed offset in the record, -n the n-th variable column; 0 sparse
-	uint16_t null_bit = 0;	 // 1-based, in the null bitmap; 0 for a sparse column (E24)
+	uint32_t status =
+		0;	// 0x2 dropped, 0x10 uniquifier, 0x80 NOT NULL, 0x100 sparse, 0x200 has a default, 0x800 encrypted
+	int16_t offset = 0;		// > 0 a fixed offset in the record, -n the n-th variable column; 0 sparse
+	uint16_t null_bit = 0;	// 1-based, in the null bitmap; 0 for a sparse column (E24)
 	uint8_t bit_position = 0;
 	int16_t ordkey = 0;	 // its place in the clustered index key, 1-based; 0 when not a key column
 	//! A nullable char / binary declared under ANSI_PADDING OFF (syscolpars.status lacks 0x2): read as
@@ -116,6 +118,11 @@ struct PhysicalColumn {
 	//! vector, not in the fixed part or a variable column of its own.
 	bool Sparse() const {
 		return (status & 0x100) != 0;
+	}
+	//! A column under Always Encrypted (spec 101, E10): its value is the ciphertext, a varbinary whatever type it is
+	//! declared as (LayoutOf describes it so).
+	bool Encrypted() const {
+		return (status & 0x800) != 0;
 	}
 	//! `size` bytes of this column's value without the padding an `unpadded` column's server leaves out
 	//! (trailing spaces of a char, zero bytes of a binary), one byte kept: the server reads '' and 0x as one
@@ -151,6 +158,11 @@ bool KnownVariableXtype(uint8_t xtype);
 //! The column's fields sysrscols.ti carries: the xtype in its low byte, then the length, or a decimal's
 //! precision and scale, or a time type's scale (E20: 0x0412 is decimal(18, 4), 0x07 datetime2(7)).
 void SetTypeInfo(PhysicalColumn &column, uint32_t ti);
+
+//! The longest ciphertext Always Encrypted makes of a value of a type declared `max_length` bytes long (E10): a
+//! version byte, a 32-byte MAC, a 16-byte IV and the value in whole 16-byte blocks, padded by at least a byte. 0 where
+//! a varbinary(n) does not hold it (a (max) type's, one of char(8000)): it may be stored off row.
+uint16_t CiphertextLength(int32_t max_length);
 
 //! A rowset's physical columns, in rscolid order.
 struct RowsetLayout {
@@ -398,6 +410,10 @@ struct BootstrapTables {
 	std::vector<const SysRowset *> RowsetsOf(int32_t object_id) const;
 	//! Every allocation unit rowset `rowset_id` owns, in sysallocunits' order.
 	std::vector<const SysAllocUnit *> UnitsOf(uint64_t rowset_id) const;
+	//! A rowset's live columns by rscolid that Always Encrypted may hold: those sysrscols marks (`marked`,
+	//! PhysicalColumn::Encrypted), and those it describes as varbinary (`varbinary`), as it does an encrypted one up to
+	//! SQL Server 2017.
+	void EncryptedColumns(uint64_t rowset_id, std::set<int32_t> &marked, std::set<int32_t> &varbinary) const;
 	//! The in-row allocation unit (type 1) of rowset `rowset_id`, or null.
 	const SysAllocUnit *FindInRowUnit(uint64_t rowset_id) const;
 	//! The LOB_DATA allocation unit (type 2) of rowset `rowset_id`, or null.

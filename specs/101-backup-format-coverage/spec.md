@@ -1222,6 +1222,7 @@ server's. A bulk load of 40,000 rows in a log backup during the change, on 2019 
 old DEK's pages in that log (7 in 2019's) were no live table's, so a live row under a log's earlier DEK is covered by the
 unit test alone. Not measured: 2017 (its image does not start under emulation here, and the oracle lane holds no key).
 
+<<<<<<< HEAD
 ## E8 -- FILESTREAM, as built (2026-12-23, SQL Server 2022 16.0.4255.1 on Windows)
 
 The sample (`test/backup/gen/filestream_windows.sql`, made by hand on a Windows server): a table with a FILESTREAM column
@@ -1273,6 +1274,53 @@ refuses `.WRITE` on a FILESTREAM column.
 
 **Open:** the walk reads each file's record (two small reads) and keeps 56 bytes a piece (twice), on every open: a container of
 millions of files takes long over the network, `mssql_backup_info` included.
+=======
+## E10 -- columns under Always Encrypted, as built (2026-12-23)
+
+A client encrypts such a column; the server stores the ciphertext and has no key. Measured on a sample a client wrote
+(2022, `AEAD_AES_256_CBC_HMAC_SHA_256`) and on the fixture below, on 2017, 2019, 2022 and 2025.
+
+- **What is stored.** A varbinary, whatever type the column is declared as: 0x01, a MAC (32 bytes), an IV (16), then the
+  value in 16-byte blocks, padded by at least a byte. 65 bytes for an int, 81 for a decimal(18, 4), 177 at most for an
+  nvarchar(60), 8065 for a varbinary(8000), which is then stored off row.
+- **What the catalog says.** syscolpars has the declared type. sysrscols differs by version: from 2019 its `ti` is the
+  declared type's and `status` has 0x800; on 2017 `ti` is the ciphertext's own varbinary (81 for an int) and nothing
+  marks it. On every version sysobjvalues has the column as valclass 115 (objid, subobjid the column): valnum 0 an int,
+  the algorithm (2) in its low byte and `sys.columns.encryption_type` above it (258 deterministic, 514 randomized),
+  valnum 1 the key. sysclsobjs lists the keys: class 101 a master key, 102 an encryption key.
+- **What was read before.** An uncompressed table was refused. On 2022 a compressed and a memory-optimized one were
+  listed as decodable: the first failed in its scan, the second gave the ciphertext's first bytes as an int, with no
+  error.
+
+**D1.** An encrypted column reads as its ciphertext, a `BLOB`, what the server returns to a client that does not ask for
+decryption. Decrypting it with a key the user gives is not done.
+
+**D2.** The model describes the column as the varbinary it is: every type field of `CatalogColumn` is the ciphertext's,
+and the declared type is kept aside (`CatalogColumn::declared`), shown by the listings only (`Declared`). So each decoder
+-- records, CD records, columnstore, checkpoint files, the change listing, a key's comparison under recovery -- reads
+what is stored, with no case of its own. `BootstrapTables::LayoutOf` does the same for a rowset's column marked 0x800.
+
+**D3.** The mark is valclass 115 or 0x800, either; where sysobjvalues cannot be read, on 2017, a column of another type
+that sysrscols describes as varbinary (only how it is encrypted is then not known, and an encrypted varbinary is listed
+as a plain one). sysobjvalues is read for it only in a database with a column encryption key (class 102, in a table
+every open reads), and only where a table asked for has a column marked, or described as varbinary: its pages can lie deep
+in the file (spec 097 task 5).
+
+**D4.** `mssql_backup_schema_changes` ends such a column's type in ` ENCRYPTED`: turning encryption on or off leaves the
+declared type as it is. `mssql_backup_apply` compares the declared and the DuckDB type, so it does not see the change on
+a column declared binary / varbinary, which only an in-place `ALTER COLUMN` could make. It proposes no sort by an
+encrypted key.
+
+Fixture `always_encrypted`: no client encrypts in it. `dbo.src` holds synthetic bytes of a ciphertext's form, which bcp
+loads as a user WITH ALLOW_ENCRYPTED_VALUE_MODIFICATIONS (a sysadmin is dbo, which has no such option), and T-SQL copies
+from one encrypted column to the next. A heap, a clustered table, one whose key is a deterministic column, ROW, PAGE,
+partitioned and columnstore tables (a compressed rowgroup and a delta store), a column added over rows and one dropped, a
+memory-optimized table; then a differential. The client's sample (its compressed full) is committed beside it. Every table equals `dbo.src` on the four versions; on 2025 every table
+equals the RESTOREd database's too (compare_rows.sh, which the oracle lane runs on every version). The memory-optimized
+table was compared on 2022 and 2025: 2017's and 2019's servers die on one under this Mac's emulation.
+
+A column encrypted in place (`ALTER COLUMN` with a secure enclave) is not measured.
+>>>>>>> a425bc3f (feat(backup): spec 101 E10 -- columns under Always Encrypted read as their ciphertext)
 
 ## E9 -- QAT_DEFLATE, and ZSTD of a TDE database WITH ENCRYPTION, as built (2026-12-23)
 
@@ -1332,7 +1380,8 @@ to 2016 for item 5, and their full-text files. The first samples came the same d
 - FILESTREAM: no backup of such a database opens, `mssql_backup_info` included ("a PH6S file record's piece leaves its
   1-byte file") -- before the refusal by file type this spec describes. To be read first, ahead of item 3.
 - Always Encrypted: the whole table is not decodable ("stored as a variable column, which its type is not"), its plain
-  columns too. First step: the ciphertext as BLOB, the other columns as they are.
+  columns too. First step: the ciphertext as BLOB, the other columns as they are. **Built 2026-12-23**
+  (E10).
 
 **Not planned:** other vendors' formats (LiteSpeed, Redgate). A snapshot backup (`METADATA_ONLY`, 2022 on) holds no pages
 by its documentation: to be checked, then named in its error.
@@ -1356,6 +1405,7 @@ by its documentation: to be checked, then named in its error.
    2026-12-23** from a sample made on Windows (E9).
 4. Part 4, after C2a (≈ 1 w). **Built 2026-12-19** (E2, § Part 4 as built).
 5. Part 5, after C2a (estimate after E10 is read again). **Built 2026-12-19** (E3, § Part 5 as built).
+6. Always Encrypted columns as their ciphertext. **Built 2026-12-23** (E10).
 
 ## References
 

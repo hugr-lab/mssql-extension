@@ -249,7 +249,8 @@ bool SameDescription(const CatalogTable &a, const CatalogTable &b) {
 		if (x.column_id != y.column_id || x.name != y.name || x.system_type_id != y.system_type_id ||
 			x.user_type_id != y.user_type_id || x.max_length != y.max_length || x.precision != y.precision ||
 			x.scale != y.scale || x.collation_id != y.collation_id || x.is_computed != y.is_computed ||
-			x.is_persisted != y.is_persisted || x.is_sparse != y.is_sparse) {
+			x.is_persisted != y.is_persisted || x.is_sparse != y.is_sparse || x.is_encrypted != y.is_encrypted ||
+			(x.is_encrypted && SqlTypeText(x) != SqlTypeText(y))) {
 			return false;
 		}
 	}
@@ -990,6 +991,13 @@ ColumnReading TypeReading(const CatalogColumn &c, const TypeForms &forms) {
 		r.note = "its stored bytes, not converted: " + why;
 		return r;
 	};
+	if (c.is_encrypted) {
+		// Spec 101 (E10): the keys to it are the client's, not the backup's.
+		const char *kind = c.encryption == ColumnEncryption::Deterministic ? " (deterministic)"
+						   : c.encryption == ColumnEncryption::Randomized  ? " (randomized)"
+																		   : "";
+		return raw(std::string("the column is under Always Encrypted") + kind + ", and they are its ciphertext");
+	}
 	// Spec 093 T8d: a vector as TYPE mssql reads it, FLOAT[n], by T3's kernel over its stored bytes (the
 	// 0xF5 wire value's, V4: DescribeVector); a declaration no vector(n) has, its bytes.
 	if (IsVectorColumn(c)) {

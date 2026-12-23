@@ -381,7 +381,7 @@ The states:
 | state | meaning |
 |---|---|
 | `converted` | read as `duckdb_type` |
-| `stored_bytes` | read as its stored bytes (`BLOB`): a `vector` declared as no vector is (its reason says how), and a user CLR type, opaque by design |
+| `stored_bytes` | read as its stored bytes (`BLOB`): a `vector` declared as no vector is (its reason says how), and a user CLR type, opaque by design, and a column under Always Encrypted: its ciphertext, whatever type `sql_type` says it is declared as (the keys are the client's; no backup holds them) |
 | `not_stored` | a computed column that is not persisted, or a column set: it has no stored value (a column set's sparse columns are read one by one) |
 
 A value stored off row -- `text` / `ntext` / `image`, a MAX type's long value, a value pushed off a
@@ -506,7 +506,8 @@ that is no json document is NULL with one WARNING per column. An `xml` column, t
 the binary XML it is stored in to the text the server gives for `CAST(x AS nvarchar(max))`, a `VARCHAR` as
 `TYPE mssql` reads it: `<a/>` for an empty element, the server's escapes, a typed value in its canonical form
 (`1.5`, `1.0E300`, `2024-01-02T03:04:05Z`); a value in a form the reader has not seen measured is NULL with
-one WARNING per column. A user CLR type is returned as its stored bytes, a `BLOB`; no column is refused for
+one WARNING per column. A user CLR type is returned as its stored bytes, a `BLOB`, and so is a column under
+Always Encrypted, whose stored bytes are its ciphertext (what the server returns to a client without the keys); no column is refused for
 its type. Sparse columns are read like the others, from the row's sparse vector. A column the scan
 cannot read -- a computed column that is not persisted, or a column set (neither has a stored value; a
 column set's sparse columns are read one by one) -- is left out of `SELECT *`; a query that names it is
@@ -1087,7 +1088,7 @@ FROM mssql_backup_schema_changes('/backups/sales_full.bak', diff := '/backups/sa
 | `table_truncated` | `TRUNCATE` (the partition's pages all freed: its allocation starts anew, or not at all; a `DELETE` of every row or a shrink is no truncation), with the `partitions` concerned |
 | `partition_switched_out` | a partition's rows moved to another table that the newer state still has (a sliding window's `SWITCH OUT`), by its old partition number |
 | `table_reload` | the table is to be read whole: recreated under a new object id, a partition switched in from another table where it held rows or pages (its pages are not rewritten, so they cannot be told apart by their LSNs; the empty partition a `SWITCH OUT` trades back to the table it empties is none: rows put in it since are on pages written since), a clustered columnstore rebuilt (its rows' keys hold their rowset, which a `REBUILD` replaces; `partitions` then names the rebuilt partitions by the newer state's numbers where it can tell them, NULL where it cannot), a table made a clustered columnstore or no longer one, or the database restored or recreated between the two states (`reason` says which) |
-| `column_added`, `column_dropped`, `column_renamed`, `column_type_changed`, `column_nullability_changed` | with the old and new name, type and nullability |
+| `column_added`, `column_dropped`, `column_renamed`, `column_type_changed`, `column_nullability_changed` | with the old and new name, type and nullability; the type of a column under Always Encrypted ends in ` ENCRYPTED` (`int ENCRYPTED`), so that turning it on or off is a type change |
 | `table_key_changed` | the key an import matches the table's rows by (`mssql_backup_indexes`' `is_row_key`, spec 089 D4) is on other columns in the newer state, or one of its columns has another type (the values an import holds may no longer match). `keys := MAP {object_id: [column ids]}` (the older state's object ids) gives the key an importer already matches a table by: that key is kept while a usable unique index of the newer state is on exactly its columns, though another index would be picked first there (a unique index made again, one added, a unique clustered index added beside the primary key), and the event comes only when it is no longer a key -- the newer state's pick is then the new key; an empty list (a table matched by `_mssql_rid`) has the event while the newer state has a key. `key_columns` and `old_key_columns` list the key's columns in key order, each its `column_id`, `name` and `duckdb_name` (the name the scan reads it under) -- an empty list for a table with none, NULL for every other event and for a state whose index rows a copy taken under writes holds twice (its key not judged) -- and `reason` says which index each key is. A key re-created on the same columns, or a key column renamed, is none. A table reloaded (`table_reload`) re-picks its key anyway: one recreated under a new object id, or across a history break, has no key event |
 | `view_created`, `view_dropped`, `view_renamed`, `view_definition_changed`, `view_indexed`, `view_unindexed` | with the old and new T-SQL, which the lake keeps though it cannot run it |
 

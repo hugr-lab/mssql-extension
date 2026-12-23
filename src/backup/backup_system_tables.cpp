@@ -535,6 +535,14 @@ bool KnownFixedXtype(uint8_t xtype) {
 	return rule != WidthRule::Unknown && rule != WidthRule::Variable;
 }
 
+uint16_t CiphertextLength(int32_t max_length) {
+	// A value is encrypted in a form of its own, at most 17 bytes for a type of a fixed width (a decimal's; an int's is
+	// the 8 of a bigint), which this bounds.
+	const int32_t plain = std::max(max_length, 17);
+	const int32_t cipher = 1 + 32 + 16 + (plain / 16 + 1) * 16;
+	return max_length < 0 || cipher > 8000 ? 0 : static_cast<uint16_t>(cipher);
+}
+
 void SetTypeInfo(PhysicalColumn &column, uint32_t ti) {
 	column.xtype = static_cast<uint8_t>(ti & 0xFF);
 	column.length = 0;
@@ -1093,6 +1101,25 @@ RowsetLayout BootstrapTables::BaseLayout(int32_t object_id) const {
 	return LayoutOf(object_id, *live[0]);
 }
 
+void BootstrapTables::EncryptedColumns(uint64_t rowset_id, std::set<int32_t> &marked,
+									   std::set<int32_t> &varbinary) const {
+	const std::vector<SysRsCol> &rc = rscols;
+	auto it = std::lower_bound(rscol_order_.begin(), rscol_order_.end(), rowset_id,
+							   [&rc](size_t i, uint64_t rowset) { return rc[i].rowset_id < rowset; });
+	for (; it != rscol_order_.end() && rc[*it].rowset_id == rowset_id; ++it) {
+		PhysicalColumn c;
+		c.status = rc[*it].status;
+		if (c.Dropped()) {
+			continue;
+		}
+		if (c.Encrypted()) {
+			marked.insert(rc[*it].rscolid);
+		} else if ((static_cast<uint32_t>(rc[*it].ti) & 0xFF) == XTYPE_VARBINARY) {
+			varbinary.insert(rc[*it].rscolid);
+		}
+	}
+}
+
 RowsetLayout BootstrapTables::LayoutOf(int32_t object_id, const SysRowset &base) const {
 	const SysObject *object = Object(object_id);
 	const std::string name = object ? object->name : "object " + std::to_string(object_id);
@@ -1125,6 +1152,12 @@ RowsetLayout BootstrapTables::LayoutOf(int32_t object_id, const SysRowset &base)
 		c.collation = r.collation;
 		c.status = r.status;
 		c.offset = r.offset;
+		if (c.Encrypted()) {
+			// Always Encrypted (spec 101, E10): ti is the declared type's, the value a varbinary: the ciphertext. Its
+			// longest is the model's to say (CatalogColumn::max_length).
+			SetTypeInfo(c, XTYPE_VARBINARY);
+			c.collation = 0;
+		}
 		c.null_bit = r.null_bit;
 		// A sparse bit is a byte of its own in its entry (E24: bitpos 0 measured): no position to shift by.
 		c.bit_position = (r.status & 0x100) ? 0 : r.bit_position;

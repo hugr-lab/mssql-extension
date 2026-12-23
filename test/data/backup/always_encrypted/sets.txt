@@ -1,0 +1,3 @@
+always_encrypted_full|always_encrypted_full.bak
+always_encrypted_diff|always_encrypted_diff.bak
+always_encrypted_mem_full|always_encrypted_mem_full.bak
