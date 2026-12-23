@@ -34,10 +34,11 @@ From a branch whose CI built it, to the answer of every identity a VM can have:
 ```bash
 ./lab.sh check
 ./lab.sh artifacts pr 890               # its newest Linux build; it says so if that is not the PR's head
-./lab.sh up vm                          # nothing to do if it is there; a run starts it
+./lab.sh up vm                          # made if it is not there; a run starts it
 ./lab.sh matrix vm                      # the probe under each VM_IDENTITY, a table of the answers, the VM stopped
 ./lab.sh run vm --sql sql/managed-identity-object-id.sql --stop    # the extension takes the token itself
 ./lab.sh reports vm                     # the reports kept; ./lab.sh report <name> prints one
+./lab.sh down vm                        # done: the VM and its disk deleted (stopped, the disk still costs)
 ```
 
 `sql/` has a file for each way to name the identity in a secret (none, `client_id`, `object_id`, `resource_id`) and the
@@ -60,7 +61,7 @@ different components do not touch each other.
 ./lab.sh run vm                     # the probe on the VM; the report is printed and kept in the storage account
 ./lab.sh run aks --sql mine.sql     # your own SQL instead of the token's ATTACH: {EXTENSION}, {SQL_SERVER},
                                     # {SQL_DATABASE}, {UAMI_CLIENT_ID}, {UAMI_OBJECT_ID}, {UAMI_RESOURCE_ID} replaced
-./lab.sh stop vm containerapp       # back to what costs nothing but disks
+./lab.sh stop vm containerapp       # back to what costs nothing but disks (about 2.4 USD a month a VM)
 ./lab.sh down aks                   # delete
 ./lab.sh status                     # what exists, its state, this month's spend
 ```
@@ -92,8 +93,10 @@ its database user and makes it again; `./lab.sh grant <name> new` does the same 
 `up all` makes every one; mind the region's vCPU quota (10 in North Europe): AKS, the VMs, ML and Service Fabric
 together pass it, so bring them up a few at a time.
 
-**What costs while idle, and where.** Disks of the deallocated VMs, the storage account, the SQL database's storage
-(the free offer covers it): cents a month. AKS and Service Fabric keep their nodes, load balancer and address in groups
+**What costs while idle, and where.** A deallocated VM still pays for its disk: about 2.4 USD a month each (Standard SSD
+E4, North Europe, 2026-12-23), so `down` the VMs when a check is over and let the next `up` make them again (a few
+minutes; the reports stay in the storage account). The storage account and the SQL database (the free offer covers it):
+cents a month. AKS and Service Fabric keep their nodes, load balancer and address in groups
 of their own (`MC_rg-mssql-096-lab_...`, `SFC_...`) -- **outside this group and its budget**, and out of a guest's
 sight -- which is why `stop` deletes them; `status` lists such groups while they exist. App Service's F1 plan is free;
 `LAB_APPSERVICE_SKU=B1` bills while the app is stopped.
