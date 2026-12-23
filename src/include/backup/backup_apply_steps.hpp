@@ -107,6 +107,10 @@ struct PlannedStep {
 std::vector<PlannedStep> PlanSteps(const std::vector<SourceVersion> &versions, const ApplyHead &head,
 								   const StepOptions &options);
 
+//! Whether an error's text says that another connection's commit got in a step's way, so that the step is tried again
+//! (D13): DuckLake's transaction conflict, or a table of inlined rows gone between the step's snapshot and its read.
+bool IsLakeConflict(const std::string &message);
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb

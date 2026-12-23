@@ -159,6 +159,15 @@ std::vector<PlannedStep> PlanSteps(const std::vector<SourceVersion> &versions, c
 	return steps;
 }
 
+bool IsLakeConflict(const std::string &message) {
+	// The second: once a table's layout changed, a flush drops the emptied table of rows inlined under the old one, and
+	// reading it fails in the metadata database's words for a missing table, after this prefix. A read that fails for
+	// another reason costs the retries and is thrown. DuckLake's two advices to reattach or migrate have no colon
+	// there.
+	return message.find("Transaction conflict") != std::string::npos ||
+		   message.find("Failed to read inlined data from DuckLake: ") != std::string::npos;
+}
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb

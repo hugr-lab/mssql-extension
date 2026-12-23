@@ -1,0 +1,128 @@
+# name: test/sql/ducklake/ducklake_apply_compaction.test
+# description: Spec 089 task 13 (D13): the lake's own maintenance beside mssql_backup_apply -- files merged, inlined rows flushed, a table's partitioning altered, all while steps are applied: a step that loses to one is retried (conflict_retries), none is a foreign write, and the lake is the one an apply alone makes
+# group: [ducklake]
+
+require mssql
+
+require ducklake
+
+require parquet
+
+require icu
+
+require json
+
+statement ok
+ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/compact_alone.ducklake' AS alone (DATA_PATH '{TEST_DIR}/compact_alone/', DATA_INLINING_ROW_LIMIT 10);
+
+statement ok
+SET VARIABLE names = ['dbo.k', 'dbo.h', 'dbo.h_rebuild', 'dbo.h_slots', 'dbo.t0_upd', 'dbo.control'];
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'alone', tables := getvariable('names'));
+----
+21
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/compact_beside.ducklake' AS lake (DATA_PATH '{TEST_DIR}/compact_beside/', DATA_INLINING_ROW_LIMIT 10);
+
+# The tables made first, so what runs beside the steps finds them.
+statement ok
+SET VARIABLE v1 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 1);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake', tables := getvariable('names'), until := getvariable('v1'));
+----
+1
+
+statement ok
+CREATE TABLE ran (version BIGINT, retries INTEGER, foreign_writes BIGINT);
+
+# Each of the twenty versions left applied beside a round of maintenance, so that every round is between two steps or
+# beside one: files merged, inlined rows flushed, a partitioning altered. It may itself lose to the step: DuckLake's
+# conflict, or a table of inlined rows gone. A flush drops the emptied tables of a layout an ALTER replaced; a step reading
+# one is retried too, which happens in some runs only (the texts retried: test_backup_apply_steps.cpp).
+loop step 2 22
+
+concurrentloop i 0 4
+
+onlyif i=0
+statement ok
+SET VARIABLE until = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = {step});
+
+onlyif i=0
+statement ok
+INSERT INTO ran SELECT version, retries, len(foreign_snapshots) FROM mssql_backup_apply('src', 'lake', until := getvariable('until'), conflict_retries := 1000);
+
+foreach buckets 2 3 4 5 6 7 8 9
+
+onlyif i=1
+statement maybe
+CALL ducklake_merge_adjacent_files('lake');
+----
+<REGEX>:.*(onflict|Failed to read inlined data from DuckLake).*
+
+onlyif i=2
+statement maybe
+CALL ducklake_flush_inlined_data('lake');
+----
+<REGEX>:.*(onflict|Failed to read inlined data from DuckLake).*
+
+onlyif i=3
+statement maybe
+ALTER TABLE lake.dbo.k SET PARTITIONED BY (bucket({buckets}, id));
+----
+<REGEX>:.*(onflict|Failed to read inlined data from DuckLake).*
+
+endloop
+
+endloop
+
+endloop
+
+# Every version once, none of the maintenance taken for a foreign write
+query III
+SELECT count(*), count(DISTINCT version), sum(foreign_writes) FROM ran;
+----
+20	20	0
+
+# The maintenance was there: commits of each kind between the first step's and the last's; and steps lost to it
+query IIII
+WITH s AS (FROM ducklake_snapshots('lake')), a AS (SELECT min(snapshot_id) AS first, max(snapshot_id) AS last FROM s WHERE author = 'mssql_backup_apply')
+SELECT count(*) FILTER (WHERE map_contains(changes, 'merge_adjacent')) > 0, count(*) FILTER (WHERE map_contains(changes, 'flushed_inlined')) > 0,
+  count(*) FILTER (WHERE map_contains(changes, 'tables_altered')) > 0, (SELECT sum(retries) > 0 FROM ran)
+FROM s, a WHERE s.snapshot_id BETWEEN a.first AND a.last AND author IS NULL;
+----
+true	true	true	true
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake');
+----
+0
+
+# Each version's snapshot is the one of the lake left alone
+statement ok
+CREATE TABLE versions AS
+SELECT a.snapshot_id AS alone, b.snapshot_id AS beside FROM ducklake_snapshots('alone') a JOIN ducklake_snapshots('lake') b
+  ON a.commit_extra_info->>'$.backup_set_guid' = b.commit_extra_info->>'$.backup_set_guid'
+WHERE a.author = 'mssql_backup_apply' AND b.author = 'mssql_backup_apply';
+
+query I
+SELECT count(*) FROM versions;
+----
+21
+
+foreach table k h h_rebuild h_slots t0_upd control
+
+statement ok
+SET VARIABLE cmp = (SELECT string_agg(format('SELECT (SELECT count(*) FROM (FROM alone.dbo.{table} AT (VERSION => {}) EXCEPT ALL FROM lake.dbo.{table} AT (VERSION => {}))) + (SELECT count(*) FROM (FROM lake.dbo.{table} AT (VERSION => {}) EXCEPT ALL FROM alone.dbo.{table} AT (VERSION => {}))) AS differ', alone, beside, beside, alone), ' UNION ALL ') FROM versions);
+
+query II
+SELECT count(*), sum(differ) FROM query(getvariable('cmp'));
+----
+21	0
+
+endloop

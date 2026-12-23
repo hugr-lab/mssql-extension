@@ -3202,12 +3202,14 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 	int64_t counts[3] = {0, 0, 0};
 	int32_t renumbered = 0;
 	while (true) {
+		int64_t head = -1;	// the registry's count this attempt read, -1 before it did
 		try {
 			// The registry read in the step's own transaction, the lake snapshot it sees: read before BEGIN, another
 			// applier's commit in between would go unseen and its step be applied again. Read inside, that commit
 			// and this step's both UPDATE the head row: DuckLake refuses the second at COMMIT.
 			session.Begin();
 			state.registry = ReadRegistry(session, bind.lake);
+			head = state.registry.commits;
 			RequireUsableRegistry(session, bind, state.registry);
 			state.rules = RulesOf(bind, state.registry);
 			state.histories = HistoriesOf(bind, state.registry);
@@ -3319,8 +3321,17 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 				error.Throw();
 			}
 			// Another applier's commit moved the head's count: its progress, retried at no cost. Else a retry spent.
-			const auto before = state.registry.commits;
-			const auto moved = ReadRegistry(session, bind.lake).commits != before;
+			// An attempt that could not read the registry, or a count that cannot be read now, tells no progress.
+			bool moved = false;
+			if (head >= 0) {
+				try {
+					moved = ReadRegistry(session, bind.lake).commits != head;
+				} catch (std::exception &again) {
+					if (!ApplySession::IsConflict(ErrorData(again))) {
+						throw;
+					}
+				}
+			}
 			if (!moved) {
 				if (spent >= bind.conflict_retries) {
 					error.Throw();
@@ -3632,7 +3643,8 @@ void RegisterBackupApplyFunctions(ExtensionLoader &loader) {
 			 "applied as the backup copied it until a version recovers it ('as_read') or refuses the step ('strict'). "
 			 "The versions after the lake's registry head (schema __mssql_backup), by step := 'each' "
 			 "(default), 'latest' or an INTERVAL, up to until := a backup set or a TIMESTAMP; a DuckLake transaction "
-			 "conflict is retried (conflict_retries, default 3), another writer's change to the registry or an "
+			 "conflict, or inlined rows maintenance dropped under the step, is retried (conflict_retries, default 3), "
+			 "another writer's change to the registry or an "
 			 "imported table refused (foreign_writes := 'refuse' | 'ignore'). Returns a row per version applied. "
 			 "Refused inside a transaction.",
 			 {"SELECT * FROM mssql_backup_apply('bk', 'lake')",

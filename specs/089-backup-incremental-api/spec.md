@@ -419,7 +419,8 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
     `mssql_backup_snapshots`, in the same statement's plan.
 
   DuckLake writes the Parquet itself, in parallel within the statement. There is no export of our own
-  (the old PR 2) until a measurement shows the writer is the bottleneck (§ Later versions).
+  (the old PR 2): measured in task 13, a 7 GB database loads in 1.7 times a plain `COPY` of its
+  rows, and the rest, where broken down, is D12's sort, `_mssql_rid` and DuckDB's waiting, not the writer ([measured/T13-initial-load.md](measured/T13-initial-load.md); § Later versions).
   `initial_load` decides how a table not yet in the lake is loaded: at the first point, and later when
   a pattern newly matches it. A table the source created inside the step (`table_created`) is part of
   that version's change and loads in the step's transaction either way. `'atomic'` loads in the step's
@@ -455,7 +456,9 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
     `DL/storage/ducklake_transaction_state.cpp:228-371` at `08089b16`; review of #802). Task 7
     measured it with rows in Parquet and inlined: two steps that each update `head` conflict, even
     when neither changes a table. The loser's error says `Transaction conflict`.
-  - A DuckLake conflict is retried up to `conflict_retries` (default 3). Measured, a step conflicts
+  - A DuckLake conflict is retried up to `conflict_retries` (default 3), and so is a read of inlined rows whose table a
+    flush beside the step has dropped, once the table's layout changed (task 13: "Failed to read inlined data from
+    DuckLake"). Measured, a step conflicts
     with:
     - a concurrent `merge_adjacent_files` that rewrote a file the step deletes from;
     - a flush of the inlined data of a table it deletes inlined rows from. The registry's `config`
@@ -912,8 +915,9 @@ D3's statements, a compaction and a re-attach on one, its files encrypted
     GA. Reported limits: CTAS failing, field ids that must start at 1. DuckDB against it is unverified,
     so a live test comes first. The fallback is Iceberg in ADLS under another catalog, with a OneLake
     shortcut (OneLake virtualises it as Delta).
-- **The Parquet export** (the old PR 2), if task 13's measurement shows DuckLake's writer limits the
-  initial load of a large database. It would be written then over versions, not `since_lsn`.
+- **The Parquet export** (the old PR 2) is not needed for the initial load: DuckLake's writer costs what a `COPY` does
+  for ordinary rows, about a third more for large values off row (task 13, [measured/T13-initial-load.md](measured/T13-initial-load.md)). Written for another reason, it would be over
+  versions, not `since_lsn`.
 - **Lake snapshots finer than a file.** The reader gets points inside a log backup with 090 D12's C5
   (#808; owner, 2026-12-18): `AT (TIMESTAMP => t)` gives the state `RESTORE … WITH STOPAT = t` gives,
   except inside a log backup with bulk-logged data (files-as-base open point 4). The applier still

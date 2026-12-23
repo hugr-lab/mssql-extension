@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -71,7 +71,8 @@
 # committed under test/data/backup/lake_modes);
 # lake_history.sql, what keep_history logs beyond lake_modes -- columns widened in a step the applier compares, a table and
 # columns named as a history's -- (spec 089 PR 2d: lh_full1, lh_log2, lh_log3; committed under
-# test/data/backup/lake_history);
+# test/data/backup/lake_history); lake_keys.sql, keys hard to match rows by or changed in a step (spec 089 task 13;
+# lk_full1, lk_log2, lk_log3; committed under test/data/backup/lake_keys);
 # clr.sql, CLR columns of every storage form: a Format.Native user type (test/clr's assembly) stored at a fixed
 # offset as binary, a user type past 8000 bytes, hierarchyid and geometry, uncompressed, ROW, PAGE and a heap
 # (clr_full; not run by default; committed under test/data/backup/clr, made by its generate.sh); clr_types.sql,
@@ -229,7 +230,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -2011,6 +2012,11 @@ for fixture in ${FIXTURES}; do
 		sets+=("lm_full1|lm_full1.bak" "lm_log2|lm_log2.trn" "lm_log3|lm_log3.trn" "lm_log4|lm_log4.trn"
 			"lm_log5|lm_log5.trn" "lm_log6|lm_log6.trn")
 		chains+=("lake_modes|lm_full1,lm_log2,lm_log3,lm_log4,lm_log5,lm_log6")
+		;;
+	lake_keys)
+		# Keys hard to match, or changed in the step (spec 089 task 13).
+		sets+=("lk_full1|lk_full1.bak" "lk_log2|lk_log2.trn" "lk_log3|lk_log3.trn")
+		chains+=("lake_keys|lk_full1,lk_log2,lk_log3")
 		;;
 	lake_history)
 		# What keep_history logs beyond lake_modes (spec 089 PR 2d).

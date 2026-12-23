@@ -8,6 +8,8 @@
 
 #include "backup/backup_apply_session.hpp"
 
+#include "backup/backup_apply_steps.hpp"
+
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -107,7 +109,7 @@ bool ApplySession::InTransaction() {
 }
 
 bool ApplySession::IsConflict(const ErrorData &error) {
-	return error.RawMessage().find("Transaction conflict") != std::string::npos;
+	return IsLakeConflict(error.RawMessage());
 }
 
 }  // namespace backup

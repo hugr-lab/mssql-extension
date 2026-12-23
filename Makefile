@@ -1705,6 +1705,12 @@ test-ducklake:
 	scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/ducklake \
 		$(words $(wildcard test/sql/ducklake/*.test)) "DuckLake SQL tests"
 
+# Spec 089 task 13: mssql_backup_apply killed (SIGKILL) and run again, 24 times over the committed chain, the lake
+# compared with one applied undisturbed (test/backup/apply_kill.py). The build test-ducklake needs; about half a minute.
+.PHONY: test-ducklake-kill
+test-ducklake-kill:
+	python3 -I test/backup/apply_kill.py --duckdb build/release/duckdb --source 'test/data/backup/chain/chain_c*.[bt][ar][kn]'
+
 # Spec 085 acceptance 2 over the committed samples: mssql_backup_info against the golden RESTORE
 # HEADERONLY / LABELONLY / FILELISTONLY beside them, field by field (test/backup/compare_info.py).
 # Any release build; ci.yml's build job runs it on every pull request, and the oracle lane runs the
