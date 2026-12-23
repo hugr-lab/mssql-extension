@@ -3,6 +3,7 @@
 #include "backup/backup_pass_search.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <deque>
 #include <map>
@@ -194,6 +195,8 @@ bool LogWarmUpError(std::exception_ptr error) {
 	ErrorData data;
 	try {
 		std::rethrow_exception(error);
+	} catch (FormatError &) {
+		return false;  // damage: the reads that follow meet it, in their own words
 	} catch (std::exception &e) {
 		data = ErrorData(e);
 	} catch (...) {
@@ -438,6 +441,69 @@ std::unique_ptr<InOrderReads> BoundFile::ReadInOrderAmong(uint64_t from, uint64_
 	return std::unique_ptr<InOrderReads>(new FileReadAhead(*this, context, from, to, piece, wave));
 }
 
+//! The jobs a window of pages is fetched in on `threads` threads.
+static size_t AheadRuns(size_t threads) {
+	return std::min<size_t>(16, std::max<size_t>(1, threads * 2));
+}
+
+uint64_t FetchAhead(ClientContext &context, const PageStore &store, const std::vector<PagePointer> &pages,
+					size_t runs) {
+	if (runs == 0) {
+		runs = AheadRuns(static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads()));
+	}
+	// Each extent once, with the pages of it the leaves name: the first that is live has it read (a mixed
+	// extent's other pages may not be).
+	std::vector<std::vector<PagePointer>> extents;
+	std::map<std::pair<uint16_t, uint32_t>, size_t> seen;
+	for (const auto &p : pages) {
+		const auto key = std::make_pair(p.file, p.page - p.page % PAGES_PER_EXTENT);
+		auto found = seen.find(key);
+		if (found == seen.end()) {
+			seen.emplace(key, extents.size());
+			extents.push_back({p});
+		} else if (!(extents[found->second].back() == p)) {
+			extents[found->second].push_back(p);
+		}
+	}
+	const size_t count = std::min(runs, extents.size());
+	if (count <= 1) {
+		return 0;  // one extent: the reader's own read
+	}
+	std::atomic<uint64_t> fetched{0};
+	std::vector<std::exception_ptr> errors(extents.size());	 // an extent's: a failed fetch hides no later error
+	std::vector<std::function<void()>> jobs;
+	for (size_t r = 0; r < count; r++) {
+		const size_t from = extents.size() * r / count;
+		const size_t to = extents.size() * (r + 1) / count;
+		jobs.push_back([&context, &store, &extents, &fetched, &errors, from, to]() {
+			PrefetchCursor cursor;
+			for (size_t i = from; i < to; i++) {
+				for (const auto &page : extents[i]) {
+					if (context.IsInterrupted()) {
+						return;	 // the walk's own check says it
+					}
+					try {
+						if (store.PrefetchExtent(page.file, page.page, cursor)) {
+							break;
+						}
+					} catch (InterruptException &) {
+						return;
+					} catch (FormatError &) {
+						break;	// damage: the reader meets it, in its own words
+					} catch (...) {
+						errors[i] = std::current_exception();
+						break;	// dropped: the walk reads the extent again and meets what failed, in its own words
+					}
+				}
+			}
+			fetched += cursor.extents_read;
+		});
+	}
+	RunSideBySide(jobs);
+	ReportWarmUpErrors(errors);
+	return fetched;
+}
+
 LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, idx_t max_threads) {
 	LobLeavesAhead ahead;
 	const uint64_t block = CacheBlockBytes(context);
@@ -449,7 +515,7 @@ LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, id
 	// A window as BoundFile::ReadInOrder's wave, up to 16 ranges' worth of 8 MiB, but every thread's at once a
 	// sixteenth of the operator budget at most (spec 099 D9): each of DuckDB's threads may walk a value (the review: a
 	// wave is sized for one reader).
-	const size_t runs = std::min<size_t>(16, std::max<size_t>(1, threads * 2));
+	const size_t runs = AheadRuns(threads);
 	const uint64_t per_thread = mssql::OperatorBudget(context) / 16 / std::max<size_t>(1, threads);
 	const uint64_t window =
 		std::max<uint64_t>(block, std::min<uint64_t>(runs * PassScanOptions().range_bytes, per_thread));
@@ -459,51 +525,7 @@ LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, id
 	ahead.window_pages = static_cast<size_t>(std::max<uint64_t>(2, window / PAGE_SIZE));
 	ahead.runs = runs;
 	ClientContext *ctx = &context;
-	ahead.read = [ctx, &store, runs](const std::vector<PagePointer> &pages) {
-		// Each extent once, with the pages of it the leaves name: the first that is live has it read (a mixed
-		// extent's other pages may not be).
-		std::vector<std::vector<PagePointer>> extents;
-		std::map<std::pair<uint16_t, uint32_t>, size_t> seen;
-		for (const auto &p : pages) {
-			const auto key = std::make_pair(p.file, p.page - p.page % PAGES_PER_EXTENT);
-			auto found = seen.find(key);
-			if (found == seen.end()) {
-				seen.emplace(key, extents.size());
-				extents.push_back({p});
-			} else if (!(extents[found->second].back() == p)) {
-				extents[found->second].push_back(p);
-			}
-		}
-		const size_t count = std::min(runs, extents.size());
-		if (count <= 1) {
-			return;	 // one extent: the walk's own read
-		}
-		std::vector<std::function<void()>> jobs;
-		for (size_t r = 0; r < count; r++) {
-			const size_t from = extents.size() * r / count;
-			const size_t to = extents.size() * (r + 1) / count;
-			jobs.push_back([ctx, &store, &extents, from, to]() {
-				PrefetchCursor cursor;
-				for (size_t i = from; i < to; i++) {
-					for (const auto &page : extents[i]) {
-						if (ctx->IsInterrupted()) {
-							return;	 // the walk's own check says it
-						}
-						try {
-							if (store.PrefetchExtent(page.file, page.page, cursor)) {
-								break;
-							}
-						} catch (InterruptException &) {
-							return;
-						} catch (...) {
-							break;	// dropped: the walk reads the extent again and meets what failed, in its own words
-						}
-					}
-				}
-			});
-		}
-		RunSideBySide(jobs);
-	};
+	ahead.read = [ctx, &store, runs](const std::vector<PagePointer> &pages) { FetchAhead(*ctx, store, pages, runs); };
 	return ahead;
 }
 

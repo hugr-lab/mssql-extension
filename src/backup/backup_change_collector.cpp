@@ -1642,8 +1642,9 @@ public:
 	//! Spec 090 C3: over a remote backup the units' pages were read one block after another, every task waiting for
 	//! the one search of their pass (measured at 100 ms each way: 46 requests in turn, 9 of a call's 12 s). The task
 	//! that first comes to a work past what was fetched fetches the next window's extents side by side
-	//! (LeavesAheadFor's read), the others that need it wait. What fails is dropped: the units read their pages and
-	//! meet it again.
+	//! (FetchAhead), the others that need it wait. The first window is small, each later one twice the one
+	//! before it (review of #884: a LIMIT stops after the first). What fails is dropped, one that is no damage or I/O
+	//! logged (ReportWarmUpErrors): the units read their pages and meet it again.
 	void ReadAhead(uint64_t index) {
 		if (index < fetched_to_.load(std::memory_order_acquire)) {
 			return;
@@ -1664,13 +1665,14 @@ public:
 				at = FetchWindow(at);
 			}
 		} catch (...) {
+			ReportWarmUpErrors({std::current_exception()});
 			at = works_;  // no more of it
 		}
 		fetched_to_.store(at, std::memory_order_release);
 	}
 
 	//! The pages the works from `at` on read, a window of them: the work after its last.
-	uint64_t FetchWindow(uint64_t at) const {
+	uint64_t FetchWindow(uint64_t at) {
 		constexpr uint64_t WORKS_MOST = 1ull << 20;	 // looked at: a large table few pages of which changed
 		const ReadAheadWindow window(context_);
 		// The older version of a page is read once the newer one is seen written since: fetched ahead only where the
@@ -1690,7 +1692,8 @@ public:
 			pages.push_back(p);
 		};
 		const uint64_t end = std::min<uint64_t>(works_, at + WORKS_MOST);
-		for (; at < end && stretches < window.stretches; at++) {
+		const size_t most = std::min(window.stretches, window_stretches_);
+		for (; at < end && stretches < most; at++) {
 			CollectWork w;
 			if (!WorkAt(at, w)) {
 				continue;
@@ -1708,9 +1711,17 @@ public:
 				add(now_, newer, w.page);
 			}
 		}
-		LeavesAheadFor(context_, new_store_).read(newer);
+		if (stretches > 0 && window_stretches_ < window.stretches) {
+			window_stretches_ *= 2;
+		}
+		uint64_t extents = FetchAhead(context_, new_store_, newer);
 		if (before_) {
-			LeavesAheadFor(context_, *old_store_).read(older);
+			extents += FetchAhead(context_, *old_store_, older);
+		}
+		if (extents > 0 && !said_ahead_) {
+			said_ahead_ = true;
+			DUCKDB_LOG_DEBUG(context_, "mssql_backup_table_changes: pages read ahead, a first window of %llu extents",
+							 static_cast<unsigned long long>(extents));
 		}
 		return at;
 	}
@@ -2575,6 +2586,9 @@ private:
 	//! ReadAhead: the works below it had their pages fetched (or never will), one task fetching at a time.
 	std::atomic<uint64_t> fetched_to_{0};
 	std::mutex fetch_lock_;
+	//! The next window's stretches (ReadAheadWindow), under fetch_lock_: few at first, for a LIMIT.
+	size_t window_stretches_ = 8;
+	bool said_ahead_ = false;
 	uint64_t works_ = 0;  // the list's length
 
 	void AddSegment(bool old_side, size_t partition, WorkKind kind, ChangeCause cause) {

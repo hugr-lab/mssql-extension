@@ -1637,7 +1637,17 @@ test-backup-strict-layout:
 # Spec 097 task 4 part 2: the backup SQL tests through the scan's read-ahead (ScanReadAhead), which runs for a remote
 # file only: MSSQL_TEST_BACKUP_READ_AHEAD=1 counts a local file too. As the strict lane, the variable is checked to take
 # effect first -- a scan under it schedules read-ahead jobs (DuckDB's AsyncTaskSchedule log, READ_AHEAD) -- or a
-# renamed variable would make the lane a second default run, green.
+# renamed variable would make the lane a second default run, green. So are the pages the change functions and a table's
+# recovery read ahead (spec 090 C3, review of #884): each logs the first window it
+# fetched extents in, the recovery by page its first bucket's.
+READ_AHEAD_SAID = build/release/duckdb -unsigned -csv -noheader -c "SET threads = 4; SET logging_storage = 'memory'; \
+	CALL enable_logging(level := 'debug'); $(1); \
+	SELECT count(*) FILTER (message LIKE '$(2)') > 0 $(if $(3),AND count(*) FILTER (message LIKE '$(3)') > 0) \
+	FROM duckdb_logs WHERE type <> 'QueryLog';" | tail -1
+READ_AHEAD_CHANGES = SELECT count(*) FROM mssql_backup_table_changes('test/data/backup/chain/chain_c*.[bt][ar][kn]', \
+	'dbo', 'h_rebuild', start_version := 1, end_version := 16, recovery := true)
+READ_AHEAD_REDO = SELECT count(*) FROM mssql_backup_scan('test/data/backup/chain/chain_c*.[bt][ar][kn]', 'dbo', 'lob_t', \
+	version := 3, recovery := true)
 test-backup-read-ahead:
 	@test "$$(MSSQL_TEST_BACKUP_READ_AHEAD=1 build/release/duckdb -unsigned -csv -noheader -c "SET threads = 4; \
 		SET logging_storage = 'memory'; CALL enable_logging(level := 'debug'); \
@@ -1645,6 +1655,13 @@ test-backup-read-ahead:
 		SELECT count(*) > 0 FROM duckdb_logs WHERE type = 'AsyncTaskSchedule' AND message LIKE '%READ_AHEAD%';" \
 		| tail -1)" = "true" || \
 		{ echo "MSSQL_TEST_BACKUP_READ_AHEAD=1 did not make a scan of a local file read ahead" >&2; exit 1; }
+	@test "$$(MSSQL_TEST_BACKUP_READ_AHEAD=1 $(call READ_AHEAD_SAID,$(READ_AHEAD_CHANGES),%: pages read ahead%))" = "true" || \
+		{ echo "MSSQL_TEST_BACKUP_READ_AHEAD=1 did not make mssql_backup_table_changes read pages ahead" >&2; exit 1; }
+	@test "$$(MSSQL_TEST_BACKUP_READ_AHEAD=1 $(call READ_AHEAD_SAID,$(READ_AHEAD_REDO),%its pages read ahead%))" = "true" || \
+		{ echo "MSSQL_TEST_BACKUP_READ_AHEAD=1 did not make a table's recovery read its pages ahead" >&2; exit 1; }
+	@test "$$(MSSQL_TEST_BACKUP_BY_PAGE=1 MSSQL_TEST_BACKUP_READ_AHEAD=1 \
+		$(call READ_AHEAD_SAID,$(READ_AHEAD_REDO),%its pages read ahead%,%recovered by page%))" = "true" || \
+		{ echo "a table's recovery by page did not read its pages ahead" >&2; exit 1; }
 	MSSQL_TEST_BACKUP_READ_AHEAD=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
 		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests through the read-ahead"
 

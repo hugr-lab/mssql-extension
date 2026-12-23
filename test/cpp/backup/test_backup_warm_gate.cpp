@@ -16,7 +16,7 @@
 // - WarmSystemTables reads nothing where the gate says no, and none of its errors escapes: the first that is no
 //   format error, I/O or interrupt is logged (RunWarmUp -> ReportWarmUpErrors -> LogWarmUpError);
 // - a plan's deserialized open reads one range at a time under max_threads := 1;
-// - LogWarmUpError logs what is neither I/O nor an interrupt;
+// - LogWarmUpError logs what is no format error, I/O or interrupt;
 // - a file read in order (spec 097 task 5, a log tail) is read ahead in two waves: each piece fetched once, side by
 //   side, never more than two waves past the reads, nothing left running when it goes early; not where nothing keeps
 //   the reads, under max_threads 1 or DuckDB's threads 1, nor for a local file; a log backup's records and
@@ -1067,7 +1067,7 @@ int main() {
 		Run(con, "SET enable_external_file_cache = true");
 	}
 
-	// LogWarmUpError: what is neither I/O nor an interrupt is logged, through the bound files' context.
+	// LogWarmUpError: what is no format error, I/O or interrupt is logged, through the bound files' context.
 	{
 		Run(con, "SET enable_logging = true");
 		Run(con, "SET logging_level = 'WARNING'");
@@ -1081,6 +1081,7 @@ int main() {
 			Check(LogWarmUpError(std::make_exception_ptr(InternalException("warm-up test: an internal error"))) &&
 					  !LogWarmUpError(std::make_exception_ptr(IOException("warm-up test: an I/O error"))) &&
 					  !LogWarmUpError(std::make_exception_ptr(InterruptException())) &&
+					  !LogWarmUpError(std::make_exception_ptr(FormatError("warm-up test: damage"))) &&
 					  LogWarmUpError(
 						  std::make_exception_ptr(OutOfMemoryException("warm-up test: a refused reservation"))),
 				  "LogWarmUpError says which it logged");

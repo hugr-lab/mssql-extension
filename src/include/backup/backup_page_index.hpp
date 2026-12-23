@@ -314,6 +314,7 @@ struct PrefetchCursor {
 	uint16_t file = 0;
 	uint32_t first = 0;
 	uint64_t next_block = ExtentCopy::NO_NEXT;
+	uint64_t extents_read = 0;	// through it so far: an extent found nowhere, or not asked of the index, is none
 };
 
 //! Where a page's latest copy lies.

@@ -1966,19 +1966,17 @@ namespace {
 
 //! Spec 090 C3: a table's redo over a remote backup met its pages' copies one at a time, a request each, one after
 //! another (measured at 100 ms each way: 85 requests, 19 of a read's 21 s). Their extents are fetched ahead of it side
-//! by side (LeavesAheadFor's read: DuckDB's ASYNC pool, into its external file cache), a window at a time: a second
+//! by side (FetchAhead: DuckDB's ASYNC pool, into its external file cache), a window at a time: a second
 //! cursor over the same records, which the file cache then holds, runs before redo's and notes the pages they name.
-//! By page (a spill), redo gives each bucket's pages itself. What fails here is dropped: redo meets it again, in
-//! its own words.
+//! By page (a spill), redo gives each bucket's pages itself. The pages are `units`' alone: the catalog base
+//! tables' records the cursor reads beside them (RecoveryPlan::defining) are judged by what they hold
+//! (NoteDefining), no page of theirs read. What fails here is dropped, one that is no damage or I/O logged
+//! (ReportWarmUpErrors): redo meets it again, in its own words.
 class RedoReadAhead {
 public:
 	RedoReadAhead(ClientContext &context, const PageStore &store, const TailBounds &bounds,
-				  const std::vector<uint64_t> &units)
-		: context_(context),
-		  ahead_(LeavesAheadFor(context, store)),
-		  last_(bounds.last),
-		  units_(units),
-		  window_(context) {}
+				  const std::vector<uint64_t> &units, const std::string &name)
+		: context_(context), name_(name), store_(store), last_(bounds.last), units_(units), window_(context) {}
 
 	void Follow(std::unique_ptr<ChainRecordCursor> cursor) {
 		cursor_ = std::move(cursor);
@@ -1991,7 +1989,7 @@ public:
 	}
 	//! A bucket's pages, in the file's order, before its redo: none where they lie in more of the file than the cache
 	//! can be counted on to keep until redo, which meets them in the log's order, comes to them.
-	void Read(std::vector<PagePointer> pages) const {
+	void Read(std::vector<PagePointer> pages) {
 		std::sort(pages.begin(), pages.end(), [](const PagePointer &a, const PagePointer &b) {
 			return a.file != b.file ? a.file < b.file : a.page < b.page;
 		});
@@ -2002,12 +2000,19 @@ public:
 							 ? 1
 							 : 0;
 		}
-		if (stretches > window_.most_at_once) {
+		if (pages.empty() || stretches > window_.most_at_once) {
 			return;
 		}
 		try {
-			ahead_.read(pages);
+			const uint64_t extents = FetchAhead(context_, store_, pages);
+			if (extents > 0 && !said_) {
+				said_ = true;
+				DUCKDB_LOG_DEBUG(context_,
+								 "mssql_backup: %s recovered with its pages read ahead, a first window of %llu extents",
+								 name_, static_cast<unsigned long long>(extents));
+			}
 		} catch (...) {	 // dropped: redo reads them itself, and asks whether it was interrupted
+			ReportWarmUpErrors({std::current_exception()});
 		}
 	}
 
@@ -2046,13 +2051,16 @@ private:
 				last_page_ = key;
 			}
 		} catch (...) {
+			ReportWarmUpErrors({std::current_exception()});
 			cursor_.reset();
 		}
 		Read(std::move(pages));
 	}
 
 	ClientContext &context_;
-	const LobLeavesAhead ahead_;
+	const std::string &name_;  // what is recovered, for the log
+	bool said_ = false;
+	const PageStore &store_;
 	const Lsn last_;
 	const std::vector<uint64_t> &units_;  // sorted
 	const ReadAheadWindow window_;
@@ -2119,7 +2127,7 @@ static RecoveredRows RecoverRows(ClientContext &context, const RecoveryInput &in
 	std::unique_ptr<RedoReadAhead> ahead;
 	uint64_t reading = beside + ChainRecordCursor::MemoryBound(false);	// its sources' blocks, before it reads
 	if (changed > 1 && !strict_layout && StatementReadsAheadPay()) {
-		ahead.reset(new RedoReadAhead(context, store, input.bounds, key));
+		ahead.reset(new RedoReadAhead(context, store, input.bounds, key, name));
 		if (spill) {
 			ctx.read_ahead = [&ahead](std::vector<PagePointer> &&pages) { ahead->Read(std::move(pages)); };
 		} else {

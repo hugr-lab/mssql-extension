@@ -6,6 +6,7 @@
 #include "backup/backup_pass_search.hpp"
 
 #include "backup/backup_bytes.hpp"
+#include "backup/backup_gam.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -507,12 +508,7 @@ PassMap BuildPassMap(const RandomAccess &stream, uint64_t offset, uint64_t lengt
 // of every later one (E17), whose GAM covers
 // 63,904 extents with a 7,988-byte bitmap at page offset 194 (bit set = free); the boot page at 9 of file 1.
 static constexpr uint32_t PFS_INTERVAL = 8088;
-static constexpr uint32_t GAM_INTERVAL_PAGES = 511232;
-static constexpr uint32_t GAM_INTERVAL_EXTENTS = GAM_INTERVAL_PAGES / PAGES_PER_EXTENT;
-static constexpr size_t GAM_BITMAP_AT = 194;
-static constexpr size_t GAM_BITMAP_BYTES = 7988;
 static constexpr uint8_t PAGE_TYPE_FILE_HEADER = 15;
-static constexpr uint8_t PAGE_TYPE_GAM = 8;
 static constexpr uint8_t PAGE_TYPE_DCM = 16;  // a GAM interval's differential changed map, its page 6
 // The boot page: page 9 of file 1 only (as AllocationMap's).
 static constexpr uint16_t BOOT_FILE = 1;
@@ -617,7 +613,7 @@ size_t AddInterval(uint16_t file, uint32_t size, uint32_t interval, const uint8_
 	// the Size or the last allocated extent's end, whichever is later.
 	std::vector<uint32_t> allocated;
 	for (uint32_t i = 0; i < GAM_INTERVAL_EXTENTS; i++) {
-		if (!((gam_bits[i / 8] >> (i % 8)) & 1)) {
+		if (!GamMarksFree(gam_bits, i)) {
 			allocated.push_back(first_extent + i);
 		}
 	}
@@ -1286,7 +1282,7 @@ bool ChangedWhileBackedUp(const std::vector<LaterPass> &later, const FirstCopies
 		if (!latest.Find(e, group)) {
 			return false;
 		}
-		const uint32_t gam_unit = first_extent == 0 ? 2 : 0;
+		const uint32_t gam_unit = GamUnitOf(first_extent);
 		if (!ReadAllocationUnit(*entry.second.stream, latest.units_offset, latest.GroupCount(), group, gam_unit,
 								PAGE_TYPE_GAM, new_gam) ||
 			!ReadAllocationUnit(*entry.second.stream, latest.units_offset, latest.GroupCount(), group, 6, PAGE_TYPE_DCM,
@@ -1380,7 +1376,7 @@ bool CheckDifferentialRanks(const RandomAccess &stream, const PassMap &first, co
 						return 0;
 					}
 					const uint64_t at = first.file_first_group_[i] + bitmap.Rank(first_extent);
-					const uint32_t gam_unit = first_extent == 0 ? 2 : 0;
+					const uint32_t gam_unit = GamUnitOf(first_extent);
 					return ReadAllocationUnit(stream, first.units_offset, first.groups_, at, gam_unit, PAGE_TYPE_GAM,
 											  gam) &&
 								   ReadAllocationUnit(stream, first.units_offset, first.groups_, at, 6, PAGE_TYPE_DCM,
@@ -1681,7 +1677,7 @@ int StripedDcmBuilder::ReadAllocationPages(uint16_t file, uint32_t first_extent,
 		return first_extent == 0 ? -1 : 0;
 	}
 	const auto &pass = index_.passes_[at_family];
-	const uint32_t gam_unit = first_extent == 0 ? 2 : 0;
+	const uint32_t gam_unit = GamUnitOf(first_extent);
 	return ReadAllocationUnit(StreamOf(at_family), pass.units_offset, pass.groups, at_group, gam_unit, PAGE_TYPE_GAM,
 							  gam) &&
 				   ReadAllocationUnit(StreamOf(at_family), pass.units_offset, pass.groups, at_group, 6, PAGE_TYPE_DCM,
@@ -1925,19 +1921,17 @@ bool PageIndex::FreeAsCopied(uint16_t file, uint32_t page) const {
 		std::lock_guard<std::mutex> guard(gams_->lock);
 		auto kept = gams_->bits.find(key);
 		if (kept != gams_->bits.end()) {
-			return !kept->second.empty() && ((kept->second[within / 8] >> (within % 8)) & 1);
+			return !kept->second.empty() && GamMarksFree(kept->second.data(), within);
 		}
 	}
 	// Read outside the lock (a search of the file); two threads that miss it read it both.
 	std::vector<uint8_t> bits;
-	const uint32_t gam_page = interval == 0 ? 2 : interval * GAM_INTERVAL_PAGES;
+	const uint32_t gam_page = GamPageOf(interval);
 	try {
 		PageLocation at;
 		std::vector<uint8_t> gam;
-		if (LocateOnce(file, gam_page, at) && ReadPage(file, gam_page, gam) && gam[1] == PAGE_TYPE_GAM &&
-			ByteReader(gam.data(), gam.size(), "a GAM page", 0).U32(32) == gam_page &&
-			ByteReader(gam.data(), gam.size(), "a GAM page", 0).U16(36) == file) {
-			bits.assign(gam.begin() + GAM_BITMAP_AT, gam.begin() + GAM_BITMAP_AT + GAM_BITMAP_BYTES);
+		if (LocateOnce(file, gam_page, at) && ReadPage(file, gam_page, gam)) {
+			bits = GamBitmapOf(gam, file, gam_page);
 		}
 	} catch (FileChangedError &) {
 		throw;
@@ -1946,7 +1940,7 @@ bool PageIndex::FreeAsCopied(uint16_t file, uint32_t page) const {
 	}
 	std::lock_guard<std::mutex> guard(gams_->lock);
 	const auto &kept = gams_->bits.emplace(key, std::move(bits)).first->second;
-	return !kept.empty() && ((kept[within / 8] >> (within % 8)) & 1);
+	return !kept.empty() && GamMarksFree(kept.data(), within);
 }
 
 bool PageIndex::LocateOnce(uint16_t file, uint32_t page, PageLocation &location) const {
@@ -2315,6 +2309,7 @@ bool PageIndex::PrefetchNextBlock(uint16_t file, uint32_t first, PrefetchCursor 
 	// Not kept as a sample: its units are not read here. ReadExtent keeps it when its decode names the extent.
 	cursor.first = first;
 	cursor.next_block = next;
+	cursor.extents_read++;
 	return true;
 }
 
@@ -2342,9 +2337,10 @@ void PageIndex::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cur
 			// A family file's 64 KB, as ReadExtent reads them.
 			std::vector<uint8_t> group(static_cast<size_t>(bytes));
 			families_[at.family].stream->ReadAt(at.offset, group.data(), group.size());
-		} else if (container->stream) {
+			cursor.extents_read++;
+		} else if (container->stream && container->stream->PrefetchPlaced(at.offset, bytes)) {
 			// A container's data set: the blocks the arithmetic places (D3), not those its walk finds (it decodes).
-			container->stream->PrefetchPlaced(at.offset, bytes);
+			cursor.extents_read++;
 		}
 		return;
 	}
@@ -2357,6 +2353,7 @@ void PageIndex::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cur
 		static_cast<const ContainerPassMedium &>(pass.search->Medium()).PrefetchBlock(at.block, nullptr, next);
 		cursor.pass = i;
 		cursor.next_block = next;
+		cursor.extents_read++;
 		return;
 	}
 }
