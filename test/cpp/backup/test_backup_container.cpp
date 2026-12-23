@@ -409,20 +409,20 @@ int main() {
 		MemoryAccess g("flags.bak", odd.file.data(), odd.file.size());
 		Check(ErrorOf([&]() { ReadContainerHeader(g); }).find("0x13") != std::string::npos,
 			  "an unknown flag word is refused naming it");
-		for (uint32_t flags : {0x85u, 0x1u}) {
+		for (uint32_t flags : {0x85u, 0x1u, 0xC3u, 0x45u, 0x23u, 0x103u}) {
 			auto x = Pack(data, 8, {}, flags);
 			MemoryAccess xf("x.bak", x.file.data(), x.file.size());
 			Check(!ErrorOf([&]() { ReadContainerHeader(xf); }).empty(),
-				  "flags " + std::to_string(flags) + " (not one of 3, 0x83, 5, 7, 0x87) are refused");
+				  "flags " + std::to_string(flags) + ": a combination not known, refused");
 		}
-		// Spec 087 E4b: 0x87 is encrypted and ZSTD; E4c: 0x2B / 0xAB / 0x2F a TDE database's compressed backup,
-		// its wrapped DEK at 0x214.
+		// Spec 087 E4b: 0x87 is encrypted and ZSTD; E4c: 0x2B / 0xAB / 0x2F, spec 101 E9: 0xAF / 0x6B (0x6F not seen),
+		// a TDE database's compressed backup, its wrapped DEK at 0x214.
 		auto enc_zstd = Pack(data, 8, {}, 0x87);
 		MemoryAccess ez("enc_zstd.bak", enc_zstd.file.data(), enc_zstd.file.size());
 		const auto ezh = ReadContainerHeader(ez);
 		Check(ezh.encrypted && ezh.algorithm == CompressionAlgorithm::Zstd && ezh.wrapped_key.size() == 384,
 			  "flags 0x87: encrypted and ZSTD, a 384-byte wrapped key");
-		for (uint32_t flags : {0x2Bu, 0xABu, 0x2Fu}) {
+		for (uint32_t flags : {0x2Bu, 0xABu, 0x2Fu, 0xAFu, 0x6Bu, 0x6Fu}) {
 			auto x = Pack(data, 8, {}, flags);
 			MemoryAccess bare("tde.bak", x.file.data(), x.file.size());
 			Check(ErrorOf([&]() { ReadContainerHeader(bare); }).find("TDE certificate's thumbprint of 0 bytes") !=
@@ -433,15 +433,17 @@ int main() {
 			Put32(x.file, 0x214 + 24, 384);
 			MemoryAccess xf("tde.bak", x.file.data(), x.file.size());
 			const auto th = ReadContainerHeader(xf);
-			Check(th.tde && th.compressed && th.wrapped_dek.size() == 384 && th.encrypted == (flags == 0x2F) &&
-					  (th.algorithm == CompressionAlgorithm::Zstd) == (flags == 0xAB),
+			Check(th.tde && th.compressed && th.wrapped_dek.size() == 384 && th.encrypted == ((flags & 0x4) != 0) &&
+					  (th.algorithm == CompressionAlgorithm::Zstd) == ((flags & 0x80) != 0) &&
+					  (th.algorithm == CompressionAlgorithm::QatDeflate) == ((flags & 0x40) != 0),
 				  "flags " + std::to_string(flags) + ": a TDE database's compressed backup, its 384-byte wrapped DEK");
 		}
-		{
-			auto x = Pack(data, 8, {}, 0xAF);
-			MemoryAccess xf("tde.bak", x.file.data(), x.file.size());
-			Check(ErrorOf([&]() { ReadContainerHeader(xf); }).find("0xAF") != std::string::npos,
-				  "flags 0xAF (TDE, encrypted, ZSTD: not seen) refused naming it");
+		for (uint32_t flags : {0x43u, 0x47u}) {
+			auto x = Pack(data, 8, {}, flags);
+			MemoryAccess xf("qat.bak", x.file.data(), x.file.size());
+			const auto qh = ReadContainerHeader(xf);
+			Check(qh.algorithm == CompressionAlgorithm::QatDeflate && qh.encrypted == (flags == 0x47) && !qh.tde,
+				  "flags " + std::to_string(flags) + ": QAT_DEFLATE");
 		}
 		auto no_length = Pack(data, 8, {}, 0x7);
 		Put32(no_length.file, 0x14, 0);

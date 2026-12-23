@@ -307,7 +307,7 @@ Results:
   where the files' contents are carried, and how the catalog marks those tables.
 - **Part 3 -- QAT_DEFLATE.** Measure the container's flag word and a block's payload in software mode on 2022. If
   the payload is deflate (raw or zlib), decode it with DuckDB's bundled miniz; otherwise specify what it is.
-  Fixture: every form of `compression_*` under QAT_DEFLATE beside MS_XPRESS. *Measured 2026-12-19: no SQL Server on
+  Fixture: every form of `compression_*` under QAT_DEFLATE beside MS_XPRESS. *Built 2026-12-23 from a Windows sample: E9.* *Measured 2026-12-19: no SQL Server on
   Linux writes it* (§ Part 3 measured) -- a sample needs SQL Server on Windows; the owner decides how one is made.
 - **Part 4 -- a striped set's log tail** (*built 2026-12-19*: E2, § Part 4 as built) (after spec 090's C2a merges: it reads the log through `LogRuns` /
   `ReadLogBlockAt`, which this part changes). First, the experiment against fn_dump_dblog over a striped set:
@@ -1274,6 +1274,34 @@ refuses `.WRITE` on a FILESTREAM column.
 **Open:** the walk reads each file's record (two small reads) and keeps 56 bytes a piece (twice), on every open: a container of
 millions of files takes long over the network, `mssql_backup_info` included.
 
+## E9 -- QAT_DEFLATE, and ZSTD of a TDE database WITH ENCRYPTION, as built (2026-12-23)
+
+**The sample.** SQL Server 2022 (16.0.4255.1) on Windows, QATzip 2.8.0 in software mode (ISA-L 2.32), no QAT device,
+`test/backup/gen/qat_windows.sql` run by hand: one database backed up under QAT_DEFLATE as a full, a full WITH CHECKSUM,
+striped over two files, WITH ENCRYPTION, a log backup and a differential, plain ones beside them, and a TDE database's
+full. Committed: the full, the encrypted full, the log, the differential and the TDE full;
+the striped set and the CHECKSUM full were compared by hand only.
+
+**The container** is MS_XPRESS's in every other respect: the chain, its block kinds and their units, the seek index, the
+layers of encryption. Its flag word has bit 0x40: **0x43**, **0x47** WITH ENCRYPTION, **0x6B** of a TDE database.
+HEADERONLY says `QAT_DEFLATE`.
+
+**A block's payload** is one gzip member (269 looked at, each its CRC-32 and size right): `1f 8b 08 04`, an extra field `QZ` of 8 bytes
+(the block's size and the deflate data's), the deflate data, CRC-32, size. Outputs were 4 to 64 KB, as the other codecs'.
+QATzip cuts an input past its buffer into several members, so a block of several is read too, though none was seen.
+
+**0xAF**, a ZSTD backup of a TDE database WITH ENCRYPTION, was refused as not seen. SQL Server 2025 on Linux writes it
+(17.0.5035.5, `tde_sample_enc_zstd`): the layers are 0x2F's, the codec 0xAB's. **0x6F**, the same under QAT_DEFLATE, was
+not made; it is read as the two would have it, each block checked by its own CRC.
+
+**Built.** `GzipDecode` (`backup_deflate`) over libdeflate from vcpkg, decompression only: DuckDB's miniz is not exported by
+every host, the reason zstd is linked statically too (vcpkg.json). A search that wants a block's first page decodes the
+block whole, as under ZSTD.
+
+**Compared:** the rows of every table of all the sample's sets equal to the server's (33 comparisons: each set, the
+fulls under recovery, the differential, the log version), every header field of the 12 sets and of 0xAF's equal to
+RESTORE's. **Not measured:** a QAT device (hardware mode), other versions, decoding speed beside MS_XPRESS.
+
 ## Plan: what is left to read (2026-12-23)
 
 Asked by the owner: every format and kind of backup read to the maximum. Sizes: S up to a day, M a few days, L more.
@@ -1324,8 +1352,8 @@ by its documentation: to be checked, then named in its error.
    - the `sets` fixture, the oracle lane's FILE = n, the tests, and the docs ("What is refused", the function rows).
 2. Part 2: **measured 2026-12-21** (E4); step A and step B-1 **built 2026-12-21**, step
    B-2 **2026-12-22**; B-3 to do (their task list there).
-3. Part 3: measure, then build (≈ 2-3 d). **Measured 2026-12-19**: not written on Linux (§ Part 3 measured); waits for a
-   sample from Windows.
+3. Part 3: measure, then build (≈ 2-3 d). **Measured 2026-12-19**: not written on Linux (§ Part 3 measured); **built
+   2026-12-23** from a sample made on Windows (E9).
 4. Part 4, after C2a (≈ 1 w). **Built 2026-12-19** (E2, § Part 4 as built).
 5. Part 5, after C2a (estimate after E10 is read again). **Built 2026-12-19** (E3, § Part 5 as built).
 

@@ -29,7 +29,8 @@ FROM mssql_backup_info('/backups/sales_full.bak');
 ## What it reads
 
 - **Full, differential and log backups** (`.bak`, `.trn`), copy-only or not.
-- **Compressed backups**, `MS_XPRESS` (the default `WITH COMPRESSION`) and `ZSTD` (SQL Server 2025).
+- **Compressed backups**, `MS_XPRESS` (the default `WITH COMPRESSION`), `ZSTD` (SQL Server 2025) and `QAT_DEFLATE`
+  (on Windows, 2022 and later; checked on 2022's, made without a QAT device).
 - **Any `BLOCKSIZE` from 4 KB to 64 KB** (measured; smaller ones, which a Windows server on 512-byte-sector disks can
   write, are read by the same rule but not measured): a `BACKUP … TO URL` (Azure Blob, S3) uses 64 KB blocks, a disk
   backup the disk's sector size. `MAXTRANSFERSIZE`, `BUFFERCOUNT` and `MIRROR TO` copies
@@ -81,8 +82,8 @@ Each of these is refused by name, before any value is returned:
   a compressed one only at position 1.
 - **A backup still being written over an older file** (`WITH INIT` or `FORMAT`): its start is the new backup's and
   its end the old one's until it finishes. A history leaves it out with a WARNING until a refresh.
-- **A compressed format the reader does not know** (`QAT_DEFLATE`, an encrypted `ZSTD` backup of a TDE
-  database): refused naming the container's flag word.
+- **A compressed format the reader does not know**: refused naming the container's flag word. `MS_XPRESS`, `ZSTD` and
+  `QAT_DEFLATE` are read, encrypted or of a TDE database too (both at once under `QAT_DEFLATE`: not checked).
 - **A database file of a type other than data, log or the container of a FILESTREAM or memory-optimized filegroup** in
   the file list (a full-text catalog made before SQL Server 2008): refused naming the file id.
 - **A memory-optimized table** (In-Memory OLTP) in a version of a log backup: refused by name. From a full or a differential it reads as `RESTORE` gives it, the changes in the backup's own log included,
@@ -175,7 +176,7 @@ and any set to an encrypted media set.
 | `backup_name`, `description`, `user_name`, `machine_name`, `software_version` | `VARCHAR` | `software_version` is the server's, e.g. `17.0.4075` (only `17.0` when the backup does not record the build) |
 | `database_creation_date`, `backup_start_date`, `backup_finish_date` | `TIMESTAMP` | the server's local time, as `RESTORE HEADERONLY` prints them |
 | `media_set_guid`, `family_count`, `family_sequence_number` | `UUID`, `INTEGER`, `INTEGER` | the media set; `family_sequence_number` only when one file is given |
-| `compressed`, `compression_algorithm` | `BOOLEAN`, `VARCHAR` | `MS_XPRESS` or `ZSTD`; NULL for an uncompressed backup |
+| `compressed`, `compression_algorithm` | `BOOLEAN`, `VARCHAR` | `MS_XPRESS`, `ZSTD` or `QAT_DEFLATE`; NULL for an uncompressed backup |
 | `encrypted`, `encryptor_thumbprint` | `BOOLEAN`, `BLOB` | `BACKUP … WITH ENCRYPTION`, and the SHA-1 thumbprint of the certificate it was encrypted by (HEADERONLY's EncryptorThumbprint) |
 | `key_algorithm` | `VARCHAR` | the backup's key: `aes_128`, `aes_192`, `aes_256` or `triple_des_3key` (HEADERONLY's KeyAlgorithm); NULL without the key, which alone tells it |
 | `tde`, `tde_thumbprint` | `BOOLEAN`, `BLOB` | a backup of a TDE database, and the thumbprint of the certificate its database encryption key is wrapped by |
@@ -277,10 +278,9 @@ it): scope by scope from the longest, and none once one holding the certificate 
   "does not unwrap" message).
 
 Every form measured is read: `WITH ENCRYPTION` under any algorithm, uncompressed or compressed (`MS_XPRESS`,
-`ZSTD`); a TDE database's backup uncompressed (each page decrypted with its database encryption key) or
-compressed; a TDE database's backup `WITH ENCRYPTION` too, under `MS_XPRESS` (two keys: a secret for each
-certificate, at the same scope or each at its own; the same under `ZSTD` has not been seen and is refused by
-name); a database encryption key
+`ZSTD`, `QAT_DEFLATE`); a TDE database's backup uncompressed (each page decrypted with its database encryption key) or
+compressed; a TDE database's backup `WITH ENCRYPTION` too (two keys: a secret for each certificate, at the same
+scope or each at its own; under `QAT_DEFLATE` this has not been seen); a database encryption key
 rotated to another certificate (the new certificate's secret reads it). The backup's key is unwrapped with
 RSA-OAEP / SHA-256 (`EncryptorType` `CERTIFICATE_OAEP_256`, SQL Server 2025) or PKCS#1 v1.5 (`CERTIFICATE`,
 2019 and 2022, a TDE database's key too), the latter only under OpenSSL's implicit rejection, so that a crafted

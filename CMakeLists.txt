@@ -62,6 +62,14 @@ else()
     set(MSSQL_ZSTD_TARGET zstd::libzstd)
 endif()
 message(STATUS "zstd: located via vcpkg (target ${MSSQL_ZSTD_TARGET})")
+# libdeflate for the QAT_DEFLATE blocks (gzip members; spec 101 part 3), static from vcpkg for the same reason.
+find_package(libdeflate CONFIG REQUIRED)
+if(TARGET libdeflate::libdeflate_static)
+    set(MSSQL_LIBDEFLATE_TARGET libdeflate::libdeflate_static)
+else()
+    set(MSSQL_LIBDEFLATE_TARGET libdeflate::libdeflate_shared)
+endif()
+message(STATUS "libdeflate: located via vcpkg (target ${MSSQL_LIBDEFLATE_TARGET})")
 # DuckDB's own third_party/zstd/include/zstd.h (namespace duckdb_zstd) is on the include path
 # first, so the vcpkg header is named by its absolute path, for the one source that uses it.
 get_target_property(MSSQL_ZSTD_INCLUDES ${MSSQL_ZSTD_TARGET} INTERFACE_INCLUDE_DIRECTORIES)
@@ -266,6 +274,7 @@ set(EXTENSION_SOURCES
     src/backup/columnstore/cs_vectors.cpp
     src/backup/columnstore/cs_rowgroup.cpp
     src/backup/backup_zstd.cpp
+    src/backup/backup_deflate.cpp
     src/catalog/backup/mssql_backup_catalog.cpp
     src/backup/backup_source.cpp
     # SQL Server code pages (spec 091): the server-generated tables and the decode kernels.
@@ -465,7 +474,7 @@ target_include_directories(${EXTENSION_NAME} PRIVATE
 )
 target_compile_definitions(${EXTENSION_NAME} PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
 target_link_libraries(${EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto)
-target_link_libraries(${EXTENSION_NAME} simdutf::simdutf ${MSSQL_ZSTD_TARGET})
+target_link_libraries(${EXTENSION_NAME} simdutf::simdutf ${MSSQL_ZSTD_TARGET} ${MSSQL_LIBDEFLATE_TARGET})
 if(WIN32)
     # Windows: static OpenSSL and httplib need Windows system libraries (both MSVC and MinGW)
     target_link_libraries(${EXTENSION_NAME} ws2_32 crypt32)
@@ -519,7 +528,7 @@ target_include_directories(${LOADABLE_EXTENSION_NAME} PRIVATE
 )
 target_compile_definitions(${LOADABLE_EXTENSION_NAME} PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
 target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto)
-target_link_libraries(${LOADABLE_EXTENSION_NAME} simdutf::simdutf ${MSSQL_ZSTD_TARGET})
+target_link_libraries(${LOADABLE_EXTENSION_NAME} simdutf::simdutf ${MSSQL_ZSTD_TARGET} ${MSSQL_LIBDEFLATE_TARGET})
 if(WIN32)
     # Windows: static OpenSSL and httplib need Windows system libraries (both MSVC and MinGW)
     target_link_libraries(${LOADABLE_EXTENSION_NAME} ws2_32 crypt32)

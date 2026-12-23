@@ -50,7 +50,7 @@ a type whose conversion is still to come is read as its stored bytes (below).
 | clustered / nonclustered columnstore | 088 | the table (an NCCI is ignored: the scan reads the base rowset) |
 | `since_lsn`, changed / freed pages, the export, lake-mode state | 089 | — |
 | redo / undo of the log tail | 090 | — |
-| QAT_DEFLATE (Windows, framing unknown, W§3) | none | the file |
+| QAT_DEFLATE (Windows, framing unknown, W§3; read since spec 101 E9) | none | the file |
 | log backups (`.trn`) | phase 4 of R§8, not in this series | `mssql_backup_info` only; a scan is refused |
 | FILESTREAM, memory-optimized tables (unverified: never produced in an experiment) | none | the table |
 

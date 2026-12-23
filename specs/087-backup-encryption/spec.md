@@ -358,7 +358,7 @@ Rules:
   zeroised.
 - `backup_container`: flags `0x87` accepted; E4c's `0x2B` / `0xAB` / `0x2F` read, their DEK from the header
   (`ContainerKeys`: the backup's key and the DEK, a block's layers its kind's bits 0x10 / 0x40), `0xAF` (not
-  seen) refused naming it; seek index entries inside the last block accepted; the encrypted kinds
+  seen here; read since spec 101 E9) refused naming it; seek index entries inside the last block accepted; the encrypted kinds
   `0x31` / `0x33`, their on-disk length from the header's `[20:24]` (checked to be the plaintext rounded up
   to 16), the IV `[4:20]`; the chain after the head SFMB (0x3000 for an encrypted stored one at 4 KB); the media label
   of an encrypted stored container runs past the 4 KB header (into the 4 KB before its SFMB at 0x2000).
@@ -566,7 +566,7 @@ verification and its pass-over (D7); D4 on attached backups and on a differentia
 files (D10); D3 per certificate.
 
 Open, beside 7, 9 and 11: the non-ASCII password fallback (§ Security); a backup taken mid-way through an
-encryption scan (§ Risks); `0xAF` and a block header's `[24:28]` (E4c).
+encryption scan (§ Risks); a block header's `[24:28]` (E4c). `0xAF`: measured and read, spec 101 E9.
 
 **Total ≈ 16.5 days, 3–3.5 weeks**, plus E4c and E10. R§8 phase 1b gave 1–2 weeks for the decryption itself;
 the secret type, the selection rule, the CI fixtures and the docs are the rest.
@@ -599,7 +599,7 @@ the secret type, the selection rule, the CI fixtures and the docs are the rest.
 - **PFX**: produced on 17.0.5035.5 (E4b, PBES2 / AES-256); an old Windows export under RC2 / RC4 needs
   OpenSSL's legacy provider and is refused by name (D6).
 - **TDE with compression (E4c)**: decoded (2026-11-27). Open: `[24:28]` of a block header (unchecked) and
-  `0xAF` (not produced). Without its key, such a backup's info is its container header's (D10).
+  `0xAF` (not produced here; spec 101 E9 did). Without its key, such a backup's info is its container header's (D10).
 - **Persistent secrets** store the key container and its password unencrypted (DuckDB's design).
 - Decided: no explicit `key_secret := 'name'` override in v1, so D3 stays the only rule (DQ-29,
   accepted, [decisions.md](../085-backup-reader-core/decisions.md)).

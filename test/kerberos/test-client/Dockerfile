@@ -63,6 +63,19 @@ RUN git clone --depth 1 --branch "${ZSTD_VERSION}" https://github.com/facebook/z
     && cmake --build /tmp/zstd/out --target install \
     && rm -rf /tmp/zstd
 
+# libdeflate the same way: spec 101 E9 made find_package(libdeflate CONFIG REQUIRED) unconditional (the
+# QAT_DEFLATE blocks of compressed backups). The tag is the one vcpkg.json pins. Static only.
+ARG LIBDEFLATE_VERSION=v1.25
+RUN git clone --depth 1 --branch "${LIBDEFLATE_VERSION}" https://github.com/ebiggers/libdeflate.git /tmp/libdeflate \
+    && cmake -S /tmp/libdeflate -B /tmp/libdeflate/out -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DLIBDEFLATE_BUILD_STATIC_LIB=ON \
+        -DLIBDEFLATE_BUILD_SHARED_LIB=OFF \
+        -DLIBDEFLATE_BUILD_GZIP=OFF \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    && cmake --build /tmp/libdeflate/out --target install \
+    && rm -rf /tmp/libdeflate
+
 WORKDIR /src
 
 # Copy the whole repo (build context = repo root). The .git directory is

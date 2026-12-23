@@ -60,6 +60,8 @@ const char *CompressionAlgorithmName(CompressionAlgorithm algorithm) {
 		return "MS_XPRESS";
 	case CompressionAlgorithm::Zstd:
 		return "ZSTD";
+	case CompressionAlgorithm::QatDeflate:
+		return "QAT_DEFLATE";
 	default:
 		return "NONE";
 	}
@@ -105,10 +107,13 @@ ContainerHeader ReadContainerHeader(const RandomAccess &file) {
 	header.flags = r.U32(0x0C);
 	// Seen: 3 MS_XPRESS, 0x83 ZSTD, 5 encrypted, 7 encrypted and MS_XPRESS (E4), 0x87 encrypted and ZSTD
 	// (E4b); read as bits 0x2 compressed, 0x4 encrypted, 0x80 ZSTD. A TDE database's compressed backup adds
-	// bits 0x8 and 0x20 (E4c): 0x2B MS_XPRESS, 0xAB ZSTD, 0x2F encrypted too (MS_XPRESS). Only these eight are
-	// accepted: 0xAF (TDE, encrypted, ZSTD), not seen, and any other word are refused naming it.
+	// bits 0x8 and 0x20 (E4c): 0x2B MS_XPRESS, 0xAB ZSTD, 0x2F / 0xAF encrypted too. Bit 0x40 is QAT_DEFLATE (spec 101
+	// E9): 0x43, 0x47 encrypted, 0x6B of a TDE database; 0x6F, both, is not seen and read as those. Any other word
+	// is refused naming it.
 	const uint32_t f = header.flags;
-	if (f != 0x3 && f != 0x83 && f != 0x5 && f != 0x7 && f != 0x87 && f != 0x2B && f != 0xAB && f != 0x2F) {
+	const uint32_t codec = f & 0xC0;
+	const uint32_t layers = f & ~0xC0u;
+	if (f != 0x5 && (codec == 0xC0 || (layers != 0x3 && layers != 0x7 && layers != 0x2B && layers != 0x2F))) {
 		char word[16];
 		snprintf(word, sizeof(word), "0x%X", header.flags);
 		r.Fail(0x0C, std::string("container flags ") + word + ": a combination the reader does not know");
@@ -117,6 +122,7 @@ ContainerHeader ReadContainerHeader(const RandomAccess &file) {
 	header.encrypted = (header.flags & 0x4) != 0;
 	header.algorithm = !header.compressed			? CompressionAlgorithm::None
 					   : (header.flags & 0x80) != 0 ? CompressionAlgorithm::Zstd
+					   : (header.flags & 0x40) != 0 ? CompressionAlgorithm::QatDeflate
 													: CompressionAlgorithm::MsXpress;
 	if (header.encrypted) {
 		// Spec 087 (E4): u32 the thumbprint's length (20) at 0x14, the thumbprint, u32 the wrapped key's
