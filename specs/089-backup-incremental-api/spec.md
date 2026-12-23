@@ -1427,8 +1427,20 @@ is applied by D7's comparison at each step that lists it: correct, slower)
     - The oracle build links DuckLake beside httpfs (`MSSQL_TEST_DUCKLAKE`), their vcpkg manifests merged as `ci.yml`'s
       build merges them.
 
-    The second: a step killed before its COMMIT, two appliers at once and what else § Testing lists and no test has yet;
-    the initial-load measurement.
+    The second, as built (2026-12-23):
+    - `test/backup/apply_kill.py` (`make test-ducklake-kill`, a CI step): runs killed (SIGKILL) at any moment over the
+      whole history and run again, with a table's load in its own commit and in its step's; no commit is lost, no version
+      applied twice, and every version equals an undisturbed run's.
+    - `ducklake_apply_compaction.test`: files merged, inlined rows flushed and a partitioning altered beside every step.
+      It found that a step reading inlined rows a flush had just dropped failed instead of being retried (D13). Two
+      appliers at once have had a test since PR 2a.
+    - The fixture `lake_keys` and `ducklake_apply_keys.test`: keys that are nullable, folded or padded by a collation,
+      finer than the lake's type, swapped or chained between rows in one step, a key column changed, a heap's and a
+      columnstore's rows; in mirror, accumulate and retain, step by step and in one, inlined and in files. Equal to
+      RESTORE on 2017-2025; the lane's twelfth lake chain.
+    - `compare_apply.py` excuses a table only at the versions whose step skipped it, and fails for a table whose history
+      began anew unless a list names it (review of #903).
+    - The initial load is 1.7 times a plain `COPY`: no export ([measured/T13-initial-load.md](measured/T13-initial-load.md)).
 
 **PR 3 — retention**
 
