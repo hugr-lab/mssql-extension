@@ -184,5 +184,9 @@ COMMIT;
 GO
 CHECKPOINT;
 GO
+-- The row counts the backup holds, for generate.sh's steady_golden: the server corrects them on its own a while later.
+DROP TABLE IF EXISTS tempdb.dbo.row_counts;
+SELECT p.partition_id, p.rows INTO tempdb.dbo.row_counts FROM sys.partitions p JOIN sys.tables t ON t.object_id = p.object_id JOIN sys.indexes i ON i.object_id = p.object_id AND i.index_id = p.index_id WHERE i.type IN (0, 1);
+GO
 BACKUP DATABASE bak_adr TO DISK = '$(DIR)/adr_full.bak' WITH FORMAT, INIT, CHECKSUM, COMPRESSION, NAME = 'adr_full';
 GO
