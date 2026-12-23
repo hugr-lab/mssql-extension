@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace duckdb {
@@ -422,6 +423,12 @@ private:
 //! A record's fields from its bytes (`length` of them at `r`, its header first, its fixed part checked to lie within
 //! them by whoever cut it from its block): all of LogRecord but its LSN and its block's size.
 void DecodeLogRecord(const uint8_t *r, uint16_t length, LogRecord &record);
+
+//! Spec 090 C3's speed-ups (PR 6): the extents a SET_BITS of a bulk-changed map page (page 7 of its file's interval, of
+//! 511,232 pages) sets, by key ((file << 32) | extent): from @48 of its fixed part u16 the first bit, u16 their count,
+//! u16 the value (0: cleared, none). A bit is 32 past its extent's place in the interval (measured on 2019, 2022 and
+//! 2025: every extent marked, so read, is in the log backup's data). False, none added, when it does not read.
+bool AddMarkedExtents(const LogRecord &r, std::unordered_set<uint64_t> &marked);
 
 //! The records of one log block of `size` bytes at `block` (sector parity already put back), each
 //! given to `visit`; `where` names the block in a FormatError. What ForEach does per block: the

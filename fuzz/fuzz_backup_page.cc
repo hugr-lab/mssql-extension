@@ -85,8 +85,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 	const auto &first = access[0];
 	const uint64_t length = families[0].stream.size();
 	try {
-		auto map = BuildPassMap(first, 0, length, 0);
-		g_sink += map.ExtentCount();
+		auto map = BuildPassMap(first, 0, length, 0, true);	 // its pages kept as their headers name them (a log's)
+		g_sink += map.ExtentCount() + map.pages.size();
 	} catch (FormatError &) {
 	}
 	try {

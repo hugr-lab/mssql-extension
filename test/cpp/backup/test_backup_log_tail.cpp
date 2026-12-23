@@ -95,6 +95,42 @@ std::vector<uint8_t> Block(uint16_t records, uint16_t fixed, uint16_t header = 7
 }  // namespace
 
 int main() {
+	std::cout << "Spec 090 C3's speed-ups (PR 6): the extents a SET_BITS of the bulk-changed map marks" << std::endl;
+	{
+		std::vector<uint8_t> bytes(54, 0);
+		LogRecord r;
+		r.bytes = bytes.data();
+		r.length = r.fixed_length = 54;
+		r.file = 3;
+		auto set_bits = [&](uint32_t page, uint16_t first, uint16_t count, uint16_t value,
+							std::unordered_set<uint64_t> &marked) {
+			r.page = page;
+			const uint16_t fields[3] = {first, count, value};
+			for (int k = 0; k < 3; k++) {
+				bytes[48 + 2 * k] = static_cast<uint8_t>(fields[k]);
+				bytes[49 + 2 * k] = static_cast<uint8_t>(fields[k] >> 8);
+			}
+			return AddMarkedExtents(r, marked);
+		};
+		const uint64_t file = 3ull << 32;
+		std::unordered_set<uint64_t> marked;
+		Check(set_bits(7, 32 + 41, 2, 1, marked) && marked == std::unordered_set<uint64_t>({file | 41, file | 42}),
+			  "a bit is 32 past its extent's place in the interval");
+		marked.clear();
+		Check(set_bits(7, 32 + 41, 2, 0, marked) && marked.empty(), "a clear (value 0) reads and marks none");
+		Check(set_bits(511232 + 7, 32, 1, 1, marked) && marked == std::unordered_set<uint64_t>({file | 63904}),
+			  "the second interval's first extent");
+		marked.clear();
+		Check(set_bits(7, 32 + 63902, 2, 1, marked) &&
+				  marked == std::unordered_set<uint64_t>({file | 63902, file | 63903}),
+			  "a range that ends at the interval's last extent");
+		marked.clear();
+		Check(!set_bits(7, 32 + 63902, 3, 1, marked) && marked.empty(), "one past it does not read, none marked");
+		Check(!set_bits(7, 31, 1, 1, marked) && !set_bits(7, 32, 0, 1, marked) && marked.empty(),
+			  "nor a bit before the first extent's, nor a range of none");
+		r.fixed_length = 53;
+		Check(!set_bits(7, 32, 1, 1, marked) && marked.empty(), "nor a fixed part too short for its fields");
+	}
 	std::cout << "Spec 090 D11: a tail's runs, a block read again at its LSN" << std::endl;
 	{
 		LogRuns runs;

@@ -848,28 +848,21 @@ static bool IsAllocationMapPage(uint8_t type) {
 }
 static constexpr uint8_t PAGE_TYPE_IAM = 10;
 
-//! Spec 090 C3's speed-ups (PR 6): the extents a SET_BITS of a bulk-changed map page (page 7 of its file's interval, of
-//! 511,232 pages) sets, by key ((file << 32) | extent): from @48 of its fixed part u16 the first bit, u16 their count,
-//! u16 the value (0: cleared, none). A bit is 32 past its extent's place in the interval (measured on 2019, 2022 and
-//! 2025: every extent marked, so read, is in the log backup's data). False when it does not read.
-static bool AddMarkedExtents(const LogRecord &r, std::unordered_set<uint64_t> &marked) {
-	constexpr uint32_t INTERVAL_PAGES = 511232, FIRST_BIT = 32;
-	if (!r.bytes || r.fixed_length < 54) {
-		return false;
+//! Spec 090 C3's speed-ups (PR 6, review of #887): the pages the data section of the log backup of set `set` carries,
+//! where a state's version read them already -- its own entry of the path (each version over its base), whose index
+//! keeps each page as its header named it (OpenBackupPages, for ChainMap) --; null when neither state's path holds it.
+static const PageIndex *CarriedByAVersion(const TwoStates &states, const Guid &set) {
+	for (const auto *state : {states.new_catalog.get(), states.old_catalog.get()}) {
+		if (!state) {
+			continue;
+		}
+		for (const OpenedBackup *b = state->opened.backup.get(); b && b->IsLogVersion(); b = b->Base().get()) {
+			if (b->Headers().Set().backup_set_guid.bytes == set.bytes) {
+				return &b->Pages().index;
+			}
+		}
 	}
-	auto u16 = [&](size_t at) { return static_cast<uint32_t>(r.bytes[at] | r.bytes[at + 1] << 8); };
-	const uint32_t first = u16(48), count = u16(50);
-	if (u16(52) == 0) {
-		return true;
-	}
-	if (first < FIRST_BIT || count == 0 || first - FIRST_BIT + count > INTERVAL_PAGES / PAGES_PER_EXTENT) {
-		return false;
-	}
-	const uint32_t base = r.page / INTERVAL_PAGES * (INTERVAL_PAGES / PAGES_PER_EXTENT) + first - FIRST_BIT;
-	for (uint32_t k = 0; k < count; k++) {
-		marked.insert((static_cast<uint64_t>(r.file) << 32) | (base + k));
-	}
-	return true;
+	return nullptr;
 }
 
 //! Spec 090 C3's speed-ups (PR 2): the pages a step wrote (WrittenPages), or why they are not known, kept in the
@@ -1096,18 +1089,14 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 				// since, its extent another's now): units_known. An extent marked and not carried: the step's pages not
 				// known.
 				marking.Hold(2 * marked.size() * 48);  // and those not seen carried yet
-				ReservedBytes listing(BufferManager::GetBufferManager(context),
-									  "the pages of a log backup's data (BULK_LOGGED)");
-				const auto carried =
-					CarriedPagesOf(opened.backup->Headers(), [&](uint64_t hold) { listing.Hold(hold); });
 				uint64_t taken = 0;
 				std::unordered_set<uint64_t> missing(marked);
-				for (const CarriedPage &c : carried) {
+				auto take = [&](const CarriedPage &c) {
 					const uint64_t page_key = (static_cast<uint64_t>(c.file) << 32) | c.page;
 					const uint64_t extent = (static_cast<uint64_t>(c.file) << 32) | (c.page / PAGES_PER_EXTENT);
 					missing.erase(extent);
 					if (!c.unformatted && (IsAllocationMapPage(c.type) || less(c.lsn, watermark))) {
-						continue;
+						return;
 					}
 					const bool later = c.unformatted || !less(c.lsn, states.new_last);
 					if (later && marked.count(extent)) {
@@ -1124,16 +1113,31 @@ std::shared_ptr<const WrittenPages> StepWritten(ClientContext &context, const Tw
 					if (bytes >= written->memory->Held() + (1u << 20)) {
 						written->memory->Hold(bytes);
 					}
+				};
+				const PageIndex *read_already = CarriedByAVersion(states, l->set_guid);
+				if (read_already) {
+					for (size_t p = 0; p < read_already->PassCount(); p++) {
+						for (const CarriedPage &c : read_already->Pass(p).map.pages) {
+							take(c);
+						}
+					}
+				} else {
+					ReservedBytes listing(BufferManager::GetBufferManager(context),
+										  "the pages of a log backup's data (BULK_LOGGED)");
+					for (const CarriedPage &c :
+						 CarriedPagesOf(opened.backup->Headers(), [&](uint64_t hold) { listing.Hold(hold); })) {
+						take(c);
+					}
 				}
 				if (!missing.empty()) {
 					return unknown("\"" + l->paths.front() + "\" does not carry " + std::to_string(missing.size()) +
 									   " of the extents its minimally logged operations marked",
 								   true);
 				}
-				DUCKDB_LOG_DEBUG(context,
-								 "mssql_backup: %llu of the step's pages from the data of \"%s\" (minimally logged)%s",
-								 (unsigned long long)taken, l->paths.front().c_str(),
-								 written->units_known ? "" : "; the unit of some not known");
+				DUCKDB_LOG_DEBUG(
+					context, "mssql_backup: %llu of the step's pages from the data of \"%s\" (minimally logged%s)%s",
+					(unsigned long long)taken, l->paths.front().c_str(), read_already ? "; read for its version" : "",
+					written->units_known ? "" : "; the unit of some not known");
 			}
 		}
 		written->memory->Hold(bytes);  // inside the try: an OutOfMemoryException here falls back too

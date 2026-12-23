@@ -82,6 +82,15 @@ FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog';
 ----
 0	true
 
+# A log backup's data is read once: a step over one on a state's path takes its pages from that version's index; one on
+# neither (3 to 4: cb_log3 past the full cb_full2) is read for the step.
+query II
+SELECT count(*) FILTER (WHERE message LIKE '%from the data of%(minimally logged; read for its version)%') > 0,
+	count(*) FILTER (WHERE message LIKE '%from the data of%cb_log3.trn" (minimally logged)%') > 0
+FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog';
+----
+true	true
+
 # So a table no operation touched is untouched across the window, neither state of it recovered.
 query I
 SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE 'mssql_backup_table_%: dbo.quiet_heap untouched by the step%';
