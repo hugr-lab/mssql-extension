@@ -36,7 +36,7 @@ QUIET="${QUIET-full init_over_full catalog_full partition_full files_full files_
 # too: the full restored WITH NORECOVERY, the differential WITH RECOVERY, against
 # mssql_backup_scan(full, diff := differential).
 # Spec 101 part 2: in_memory's and in_memory_alter's sets and pairs, memory-optimized tables beside disk-based ones.
-OVERLAYS="${OVERLAYS-diffs_over init_over_over diffs_over_xpress page_over sparse_over clr_types_over variant_over datetime2_over xml_over keys_over moves_over vardecimal_over in_memory_over in_memory_alter_over table_kinds_over}"
+OVERLAYS="${OVERLAYS-diffs_over init_over_over diffs_over_xpress page_over sparse_over clr_types_over variant_over datetime2_over xml_over keys_over moves_over vardecimal_over in_memory_over in_memory_alter_over table_kinds_over torn_over}"
 # Sets and pairs of fixtures expected, a missing one a failure, as an overlay is (review of #712: a set that stopped
 # being made would have gone uncompared): the columnstore ones (spec 088) on every version -- below 2022 their scripts
 # rewritten by gen/before_2022.py (GENERATE_SERIES, a UTF-8 collation), task 8 --, vector (spec 093 T8d) and json
@@ -50,14 +50,15 @@ OVERLAYS_2025="${OVERLAYS_2025-vector_over json_over sets_zstd_over}"
 # Spec 101 part 1 on every version: files of several backup sets, each set restored WITH FILE = n (positions.txt) --
 # a later full, another database's, and every pair of one file.
 QUIET_SETS="${QUIET_SETS-sets_plain_1 sets_plain_4 sets_comp_1 sets_stripe_1}"
-# Kinds of table no other fixture holds (table_kinds) on every version, its tables compared whole (WHOLE, WHOLE_2022).
-QUIET_KINDS="${QUIET_KINDS-table_kinds_full}"
+# Kinds of table no other fixture holds (table_kinds) on every version, its tables compared whole (WHOLE, WHOLE_2022), and
+# pages under TORN_PAGE_DETECTION (torn_page).
+QUIET_KINDS="${QUIET_KINDS-table_kinds_full torn_plain torn_full}"
 OVERLAYS_SETS="${OVERLAYS_SETS-sets_plain_over sets_comp_over sets_stripe_over}"
 # Tables a quiet set must compare whole (set=schema.table,...): listed, not skipped, no column left out -- the
 # version-gated cells a fixture exists for fail if they become unreadable, not pass with the rest (the review of #793).
 # WHOLE_2022 adds 2022's and 2025's, WHOLE_2025 2025's. A queue is named as such (its messages compared with its view).
 # An overlay pair's entries go by the pair's name.
-WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered xml_compression_full=dbo.src,dbo.xc_heap,dbo.xc_key,dbo.xc_row,dbo.xc_page,dbo.xc_after,dbo.xc_off,dbo.xc_part vardecimal_full=dbo.vd_heap,dbo.vd_many,dbo.vd_dup,dbo.vd_key,dbo.vd_after,dbo.vd_none,dbo.vd_plain,dbo.vd_off,dbo.def_plain,dbo.def_cd table_kinds_full=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs table_kinds_over=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs in_memory_full=dbo.m_rows,dbo.m_hash,dbo.m_schema_only in_memory_alter_full=dbo.a_types,dbo.a_wide,dbo.a_key1,dbo.a_guid,dbo.a_text,dbo.a_long,dbo.a_steps in_memory_alter_over=dbo.a_types,dbo.a_wide,dbo.a_key1,dbo.a_guid,dbo.a_text,dbo.a_long,dbo.a_steps}"
+WHOLE="${WHOLE-torn_plain=dbo.torn_before,dbo.torn_key,dbo.torn_heap,dbo.torn_page,dbo.torn_cs,dbo.torn_lob torn_full=dbo.torn_before,dbo.torn_key,dbo.torn_heap,dbo.torn_page,dbo.torn_cs,dbo.torn_lob torn_over=dbo.torn_before,dbo.torn_key,dbo.torn_heap,dbo.torn_page,dbo.torn_cs,dbo.torn_lob columnstore_gated_full=dbo.cs_ordered xml_compression_full=dbo.src,dbo.xc_heap,dbo.xc_key,dbo.xc_row,dbo.xc_page,dbo.xc_after,dbo.xc_off,dbo.xc_part vardecimal_full=dbo.vd_heap,dbo.vd_many,dbo.vd_dup,dbo.vd_key,dbo.vd_after,dbo.vd_none,dbo.vd_plain,dbo.vd_off,dbo.def_plain,dbo.def_cd table_kinds_full=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs table_kinds_over=dbo.ct_item,dbo.ct_before,dbo.ct_row,dbo.ct_page,dbo.cdc_item,cdc.dbo_cdc_item_CT,cdc.lsn_time_mapping,dbo.tk_target_q,dbo.g_person,dbo.g_friend,dbo.g_ends,dbo.g_new,dbo.g_row,dbo.g_page,dbo.g_cs in_memory_full=dbo.m_rows,dbo.m_hash,dbo.m_schema_only in_memory_alter_full=dbo.a_types,dbo.a_wide,dbo.a_key1,dbo.a_guid,dbo.a_text,dbo.a_long,dbo.a_steps in_memory_alter_over=dbo.a_types,dbo.a_wide,dbo.a_key1,dbo.a_guid,dbo.a_text,dbo.a_long,dbo.a_steps}"
 WHOLE_2022="${WHOLE_2022-table_kinds_full=dbo.l_account,dbo.l_account_history,dbo.l_audit table_kinds_over=dbo.l_account,dbo.l_account_history,dbo.l_audit}"
 WHOLE_2025="${WHOLE_2025-columnstore_gated_full=dbo.cs_json,dbo.cs_vector}"
 of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
@@ -498,7 +499,7 @@ done
 # of chains.txt's line), the new fork's full and log backup, a tail-log backup (spec 090 C4b); chain_damaged: a tail-log
 # backup WITH NO_TRUNCATE of a database whose data file is gone (HasIncompleteMetaData; C4b-2).
 # RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
-RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain}"
+RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain torn_page}"
 # Accelerated database recovery (2019 on): adr_chain, aborted transactions whose rows stay on the pages, two transactions
 # open across a log backup and a differential, the version cleaner; adr_on, it turned on and off between log backups.
 RECOVERY_CHAIN_ADR="${RECOVERY_CHAIN_ADR-adr_chain adr_on}"

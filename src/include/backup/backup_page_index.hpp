@@ -627,6 +627,7 @@ private:
 	//! `page` decrypted in place when the database is TDE (SetPageKey) and the page says it is encrypted,
 	//! its header then the server's for a page in clear (E4c). A PageVerifyError names (`file`:`id`), the page
 	//! asked for, not the header's claim in the bytes that failed.
+	//! First, encrypted or not, the bits TORN_PAGE_DETECTION replaced are put back.
 	void DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const;
 	//! PageIndexOptions::verify_checksums: `page` (`file`:`id` asked for, PAGE_SIZE bytes), read from family `family`,
 	//! checked against its checksum when it is a page that says it has one (not a pad); a PageVerifyError naming it

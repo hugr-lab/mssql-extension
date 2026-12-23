@@ -157,6 +157,22 @@ Bytes Dcm(const std::vector<uint32_t> &changed) {
 	return b;
 }
 
+//! `page` as TORN_PAGE_DETECTION writes it: the low two bits of the last byte of each sector but the first replaced by
+//! `pattern` (1 or 2), the ones they were kept @60.
+Bytes Torn(Bytes page, uint32_t pattern) {
+	uint32_t kept = pattern;
+	for (size_t sector = 1; sector < 16; sector++) {
+		uint8_t &last = page[sector * 512 + 511];
+		kept |= static_cast<uint32_t>(last & 3) << (2 * sector);
+		last = static_cast<uint8_t>((last & 0xFC) | pattern);
+	}
+	page[5] |= 0x01;
+	for (size_t i = 0; i < 4; i++) {
+		page[60 + i] = static_cast<uint8_t>(kept >> (8 * i));
+	}
+	return page;
+}
+
 //! Extent 0 of `file`, its page 0 a file header and its page 2 a GAM.
 void AddFirstExtent(std::vector<Unit> &units, uint16_t file, const Bytes *header, const Bytes *gam) {
 	for (uint32_t k = 0; k < 8; k++) {
@@ -1061,6 +1077,37 @@ int main() {
 		}
 	}
 	{
+		// Pages under TORN_PAGE_DETECTION: the bits it replaced in a GAM and a DCM are those of extents 6632 and 6633
+		// (the first sector it marks ends there), in a file header those of its record's offset. A differential of 6633
+		// and not of 6632, each page marked with each pattern and with none.
+		const uint32_t size = 6640 * 8;
+		const Bytes header = FileHeader(1, size), gam = Gam({0, 1, 6632, 6633}), dcm = Dcm({0, 6633});
+		ExtentId changed, unchanged;
+		changed.file = unchanged.file = 1;
+		changed.extent = 6633;
+		unchanged.extent = 6632;
+		size_t right = 0;
+		for (uint32_t way = 0; way < 27; way++) {
+			auto as = [](const Bytes &page, uint32_t pattern) { return pattern ? Torn(page, pattern) : page; };
+			const Bytes h = as(header, way % 3), g_page = as(gam, way / 3 % 3), d_page = as(dcm, way / 9);
+			ComputedPass pass;
+			for (uint32_t e : {0u, 6633u}) {
+				ExtentId x;
+				x.file = 1;
+				x.extent = e;
+				pass.groups.push_back(x);
+			}
+			pass.pad_groups = 1;
+			pass.bodies = {{{1, 0}, &h}, {{1, 2}, &g_page}, {{1, 6}, &d_page}};
+			PassMap ranked;
+			uint64_t at = 0;
+			right += BuildRankedPassMap(pass, 0, pass.Size(), ranked, nullptr, true) && ranked.ExtentCount() == 2 &&
+					 ranked.Find(changed, at) && at == 1 && !ranked.Find(unchanged, at);
+		}
+		Check(right == 27,
+			  "torn page detection: a differential ranked from marked pages, " + std::to_string(right) + " of 27 ways");
+	}
+	{
 		// A differential taken under load (CheckDifferentialRanks): file 1 of 2001 extents, all allocated, pass
 		// 1's DCM copy marks all but 1501. Pass 1 carries 1501 where its copies put 1500 -- 1500 freed and 1501
 		// written while the backup ran --, a swap the sampled checks pass over. The backup's pass 2 copies 1501
@@ -1128,6 +1175,14 @@ int main() {
 		// Quiet: the later pass copies the allocation pages again, unchanged.
 		ComputedPass quiet = later_pass({0}, &gam_then, &dcm_then);
 		Check(check(right, quiet, ranked, reads) && reads == 4, "quiet: kept, its allocation pages compared only");
+		// The same under TORN_PAGE_DETECTION, written again with the other pattern: no bit of theirs moved.
+		const Bytes gam_1 = Torn(gam_then, 1), dcm_1 = Torn(dcm_then, 1), gam_2 = Torn(gam_then, 2),
+					dcm_2 = Torn(dcm_then, 2);
+		ComputedPass torn = first_pass(1500);
+		torn.bodies = {{{1, 0}, &header}, {{1, 2}, &gam_1}, {{1, 6}, &dcm_1}};
+		ComputedPass torn_quiet = later_pass({0}, &gam_2, &dcm_2);
+		Check(check(torn, torn_quiet, ranked, reads) && reads == 4,
+			  "quiet under torn page detection: kept, its allocation pages compared only");
 		// Pass 1 right, but written all over while the backup ran: the checks would read as much as the pass.
 		std::vector<uint32_t> spread = {0};
 		for (uint32_t e = 50; e < n; e += 50) {

@@ -39,6 +39,8 @@ static constexpr uint32_t GAM_PAGE = 2;
 static constexpr uint32_t SGAM_PAGE = 3;
 static constexpr uint32_t DCM_PAGE = 6;
 static constexpr uint32_t BCM_PAGE = 7;
+static constexpr uint8_t PAGE_FLAG_TORN_HIGH = 0x01;  // m_flagBits 0x0100: TORN_PAGE_DETECTION's
+static constexpr size_t SECTOR_SIZE = 512;
 static constexpr uint8_t PAGE_FLAG_CHECKSUM_HIGH = 0x02;  // m_flagBits 0x0200: PAGE_VERIFY CHECKSUM's
 // The fields of a page header the map reads: version @0, m_type @1, m_pageId @32, m_fileId @36.
 static constexpr size_t HEADER_READ = 40;
@@ -531,6 +533,23 @@ static constexpr uint64_t FEW_INTERVALS = 9;
 static constexpr uint64_t WARM_READS_PER_GAM = 1 + 3 * (LOCATE_WAVES - 1);
 static constexpr uint64_t NO_GROUP = ~uint64_t(0);	// RankedPassBuilder: no group kept
 
+//! A page written under PAGE_VERIFY TORN_PAGE_DETECTION as it was before: the low two bits of the last byte of each
+//! sector but the first are the server's mark, the ones they replaced kept in m_tornBits (u32 @60, bits 2k and 2k + 1
+//! sector k's, bits 0 and 1 the mark). Marked after encryption, so put back before a page is decrypted (2022 measured).
+static void PutBackTornBits(uint8_t *page) {
+	if (page[0] != PAGE_HEADER_VERSION || !(page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_TORN_HIGH)) {
+		return;
+	}
+	const uint32_t bits = static_cast<uint32_t>(page[60]) | static_cast<uint32_t>(page[61]) << 8 |
+						  static_cast<uint32_t>(page[62]) << 16 | static_cast<uint32_t>(page[63]) << 24;
+	for (size_t sector = 1; sector < PAGE_SIZE / SECTOR_SIZE; sector++) {
+		uint8_t &last = page[sector * SECTOR_SIZE + SECTOR_SIZE - 1];
+		last = static_cast<uint8_t>((last & 0xFC) | ((bits >> (2 * sector)) & 3));
+	}
+	page[PAGE_FLAG_BITS_HIGH] &= static_cast<uint8_t>(~PAGE_FLAG_TORN_HIGH);
+	std::memset(page + PAGE_CHECKSUM_AT, 0, 4);
+}
+
 namespace {
 
 //! One group read from the pass: its 8 units, and the extent its pages name (if any).
@@ -552,10 +571,11 @@ bool ReadPassGroup(const RandomAccess &stream, uint64_t units_offset, uint64_t g
 	out.has_extent = false;
 	out.is_pad = true;
 	for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
-		const uint8_t *unit = out.bytes.data() + static_cast<size_t>(k) * PAGE_SIZE;
+		uint8_t *unit = out.bytes.data() + static_cast<size_t>(k) * PAGE_SIZE;
 		if (unit[0] == PAGE_HEADER_VERSION && unit[1] == PAGE_TYPE_PAD) {
 			continue;
 		}
+		PutBackTornBits(unit);	// a file header, GAM or DCM page of the group is read next
 		out.is_pad = false;
 		if (unit[0] == 0) {
 			continue;  // a zero unit (BuildPassMap checks its bytes; this path checks the shape)
@@ -1218,6 +1238,7 @@ bool ReadAllocationUnit(const RandomAccess &stream, uint64_t units_offset, uint6
 	}
 	out.resize(PAGE_SIZE);
 	stream.ReadAt(units_offset + group * GROUP_BYTES + static_cast<uint64_t>(unit) * PAGE_SIZE, out.data(), PAGE_SIZE);
+	PutBackTornBits(out.data());
 	return out[0] == PAGE_HEADER_VERSION && out[1] == type;
 }
 
@@ -2451,6 +2472,7 @@ void PageIndex::FindKeyFlag() {
 		if (page[0] != PAGE_HEADER_VERSION || (flag != 0x08 && flag != 0x04)) {
 			continue;
 		}
+		PutBackTornBits(page.data());
 		DecryptWhole(*page_key_, page.data());
 		if ((HasChecksum(page.data()) && ChecksumHolds(page.data())) ||
 			std::memcmp(&page[PAGE_CLEAR_HEADER], RECORD, sizeof(RECORD)) == 0) {
@@ -2466,6 +2488,7 @@ void PageIndex::FindKeyFlag() {
 }
 
 void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const {
+	PutBackTornBits(page);
 	// The 96-byte header stays in clear: version 1, its flag saying the rest is encrypted; a zero unit
 	// (version 0) is no page.
 	if (page[0] != PAGE_HEADER_VERSION || !(page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH)) {

@@ -1,0 +1,4 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+bak_torn|/var/opt/mssql/data/bak_torn.mdf|D|PRIMARY|75497472|35184372080640|1|0|0|17B73E4D-6031-449A-B567-91B37623E553|0|0|6225920|4096|1|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+bak_torn_log|/var/opt/mssql/data/bak_torn_log.ldf|L|NULL|8388608|2199023255552|2|0|0|44FD6B72-34F0-4AB2-A6E3-6C9388D30473|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

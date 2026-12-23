@@ -1,0 +1,81 @@
+# name: test/sql/backup/mssql_backup_torn_page.test
+# description: databases under PAGE_VERIFY TORN_PAGE_DETECTION: the bits the server replaced are put back
+# group: [mssql]
+#
+# test/data/backup/torn_page (test/backup/gen/torn_page.sql, torn_page_changes.sql) and torn_page_tde (torn_page_tde.sql),
+# SQL Server 2025. A row's b is the SHA-256 of its id and |v| its id * 1000003 (or 0), so a bit left changed shows.
+# No SQL Server is needed.
+
+require mssql
+
+statement ok
+CREATE SECRET torn_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/torn_page_tde/');
+
+# --- an uncompressed full and a compressed one of the same state: torn_before's pages were written before the option was set, some of them again after ---
+
+foreach full torn_plain torn_full
+
+foreach tbl torn_before torn_key torn_heap torn_page torn_cs
+
+query III
+SELECT count(*), count(DISTINCT id), count(*) FILTER (WHERE abs(v) <> id * 1000003::BIGINT OR b <> unhex(sha256(id::VARCHAR)))
+FROM mssql_backup_scan('test/data/backup/torn_page/${full}.bak', 'dbo', '${tbl}');
+----
+3000	3000	0
+
+endloop
+
+query II
+SELECT count(*), count(*) FILTER (WHERE s <> repeat(id || '.', 6000))
+FROM mssql_backup_scan('test/data/backup/torn_page/${full}.bak', 'dbo', 'torn_lob');
+----
+40	0
+
+endloop
+
+# --- the history: full, log backup, differential, log backup ---
+
+statement ok
+ATTACH 'test/data/backup/torn_page/torn_[fdl]*.[bt][ar][kn]' AS torn (TYPE mssql_backup, history true, recovery true);
+
+foreach tbl torn_before torn_key torn_page
+
+query II
+SELECT count(*), count(*) FILTER (WHERE (v <> 0 AND abs(v) <> id * 1000003::BIGINT) OR b <> unhex(sha256(id::VARCHAR)))
+FROM torn.dbo.${tbl};
+----
+3000	0
+
+endloop
+
+query III
+SELECT count(*), max(id), count(*) FILTER (WHERE abs(v) <> (id % 10000) * 1000003::BIGINT OR b <> unhex(sha256((id % 10000)::VARCHAR)))
+FROM torn.dbo.torn_heap;
+----
+2800	10100	0
+
+query II
+SELECT count(*), count(*) FILTER (WHERE abs(v) <> id * 1000003::BIGINT OR b <> unhex(sha256(id::VARCHAR))) FROM torn.dbo.torn_cs;
+----
+2770	0
+
+query II
+SELECT count(*), count(*) FILTER (WHERE s <> repeat(id || '.', 6000) || CASE WHEN id % 4 = 0 THEN 'more' ELSE '' END)
+FROM torn.dbo.torn_lob;
+----
+40	0
+
+query II
+SELECT count(*) FILTER (WHERE v = 0), count(*) FILTER (WHERE v < 0) FROM torn.dbo.torn_key;
+----
+600	343
+
+# --- TDE, uncompressed: marked after encryption, so put back before a page is decrypted ---
+
+query III
+SELECT count(*), count(DISTINCT id), count(*) FILTER (WHERE v <> id * 1000003::BIGINT OR b <> unhex(sha256(id::VARCHAR)))
+FROM mssql_backup_scan('test/data/backup/torn_page_tde/torn_tde_full.bak', 'dbo', 'torn_key');
+----
+2000	2000	0

@@ -1163,6 +1163,30 @@ Checked against the server: five backups each of 2022 and 2025 -- under AES_128,
 another certificate, a differential over it, and a last full -- count, sums and lengths equal; two fulls after TDE was turned
 off; the fixture `in_memory_tde`, its new `in_memory_tde_rotated` among them.
 
+## E6 -- pages under TORN_PAGE_DETECTION, as built (2026-12-22)
+
+Found through the review of #880; no fixture had such a database, whose backups failed to open. Measured on 2022 and 2025:
+- **The mark.** A page with m_flagBits 0x0100 has the low two bits of the last byte of sectors 1-15 (byte 512k + 511)
+  replaced by a pattern, 01 or 10. m_tornBits (u32 @60, a checksum's place) keeps what stood there: bits 2k and 2k + 1
+  sector k's, bits 0 and 1 the pattern.
+- **Which backups carry it.** A plain and a compressed backup of a database in clear, and an uncompressed one under TDE.
+  A compressed backup under TDE carries its pages decrypted and unmarked.
+- **Under TDE** the page is marked after it is encrypted (all 604 pages looked at had one pattern in the ciphertext).
+- **A page keeps what it was written with** when the option changes, so one backup holds both kinds. A database switched
+  back to CHECKSUM, and one that had the option for a while only, failed to open too: their system tables' pages kept the
+  mark (2022). No measured backup was read with changed values.
+
+`PutBackTornBits` puts the bits back and clears the flag where a page is decrypted (`DecryptPage`), before its
+decryption, and in what reads a page's bytes before: `FindKeyFlag`, and the pass maps built from the file headers, GAM and
+DCM pages (`ReadPassGroup`, `ReadAllocationUnit`). There the mark falls on the bits of extents 6632 and 6633 (414 MB into
+an interval) and every 4096 after them: a map would refuse the pass -- a differential is then read whole to be mapped, a
+full searched --, or could take one of the two for the other (fresh review; a C++ test of every combination of marks). A sector whose pattern is not the page's (a write torn by a crash) is not reported.
+
+Fixtures: `torn_page` (a heap, clustered, PAGE, columnstore and `varchar(max)` tables, pages written before and after the option
+was set, an uncompressed full and a compressed one, two log backups and
+a differential; compared with RESTORE in the oracle lane, and before it on 2017, 2019, 2022 and 2025: every table of
+every version equal) and `torn_page_tde` (uncompressed, under the sample certificate).
+
 ## Tasks
 
 1. Part 1 (≈ 4 d), **done 2026-12-18** (§ Part 1 as built):

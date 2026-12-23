@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on adr_columnstore in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page adr adr_chain adr_on adr_columnstore in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -92,7 +92,11 @@
 # committed under test/data/backup/moves); table_kinds.sql, kinds of table no other fixture holds -- ledger tables (2022 on)
 # with a history, change tracking's and a Service Broker queue's internal tables holding rows, change data capture's
 # tables (table_kinds_full), then table_kinds_changes.sql's change-tracked rows set to themselves and a differential
-# (table_kinds_diff, paired as table_kinds_over; 2025's committed under test/data/backup/table_kinds); adr.sql, a
+# (table_kinds_diff, paired as table_kinds_over; 2025's committed under test/data/backup/table_kinds); torn_page.sql, a
+# database under PAGE_VERIFY TORN_PAGE_DETECTION, some pages written before it was set (torn_plain, uncompressed, and torn_full), then
+# torn_page_changes.sql's log backups and differential (torn_log1, torn_diff, paired as torn_over, torn_log2; 2025's
+# committed under test/data/backup/torn_page); torn_page_tde.sql, such a database under TDE, under the same sample
+# certificate (not run by default; committed under test/data/backup/torn_page_tde); adr.sql, a
 # database under accelerated database recovery (2019 on): aborted transactions whose rows stay on the pages, rows,
 # values off row and DDL (adr_full), then adr_changes.sql's and a differential (adr_diff, paired as adr_over; 2025's
 # committed under test/data/backup/adr); adr_columnstore.sql, clustered columnstores of such a database (delete
@@ -219,7 +223,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -461,7 +465,7 @@ for fixture in ${FIXTURES}; do
 		continue
 	fi
 	if [ "${fixture}" = encrypted_blocksize ] || [ "${fixture}" = stripe_log_enc ] || [ "${fixture}" = tde_tail ] ||
-		[ "${fixture}" = in_memory_tde ]; then
+		[ "${fixture}" = in_memory_tde ] || [ "${fixture}" = torn_page_tde ]; then
 		for k in sample_enc_cert.cer sample_enc_cert.pvk sample_tde_cert.cer sample_tde_cert.pvk; do
 			docker cp "${HERE}/../../data/backup/encryption/${k}" "${CONTAINER}:/tmp/gen/${k}"
 		done
@@ -909,6 +913,15 @@ for fixture in ${FIXTURES}; do
 		run_sql adr_columnstore_changes.sql
 		sets+=("adr_columnstore_full|adr_columnstore_full.bak" "adr_columnstore_diff|adr_columnstore_diff.bak")
 		overlays+=("adr_columnstore_over|adr_columnstore_full|adr_columnstore_diff")
+		;;
+	torn_page)
+		# PAGE_VERIFY TORN_PAGE_DETECTION, some pages written before it was set; then torn_page_changes.sql's log backups and
+		# differential.
+		golden bak_torn torn_full
+		run_sql torn_page_changes.sql
+		sets+=("torn_plain|torn_plain.bak" "torn_full|torn_full.bak" "torn_log1|torn_log1.trn" "torn_diff|torn_diff.bak" "torn_log2|torn_log2.trn")
+		overlays+=("torn_over|torn_full|torn_diff")
+		chains+=("torn_page|torn_full,torn_log1,torn_diff,torn_log2")
 		;;
 	adr_columnstore_drop)
 		# An aborted DROP COLUMN of a clustered columnstore, which a restored database cannot read (see the script).
@@ -1898,6 +1911,13 @@ for fixture in ${FIXTURES}; do
 		for k in sample_enc_cert.cer sample_enc_cert.pvk sample_tde_cert.cer sample_tde_cert.pvk; do
 			cp "${HERE}/../../data/backup/encryption/${k}" "${OUT}/"
 		done
+		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"
+		;;
+	torn_page_tde)
+		# A TDE database under TORN_PAGE_DETECTION (torn_page_tde.sql), uncompressed.
+		sets+=("torn_tde_full|torn_tde_full.bak")
+		cp "${HERE}/../../data/backup/encryption/sample_tde_cert.cer" "${HERE}/../../data/backup/encryption/sample_tde_cert.pvk" \
+			"${OUT}/"
 		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"
 		;;
 	history_break)
