@@ -105,8 +105,9 @@ struct LogRecord {
 	//! records of no transaction (checkpoints, system work).
 	uint64_t transaction = 0;
 	//! The page the record changes (@24, its file @28); a record whose fixed part is shorter than 30 bytes has
-	//! none. Its slot (@30) only in a fixed part of 32 bytes or more: LOP_MIGRATE_LOCKS has a page and no
-	//! slot (30 bytes, measured on 2017; fn_dump_dblog gives the page).
+	//! none, nor has one of an operation that names no page (a transaction's, a checkpoint's: NamesNoPage), which
+	//! names no slot and no unit either. Its slot (@30) only in a fixed part of 32 bytes or more: LOP_MIGRATE_LOCKS has
+	//! a page and no slot (30 bytes, measured on 2017; fn_dump_dblog gives the page).
 	bool has_page = false;
 	bool has_slot = false;
 	uint16_t file = 0;

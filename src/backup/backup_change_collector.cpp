@@ -1682,7 +1682,7 @@ public:
 		size_t stretches = 0;
 		auto add = [&window, &stretches](const ChangeSide &side, std::vector<PagePointer> &pages,
 										 const PagePointer &p) {
-			if (side.data.recovered && RecoveryHolds(side.data, RecoveredPages::Key(p.file, p.page))) {
+			if (side.data.recovered && RecoveredOf(side.data).Holds(RecoveredPages::Key(p.file, p.page))) {
 				return;	 // its copy is read by nobody
 			}
 			stretches += pages.empty() || window.StretchOf(pages.back().file, pages.back().page) !=
@@ -1971,8 +1971,8 @@ private:
 			// Spec 090 C3: the pages the step's log backups write past the older state's W, a page either recovery
 			// rewrote or allocated that the other did not (a bulk load undone in one), and a page new to the table.
 			const uint64_t key = RecoveredPages::Key(p.file, p.page);
-			return written_->pages.count(key) || RecoveryHolds(now_.data, key) ||
-				   (before_ && RecoveryHolds(before_->data, key)) || AllocationRecovered(now_.data, key) ||
+			return written_->pages.count(key) || RecoveryRewrote(now_.data, key) ||
+				   (before_ && RecoveryRewrote(before_->data, key)) || AllocationRecovered(now_.data, key) ||
 				   (before_ && AllocationRecovered(before_->data, key)) ||
 				   (data_page && before_ && old_owners_.Find(p.file, p.page) < 0);
 		}
@@ -1987,7 +1987,7 @@ private:
 			return false;
 		}
 		const uint64_t key = RecoveredPages::Key(p.file, p.page);
-		return RecoveryHolds(now_.data, key) || (before_ && RecoveryHolds(before_->data, key)) ||
+		return RecoveryRewrote(now_.data, key) || (before_ && RecoveryRewrote(before_->data, key)) ||
 			   AllocationRecovered(now_.data, key) || (before_ && AllocationRecovered(before_->data, key)) ||
 			   (data_page && before_ && old_owners_.Find(p.file, p.page) < 0);
 	}
@@ -1998,8 +1998,8 @@ private:
 	}
 
 	//! Whether `side`'s recovery rewrote page `key` (its table's recovered pages, or the catalog stage's beneath them).
-	static bool RecoveryHolds(const ScanBindData &side, uint64_t key) {
-		return side.recovered && RecoveredOf(side).Holds(key);
+	static bool RecoveryRewrote(const ScanBindData &side, uint64_t key) {
+		return side.recovered && RecoveredOf(side).Rewrote(key);
 	}
 
 	//! Whether `side`'s recovery set page `key`'s allocation (its PFS byte, the tail's changes of it redone and

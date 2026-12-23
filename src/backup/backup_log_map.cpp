@@ -90,8 +90,8 @@ void LogMapBuilder::Add(const LogRecord &r) {
 		t.records++;
 	}
 	if (IsRowCountRecord(r)) {
-		// Spec 090 (row counts): pass 1 reads it among the allocation records, whatever its page fields say (its
-		// unit's spans keep it too, as they keep any record that names one).
+		// Spec 090 (row counts): pass 1 reads it among the allocation records, for it names no
+		// page and no unit.
 		map_.allocation.push_back(r.lsn);
 	}
 	if (!r.has_allocation_unit || !r.has_page) {

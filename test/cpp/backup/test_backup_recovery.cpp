@@ -502,7 +502,9 @@ static void MapChecks(ClientContext &context, const std::string &path) {
 	for (const auto &t : map.transactions) {
 		open += t.second.Open() && !t.second.begin.IsZero();
 	}
-	Check(!by_unit.empty() && same == by_unit.size() && map.units.size() == by_unit.size(),
+	// An idle database's tail holds its checkpoint's records only, of no unit: full_xpress's, no other's.
+	const bool idle = path.find("full_xpress") != std::string::npos;
+	Check(map.records != 0 && by_unit.empty() == idle && same == by_unit.size() && map.units.size() == by_unit.size(),
 		  path + ": " + std::to_string(same) + " of " + std::to_string(by_unit.size()) +
 			  " units' records read again through their " + std::to_string(spans) + " spans (" +
 			  std::to_string(map.records) + " records, " + std::to_string(map.transactions.size()) +
@@ -1024,6 +1026,7 @@ static void RecoveryChecks() {
 		auto lay = [&](uint32_t page, uint32_t prev, uint32_t start, uint32_t sequence) {
 			BuiltRecord b = Row(log_op::FORMAT_PAGE, IAM, 0, {});
 			b.bytes.assign(88, 0);
+			b.record.fixed_length = 80;
 			b.record.page = page;
 			auto put = [&b](size_t at, const Bytes &v) { std::copy(v.begin(), v.end(), b.bytes.begin() + at); };
 			put(52, pointer(prev, prev ? 1 : 0));
@@ -1107,6 +1110,26 @@ static void RecoveryChecks() {
 		Check(tail_of({lay(201, 0, 0, 0), link(201, 4, 0, 1)}, true).unrecoverable.count(UNIT) == 1,
 			  "a change of its links and more refused");
 
+		// Review of #894: a fixed part that ends before what the page maps says nothing of it (the bytes there would be
+		// an element's); a made page freed and laid out again as an interior page of its unit is no IAM page any more.
+		BuiltRecord short_part = lay(201, 0, 0, 0);
+		short_part.record.fixed_length = 76;
+		const RecoveredState cut = tail_of({std::move(short_part), set_bits(201, 32, 1, true)}, true);
+		Check(cut.laid_out_iam.count(RecoveredState::PageKey(1, 201)) && told(cut, 201) == "none" &&
+				  cut.unrecoverable.empty(),
+			  "an IAM page laid out by a record too short to say what it maps is not made");
+		BuiltRecord interior = Row(log_op::FORMAT_PAGE, 0x04, 0, {});
+		interior.record.page = 201;
+		const RecoveredState again =
+			tail_of({lay(201, 0, 0, 0), set_bits(201, 32, 1, true), std::move(interior)}, true);
+		Check(told(again, 201) == "none" && again.rowless.count(RecoveredState::PageKey(1, 201)) &&
+				  again.unrecoverable.empty(),
+			  "a made IAM page laid out again as an interior page is dropped: " + told(again, 201));
+		const RecoveredState twice =
+			tail_of({lay(201, 0, 0, 0), set_bits(201, 32, 1, true), lay(201, 0, 511232, 2)}, true);
+		Check(told(twice, 201) == "0:0 0:0 #2 from 3:511232 single 0:0 bits 0",
+			  "and one laid out again as an IAM page is the later one: " + told(twice, 201));
+
 		// A page of the table's rows freed and laid out again as its IAM page: the catalog's state of it is the page,
 		// the table's of the earlier use.
 		RecoveredPages base;
@@ -1122,7 +1145,10 @@ static void RecoveryChecks() {
 			  "a page laid out again for no rows is the catalog's");
 		base.pages.clear();
 		base.laid_out.insert(both);
-		Check(!table.PageBytes(both, read) && !table.Holds(both), "and none's where the catalog could not make it");
+		Check(!table.PageBytes(both, read), "and none's where the catalog could not make it");
+		base.laid_out.clear();
+		Check(!table.PageBytes(both, read) && !table.Holds(both) && table.Rewrote(both),
+			  "nor the table's where the catalog holds no state of it (laid out again as an interior page)");
 
 		BuiltTail past;
 		past.Mark(2, log_op::BEGIN_XACT, 32);

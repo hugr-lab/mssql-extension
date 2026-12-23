@@ -6,8 +6,9 @@
 //       src/backup/backup_mtf.cpp src/backup/backup_page_index.cpp src/backup/backup_pass_search.cpp \
 //       src/backup/backup_allocation.cpp src/backup/backup_record.cpp src/backup/backup_page.cpp \
 //       src/backup/backup_container.cpp src/backup/backup_xpress.cpp src/backup/backup_system_tables.cpp \
-//       src/backup/backup_iam.cpp src/backup/backup_cd_record.cpp src/backup/backup_crypto.cpp \
-//       src/backup/backup_set.cpp -I<openssl>/include <openssl>/lib/libcrypto.a -o /tmp/gen_backup_seeds \
+//       src/backup/backup_iam.cpp src/backup/backup_cd_record.cpp src/backup/backup_cd_writer.cpp \
+//       src/backup/backup_versions.cpp src/backup/backup_crypto.cpp src/backup/backup_set.cpp \
+//       -I<openssl>/include <openssl>/lib/libcrypto.a -o /tmp/gen_backup_seeds \
 //       && /tmp/gen_backup_seeds fuzz/corpus   # from the root (OpenSSL: build/release/vcpkg_installed/<triplet>)
 //
 // backup_mtf: the builder's image as a full, a log, a differential, a forked and an ANSI-string backup.
@@ -764,6 +765,21 @@ static Bytes TailLog(uint8_t op, uint8_t context, uint16_t slot, uint8_t transac
 	return out;
 }
 
+// A tail record of `record`'s bytes as they are, all of them its fixed part (an IAM page's FORMAT_PAGE, a SET_BITS).
+static Bytes TailFixed(uint8_t op, uint8_t context, uint16_t slot, uint8_t transaction, uint8_t flags,
+					   const Bytes &record) {
+	Bytes out(8, 0);
+	Put16(out, 0, static_cast<uint16_t>(8 + record.size()));
+	out[2] = op;
+	out[3] = context;
+	Put16(out, 4, slot);
+	Put16(out, 6, static_cast<uint16_t>(record.size()));
+	out.push_back(transaction);
+	out.push_back(flags);
+	out.insert(out.end(), record.begin(), record.end());
+	return out;
+}
+
 // Its property mode (bit 4): a descriptor -- kind (0 insert, 1 delete, 2 modify), slot, offset, then its bytes.
 static Bytes Descriptor(uint8_t kind, uint8_t slot, uint8_t offset, const Bytes &bytes) {
 	Bytes out = {kind, slot, offset, static_cast<uint8_t>(bytes.size())};
@@ -771,7 +787,12 @@ static Bytes Descriptor(uint8_t kind, uint8_t slot, uint8_t offset, const Bytes 
 	return out;
 }
 
-static Bytes RecoveryInput(uint8_t options, const Bytes &page, const std::vector<Bytes> &records) {
+static Bytes RecoveryInput(uint8_t options, Bytes page, const std::vector<Bytes> &records) {
+	if (options & 0x08) {
+		// A whole tail: the page its unit's (the harness's UNIT), or every record of it is refused as another unit's.
+		Put16(page, 6, 0x0100);
+		Put32(page, 24, 0x64);
+	}
 	const uint16_t slots = static_cast<uint16_t>(page[22] | (page[23] << 8));
 	size_t head = 96;
 	for (uint16_t s = 0; s < slots; s++) {
@@ -929,6 +950,50 @@ static void RecoverySeeds() {
 						 TailLog(MODIFY, CLUSTERED, 1, 1, 0, {four(2), four(7), var_key(0, 1, k1)}, 5, 4),
 						 TailLog(DELETE, GHOST, 2, 1, 0, {var_row(0x02, 3, 0, k2)}),
 						 TailLog(INSERT, CLUSTERED, 3, 1, 0, {var_row(0x00, 4, 0, k3), Bytes(), lock})}));
+	// Review of #894. Pass 1's IAM pages (bit 6): page 101 laid out by its FORMAT_PAGE (its chain's page before it @52,
+	// the first page it maps @68, its number @76), linked, given a single page and an extent; then by an open
+	// transaction a link and an extent more, undone.
+	const uint8_t SET_BITS = 0x07, HEADER = 0x05, IAM = 0x0a, ON_101 = 0x08;
+	Bytes format_iam(80, 0);
+	Put32(format_iam, 52, 100);
+	Put16(format_iam, 56, 1);
+	Put32(format_iam, 68, 511232);
+	Put16(format_iam, 72, 3);
+	Put32(format_iam, 76, 1);
+	auto bits = [](uint16_t first, uint16_t count, uint16_t value) {
+		Bytes b(54, 0);
+		Put16(b, 48, first);
+		Put16(b, 50, count);
+		Put16(b, 52, value);
+		return b;
+	};
+	auto pointer = [](uint32_t page, uint16_t file) {
+		Bytes b(6, 0);
+		Put32(b, 0, page);
+		Put16(b, 4, file);
+		return b;
+	};
+	Bytes singles(48, 0);
+	Put32(singles, 0, 77);
+	Put16(singles, 4, 1);
+	Write("backup_recovery", "tail_iam_page",
+		  RecoveryInput(
+			  0x48, RecordPage({IntRow(1)}),
+			  {TailLog(BEGIN, 0, 0, 1, 0, {}), TailFixed(FORMAT, IAM, 0, 1, ON_101, format_iam),
+			   TailLog(HEADER, IAM, 0, 1, ON_101, {pointer(100, 1), pointer(0, 0)}, 8),
+			   TailLog(MODIFY, IAM, 0, 1, ON_101, {Bytes(48, 0), singles}, 46, 48),
+			   TailFixed(SET_BITS, IAM, 1, 1, ON_101, bits(32, 2, 1)), TailLog(COMMIT, 0, 0, 1, 0, {}),
+			   TailLog(BEGIN, 0, 0, 2, 0, {}), TailLog(HEADER, IAM, 0, 2, ON_101, {pointer(0, 0), pointer(102, 1)}, 16),
+			   TailFixed(SET_BITS, IAM, 1, 2, ON_101, bits(34, 1, 1))}));
+	// A heap's delete under row versions: two elements, bit 0x04 of byte 59 -- the row left a version ghost, which the
+	// ghost cleanup's delete then finds; an open transaction's, undone.
+	Write("backup_recovery", "tail_version_ghost",
+		  RecoveryInput(
+			  0x08, RecordPage({IntRow(1), IntRow(2), IntRow(3)}),
+			  {TailLog(BEGIN, 0, 0, 1, 0, {}), TailLog(DELETE, HEAP, 0, 1, 0, {IntRow(1), Bytes(14, 0)}, 0, 0x0400),
+			   TailLog(COMMIT, 0, 0, 1, 0, {}), TailLog(BEGIN, 0, 0, 2, 0, {}),
+			   TailLog(DELETE, HEAP, 0, 2, 0, {Bytes(15, 0)}), TailLog(COMMIT, 0, 0, 2, 0, {}),
+			   TailLog(BEGIN, 0, 0, 3, 0, {}), TailLog(DELETE, HEAP, 1, 3, 0, {IntRow(2), Bytes(14, 0)}, 0, 0x0400)}));
 }
 
 int main(int argc, char **argv) {

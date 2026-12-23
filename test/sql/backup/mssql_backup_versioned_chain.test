@@ -119,3 +119,19 @@ SELECT (SELECT count(*) FROM h.table_changes('dbo', 'r_key', start_version := 3,
 
 statement ok
 DETACH h
+
+# A log record's page, slot and allocation unit as fn_dump_dblog gives them: a transaction's records, a checkpoint's, a
+# row's version pointer (LOP_COPY_VERSION_INFO, 48 bytes long) name none; LOP_MIGRATE_LOCKS a page alone.
+query IIII
+SELECT operation, count(page) > 0, count(slot), count(allocation_unit)
+FROM mssql_backup_transaction_records('test/data/backup/versioned_chain/vc_log2.trn')
+WHERE operation IN ('LOP_BEGIN_XACT', 'LOP_COMMIT_XACT', 'LOP_ABORT_XACT', 'LOP_END_CKPT', 'LOP_HOBT_DELTA', 'LOP_COPY_VERSION_INFO', 'LOP_MIGRATE_LOCKS')
+GROUP BY ALL ORDER BY ALL
+----
+LOP_ABORT_XACT	false	0	0
+LOP_BEGIN_XACT	false	0	0
+LOP_COMMIT_XACT	false	0	0
+LOP_COPY_VERSION_INFO	false	0	0
+LOP_END_CKPT	false	0	0
+LOP_HOBT_DELTA	false	0	0
+LOP_MIGRATE_LOCKS	true	0	0
