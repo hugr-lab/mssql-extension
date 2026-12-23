@@ -350,7 +350,8 @@ jobs:
     needs: [key, generate, build]
     # Every version is compared whatever happened to the others' generate legs (skipped when all
     # were stored, or one version failing): a version with no DONE fails its own leg, by name.
-    if: ${{ always() && needs.key.outputs.enabled == 'true' && needs.build.result == 'success' }}
+    # Not always(): a job under it ignores a cancel, so a pull request's older run kept its runners.
+    if: ${{ !cancelled() && needs.key.outputs.enabled == 'true' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     # Each version's comparison in five parts, a job each: reads -- mssql_backup_info and the catalog through s3:// --;
     # rows, log, chain and lake -- compare_rows.sh's PARTS, each on a server of its own, with the change feed and the
