@@ -1725,7 +1725,7 @@ flowchart BT
   store --> tail
   tail --> rec090["restore mode (spec 090 PR 1)<br/>backup_recovery: RecoverTail -- redo, then undo<br/>of the open transactions; RecoveredPages overlay"]
   model --> rec090
-  opened --> hk["memory-optimized tables (spec 101 part 2)<br/>backup_checkpoint: the PH6S files, the root;<br/>backup_in_memory_table: checkpoint + the tail's LOP_HK,<br/>rows in an uncompressed record's form"]
+  opened --> hk["memory-optimized tables (spec 101 part 2)<br/>backup_checkpoint: the PH6S files, the root;<br/>backup_in_memory_table: checkpoint + the logs' LOP_HK,<br/>rows in an uncompressed record's form"]
   tail --> hk
   hk --> stager
   opened --> fs["FILESTREAM files (spec 101 E8)<br/>backup_filestream: the PH6S tree's, by LSN,<br/>over the base's; read by WalkLob"]
@@ -1755,6 +1755,12 @@ flowchart BT
   units -- a checkpoint DATA file each, one for the tail -- are read by a thread each. The tail is always applied. A file
   encrypted under TDE is decrypted a segment at a time, under the DEK its own header names (`ContainerFile::key`), the
   keys selected again for every statement (`OpenedBackup::RequireCheckpointKeys`).
+  A log version (step B-3) is the data version's root with the LOP_HK transactions of every log along the path
+  (`OpenedBackup::InMemoryLogs`), each log a unit of the scan. The change functions compare versions of rows, not pages:
+  a row version is (BeginTs, seq) and is never written again, so `InMemoryStep` gives those one state has live and the
+  other has not -- over one root, from the logs past the older state alone; else by the checkpoint files the states do
+  not share --, and the collector (`ChangeCollector`) pairs them by the primary key as it does any lone rows. It holds
+  versions (`ReservedBytes`), never rows. A column whose type changed makes every row of both states a candidate.
 - **The log tail read ahead** (spec 097 task 5): `LogTailCursor` reads the tail in 4 MiB chunks, one after another,
   and asks its stream once to read it in order (`RandomAccess::ReadInOrder`, DuckDB-free; null by default), telling
   it where before each chunk (`InOrderReads::Before`). A container maps the chunk to the file bytes its chain's reads

@@ -1,0 +1,106 @@
+# name: test/sql/ducklake/ducklake_apply_in_memory.test
+# description: Spec 101 part 2 step B-3: mssql_backup_apply over memory-optimized tables -- every snapshot of the lake is the source's version, a step a version and the last alone, under each mode of a history
+# group: [ducklake]
+#
+# test/data/backup/in_memory_chain (test/backup/gen/in_memory_chain.sql lists each version's changes).
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+ATTACH 'test/data/backup/in_memory_chain/imc_*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+CREATE TABLE v AS SELECT snapshot_id AS version, backup_set_guid::VARCHAR AS guid FROM mssql_backup_snapshots('src');
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/im_each.ducklake' AS lake (DATA_PATH '{TEST_DIR}/im_each/');
+
+loop n 1 9
+
+statement ok
+SET VARIABLE until = (SELECT guid FROM v WHERE version = {n});
+
+query II
+SELECT version = {n}, len(tables_skipped) FROM mssql_backup_apply('src', 'lake', until := getvariable('until'), unrecoverable := 'strict');
+----
+true	0
+
+foreach t c_hash c_long c_pair c_still c_reads c_alter c_schema_only d_rows
+
+query II
+WITH l AS ((FROM src.dbo.{t} AT (VERSION => {n}) LIMIT 0) UNION ALL BY NAME (SELECT COLUMNS(lambda c: NOT starts_with(c, '_mssql')) FROM lake.dbo.{t})), s AS (FROM src.dbo.{t} AT (VERSION => {n}))
+SELECT (SELECT count(*) FROM (FROM l EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM l));
+----
+0	0
+
+endloop
+
+endloop
+
+# Created at 3, dropped at 4
+query I
+SELECT count(*) FROM (FROM lake.dbo.c_created EXCEPT ALL FROM src.dbo.c_created AT (VERSION => 8));
+----
+0
+
+statement error
+FROM lake.dbo.c_dropped;
+----
+does not exist
+
+query I
+SELECT count(*) FROM mssql_backup_import_status('lake') WHERE lagging OR as_read;
+----
+0
+
+statement ok
+DETACH lake;
+
+# The last version alone, over the first: one change set across the logs, a differential and a second full
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/im_latest.ducklake' AS lake (DATA_PATH '{TEST_DIR}/im_latest/');
+
+statement ok
+SET VARIABLE until = (SELECT guid FROM v WHERE version = 1);
+
+query I
+SELECT version FROM mssql_backup_apply('src', 'lake', until := getvariable('until'), keep_history := ['dbo.c_hash'], modes := MAP {'dbo.c_long': 'accumulate'});
+----
+1
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('src', 'lake', step := 'latest');
+----
+8	0
+
+foreach t c_hash c_pair c_still c_reads c_alter
+
+query II
+WITH l AS ((FROM src.dbo.{t} AT (VERSION => 8) LIMIT 0) UNION ALL BY NAME (SELECT COLUMNS(lambda c: NOT starts_with(c, '_mssql')) FROM lake.dbo.{t})), s AS (FROM src.dbo.{t} AT (VERSION => 8))
+SELECT (SELECT count(*) FROM (FROM l EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM l));
+----
+0	0
+
+endloop
+
+# The rows a step replaced or deleted are in the history; the table that accumulates keeps those deleted at the source
+query I
+SELECT count(*) > 0 FROM lake.dbo.c_hash__history;
+----
+true
+
+query I
+SELECT count(*) FROM (SELECT id FROM src.dbo.c_long AT (VERSION => 8) EXCEPT SELECT id FROM lake.dbo.c_long);
+----
+0

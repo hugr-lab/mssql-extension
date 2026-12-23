@@ -135,8 +135,8 @@ struct SourceTable {
 	bool as_copied = false;
 	std::string copy_schema;
 	std::string copy_name;
-	//! Why the applier cannot read the table whatever the policy (memory-optimized; a column named as the change feed's
-	//! own), else empty: skipped, never refusing the step.
+	//! Why the applier cannot read the table whatever the policy (the scan does not; a column named as the change
+	//! feed's own), else empty: skipped, never refusing the step.
 	std::string unreadable;
 	//! D12's layout at creation: `SET SORTED BY` / `SET PARTITIONED BY` text (empty: none) and why. Proposed sort: the
 	//! clustered rowstore key when every key column orders in DuckDB as on disk (DQ-25 (a)); a call's `sorting` /

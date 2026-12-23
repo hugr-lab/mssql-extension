@@ -292,16 +292,9 @@ const CatalogTable *CopiedModel::Find(int32_t id) {
 	return FindByObject(*Get(), id);
 }
 
-const char *const IN_MEMORY_LOG_VERSION =
-	"a memory-optimized table: its changes in the log backups are not read yet (its full's or differential's are)";
-
 RecoveryCoverage JudgeRecovery(const RecoveredBackup &stage, const RecoveredTable *own, const CatalogTable &t,
 							   bool log_version, CopiedModel &copy) {
 	RecoveryCoverage coverage = CoverageOf(stage, own, t);
-	if (log_version && t.memory_optimized) {
-		coverage.unrecoverable = IN_MEMORY_LOG_VERSION;
-		return coverage;
-	}
 	if (coverage.Covered() || !coverage.unrecoverable.empty()) {
 		return coverage;
 	}

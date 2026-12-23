@@ -606,6 +606,10 @@ bool CompressedChanges::ListCursor::Next(uint32_t &tuple) {
 
 ColumnstoreDigests::ColumnstoreDigests(const TableChangesBindData &data, const std::vector<int32_t> &key, bool sha256)
 	: sha256_(sha256) {
+	if (data.new_table->memory_optimized) {
+		// Read in the listing's columns (OpenInMemoryStep).
+		columns_ = data.columns.column_ids;
+	}
 	// The newer state's stored columns, by id; the older state's values of those it has, a column added in the step
 	// NULL in its rows.
 	std::set<int32_t> older;
@@ -614,12 +618,16 @@ ColumnstoreDigests::ColumnstoreDigests(const TableChangesBindData &data, const s
 			older.insert(c.column_id);
 		}
 	}
-	for (const auto &c : data.new_table->columns) {
-		if (!c.is_computed && !IsGraphId(c.graph)) {
-			columns_.push_back(c.column_id);
+	if (!data.new_table->memory_optimized) {
+		for (const auto &c : data.new_table->columns) {
+			if (!c.is_computed && !IsGraphId(c.graph)) {
+				columns_.push_back(c.column_id);
+			}
 		}
+		std::sort(columns_.begin(), columns_.end());
+	} else {
+		older = std::set<int32_t>(data.old_staged.begin(), data.old_staged.end());
 	}
-	std::sort(columns_.begin(), columns_.end());
 	for (int32_t id : columns_) {
 		if (older.count(id)) {
 			older_at_.push_back(older_columns_.size());
@@ -642,8 +650,9 @@ ColumnstoreDigests::ColumnstoreDigests(const TableChangesBindData &data, const s
 }
 
 struct ColumnstoreDigests::Scratch {
-	DataChunk cast;	 // the newer types
-	DataChunk key;	 // the key's columns, referenced
+	DataChunk cast;	   // the newer types
+	DataChunk key;	   // the key's columns, referenced
+	DataChunk common;  // those both states have, referenced
 	BytesHash hash;
 };
 
@@ -657,6 +666,15 @@ std::shared_ptr<ColumnstoreDigests::Scratch> ColumnstoreDigests::NewScratch(Clie
 	if (!key_types.empty()) {
 		scratch->key.Initialize(Allocator::Get(context), key_types);
 	}
+	vector<LogicalType> common_types;
+	for (idx_t c = 0; c < columns_.size(); c++) {
+		if (older_at_[c] != DConstants::INVALID_INDEX) {
+			common_types.push_back(newer_types_[c]);
+		}
+	}
+	if (!common_types.empty()) {
+		scratch->common.Initialize(Allocator::Get(context), common_types);
+	}
 	if (sha256_) {
 		scratch->hash.UseSha256();
 	}
@@ -664,8 +682,12 @@ std::shared_ptr<ColumnstoreDigests::Scratch> ColumnstoreDigests::NewScratch(Clie
 }
 
 void ColumnstoreDigests::Of(ClientContext &context, Scratch &scratch, bool old_side, DataChunk &values, idx_t count,
-							std::vector<Digest> &full, std::vector<std::string> &key) const {
+							std::vector<Digest> &full, std::vector<std::string> &key,
+							std::vector<Digest> *common) const {
 	full.clear();
+	if (common) {
+		common->clear();
+	}
 	key.clear();
 	if (count == 0) {
 		return;
@@ -702,6 +724,18 @@ void ColumnstoreDigests::Of(ClientContext &context, Scratch &scratch, bool old_s
 		}
 	};
 	digest_rows(cast, full);
+	if (common && !older_columns_.empty()) {
+		DataChunk &both = scratch.common;
+		both.Reset();
+		idx_t at = 0;
+		for (idx_t c = 0; c < columns_.size(); c++) {
+			if (older_at_[c] != DConstants::INVALID_INDEX) {
+				both.data[at++].Reference(cast.data[c]);
+			}
+		}
+		both.SetChildCardinality(count);
+		digest_rows(both, *common);
+	}
 	if (!key_.empty()) {
 		DataChunk &k = scratch.key;
 		k.Reset();

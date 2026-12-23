@@ -217,6 +217,8 @@ set(EXTENSION_SOURCES
     src/backup/backup_history.cpp
     src/backup/backup_iam.cpp
     src/backup/backup_in_memory.cpp
+    src/backup/backup_in_memory_rows.cpp
+    src/backup/backup_in_memory_step.cpp
     src/backup/backup_in_memory_table.cpp
     src/backup/backup_in_memory_value.cpp
     src/backup/backup_indexes.cpp
@@ -248,6 +250,7 @@ set(EXTENSION_SOURCES
     src/backup/backup_scan_function.cpp
     src/backup/backup_change_collector.cpp
     src/backup/backup_change_columnstore.cpp
+    src/backup/backup_change_in_memory.cpp
     src/backup/backup_table_changes_function.cpp
     src/backup/backup_schema_changes.cpp
     src/backup/backup_set.cpp

@@ -197,7 +197,7 @@ def statements(local):
                             f"SELECT * FROM mssql_backup_{listing}({flisted}{over}) ORDER BY ALL"))
             # The user tables' rows, each a statement (the listings above hold every table, those of schema sys
             # too; their rows compare_catalog.py reads whole).
-            tables = db.query(at(f"SELECT schema_name, table_name, shape, is_memory_optimized "
+            tables = db.query(at(f"SELECT schema_name, table_name, shape "
                                  f"FROM mssql_backup_tables({flisted}{over}) "
                                  f"WHERE decodable AND type = 'U' ORDER BY ALL", local))
             if not isinstance(tables, list) or not tables:
@@ -209,9 +209,8 @@ def statements(local):
                             f"SELECT count(*) AS n, sum(hash(x)) AS h FROM (SELECT *, _mssql_rid, _mssql_page, "
                             f"_mssql_page_lsn, _mssql_lob FROM mssql_backup_scan({args})) x"))
                 # A clustered columnstore's row changes are refused by name until spec 088 D7 lists them (review
-                # of #712: the refusal counted as a difference), a memory-optimized table's until the change
-                # functions read its checkpoint files; their rows are compared by the scan above.
-                if d and t["shape"] != "columnstore" and not t["is_memory_optimized"]:
+                # of #712: the refusal counted as a difference); its rows are compared by the scan above.
+                if d and t["shape"] != "columnstore":
                     out.append((f"table_changes {sub}{label} {schema}.{table}",
                                 f"SELECT change_type, count(*) AS n, sum(hash(x)) AS h FROM "
                                 f"mssql_backup_table_changes({args}) x GROUP BY ALL ORDER BY ALL"))

@@ -170,6 +170,66 @@ SELECT sum(v) FROM lake.dbo.changed AT (VERSION => getvariable('as_read_at'));
 statement ok
 DETACH lake;
 
+# A rename onto a name whose lake table stays at its version (a table the step skips) waits: the table is followed under
+# its old lake name, and renamed once the name is free. The states made by hand: control as renamed at the source from
+# old_c, its name held by the lake table of changed, which version 2 skips and version 3 recovers
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar_held.ducklake' AS held (DATA_PATH '{TEST_DIR}/ar_held/');
+
+statement ok
+SET VARIABLE held1 = (SELECT backup_set_guid::VARCHAR FROM mssql_backup_snapshots('s_full') WHERE snapshot_id = 1);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('s_full', 'held', until := getvariable('held1'));
+----
+1
+
+statement ok
+ALTER TABLE held.dbo.control RENAME TO old_c;
+
+statement ok
+ALTER TABLE held.dbo.changed RENAME TO control;
+
+statement ok
+UPDATE held.__mssql_backup.tables SET table_name = 'old_c', lake_table = 'old_c' WHERE table_name = 'control';
+
+statement ok
+UPDATE held.__mssql_backup.tables SET lake_table = 'control' WHERE table_name = 'changed';
+
+query IT
+SELECT version, list_transform(tables_skipped, lambda t: t.table_name) FROM mssql_backup_apply('s_full', 'held', foreign_writes := 'ignore', until := getvariable('v2'));
+----
+2	[dbo.changed]
+
+query TT
+SELECT table_name, lake_table FROM held.__mssql_backup.tables WHERE table_name IN ('changed', 'control') ORDER BY ALL;
+----
+changed	control
+control	old_c
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('s_full', 'held', foreign_writes := 'ignore');
+----
+3	0
+
+query TT
+SELECT table_name, lake_table FROM held.__mssql_backup.tables WHERE table_name IN ('changed', 'control') ORDER BY ALL;
+----
+changed	changed
+control	control
+
+foreach t changed control
+
+query I
+SELECT count(*) FROM (SELECT COLUMNS(lambda c: c <> '_mssql_rid') FROM held.dbo.{t} EXCEPT ALL FROM s_full.dbo.{t} AT (VERSION => 3));
+----
+0
+
+endloop
+
+statement ok
+DETACH held;
+
 # From a version recovered with the transaction open (its changes undone) to one read as it is: pages written before
 # P's end hold the changes, so no change set between the two tells them (D2); and it said so
 statement ok

@@ -87,10 +87,6 @@ Each of these is refused by name, before any value is returned:
   `QAT_DEFLATE` are read, encrypted or of a TDE database too (both at once under `QAT_DEFLATE`: not checked).
 - **A database file of a type other than data, log or the container of a FILESTREAM or memory-optimized filegroup** in
   the file list (a full-text catalog made before SQL Server 2008): refused naming the file id.
-- **A memory-optimized table** (In-Memory OLTP) in a version of a log backup: refused by name. From a full or a differential it reads as `RESTORE` gives it, the changes in the backup's own log included,
-  with `recovery := true` or without. `mssql_backup_tables` marks it `is_memory_optimized`, its `row_count` NULL (the
-  database's catalog holds none). Between two versions `mssql_backup_changed_tables` lists it as changed with its
-  pages not listed (its changes are not in pages), never as unchanged.
 - **A file or filegroup backup without the primary data file** (`BACKUP DATABASE … FILEGROUP = 'fg_archive'`), for
   reading: the catalog of the database's tables is in the primary file. `mssql_backup_info` reads it. One with the
   primary file, and a partial backup, are read for the tables they carry
@@ -967,6 +963,14 @@ SELECT table_name, row_count FROM mssql_backup_tables('bk');
 Every statement opens the files again and checks each one against what the `ATTACH` opened: a file
 whose size or modification time changed since is refused (`DETACH` it and `ATTACH` it again).
 
+### Memory-optimized tables
+
+A memory-optimized table (In-Memory OLTP) reads as `RESTORE` gives it, from a full, a differential or, in a history, a
+log backup's version: the checkpoint files the data backup carries, then every transaction its log and the logs after it
+commit, with `recovery := true` or without. Its row changes are listed between any two versions as any table's are.
+`mssql_backup_tables` marks it `is_memory_optimized`, its `row_count` NULL (the database's catalog holds none). A
+`SCHEMA_ONLY` table has no rows, as after a `RESTORE`.
+
 ## A history of backups
 
 A database backed up as a full a day and a differential an hour is a history of states, one an hour.
@@ -1217,7 +1221,7 @@ both states list are read for their headers only -- a differential's own when it
 and a page that one state lists and the other does not counts too; under recovery so does a table the newer state's
 log tail holds records of, and one the older state's does when its recovery may have rewritten pages a later copy
 keeps otherwise (a transaction open at its end, or a differential over its full). `est_pages` counts those pages
-too. Under `recovery := true` the list is a superset of the tables whose rows differ between the two states as
+too. A memory-optimized table's changes are in no page: its `est_pages` is NULL. Under `recovery := true` the list is a superset of the tables whose rows differ between the two states as
 `RESTORE ... WITH RECOVERY` gives them. A page written with no row changed (one a shrink
 moved, one an open transaction changed) lists its table; `table_changes` then finds nothing in it.
 

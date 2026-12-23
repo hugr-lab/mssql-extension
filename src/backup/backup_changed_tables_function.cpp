@@ -499,8 +499,34 @@ void PrepareLists(ClientContext &context, ChangedTablesState &state, TableWork &
 		return;	 // dropped: its events say it
 	}
 	if (t.new_table->memory_optimized || (t.old_table && t.old_table->memory_optimized)) {
-		// Spec 101 part 2: its changes are no page's -- never "unchanged" for want of pages.
-		t.unlisted = "it is memory-optimized (its rows are in In-Memory OLTP's checkpoint files and log records)";
+		// Spec 101 part 2: its changes are no page's -- left out where its logs and files say no row of it changed,
+		// never for want of pages.
+		const std::string why =
+			"it is memory-optimized (its rows are in In-Memory OLTP's checkpoint files and log records)";
+		if (t.reload || !t.old_table || !t.old_table->memory_optimized || !t.new_table->memory_optimized) {
+			t.unlisted = why;
+			return;
+		}
+		const OpenedCatalog &newer = *state.states.new_catalog, &older = *state.states.old_catalog;
+		std::string unread = InMemoryUnread(context, newer.opened);
+		if (unread.empty()) {
+			unread = InMemoryUnread(context, older.opened);
+		}
+		if (!unread.empty()) {
+			t.unlisted = why + ", " + unread;
+			return;
+		}
+		try {
+			if (InMemoryMayHaveChanged(context, FUNCTION, newer, *t.new_table, older, *t.old_table)) {
+				t.unlisted = why;
+			}
+		} catch (FileChangedError &) {
+			throw;
+		} catch (FormatError &e) {
+			t.unlisted = why + ": " + e.what();
+		} catch (OutOfMemoryException &) {
+			t.unlisted = why;  // more versions than memory_limit holds: it may have changed
+		}
 		return;
 	}
 	const CatalogTable *old_table = t.reload ? nullptr : t.old_table;

@@ -512,8 +512,9 @@ done
 # RESTOREd database (compare_apply.py version); APPLY=0 leaves both out (a DuckDB with no DuckLake linked in).
 # LAKE_CHAIN: the chains of fixtures an applier needs, compared as RECOVERY_CHAIN's are, a part of their own (the lane's
 # time): load (under a workload), columnstore_rebuild, schema_changes, history_break, lob_changes, switch_in, lake_*.
+# in_memory_chain: memory-optimized tables along log backups, a differential and a second full (spec 101 part 2, B-3).
 # RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
-RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain torn_page versioned_chain iam_moves}"
+RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain torn_page versioned_chain iam_moves in_memory_chain}"
 # Accelerated database recovery (2019 on): adr_chain, aborted transactions whose rows stay on the pages, two transactions
 # open across a log backup and a differential, the version cleaner; adr_on, it turned on and off between log backups.
 RECOVERY_CHAIN_ADR="${RECOVERY_CHAIN_ADR-adr_chain adr_on}"
@@ -546,8 +547,6 @@ for want in ${RECOVERY_CHAIN}; do
 			case ",${chain_files}," in *",${f},"*) ;; *) chain_files="${chain_files:+${chain_files},}${f}" ;; esac
 		done
 	done
-	moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
-		"${DIR}/${members[0]}.filelistonly.txt")"
 	versions=0
 	too_early=0
 	approximate=""
@@ -567,6 +566,7 @@ for want in ${RECOVERY_CHAIN}; do
 	while IFS='|' read -r k kind path; do
 		versions=$((versions + 1))
 		echo ">> ${want} version ${k} (${kind}: ${path}, recovery)"
+		moves="$(moves_of "${members[0]}")"	# an In-Memory container into a directory of its own, each version's
 		IFS=, read -r -a steps <<<"${path}"	# set:full, set:diff, set:log
 		ok=1
 		previous=""
@@ -594,6 +594,7 @@ for want in ${RECOVERY_CHAIN}; do
 		if [ "${ok}" = 1 ] && ! restored="$(sql -Q "RESTORE DATABASE cmp WITH RECOVERY" 2>&1)"; then
 			echo "ERROR: RESTORE of ${want} version ${k} failed WITH RECOVERY:" >&2
 			echo "${restored}" | tail -5 >&2
+			server_log
 			ok=0
 		fi
 		if [ "${ok}" = 1 ] && python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --recovery --version "${k}" \
