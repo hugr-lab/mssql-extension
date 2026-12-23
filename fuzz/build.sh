@@ -326,6 +326,7 @@ BACKUP_CATALOG_SRCS=(
 	"${BACKUP}/backup_versions.cpp"
 	"${BACKUP}/backup_sql_variant.cpp"
 	"${BACKUP}/backup_lob.cpp"
+	"${BACKUP}/backup_filestream.cpp"
 	"${BACKUP}/backup_catalog_model.cpp"
 	"${BACKUP}/backup_graph.cpp"
 	"${BACKUP}/columnstore/cs_catalog.cpp"

@@ -516,8 +516,6 @@ void ReadDataSpaces(const SystemTable &classes, PartitionCatalog &out) {
 			(scheme ? out.schemes : out.filegroups)[i] = classes.Text(r, name);
 			if (t == "FX") {
 				out.memory_optimized.insert(i);
-			} else if (t == "FD") {
-				out.filestream.insert(i);
 			}
 		}
 	}
@@ -1405,19 +1403,6 @@ CatalogTable ModelBuilder::Describe(const SysObject &o, const std::string &schem
 		}
 		t.row_count_known = false;
 		t.row_count = 0;
-	}
-	// Spec 101 part 2 step A: a FILESTREAM column's values are files in its FD filegroup's container, not the row's
-	// bytes (a pointer to them). Until a sample from Windows is read, a user table with one is not read, and in a
-	// database with an FD filegroup neither is one with any varbinary(max) column (the bit is
-	// sys.columns.is_filestream's, not measured): never a pointer's bytes read as a value. System and internal tables
-	// hold none, and recovery's pass 1 needs theirs (sysobjvalues).
-	for (const SysColumn *c : t.type == "U" ? cols : std::vector<const SysColumn *>()) {
-		const bool filestream = (c->status & COLUMN_FILESTREAM) != 0;
-		const bool maybe = !partition_catalog_.filestream.empty() && c->xtype == 165 && c->length == -1;
-		if ((filestream || maybe) && t.reason.empty()) {
-			t.reason = "column " + c->name + (filestream ? " is" : " may be") +
-					   " FILESTREAM (its values files in the database's FILESTREAM container): not read yet";
-		}
 	}
 	DecideDecodable(tables_, defaults_, summary.rowset_of, t);
 	if (t.shape == TableShape::Columnstore && !t.memory_optimized) {

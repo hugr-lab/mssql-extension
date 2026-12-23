@@ -123,6 +123,33 @@ struct ContainerFile {
 	std::shared_ptr<const ContentKey> key;
 };
 
+//! Spec 101 (E8): the name of a FILESTREAM column's value's file, the LSN that made it.
+struct FileStreamName {
+	uint32_t vlf = 0;
+	uint32_t block = 0;
+	uint16_t slot = 0;
+	bool operator==(const FileStreamName &o) const {
+		return vlf == o.vlf && block == o.block && slot == o.slot;
+	}
+	bool operator<(const FileStreamName &o) const {
+		return vlf != o.vlf ? vlf < o.vlf : block != o.block ? block < o.block : slot < o.slot;
+	}
+	//! 00000027-000001c8-003b, as its file is called.
+	std::string Text() const;
+};
+//! A piece of one, as a PH6S block's tree carries it (one of no bytes for an empty file): a database holds millions, so
+//! no path is kept (its directories, the rowset's GUID and the column's, are taken to say no more than the LSN; two
+//! files of one LSN are neither read, FileStreams::Find).
+struct FileStreamPiece {
+	FileStreamName name;
+	uint32_t length = 0;
+	uint64_t size = 0;	// the whole file's
+	uint64_t file_offset = 0;
+	uint64_t data_offset = 0;
+	//! What it is read from (FileStreams::Add).
+	const RandomAccess *stream = nullptr;
+};
+
 struct MtfBlock {
 	std::string type;
 	uint64_t offset = 0;
@@ -137,6 +164,8 @@ struct MtfBlock {
 	std::vector<MtfStream> streams;
 	//! A PH6S block's files that have bytes (spec 101 part 2); empty for every other block.
 	std::vector<ContainerFile> container_files;
+	//! And its FILESTREAM columns' values' files (E8), apart.
+	std::vector<FileStreamPiece> file_streams;
 	//! Where the next block starts.
 	uint64_t end = 0;
 

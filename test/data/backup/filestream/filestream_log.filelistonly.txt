@@ -1,0 +1,5 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+fs_data|C:\sqldata\fs_db.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|76CFD919-DE3B-484A-80CE-BD5A8202A9EB|0|0|0|4096|1|NULL|39000000086400001|A912D039-A8AE-43FD-91C8-293AD252C01F|0|1|NULL|NULL
+fs_log|C:\sqldata\fs_db.ldf|L|NULL|8388608|2199023255552|2|0|0|6CF194CC-4D72-4B62-902F-7DB6FD75AA4C|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+fs_stream|C:\sqldata\fs_stream|S|fs_group|0|0|65537|39000000017600001|0|97B12DD9-2D8F-49A5-98F4-7D172F3FE9DA|0|0|1310720|4096|2|NULL|39000000086400001|A912D039-A8AE-43FD-91C8-293AD252C01F|0|1|NULL|NULL

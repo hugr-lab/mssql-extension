@@ -12,11 +12,11 @@
 //   u16 entry count                one per off-row value of the row, ascending column id
 //   entry:
 //     u32 column id                the catalog's (syscolpars.colid), not the rowset's
-//     u8  form                     OffRowForm: 1 row-overflow, 2 in-row root, 3 root pointer
+//     u8  form                     OffRowForm: 1 row-overflow, 2 in-row root, 3 root pointer, 4 file
 //     u8  flags                    bit 0: a NULL root (the value is NULL; E21)
 //     u16 pointer length, then the in-row pointer's bytes exactly as stored (089: root identity)
 //     u32 value length             bytes
-//     u32 node count, then per node, depth first in link order (LobNode):
+//     u32 node count, then per node, depth first in link order (LobNode); none of a FILESTREAM file:
 //       u32 page, u16 file, u16 slot
 //       u32 offset, u32 length     the bytes of the value the node covers
 //       u8  depth                  0 a root pointer's root record; 1 and below

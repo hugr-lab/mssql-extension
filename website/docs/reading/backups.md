@@ -83,8 +83,8 @@ Each of these is refused by name, before any value is returned:
   its end the old one's until it finishes. A history leaves it out with a WARNING until a refresh.
 - **A compressed format the reader does not know** (`QAT_DEFLATE`, an encrypted `ZSTD` backup of a TDE
   database): refused naming the container's flag word.
-- **A database file of a type other than data, log or a memory-optimized filegroup's container** in the file list
-  (FILESTREAM, full-text): refused naming the file id.
+- **A database file of a type other than data, log or the container of a FILESTREAM or memory-optimized filegroup** in
+  the file list (a full-text catalog made before SQL Server 2008): refused naming the file id.
 - **A memory-optimized table** (In-Memory OLTP) in a version of a log backup: refused by name. From a full or a differential it reads as `RESTORE` gives it, the changes in the backup's own log included,
   with `recovery := true` or without. `mssql_backup_tables` marks it `is_memory_optimized`, its `row_count` NULL (the
   database's catalog holds none). Between two versions `mssql_backup_changed_tables` lists it as changed with its
@@ -97,6 +97,20 @@ Each of these is refused by name, before any value is returned:
 - **A file that is not a well-formed backup.** The headers the reader uses are checked (their
   checksums, lengths and offsets), and one that does not fit is an error naming the file, not a
   guess.
+
+## FILESTREAM columns and FileTables
+
+A `varbinary(max) FILESTREAM` column, a FileTable's `file_stream` among them, reads as a `BLOB` of the file's bytes: the
+backup carries the files, and each row says which is its own. A file a differential or a log backup does not carry is
+read from the backup under it. A value whose file none of them carries, or one longer than 2 GB, is NULL with a WARNING;
+`fuzzy := 'error'` refuses the table instead. Leave the column out of the query when its values are not needed: a scan
+then does not read their files (a change listing reads those of the changed rows all the same). Opening a backup lists its files, so one of millions of files opens slowly over a network.
+
+The change functions tell such a value by its file's name: an `UPDATE` writes a file of another name.
+
+Checked on backups of SQL Server 2022. Not checked: other versions, a FILESTREAM filegroup of several containers, a
+striped backup, a partitioned or compressed table with such a column, a TDE database, and a file changed in place
+(`.WRITE`, or through a FileTable's share), a change the change functions may miss.
 
 ## Files of several backup sets
 

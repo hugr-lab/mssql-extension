@@ -11,6 +11,8 @@
 //   - 12 + 12n bytes of kind 4, an in-row root: byte 2 its level, then n 12-byte links (u32
 //     cumulative size, u32 page, u16 file, u16 slot), on the LOB_DATA unit. Kind 5 is the sparse
 //     vector's tag (E24), refused as a value;
+//   - 48 bytes of kind 3 (a u32), a FILESTREAM column's value (spec 101 E8): the LSN that names its file at +36 (u32,
+//     u32, u16). No page holds it: LobUnits::files does;
 //   - 16 bytes, a pointer to a root record (u64 blob id, u32 page, u16 file, u16 slot), on the LOB_DATA
 //     unit: text / ntext / image with text in row off, and MAX columns written under `large value types
 //     out of row`.
@@ -43,11 +45,15 @@ namespace backup {
 //! Hands page `at` over into `out` (its bytes and header): PageStore::ReadLive's, or a test's.
 typedef std::function<void(const PagePointer &at, Page &out)> LobPageFetch;
 
+class FileStreams;	// backup_filestream.hpp
+struct FileStreamName;
+
 //! The in-row form of an off-row value (E21).
 enum class OffRowForm : uint8_t {
 	RowOverflow = 1,  // 24 bytes, kind 2
 	InRowRoot = 2,	  // 12 + 12n bytes, kind 4
 	RootPointer = 3,  // 16 bytes
+	File = 4,		  // 48 bytes, kind 3: a FILESTREAM column's value, a file of its container (spec 101 E8)
 };
 
 //! A complex variable column's bytes, classified. `bytes` points into the record, which must stay
@@ -57,12 +63,15 @@ struct OffRowPointer {
 	const uint8_t *bytes = nullptr;
 	uint16_t size = 0;
 	//! The value's length where the pointer says it (row-overflow, an in-row root's last link); a root
-	//! pointer's is its root record's.
+	//! pointer's is its root record's, a file's the container's.
 	uint64_t length = 0;
 };
 
 //! The form of a complex column's `size` bytes; a FormatError naming `what` for any other shape.
 OffRowPointer ParseOffRowPointer(const uint8_t *bytes, size_t size, const std::string &what);
+
+//! The name of the file a pointer of OffRowForm::File names.
+FileStreamName FileNameOf(const OffRowPointer &pointer);
 
 //! The rowset's units a pointer may name: LOB_DATA for an in-row root and a root pointer,
 //! ROW_OVERFLOW_DATA for row-overflow (E21: strict). 0 = the rowset has none.
@@ -72,6 +81,8 @@ struct LobUnits {
 	//! A delta store's: its clustered columnstore's LOB_DATA unit, where a (max) / json value too long for its row
 	//! lies as a blob container (RecordStager::UseValuePrefix). No tree of the rowset's own is there.
 	uint64_t columnstore = 0;
+	//! The files a FILESTREAM column's values are (OffRowForm::File): the state's, or none.
+	const FileStreams *files = nullptr;
 };
 
 //! A fragment of a value's tree, as the walk reaches it.
@@ -126,6 +137,8 @@ struct LobValue {
 //! before it is read), a level its children contradict, a fragment referenced twice, a slot past the
 //! page's slot array, a page of another unit than the form's, a NULL fragment below a root, or a node
 //! whose bytes are not the ones its parent claims (a leaf's only when it is read).
+//! A FILESTREAM value (OffRowForm::File) has no nodes: its bytes, or its length alone, from `units.files`; a file the
+//! backup does not carry whole, or one longer than `max_bytes`, is an UnreadableFileError (its value alone unread).
 LobValue WalkLob(const LobPageFetch &fetch, const OffRowPointer &pointer, const LobUnits &units, LobWalk mode,
 				 uint64_t max_bytes, const std::string &what, LobSink &sink);
 

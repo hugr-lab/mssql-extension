@@ -214,6 +214,13 @@ void ForEachOffRow(const RowsetLayout &layout, const RowRecord &row,
 	}
 }
 
+//! A FILESTREAM value told by its file's name, not its bytes (GBs, maybe): an UPDATE writes a file of another name. One
+//! changed in place under its name (a FileTable's share, maybe: not measured) is told by its row's other columns alone.
+void HashFileName(const OffRowPointer &pointer, LobSink &hash) {
+	const std::string name = FileNameOf(pointer).Text();
+	hash.Data(reinterpret_cast<const uint8_t *>(name.data()), name.size());
+}
+
 //! `row`'s off-row values checked as `check` says, into `out`.
 void CheckOffRow(const RowsetLayout &layout, const RowRecord &row, const OffRowCheck &check, PageRow &out) {
 	ForEachOffRow(layout, row, [&](size_t k, const OffRowPointer &pointer) {
@@ -221,7 +228,8 @@ void CheckOffRow(const RowsetLayout &layout, const RowRecord &row, const OffRowC
 		if (!check.Compared(layout.columns[k].rscolid)) {
 			return;
 		}
-		if (check.changed && !check.changed->empty() && !out.touches) {
+		// A FILESTREAM value has no page: an UPDATE names another file in the record itself.
+		if (check.changed && !check.changed->empty() && !out.touches && pointer.form != OffRowForm::File) {
 			NodeSink nodes;
 			WalkLob(*check.fetch, pointer, check.units, LobWalk::MapOnly, MAX_CHANGE_VALUE_BYTES, what, nodes);
 			// A node on a changed page whose record is the older state's at its place is that node: a value
@@ -270,8 +278,12 @@ void CheckOffRow(const RowsetLayout &layout, const RowRecord &row, const OffRowC
 			if (check.sha256) {
 				hash.UseSha256();
 			}
-			WalkLob(*check.fetch, pointer, check.units, LobWalk::Assemble, MAX_CHANGE_VALUE_BYTES,
-					layout.table + "." + layout.columns[k].name, hash);
+			if (pointer.form == OffRowForm::File) {
+				HashFileName(pointer, hash);
+			} else {
+				WalkLob(*check.fetch, pointer, check.units, LobWalk::Assemble, MAX_CHANGE_VALUE_BYTES,
+						layout.table + "." + layout.columns[k].name, hash);
+			}
 			out.hashes.push_back(hash.Result());
 		});
 	}
@@ -605,8 +617,12 @@ public:
 			if (v.state == ValueState::OffRow) {
 				const std::string what = layout_.table + "." + c.name;
 				IntoHash sink(hash);
-				WalkLob(fetch, ParseOffRowPointer(v.data, v.size, what), units, LobWalk::Assemble,
-						MAX_CHANGE_VALUE_BYTES, what, sink);
+				const OffRowPointer pointer = ParseOffRowPointer(v.data, v.size, what);
+				if (pointer.form == OffRowForm::File) {
+					HashFileName(pointer, sink);
+				} else {
+					WalkLob(fetch, pointer, units, LobWalk::Assemble, MAX_CHANGE_VALUE_BYTES, what, sink);
+				}
 				length = sink.length;
 			} else if (c.xtype == XTYPE_BIT && v.size >= 1) {
 				const uint8_t bit = BitIsSet(c, v) ? 1 : 0;

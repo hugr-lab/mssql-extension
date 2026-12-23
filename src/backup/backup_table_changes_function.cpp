@@ -85,7 +85,8 @@ struct TableChangesState : public GlobalTableFunctionState {
 	std::unique_ptr<ChangeCollector> collector;
 	std::atomic<size_t> next_unit{0};
 	idx_t max_threads = 1;
-	TypeWarnings type_warnings;	 // spec 093 T8
+	TypeWarnings type_warnings;					  // spec 093 T8
+	std::atomic<bool> unread_file_warned{false};  // a FILESTREAM value read as NULL said once (spec 101 E8)
 	//! Spec 089 PR 1d: a columnstore's primary dictionaries its rowgroups' readers share (the scan's), a cache a state
 	//! (the newer's, the older's: a primary is decoded as its state's table reads the column -- review of 1d), and
 	//! what they could not read, each said once (D5, as the scan's SayRowgroupNotes).
@@ -272,6 +273,16 @@ void OpenChangesStates(ClientContext &context, TableChangesBindData &data) {
 	}
 }
 
+//! The call's fuzzy mode.
+FuzzyMode ChangesFuzzyMode(ClientContext &context, const TableChangesBindData &data) {
+	std::string fuzzy = data.fuzzy;
+	if (fuzzy.empty() && data.paths.size() == 1) {
+		// Over an attached name, the ATTACH's fuzzy option before the setting, as the scan takes it.
+		fuzzy = AttachedFuzzy(context, data.paths.front());
+	}
+	return FuzzyModeOf(context, fuzzy, data.function);
+}
+
 //! D11 for the change listing (review of #591: it read a dirty or stale state without a word, and under
 //! mssql_backup_fuzzy = 'error' too): each state's table checked against that state's log tail, as the scan
 //! checks the one it reads -- a WARNING each under 'warn', refused by name under 'error'. One state: nothing
@@ -280,12 +291,7 @@ void CheckChangesFuzzy(ClientContext &context, const TableChangesBindData &data)
 	if (data.states.same) {
 		return;
 	}
-	std::string fuzzy = data.fuzzy;
-	if (fuzzy.empty() && data.paths.size() == 1) {
-		// Over an attached name, the ATTACH's fuzzy option before the setting, as the scan takes it.
-		fuzzy = AttachedFuzzy(context, data.paths.front());
-	}
-	const FuzzyMode mode = FuzzyModeOf(context, fuzzy, data.function);
+	const FuzzyMode mode = ChangesFuzzyMode(context, data);
 	const std::string given = data.schema + "." + data.table;
 	if (data.recovery) {
 		// Both states are what RESTORE gives, or the call is refused (RecoverSide): but for the aborted transactions
@@ -347,6 +353,11 @@ void CheckChangesFuzzy(ClientContext &context, const TableChangesBindData &data)
 		} catch (FormatError &f) {
 			what = f.what();
 		}
+	}
+	const auto *value = dynamic_cast<const PendingValueError *>(&e);
+	if (value && value->file) {
+		throw InvalidInputException("%s: %s.%s: %s (fuzzy := 'error'; under 'warn' the value is read as NULL)",
+									data.function, data.schema, data.table, what);
 	}
 	if (pending) {
 		throw InvalidInputException(
@@ -656,10 +667,13 @@ unique_ptr<LocalTableFunctionState> TableChangesInitLocal(ExecutionContext &exec
 	local->new_stager = make_uniq<RecordStager>(*data.new_table, data.columns.column_ids, data.forms);
 	local->new_stager->LimitBytes(global.chunk_allowance[0], global.virtual_row);
 	local->new_fetch = fetch_for(*global.new_side);
+	const bool files_as_null = ChangesFuzzyMode(*context, data) != FuzzyMode::Error;
+	local->new_stager->UnreadFilesAsNull(files_as_null);
 	if (data.old_table && !data.all_inserts) {
 		local->old_stager = make_uniq<RecordStager>(*data.old_table, data.old_staged, data.forms);
 		local->old_stager->LimitBytes(global.chunk_allowance[1], global.virtual_row);
 		local->old_fetch = fetch_for(*global.old_side);
+		local->old_stager->UnreadFilesAsNull(files_as_null);
 		local->old_values.Initialize(Allocator::DefaultAllocator(), local->old_stager->Types());
 	}
 	return std::move(local);
@@ -935,6 +949,12 @@ void StageChanges(ClientContext &context, const TableChangesBindData &data, Tabl
 	const idx_t count = stager.Count();
 	stager.FinalizeChunk();
 	global.type_warnings.Say(context, data.function, stager.TypeNotes());
+	if (stager.UnreadableValues() > 0 && !global.unread_file_warned.exchange(true)) {
+		DUCKDB_LOG_WARNING(context,
+						   "%s: %s.%s: a FILESTREAM value of a changed row is NULL, the row listed: %s (further such "
+						   "values are NULL without another WARNING; fuzzy := 'error' refuses the call)",
+						   data.function, data.schema, data.table, stager.FirstUnreadable().c_str());
+	}
 	if (old_side) {
 		CastOldValues(context, data, local, output, count);
 	}

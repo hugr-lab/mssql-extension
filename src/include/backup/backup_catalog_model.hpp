@@ -62,8 +62,6 @@ static constexpr int32_t COLUMN_ANSI_PADDED = 0x2;	// sys.columns.is_ansi_padded
 static constexpr int32_t COLUMN_IDENTITY = 0x4;
 static constexpr int32_t COLUMN_ROWGUIDCOL = 0x8;
 static constexpr int32_t COLUMN_COMPUTED = 0x10;
-// sys.columns.is_filestream (its definition; not measured: FILESTREAM runs on Windows only, spec 101 part 2 E4).
-static constexpr int32_t COLUMN_FILESTREAM = 0x20;
 static constexpr int32_t COLUMN_PERSISTED = 0x40;
 static constexpr int32_t COLUMN_SPARSE = 0x1000000;
 static constexpr int32_t COLUMN_SET = 0x2000000;
@@ -362,7 +360,6 @@ struct PartitionCatalog {
 	std::set<std::pair<int32_t, int32_t>> boundaries_twice;				 // (function, boundary id)
 	std::map<int32_t, std::string> filegroups, schemes;					 // sysclsobjs class 31
 	std::set<int32_t> memory_optimized;							 // class 31's filegroups of type FX (spec 101 part 2)
-	std::set<int32_t> filestream;								 // class 31's filegroups of type FD (spec 101 part 2)
 	std::map<int32_t, int32_t> scheme_function;					 // syssingleobjrefs class 31
 	std::map<int32_t, std::map<int32_t, int32_t>> destinations;	 // class 30: scheme -> dest -> fg
 	std::map<std::pair<int32_t, int32_t>, int32_t> data_space;	 // class 7: (object, index) -> space
