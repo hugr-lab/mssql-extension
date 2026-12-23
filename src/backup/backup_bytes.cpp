@@ -115,14 +115,17 @@ void SetWarmUpErrorSink(WarmUpErrorSink sink) {
 	warm_up_error_sink.store(sink);
 }
 
-void ReportWarmUpErrors(const std::vector<std::exception_ptr> &errors) {
+void ReportWarmUpErrors(const std::vector<std::exception_ptr> &errors, std::atomic<bool> *said) {
 	const WarmUpErrorSink sink = warm_up_error_sink.load();
-	if (!sink) {
+	if (!sink || (said && said->load())) {
 		return;
 	}
 	for (const auto &error : errors) {
 		try {
 			if (sink(error)) {
+				if (said) {
+					said->store(true);
+				}
 				return;
 			}
 		} catch (...) {

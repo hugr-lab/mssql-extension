@@ -2004,15 +2004,15 @@ public:
 			return;
 		}
 		try {
-			const uint64_t extents = FetchAhead(context_, store_, pages);
+			const uint64_t extents = FetchAhead(context_, store_, pages, 0, &said_error_);
 			if (extents > 0 && !said_) {
 				said_ = true;
-				DUCKDB_LOG_DEBUG(context_,
-								 "mssql_backup: %s recovered with its pages read ahead, a first window of %llu extents",
-								 name_, static_cast<unsigned long long>(extents));
+				DUCKDB_LOG_DEBUG(
+					context_, "mssql_backup: %s recovered with its pages read ahead, extents in the first window: %llu",
+					name_, static_cast<unsigned long long>(extents));
 			}
 		} catch (...) {	 // dropped: redo reads them itself, and asks whether it was interrupted
-			ReportWarmUpErrors({std::current_exception()});
+			ReportWarmUpErrors({std::current_exception()}, &said_error_);
 		}
 	}
 
@@ -2051,7 +2051,7 @@ private:
 				last_page_ = key;
 			}
 		} catch (...) {
-			ReportWarmUpErrors({std::current_exception()});
+			ReportWarmUpErrors({std::current_exception()}, &said_error_);
 			cursor_.reset();
 		}
 		Read(std::move(pages));
@@ -2060,6 +2060,7 @@ private:
 	ClientContext &context_;
 	const std::string &name_;  // what is recovered, for the log
 	bool said_ = false;
+	std::atomic<bool> said_error_{false};  // one WARNING for all the windows and buckets
 	const PageStore &store_;
 	const Lsn last_;
 	const std::vector<uint64_t> &units_;  // sorted

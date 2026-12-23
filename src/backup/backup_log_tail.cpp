@@ -1010,6 +1010,26 @@ bool LogTailCursor::Next(LogRecord &out) {
 	return true;
 }
 
+bool AddMarkedExtents(const LogRecord &r, std::unordered_set<uint64_t> &marked) {
+	constexpr uint32_t INTERVAL_EXTENTS = 511232 / 8, FIRST_BIT = 32;
+	if (!r.bytes || r.fixed_length < 54) {
+		return false;
+	}
+	auto u16 = [&](size_t at) { return static_cast<uint32_t>(r.bytes[at] | r.bytes[at + 1] << 8); };
+	const uint32_t first = u16(48), count = u16(50);
+	if (u16(52) == 0) {
+		return true;
+	}
+	if (first < FIRST_BIT || count == 0 || first - FIRST_BIT + count > INTERVAL_EXTENTS) {
+		return false;
+	}
+	const uint32_t base = r.page / 8 / INTERVAL_EXTENTS * INTERVAL_EXTENTS + first - FIRST_BIT;
+	for (uint32_t k = 0; k < count; k++) {
+		marked.insert((static_cast<uint64_t>(r.file) << 32) | (base + k));
+	}
+	return true;
+}
+
 void LogTailReader::ForEach(const std::function<void(const LogRecord &)> &visit) const {
 	LogTailCursor cursor(*this);
 	LogRecord record;

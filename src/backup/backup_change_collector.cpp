@@ -1665,7 +1665,7 @@ public:
 				at = FetchWindow(at);
 			}
 		} catch (...) {
-			ReportWarmUpErrors({std::current_exception()});
+			ReportWarmUpErrors({std::current_exception()}, &said_error_);
 			at = works_;  // no more of it
 		}
 		fetched_to_.store(at, std::memory_order_release);
@@ -1714,13 +1714,14 @@ public:
 		if (stretches > 0 && window_stretches_ < window.stretches) {
 			window_stretches_ *= 2;
 		}
-		uint64_t extents = FetchAhead(context_, new_store_, newer);
+		uint64_t extents = FetchAhead(context_, new_store_, newer, 0, &said_error_);
 		if (before_) {
-			extents += FetchAhead(context_, *old_store_, older);
+			extents += FetchAhead(context_, *old_store_, older, 0, &said_error_);
 		}
 		if (extents > 0 && !said_ahead_) {
 			said_ahead_ = true;
-			DUCKDB_LOG_DEBUG(context_, "mssql_backup_table_changes: pages read ahead, a first window of %llu extents",
+			DUCKDB_LOG_DEBUG(context_,
+							 "mssql_backup_table_changes: pages read ahead, extents in the first window: %llu",
 							 static_cast<unsigned long long>(extents));
 		}
 		return at;
@@ -2589,7 +2590,8 @@ private:
 	//! The next window's stretches (ReadAheadWindow), under fetch_lock_: few at first, for a LIMIT.
 	size_t window_stretches_ = 8;
 	bool said_ahead_ = false;
-	uint64_t works_ = 0;  // the list's length
+	std::atomic<bool> said_error_{false};  // one WARNING for all the windows (ReportWarmUpErrors)
+	uint64_t works_ = 0;				   // the list's length
 
 	void AddSegment(bool old_side, size_t partition, WorkKind kind, ChangeCause cause) {
 		const auto &pages = *(old_side ? before_ : &now_)->cursors[partition].pages;

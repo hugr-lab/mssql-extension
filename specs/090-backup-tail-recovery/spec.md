@@ -1435,7 +1435,8 @@ log backups (R§8 phase 4 stays out).
       - the extents the operations marked before the newer state's end (LOP_SET_BITS in LCX_ML_MAP: the bit, less 32, is the extent's place in the
         map page's interval) must all be carried, else the step's pages are unknown as before, said in the log.
       A first call over a window reads each of its log backups' data whole (its headers alone are kept): the price of a
-      step that was not read at all before.
+      step that was not read at all before. Not again where a state's version read it: one on either state's path keeps
+      its pages' headers for its chain map, and the step takes them from there (review of #887).
       In no pair of the fixture do the *rows* need the carried pages -- a load's pages are new to the table, or its
       catalog row moves --; they are what says a table was not touched, and `est_pages`.
       Fixed with it: with the step's pages not known (a log backup missing, say), `mssql_backup_changed_tables` asked
