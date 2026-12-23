@@ -78,8 +78,7 @@ std::vector<LobMapEntry> ParseLobMap(const uint8_t *data, size_t size, const std
 		LobMapEntry e;
 		e.column_id = r.U32(at);
 		const uint8_t form = r.U8(at + 4);
-		if (form < static_cast<uint8_t>(OffRowForm::RowOverflow) ||
-			form > static_cast<uint8_t>(OffRowForm::RootPointer)) {
+		if (form < static_cast<uint8_t>(OffRowForm::RowOverflow) || form > static_cast<uint8_t>(OffRowForm::File)) {
 			Refuse(what, "has an entry of form " + std::to_string(form));
 		}
 		e.form = static_cast<OffRowForm>(form);

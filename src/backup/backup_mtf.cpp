@@ -3,6 +3,7 @@
 #include "backup/backup_bytes.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace duckdb {
@@ -205,8 +206,8 @@ static uint64_t ReadBlockStreams(const RandomAccess &file, MtfBlock &block) {
 // differential comes in pieces), 4 a gap of zeros (+56 bytes long), 8 the end, the next block +4 bytes from it.
 // A backup of a TDE database WITH COMPRESSION or CHECKSUM carries the checkpoint files decrypted by the server and
 // flags those it decrypted with 0x10 in the kind (0x11); one WITH neither carries them as they lie on disk, encrypted,
-// with no flag. Measured on 2022 and 2025. What the tree holds -- the checkpoint files --
-// backup_checkpoint reads.
+// with no flag. Measured on 2022 and 2025. What the tree holds -- the checkpoint files -- backup_checkpoint reads. A
+// FILESTREAM filegroup's containers are carried the same way (E8), their files read by backup_filestream.
 static constexpr size_t CONTAINER_TREE_AT = 60;
 static constexpr size_t TREE_RECORD_BYTES = 64;	 // a record's fields read
 static constexpr uint16_t TREE_FILE = 1;
@@ -217,26 +218,61 @@ static constexpr uint16_t TREE_DECRYPTED = 0x10;  // a flag beside TREE_FILE
 
 static constexpr size_t TREE_PATH_AT = 60;
 static constexpr uint32_t TREE_PATH_MAX_BYTES = 2048;
+static constexpr uint64_t TREE_PIECE_UNIT = 4096;
 
-//! A file's piece, the tree record `r` at `at`, into `files` (its pieces come one after another).
-static void KeepContainerPiece(const RandomAccess &file, const ByteReader &r, uint64_t at,
-							   std::vector<ContainerFile> &files) {
+std::string FileStreamName::Text() const {
+	char text[24];
+	snprintf(text, sizeof(text), "%08x-%08x-%04x", vlf, block, slot);
+	return text;
+}
+
+//! Whether the file `path` is a FILESTREAM column's value: named by an LSN, 00000027-000001c8-003b.
+static bool ReadFileStreamName(const std::string &path, FileStreamName &name) {
+	static constexpr size_t LENGTH = 22;
+	if (path.size() <= LENGTH || (path[path.size() - LENGTH - 1] != '\\' && path[path.size() - LENGTH - 1] != '/')) {
+		return false;
+	}
+	uint64_t parts[3] = {0, 0, 0};
+	size_t part = 0;
+	for (size_t i = 0; i < LENGTH; i++) {
+		const char c = path[path.size() - LENGTH + i];
+		if (i == 8 || i == 17) {
+			if (c != '-') {
+				return false;
+			}
+			part++;
+			continue;
+		}
+		const int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+		if (digit < 0) {
+			return false;
+		}
+		parts[part] = parts[part] << 4 | static_cast<uint64_t>(digit);
+	}
+	name.vlf = static_cast<uint32_t>(parts[0]);
+	name.block = static_cast<uint32_t>(parts[1]);
+	name.slot = static_cast<uint16_t>(parts[2]);
+	return true;
+}
+
+//! A file's piece, the tree record `r` at `at`, into `block` (a file's pieces come one after another).
+static void KeepContainerPiece(const RandomAccess &file, const ByteReader &r, uint64_t at, MtfBlock &block) {
 	ContainerPiece piece;
 	piece.file_offset = r.U64(16);
 	piece.data_offset = at + r.U32(56);
 	piece.length = r.U32(52);
-	if (piece.length == 0) {
+	const uint64_t size = r.U64(8);
+	const bool empty = piece.length == 0;
+	if (empty && size != 0) {
 		return;
 	}
 	const uint32_t name_bytes = r.U32(44);
 	if (name_bytes > TREE_PATH_MAX_BYTES || name_bytes % 2 != 0 || TREE_PATH_AT + name_bytes > r.U32(56)) {
+		if (empty) {
+			return;
+		}
 		throw FormatError(Where(file, at) + ": a PH6S file record's path of " + std::to_string(name_bytes) +
 						  " bytes does not fit its header");
-	}
-	const uint64_t size = r.U64(8);
-	if (piece.file_offset > size || piece.length > size - piece.file_offset) {
-		throw FormatError(Where(file, at) + ": a PH6S file record's piece leaves its " + std::to_string(size) +
-						  "-byte file");
 	}
 	auto name = ReadExact(file, at + TREE_PATH_AT, name_bytes, "a PH6S file record's path");
 	std::string path;
@@ -244,6 +280,37 @@ static void KeepContainerPiece(const RandomAccess &file, const ByteReader &r, ui
 	for (size_t i = 0; i < name.size() && (name[i] != 0 || name[i + 1] != 0); i += 2) {
 		path += name[i + 1] == 0 && name[i] < 0x80 ? static_cast<char>(name[i]) : '?';
 	}
+	FileStreamPiece value;
+	const bool file_stream = ReadFileStreamName(path, value.name);
+	if (empty && !file_stream) {
+		return;
+	}
+	// A FILESTREAM file's last piece is padded to 4 KB, the padding counted in its length (a checkpoint file's is not).
+	if (file_stream && piece.file_offset <= size && piece.length > size - piece.file_offset &&
+		piece.length % TREE_PIECE_UNIT == 0 && piece.length - (size - piece.file_offset) < TREE_PIECE_UNIT) {
+		piece.length = size - piece.file_offset;
+	}
+	if (!file_stream && (piece.file_offset > size || piece.length > size - piece.file_offset)) {
+		if (path.size() < 6 || path.compare(path.size() - 6, 6, ".hkckp") != 0) {
+			return;	 // a file no reader asks for (a FILESTREAM container's own): no reason not to open the backup
+		}
+		throw FormatError(Where(file, at) + ": a PH6S file record's piece leaves its " + std::to_string(size) +
+						  "-byte file");
+	}
+	if (file_stream) {
+		// One that does not fit its file is kept as it says: FileStreams::Find refuses that value alone.
+		value.length = static_cast<uint32_t>(piece.length);
+		value.size = size;
+		value.file_offset = piece.file_offset;
+		value.data_offset = piece.data_offset;
+		value.path_hash = 14695981039346656037ULL;
+		for (const char c : path) {
+			value.path_hash = (value.path_hash ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
+		}
+		block.file_streams.push_back(value);
+		return;
+	}
+	auto &files = block.container_files;
 	if (files.empty() || files.back().path != path) {
 		files.emplace_back();
 		files.back().path = std::move(path);
@@ -281,7 +348,7 @@ static uint64_t ReadContainerTree(const RandomAccess &file, MtfBlock &block) {
 			}
 			next = at + header + r.U32(52);
 			if (kind == TREE_FILE && next <= size) {
-				KeepContainerPiece(file, r, at, block.container_files);
+				KeepContainerPiece(file, r, at, block);
 			}
 		} else if (kind == TREE_GAP) {
 			next = at + r.U32(56);

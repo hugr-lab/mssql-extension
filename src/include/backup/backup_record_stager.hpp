@@ -126,6 +126,11 @@ public:
 	void PendingValuesAsNull(bool on) {
 		pending_as_null_ = on;
 	}
+	//! PendingValuesAsNull for FILESTREAM values alone (UnreadableFileError): a change listing's, which a page not read
+	//! still refuses.
+	void UnreadFilesAsNull(bool on) {
+		files_as_null_ = on;
+	}
 	//! Values read as NULL so since the stager was made, and the first one's error.
 	idx_t PendingValues() const {
 		return pending_values_;
@@ -417,6 +422,7 @@ private:
 	//! An Append threw after staging part of a row; cleared by BeginChunk.
 	bool spoiled_ = false;
 	bool pending_as_null_ = false;
+	bool files_as_null_ = false;
 	idx_t pending_values_ = 0;
 	std::string first_pending_;
 	idx_t unreadable_values_ = 0;

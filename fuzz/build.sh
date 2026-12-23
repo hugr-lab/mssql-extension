@@ -301,6 +301,7 @@ BACKUP="${REPO}/src/backup"
 BACKUP_SRCS=(
 	"${BACKUP}/backup_bytes.cpp"
 	"${BACKUP}/backup_mtf.cpp"
+	"${BACKUP}/backup_filestream.cpp"
 	"${BACKUP}/backup_set.cpp"
 	"${BACKUP}/backup_container.cpp"
 	"${BACKUP}/backup_crypto.cpp"

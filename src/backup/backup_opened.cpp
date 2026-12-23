@@ -923,7 +923,12 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 			s.container = &c;
 		}
 		pages->streams.push_back(s);
+		for (const auto &block : f.layout.blocks) {
+			pages->files.Add(f.Stream(), block.file_streams);
+		}
 	}
+	pages->files.Finish();
+	pages->files.SetBase(options.base_files);
 	PageIndexOptions index_options;
 	// A differential's pass 1 is ranked from its own DCM (DQ-41 revisited) -- a striped one's searched, its
 	// extents the DCM set of its data files --, its later passes mapped by their headers (D4a).
@@ -1161,6 +1166,7 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 			// version's, the version before it on its path; its data section over its base's pages.
 			base_->EnsureTables(context, sweep);
 			options.base = &base_->Pages().index;
+			options.base_files = &base_->Pages().files;
 			options.log_extents = IsLogVersion();
 		}
 		const std::string path = headers_->Path(headers_->families.front()->file);
@@ -3030,6 +3036,9 @@ bool OpenedBackup::Reweigh() {
 	std::lock_guard<std::mutex> weighing(weigh_lock_);
 	size_t bytes = 64 * 1024 * headers_->families.size();
 	for (const auto &f : headers_->families) {
+		for (const auto &block : f->layout.blocks) {
+			bytes += block.file_streams.capacity() * sizeof(FileStreamPiece);
+		}
 		if (f->container) {
 			bytes += 4 * 1024 * 1024 + f->chain.checkpoints.size() * 64 + f->seek.size() * 32;
 		}
@@ -3042,7 +3051,7 @@ bool OpenedBackup::Reweigh() {
 		tables = tables_.get();
 	}
 	if (pages) {
-		bytes += pages->index.MemoryBytes() + pages->allocation->MemoryBytes();
+		bytes += pages->index.MemoryBytes() + pages->allocation->MemoryBytes() + pages->files.MemoryBytes();
 	}
 	if (tables) {
 		const size_t rows = tables->allocation_units.size() + tables->rowsets.size() + tables->objects.size() +

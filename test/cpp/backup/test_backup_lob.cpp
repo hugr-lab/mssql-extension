@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "backup/backup_filestream.hpp"
 #include "backup/backup_lob.hpp"
 #include "backup/columnstore/cs_container.hpp"
 
@@ -206,11 +207,131 @@ std::string Read(Pages &p, const std::string &root, uint64_t max_bytes = 1 << 20
 	return ReadLobValue(p.Fetch(), root, UNIT, "the test value", max_bytes);
 }
 
+// Spec 101 E8: a FILESTREAM value's 48-byte pointer, its file in pieces of a backup and of the one under it.
+void FileStreamValues() {
+	const std::string bytes = "0123456789abcdefghij";
+	MemoryAccess file("files", reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+	auto name = [](uint16_t slot) {
+		FileStreamName n;
+		n.vlf = 0x27;
+		n.block = 0x1c8;
+		n.slot = slot;
+		return n;
+	};
+	auto piece = [&](uint16_t slot, uint64_t size, uint64_t offset, uint32_t length, uint64_t at) {
+		FileStreamPiece f;
+		f.name = name(slot);
+		f.size = size;
+		f.file_offset = offset;
+		f.length = length;
+		f.data_offset = at;
+		return f;
+	};
+	FileStreams full, diff;
+	// 1 in two pieces out of order, 2 empty, 3 with a gap, 4 cut short, 5 in both.
+	full.Add(file, {piece(1, 10, 6, 4, 6), piece(1, 10, 0, 6, 0), piece(2, 0, 0, 0, 0), piece(3, 9, 5, 4, 0),
+					piece(3, 9, 0, 4, 0), piece(4, 9, 0, 4, 0), piece(5, 3, 0, 3, 0)});
+	full.Finish();
+	diff.Add(file, {piece(5, 2, 0, 2, 10), piece(6, 3, 0, 3, 12)});
+	diff.Finish();
+	diff.SetBase(&full);
+	auto pointer = [](uint16_t slot) {
+		std::string r;
+		Append(r, 3, 4);
+		r.append(32, '\0');
+		Append(r, 0x27, 4);
+		Append(r, 0x1c8, 4);
+		Append(r, slot, 4);
+		return r;
+	};
+	Pages none;
+	auto walk = [&](const std::string &at, const FileStreams *files, LobWalk mode, uint64_t &length,
+					uint64_t max = 1 << 20) {
+		MapSink sink;
+		LobUnits units;
+		units.files = files;
+		length = WalkLob(none.Fetch(),
+						 ParseOffRowPointer(reinterpret_cast<const uint8_t *>(at.data()), at.size(), "the test value"),
+						 units, mode, max, "the test value", sink)
+					 .length;
+		return sink.data;
+	};
+	uint64_t n = 0;
+	Check(name(0x3b).Text() == "00000027-000001c8-003b", "a FILESTREAM file's name");
+	Check(walk(pointer(1), &full, LobWalk::Assemble, n) == "0123456789" && n == 10, "a file in two pieces");
+	Check(walk(pointer(1), &full, LobWalk::MapOnly, n).empty() && n == 10, "its length alone, nothing read");
+	Check(walk(pointer(2), &full, LobWalk::Assemble, n).empty() && n == 0, "an empty file");
+	Check(
+		walk(pointer(5), &diff, LobWalk::Assemble, n) == "ab" && walk(pointer(6), &diff, LobWalk::Assemble, n) == "cde",
+		"a differential's own file, not its full's of the name");
+	Check(walk(pointer(1), &diff, LobWalk::Assemble, n) == "0123456789", "a file the differential does not carry");
+	auto unread = [&](uint16_t slot, const FileStreams *files, const std::string &want, uint64_t max = 1 << 20) {
+		std::string e;
+		try {
+			walk(pointer(slot), files, LobWalk::Assemble, n, max);
+		} catch (UnreadablePageError &x) {
+			e = x.what();
+		}
+		Check(e.find(want) != std::string::npos, "that value alone unread: " + e);
+	};
+	unread(3, &full, "in one run of pieces (byte 4)");
+	unread(4, &full, "carries 4 bytes of its FILESTREAM file 00000027-000001c8-0004, not 9");
+	// Of one LSN: two paths are two files, neither read (1; 2 with other sizes; two empty ones, 3, are one value).
+	auto other = [&](FileStreamPiece f) {
+		f.path_hash = 1;
+		return f;
+	};
+	FileStreams two;
+	two.Add(file, {piece(1, 4, 0, 4, 0), other(piece(1, 4, 0, 4, 4)), piece(2, 0, 0, 0, 0), other(piece(2, 4, 0, 4, 4)),
+				   piece(3, 0, 0, 0, 0), other(piece(3, 0, 0, 0, 0))});
+	two.Finish();
+	unread(1, &two, "carries two files named 00000027-000001c8-0001");
+	unread(2, &two, "carries two files named 00000027-000001c8-0002");
+	Check(walk(pointer(3), &two, LobWalk::Assemble, n).empty() && n == 0, "two empty files of one LSN");
+	// One path is one file, its last whole copy: 1 the same again, 2 grown and in pieces, 3 its later copy cut short,
+	// 4 once empty, 5 no copy whole, 6 the later copy of another size cut short: not the older bytes in silence.
+	FileStreams twice;
+	twice.Add(file, {piece(1, 4, 0, 4, 0), piece(1, 4, 0, 4, 4), piece(2, 3, 0, 3, 0), piece(2, 5, 0, 3, 10),
+					 piece(2, 5, 3, 2, 13), piece(3, 4, 0, 4, 0), piece(3, 4, 0, 2, 10), piece(4, 0, 0, 0, 0),
+					 piece(4, 2, 0, 2, 6), piece(5, 6, 0, 4, 0), piece(5, 6, 0, 4, 10), piece(6, 4, 0, 4, 0),
+					 piece(6, 8, 0, 4, 0)});
+	twice.Finish();
+	auto read = [&](const FileStreams &files, uint16_t slot) {
+		return walk(pointer(slot), &files, LobWalk::Assemble, n);
+	};
+	Check(read(twice, 1) == "4567" && n == 4, "a file carried twice, its last copy");
+	Check(read(twice, 2) == "abcde" && n == 5, "a file carried again after it grew");
+	Check(read(twice, 3) == "0123", "a file whose later copy is cut short");
+	Check(read(twice, 4) == "67", "a file carried empty, then with its bytes");
+	unread(5, &twice, "in one run of pieces (byte 4)");
+	unread(6, &twice, "in one run of pieces (byte 4)");
+	// Striped, the pieces added stripe by stripe: 1 one copy over both, 2 two copies, one of them whole in a stripe, 3
+	// two copies over both, 4 of two sizes.
+	const std::string more = "0123456789abcdefghij";
+	MemoryAccess stripe("stripe", reinterpret_cast<const uint8_t *>(more.data()), more.size());
+	FileStreams striped;
+	striped.Add(file, {piece(1, 8, 4, 4, 4), piece(2, 8, 4, 4, 14), piece(2, 8, 0, 8, 0), piece(3, 8, 0, 4, 0),
+					   piece(3, 8, 0, 4, 0), piece(4, 8, 0, 8, 0)});
+	striped.Add(stripe, {piece(1, 8, 0, 4, 0), piece(2, 8, 0, 4, 10), piece(3, 8, 4, 4, 4), piece(3, 8, 4, 4, 4),
+						 piece(4, 4, 0, 4, 0)});
+	striped.Finish();
+	Check(read(striped, 1) == "01234567", "a file over two stripes");
+	Check(read(striped, 2) == "01234567", "a copy whole in one stripe, none of the other's pieces");
+	Check(read(striped, 3) == "01234567", "a file carried twice over two stripes");
+	unread(4, &striped, "in one run of pieces (byte 8)");
+	unread(7, &diff, "does not carry its FILESTREAM file 00000027-000001c8-0007");
+	unread(1, nullptr, "is not read here");
+	unread(1, &full, "more than the 9 a value holds", 9);
+	const std::string shorter = pointer(1).substr(0, 47);
+	Check(!ErrorOf([&]() { walk(shorter, &full, LobWalk::Assemble, n); }).empty(), "a pointer of 47 bytes refused");
+}
+
 }  // namespace
 
 int main() {
 	std::cout << "LOB trees (spec 085 PR 2b step 6)" << std::endl;
 	Pages p;
+	FileStreamValues();
 	p.pages[100] = TextPage(100, {Data("hello"), Data("abc")});
 	p.pages[101] = TextPage(101, {Internal({{5, 100, 0}, {8, 100, 1}})});
 

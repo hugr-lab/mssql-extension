@@ -300,7 +300,7 @@ Results:
 
 ## Parts 2-5 (outlines; each measured before it is specified)
 
-- **Part 2 -- FILESTREAM, full-text and In-Memory OLTP files.** *Measured 2026-12-21 (E4); step A built (such a
+- **Part 2 -- FILESTREAM, full-text and In-Memory OLTP files.** *FILESTREAM measured and built 2026-12-23 (E8). In-Memory OLTP measured 2026-12-21 (E4); step A built (such a
   database's backups read, its memory-optimized tables listed, not read), step B specified (§ Part 2 step B).* The
   outline was:
   read the disk-based tables and refuse by name the tables stored in those files, after measuring the file list,
@@ -833,14 +833,7 @@ no output). A count leaving it shorter than a header is no block.
 - **Its indexes** list no included column but in index 1 (a clustered columnstore's). This is
   `sys.index_columns`' own filter (`sysschobjs.status2` 0x8, OBJTAB2_HEKATON): sysiscols holds every column of the row
   as included. Measured against the golden; `compare_catalog.py` finds 0 differences on the fixture.
-- **FILESTREAM, until a sample from Windows.** A FILESTREAM column's in-row value points to its file. Not read:
-  - a user table with a FILESTREAM column (syscolpars status 0x20, `sys.columns.is_filestream`'s bit: the catalog's
-    definition, not measured);
-  - in a database with an FD filegroup, a user table with any varbinary(max) column.
-
-  System and internal tables hold none, and recovery's pass 1 needs theirs (sysobjvalues).
-
-  Never a pointer's bytes read as a value.
+- **FILESTREAM.** A table with a FILESTREAM column was not read until a sample from Windows: E8 reads it.
 
 **The log.**
 - `LogOperationName` names 0x92, 0xE6 and 0xE9.
@@ -1088,7 +1081,7 @@ lane; the lane's stored 2017, 2019 and 2022 backups of `in_memory` read here to 
 7. *Measured (E5):* a new root's GUID is not logged: chain mode keeps the base's root (B4).
 8. *Measured (E5):* an In-Memory transaction open across a backup is not in it.
 9. The root states other than 4 and 5; 2017 / 2019's block magic and CKPT version.
-10. FILESTREAM: its container's SFIN type and tree, and the column bit 0x20, from a Windows sample.
+10. *Measured (E8):* FILESTREAM: its container's SFIN type and tree, and the column bit 0x20.
 
 **Not in part 2:** pre-2008 full-text files.
 
@@ -1228,6 +1221,58 @@ on 2019 and 2025 (two fulls, four bulk-logged logs, two of them after another ch
 server's. A bulk load of 40,000 rows in a log backup during the change, on 2019 and 2025: count and sums the server's; the
 old DEK's pages in that log (7 in 2019's) were no live table's, so a live row under a log's earlier DEK is covered by the
 unit test alone. Not measured: 2017 (its image does not start under emulation here, and the oracle lane holds no key).
+
+## E8 -- FILESTREAM, as built (2026-12-23, SQL Server 2022 16.0.4255.1 on Windows)
+
+The sample (`test/backup/gen/filestream_windows.sql`, made by hand on a Windows server): a table with a FILESTREAM column
+beside an ordinary `varbinary(max)`, a FileTable, an ordinary table; a full, plain and compressed, then changes, a log
+backup and a differential, plain and compressed. Before E8 none of its backups opened, not for `mssql_backup_info` either.
+
+**The files.** The FD filegroup's container is SFIN type 7, as an FX one's, and its files lie in the same PH6S tree (E4):
+- the path is `\<rowset GUID>\<column GUID>\<LSN>`, the LSN as `00000027-000001c8-003b`. The GUIDs are the last,
+  variable column of the rowset's sysrowsets row and of the column's sysrscols row;
+- a file's pieces are cut where the tree passes a 1 MB boundary;
+- **a file's last piece is padded to 4 KB, the padding counted in its length** (+52), where a checkpoint file's is not:
+  what the walk refused;
+- an empty value has a file of 0 bytes, a NULL none;
+- the full and the differential of this small database each carry every file, unchanged ones too; a log backup carries
+  those made since the one before it. A name in a log backup's tree has other bytes after its zero, not read;
+- **a log backup can carry one file twice**: a file made through a FileTable's share, its path, size and bytes the same.
+
+**The row.** The value is a complex variable column of 48 bytes: u32 3 first, and at +36 the LSN that names its file
+(u32, u32, u16). `sys.columns.is_filestream` is syscolpars status 0x20, as assumed. An UPDATE writes a file of another
+name, so the record changes with the value.
+
+**Built.** `ReadContainerTree` keeps the FILESTREAM files apart from a checkpoint's, by the LSN of their name, 56 bytes a
+piece, its path as a hash. `FileStreams` (`backup_filestream`) finds a file in the backup, else in the one under it (a
+differential's full, the version before a log backup on its path). `WalkLob` reads one as `OffRowForm::File`, so the scan,
+the change listing and the `_mssql_lob` map take it as any off-row value.
+- A file no backup of the path carries whole, or one past 2^31 - 1 bytes, leaves its value NULL with a WARNING, its row
+  read; `fuzzy := 'error'` refuses the table.
+- The change listing does the same, whatever columns it is asked for: its values' files are read with the row.
+- It tells a FILESTREAM value by its file's name, not its bytes. A file changed in place under its name (a FileTable's,
+  through the share) is told by the row's other columns alone; its size and times changed in the measured case.
+- A record that does not fit its file leaves that one value unread, not the backup; a file of another name than an LSN
+  (the container's own) is passed over.
+- One path carried more than once is one file: a whole copy is read, the last of its stream. Copies of two sizes are
+  read as the last where they lie in one stream; in two stripes, or with the last cut short, the value is unread, nothing
+  saying which is the row's. Two paths of one LSN are neither read (not seen; two empty files are an empty value).
+
+**Compared:** every row of the three tables equal to the server's, from the full, the compressed full, the full and either
+differential, and the log version of either log backup; every header field equal to RESTORE's.
+
+**A second sample** (same server, 2026-12-23; kept out of the repository, 13 MB for the full and the log), with a full striped over
+two files, two FILESTREAM filegroups, one of two containers, PAGE and ROW compressed partitioned tables with a partition
+switched out, a TDE full, and between the full and the differential a value appended to through SqlFileStream (a file of
+another name), a FileTable's file appended to in place and one made through the share. Six tables read as the full, the
+full and the differential, the log version and the TDE full, the full and the TDE full with recovery too: all 36 equal to the server's rows, the
+file carried twice being what the first reading missed. The change listing has the right numbers of each change. The server
+refuses `.WRITE` on a FILESTREAM column.
+
+**Not measured:** other server versions; how a striped log backup lays out a file carried twice; a file changed in place whose row the change listing has to tell by it alone.
+
+**Open:** the walk reads each file's record (two small reads) and keeps 56 bytes a piece (twice), on every open: a container of
+millions of files takes long over the network, `mssql_backup_info` included.
 
 ## Plan: what is left to read (2026-12-23)
 

@@ -18,6 +18,7 @@
 #include "backup/backup_catalog_model.hpp"
 #include "backup/backup_container.hpp"
 #include "backup/backup_files.hpp"
+#include "backup/backup_filestream.hpp"
 #include "backup/backup_fuzzy.hpp"
 #include "backup/backup_history.hpp"
 #include "backup/backup_in_memory_table.hpp"
@@ -195,6 +196,8 @@ struct OpenedPages {
 	PageIndex index;
 	std::unique_ptr<AllocationMap> allocation;
 	std::unique_ptr<PageStore> store;
+	//! Its FILESTREAM columns' values' files, over its base's (spec 101 E8).
+	FileStreams files;
 };
 
 //! Spec 090 C3's speed-ups (PR 6): the pages a log backup's data section carries (BULK_LOGGED's extents, whole ones,
@@ -219,6 +222,8 @@ struct OpenPagesOptions {
 	//! Task 24 (D12): a differential's pages over these, its full's (chain checked by the caller):
 	//! its own passes win, liveness from the overlaid allocation pages. Must outlive the pages.
 	const PageIndex *base = nullptr;
+	//! And its files (OpenedPages::files), set with it.
+	const FileStreams *base_files = nullptr;
 	//! Spec 090 C2a: a log backup's data section over `base` -- the version before it on a log version's path --, as
 	//! a differential's pages are over its full's: under BULK_LOGGED the extents its bulk operations changed, as the
 	//! log backup copied them, and their GAM intervals' allocation pages (spec 090 D12, measured on bulk_logged).

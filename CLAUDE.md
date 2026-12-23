@@ -33,6 +33,8 @@ src/
                         # backup_crypto (spec 087: PVK / PFX / PEM keys, the unwrap, AES / 3DES CBC; OpenSSL) +
                         # backup_key_secret [DuckDB] (the mssql_backup_key secret, D3's selection; a computed
                         # key through duckdb-ext-common's secret_compute, D11-D14),
+                        # backup_filestream (spec 101 E8: FILESTREAM values, files of the PH6S tree by the LSN their rows'
+                        # 48-byte pointer names, OffRowForm::File; sample made on Windows by hand, gen/filestream_windows.sql),
                         # backup_checkpoint / _in_memory / _in_memory_value / _in_memory_table (spec 101 part 2 step B-1: memory-optimized
                         # tables -- the root and the checkpoint files; LOP_HK's operations and the row struct; a value of an older
                         # type converted as the server does; a table's live rows, checkpoint plus tail),
@@ -173,7 +175,7 @@ test/
   data/backup/          # Synthetic backup samples + golden RESTORE HEADERONLY/LABELONLY/FILELISTONLY,
                         # made by generate.sh on a throwaway container. Never commit a backup of
                         # any other instance (spec 085 T4); .gitignore admits only this directory's .bak and its switch_in/, lob_changes/,
-                        # open_tail/, history_break/, lake_identity/, lake_ddl/, lake_partitions/, lake_modes/, lake_history/, bulk_logged/, init_over/, torn_page/, torn_page_tde/, tde_regenerate/, clr/, clr_types/, sparse/, tail_window/, in_memory/, in_memory_tde/, in_memory_alter/, in_memory_cci/, ddl_window/, undo_window/, columnstore_window/, variant/, datetime2/, vector/, json/, xml/, columnstore/, undo_keys/, row_window/, page_window/, xml_window/, chain/, chain_bulk/, chain_open_ddl/, bulk_rows/, sets/, keys/, stripe_tail/, stripe_trunc/, boot_change/, tde_tail/, moves/, chain_fulls/, chain_shapes/, chain_damaged/, versioned_chain/, iam_moves/, vardecimal/, xml_compression/, table_kinds/, adr/, adr_on/, adr_columnstore/ and encryption/ (databases of their own;
+                        # open_tail/, history_break/, lake_identity/, lake_ddl/, lake_partitions/, lake_modes/, lake_history/, bulk_logged/, init_over/, torn_page/, torn_page_tde/, tde_regenerate/, clr/, clr_types/, sparse/, tail_window/, in_memory/, in_memory_tde/, in_memory_alter/, in_memory_cci/, ddl_window/, undo_window/, columnstore_window/, variant/, datetime2/, vector/, json/, xml/, filestream/, columnstore/, undo_keys/, row_window/, page_window/, xml_window/, chain/, chain_bulk/, chain_open_ddl/, bulk_rows/, sets/, keys/, stripe_tail/, stripe_trunc/, boot_change/, tde_tail/, moves/, chain_fulls/, chain_shapes/, chain_damaged/, versioned_chain/, iam_moves/, vardecimal/, xml_compression/, table_kinds/, adr/, adr_on/, adr_columnstore/ and encryption/ (databases of their own;
                         # encryption/ holds spec 087's test-only certificates, their PVKs and their public password)
 docs/                   # Architecture documentation (see docs/architecture.md)
 docker/                 # SQL Server container and Linux CI build

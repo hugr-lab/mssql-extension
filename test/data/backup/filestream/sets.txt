@@ -1,0 +1,4 @@
+filestream_full|filestream_full.bak
+filestream_full_xpress|filestream_full_xpress.bak
+filestream_diff|filestream_diff.bak
+filestream_log|filestream_log.bak

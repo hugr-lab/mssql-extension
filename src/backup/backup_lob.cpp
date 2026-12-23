@@ -1,5 +1,7 @@
 #include "backup/backup_lob.hpp"
 
+#include "backup/backup_filestream.hpp"
+
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_record.hpp"
 #include "backup/backup_versions.hpp"
@@ -23,6 +25,8 @@ constexpr size_t ROOT_HEADER = 12;
 constexpr size_t ROOT_LINK = 12;
 constexpr size_t ROW_OVERFLOW_SIZE = 24;
 constexpr size_t ROOT_POINTER_SIZE = 16;
+constexpr size_t FILE_POINTER_SIZE = 48;
+constexpr size_t FILE_POINTER_NAME_AT = 36;
 constexpr uint16_t FRAGMENT_SMALL_ROOT = 0;
 constexpr uint16_t FRAGMENT_INTERNAL = 2;
 constexpr uint16_t FRAGMENT_DATA = 3;
@@ -380,12 +384,48 @@ OffRowPointer ParseOffRowPointer(const uint8_t *bytes, size_t size, const std::s
 		p.length = ascending;
 		return p;
 	}
+	if (size == FILE_POINTER_SIZE && r.U32(0) == 3) {
+		p.form = OffRowForm::File;
+		return p;
+	}
 	throw FormatError("backup: " + what + " is an off-row value of " + std::to_string(size) + " bytes and kind " +
 					  std::to_string(kind) + ", which is none of the forms the reader knows");
 }
 
+FileStreamName FileNameOf(const OffRowPointer &pointer) {
+	const ByteReader r(pointer.bytes, pointer.size, "a FILESTREAM value's pointer");
+	FileStreamName name;
+	name.vlf = r.U32(FILE_POINTER_NAME_AT);
+	name.block = r.U32(FILE_POINTER_NAME_AT + 4);
+	name.slot = r.U16(FILE_POINTER_NAME_AT + 8);
+	return name;
+}
+
+//! WalkLob of a FILESTREAM value.
+static LobValue WalkFile(const OffRowPointer &pointer, const LobUnits &units, LobWalk mode, uint64_t max_bytes,
+						 const std::string &what, LobSink &sink) {
+	const FileStreamName name = FileNameOf(pointer);
+	LobValue value;
+	std::string why = "its FILESTREAM file " + name.Text() + " is not read here";
+	if (!units.files || !units.files->Find(name, value.length, why)) {
+		throw UnreadableFileError("backup: " + what + ": " + why);
+	}
+	if (value.length > max_bytes) {
+		throw UnreadableFileError("backup: " + what + "'s FILESTREAM file " + name.Text() + " is of " +
+								  std::to_string(value.length) + " bytes, more than the " + std::to_string(max_bytes) +
+								  " a value holds");
+	}
+	if (mode == LobWalk::Assemble) {
+		units.files->Read(name, [&sink](const uint8_t *data, size_t size) { sink.Data(data, size); });
+	}
+	return value;
+}
+
 LobValue WalkLob(const LobPageFetch &fetch, const OffRowPointer &pointer, const LobUnits &units, LobWalk mode,
 				 uint64_t max_bytes, const std::string &what, LobSink &sink) {
+	if (pointer.form == OffRowForm::File) {
+		return WalkFile(pointer, units, mode, max_bytes, what, sink);
+	}
 	Reader reader(fetch, mode, what, sink);
 	const ByteReader r(pointer.bytes, pointer.size, what.c_str());
 	LobValue value;
@@ -400,6 +440,8 @@ LobValue WalkLob(const LobPageFetch &fetch, const OffRowPointer &pointer, const 
 						  " bytes, more than the " + std::to_string(max_bytes) + " the reader takes");
 	}
 	switch (pointer.form) {
+	case OffRowForm::File:
+		break;	// above
 	case OffRowForm::RowOverflow:
 		reader.Child(ReadPagePointer(r, 16), r.U16(22), 0, pointer.length, 1, Expect{Expect::Leaf, 0, false});
 		value.length = pointer.length;
@@ -552,7 +594,8 @@ void ReadValuesLeavesAhead(const std::vector<std::string> &pointers, const LobPa
 			Mapped m;
 			m.pointer =
 				ParseOffRowPointer(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), "a value read ahead");
-			if (m.pointer.form != OffRowForm::RootPointer && m.pointer.length >= ahead.min_bytes) {
+			if (m.pointer.form != OffRowForm::RootPointer && m.pointer.form != OffRowForm::File &&
+				m.pointer.length >= ahead.min_bytes) {
 				mapped.push_back(std::move(m));
 			}
 		} catch (...) {
@@ -600,7 +643,7 @@ void ReadValuesLeavesAhead(const std::vector<std::string> &pointers, const LobPa
 LobPageFetch LeavesReadAhead(const LobPageFetch &fetch, const OffRowPointer &pointer, uint64_t length,
 							 const LobUnits &units, uint64_t max_bytes, const std::string &what,
 							 const LobLeavesAhead &ahead) {
-	if (!ahead.read || ahead.window_pages == 0 || length < ahead.min_bytes) {
+	if (!ahead.read || ahead.window_pages == 0 || length < ahead.min_bytes || pointer.form == OffRowForm::File) {
 		return fetch;
 	}
 	LeafPages map(ahead.read, std::numeric_limits<size_t>::max(), true);

@@ -1728,6 +1728,8 @@ flowchart BT
   opened --> hk["memory-optimized tables (spec 101 part 2)<br/>backup_checkpoint: the PH6S files, the root;<br/>backup_in_memory_table: checkpoint + the tail's LOP_HK,<br/>rows in an uncompressed record's form"]
   tail --> hk
   hk --> stager
+  opened --> fs["FILESTREAM files (spec 101 E8)<br/>backup_filestream: the PH6S tree's, by LSN,<br/>over the base's; read by WalkLob"]
+  fs --> stager
   rec090 --> store2["a second PageStore over the same PageIndex:<br/>recovered pages first, the tail's PFS bytes<br/>(recovery := true, ScanBindData::Store)"]
   store2 --> scan
 ```

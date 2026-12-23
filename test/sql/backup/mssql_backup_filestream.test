@@ -1,0 +1,188 @@
+# name: test/sql/backup/mssql_backup_filestream.test
+# description: Spec 101 E8: varbinary(max) FILESTREAM columns and a FileTable read from a backup -- each value a file of
+#              the FILESTREAM container the backup carries, named by the pointer its row holds. test/data/backup/filestream
+#              (SQL Server 2022 on Windows, test/backup/gen/filestream_windows.sql): a full, the same state compressed,
+#              then changes, a differential and a log backup, both compressed. The expected lengths and digests are of
+#              the server's own values.
+# group: [sql]
+
+require mssql
+
+query III
+SELECT table_name, decodable, row_count FROM mssql_backup_tables('test/data/backup/filestream/filestream_full.bak') WHERE type = 'U' ORDER BY 1;
+----
+docs	true	10
+files	true	5
+ordinary	true	200
+
+query IT
+SELECT column_name, duckdb_type FROM mssql_backup_columns('test/data/backup/filestream/filestream_full.bak') WHERE table_name = 'docs' AND column_name LIKE '%doc%' ORDER BY 1;
+----
+doc	BLOB
+inline_doc	BLOB
+
+# the full
+query ITIT
+SELECT id, note, octet_length(doc), md5(doc) FROM mssql_backup_scan('test/data/backup/filestream/filestream_full.bak', 'dbo', 'docs') ORDER BY id;
+----
+1	null	NULL	NULL
+2	empty	0	d41d8cd98f00b204e9800998ecf8427e
+3	one byte	1	7fc56270e7a70fa81a5935b72eacbe29
+4	small text	24	06074ac7831497f0f757c6fb540afeeb
+5	9000 bytes	9000	8e5a0a1c9030924eab88db968090079c
+6	1.5 MB	1573000	8b2040fe58a8d7a199e67913089dd1e0
+7	to be updated	17	408c124b8f590d983fc1633f5b4074a7
+8	to be deleted	19	1268a834439029439793e5823d7cd9e4
+9	to become null	19	7b25599bc03001e5f86ff7edba444de8
+10	null to value	NULL	NULL
+
+query TIT
+SELECT name, octet_length(file_stream), md5(file_stream) FROM mssql_backup_scan('test/data/backup/filestream/filestream_full.bak', 'dbo', 'files') ORDER BY name;
+----
+big.txt	180000	8daf73936d49ae110952e04dcb9b1619
+empty.bin	0	d41d8cd98f00b204e9800998ecf8427e
+folder	NULL	NULL
+hello.txt	17	70a3c3aa935e2a054d0656b6103792d8
+inside.txt	17	673d5a04aa6e2703dc1025f8412ab918
+
+# compressed
+query ITIT
+SELECT id, note, octet_length(doc), md5(doc) FROM mssql_backup_scan('test/data/backup/filestream/filestream_full_xpress.bak', 'dbo', 'docs') ORDER BY id;
+----
+1	null	NULL	NULL
+2	empty	0	d41d8cd98f00b204e9800998ecf8427e
+3	one byte	1	7fc56270e7a70fa81a5935b72eacbe29
+4	small text	24	06074ac7831497f0f757c6fb540afeeb
+5	9000 bytes	9000	8e5a0a1c9030924eab88db968090079c
+6	1.5 MB	1573000	8b2040fe58a8d7a199e67913089dd1e0
+7	to be updated	17	408c124b8f590d983fc1633f5b4074a7
+8	to be deleted	19	1268a834439029439793e5823d7cd9e4
+9	to become null	19	7b25599bc03001e5f86ff7edba444de8
+10	null to value	NULL	NULL
+
+query TIT
+SELECT name, octet_length(file_stream), md5(file_stream) FROM mssql_backup_scan('test/data/backup/filestream/filestream_full_xpress.bak', 'dbo', 'files') ORDER BY name;
+----
+big.txt	180000	8daf73936d49ae110952e04dcb9b1619
+empty.bin	0	d41d8cd98f00b204e9800998ecf8427e
+folder	NULL	NULL
+hello.txt	17	70a3c3aa935e2a054d0656b6103792d8
+inside.txt	17	673d5a04aa6e2703dc1025f8412ab918
+
+# its differential: a file it does not carry would be its full's
+query ITIT
+SELECT id, note, octet_length(doc), md5(doc) FROM mssql_backup_scan('test/data/backup/filestream/filestream_full.bak', 'dbo', 'docs', diff := 'test/data/backup/filestream/filestream_diff.bak') ORDER BY id;
+----
+1	null	NULL	NULL
+2	empty	0	d41d8cd98f00b204e9800998ecf8427e
+3	one byte	1	7fc56270e7a70fa81a5935b72eacbe29
+4	small text	24	06074ac7831497f0f757c6fb540afeeb
+5	9000 bytes	9000	8e5a0a1c9030924eab88db968090079c
+6	1.5 MB	1573000	8b2040fe58a8d7a199e67913089dd1e0
+7	to be updated	36	7b891e4e82131d9184c5e23d2ddb2302
+9	to become null	NULL	NULL
+10	null to value	22	9f7f47a15780705654c970e7342f0319
+11	new, 1.2 MB	1210000	b283911b3965f09b22a3efd12734fef4
+
+query TIT
+SELECT name, octet_length(file_stream), md5(file_stream) FROM mssql_backup_scan('test/data/backup/filestream/filestream_full.bak', 'dbo', 'files', diff := 'test/data/backup/filestream/filestream_diff.bak') ORDER BY name;
+----
+big.txt	180000	8daf73936d49ae110952e04dcb9b1619
+folder	NULL	NULL
+hello.txt	11	44997f87b891f89472b7f2bbe4e000c3
+inside.txt	17	673d5a04aa6e2703dc1025f8412ab918
+late.txt	20	c7c5f7279fb607352ab16945c785c98f
+
+# the version of the log backup: the files made since lie in it, the others in the full
+query ITIT
+SELECT id, note, octet_length(doc), md5(doc) FROM mssql_backup_scan('test/data/backup/filestream/filestream_*[lg].bak', 'dbo', 'docs', version := 2, recovery := true) ORDER BY id;
+----
+1	null	NULL	NULL
+2	empty	0	d41d8cd98f00b204e9800998ecf8427e
+3	one byte	1	7fc56270e7a70fa81a5935b72eacbe29
+4	small text	24	06074ac7831497f0f757c6fb540afeeb
+5	9000 bytes	9000	8e5a0a1c9030924eab88db968090079c
+6	1.5 MB	1573000	8b2040fe58a8d7a199e67913089dd1e0
+7	to be updated	36	7b891e4e82131d9184c5e23d2ddb2302
+9	to become null	NULL	NULL
+10	null to value	22	9f7f47a15780705654c970e7342f0319
+11	new, 1.2 MB	1210000	b283911b3965f09b22a3efd12734fef4
+
+query TIT
+SELECT name, octet_length(file_stream), md5(file_stream) FROM mssql_backup_scan('test/data/backup/filestream/filestream_*[lg].bak', 'dbo', 'files', version := 2, recovery := true) ORDER BY name;
+----
+big.txt	180000	8daf73936d49ae110952e04dcb9b1619
+folder	NULL	NULL
+hello.txt	11	44997f87b891f89472b7f2bbe4e000c3
+inside.txt	17	673d5a04aa6e2703dc1025f8412ab918
+late.txt	20	c7c5f7279fb607352ab16945c785c98f
+
+# What changed between the two: an UPDATE names another file.
+query TITI
+SELECT change_type, id, note, octet_length(doc) FROM mssql_backup_table_changes('test/data/backup/filestream/filestream_full.bak', 'dbo', 'docs', diff := 'test/data/backup/filestream/filestream_diff.bak') ORDER BY id, change_type;
+----
+update_postimage	7	to be updated	36
+update_preimage	7	to be updated	17
+delete	8	to be deleted	19
+update_postimage	9	to become null	NULL
+update_preimage	9	to become null	19
+update_postimage	10	null to value	22
+update_preimage	10	null to value	NULL
+insert	11	new, 1.2 MB	1210000
+
+# As a catalog.
+statement ok
+ATTACH 'test/data/backup/filestream/filestream_full.bak' AS fsb (TYPE mssql_backup);
+
+query II
+SELECT count(*), sum(octet_length(doc)) FROM fsb.dbo.docs WHERE id <> 6;
+----
+9	9080
+
+query I
+SELECT count(*) FROM fsb.dbo.ordinary;
+----
+200
+
+statement ok
+DETACH fsb;
+
+# A backup with one file's record changed: in `missing` row 7's file goes by another name; in `grown` row 5's says a
+# size of 5000 where its piece is longer. The backup opens, that value is NULL, its row read.
+statement ok
+COPY (SELECT content[1:6902004] || '\x2D\x00\x30\x00\x39\x00\x39\x00\x39\x00'::BLOB || content[6902015:] AS c FROM read_blob('test/data/backup/filestream/filestream_full.bak')) TO '{TEST_DIR}/filestream_missing.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content[1:5300232] || '\x88\x13\x00\x00\x00\x00\x00\x00'::BLOB || content[5300241:] AS c FROM read_blob('test/data/backup/filestream/filestream_full.bak')) TO '{TEST_DIR}/filestream_grown.bak' (FORMAT blob);
+
+query II
+SELECT id, octet_length(doc) FROM mssql_backup_scan('{TEST_DIR}/filestream_missing.bak', 'dbo', 'docs') WHERE id IN (5, 7, 8) ORDER BY id;
+----
+5	9000
+7	NULL
+8	19
+
+query II
+SELECT id, octet_length(doc) FROM mssql_backup_scan('{TEST_DIR}/filestream_grown.bak', 'dbo', 'docs') WHERE id IN (5, 7, 8) ORDER BY id;
+----
+5	NULL
+7	17
+8	19
+
+statement error
+SELECT id, octet_length(doc) FROM mssql_backup_scan('{TEST_DIR}/filestream_missing.bak', 'dbo', 'docs', fuzzy := 'error');
+----
+does not carry its FILESTREAM file 00000027-000001c8-0073 (fuzzy := 'error'
+
+# A change listing too: the row's change listed, its value NULL.
+query TII
+SELECT change_type, id, octet_length(doc) FROM mssql_backup_table_changes('{TEST_DIR}/filestream_missing.bak', 'dbo', 'docs', diff := 'test/data/backup/filestream/filestream_diff.bak') WHERE id IN (7, 8) ORDER BY id, change_type;
+----
+update_postimage	7	36
+update_preimage	7	NULL
+delete	8	19
+
+statement error
+SELECT change_type, id, doc FROM mssql_backup_table_changes('{TEST_DIR}/filestream_missing.bak', 'dbo', 'docs', diff := 'test/data/backup/filestream/filestream_diff.bak', fuzzy := 'error');
+----
+does not carry its FILESTREAM file 00000027-000001c8-0073 (fuzzy := 'error'

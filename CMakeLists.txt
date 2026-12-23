@@ -199,6 +199,7 @@ set(EXTENSION_SOURCES
     src/backup/backup_cd_record.cpp
     src/backup/backup_cd_writer.cpp
     src/backup/backup_checkpoint.cpp
+    src/backup/backup_filestream.cpp
     src/backup/backup_collation.cpp
     src/backup/backup_container.cpp
     src/backup/backup_crypto.cpp

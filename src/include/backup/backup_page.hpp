@@ -160,11 +160,20 @@ public:
 	UnreadablePageError(const std::string &message, const PageStore *store_) : PendingPageError(message, store_) {}
 };
 
+//! A FILESTREAM value whose file is not read (spec 101 E8): the backups do not carry it whole, or it is longer than a
+//! value holds. It lies on no page, so nothing but this value is in doubt.
+class UnreadableFileError : public UnreadablePageError {
+public:
+	explicit UnreadableFileError(const std::string &message) : UnreadablePageError(message, nullptr) {}
+};
+
 //! A value stored off row met on a Pending page by a stager that does not read it as NULL (fuzzy :=
 //! 'error'): told apart from a Pending page met elsewhere (an IAM page), whose refusal is worded otherwise.
 class PendingValueError : public PendingPageError {
 public:
-	PendingValueError(const std::string &message, const PageStore *store_) : PendingPageError(message, store_) {}
+	PendingValueError(const std::string &message, const PageStore *store_, bool file_ = false)
+		: PendingPageError(message, store_), file(file_) {}
+	bool file;	// an UnreadableFileError's: no page is in doubt
 };
 
 //! A live page with no copy of its own in a backup of one data pass: SQL Server 2017 under writes copies

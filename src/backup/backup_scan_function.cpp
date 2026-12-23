@@ -721,6 +721,7 @@ PartitionCursor BuildPartition(const ScanBindData &data, const CatalogPartition 
 	const PageStore &store = data.Store();
 	PartitionCursor cursor;
 	cursor.partition = &p;
+	cursor.off_row.files = &data.catalog->pages->files;
 	for (const auto &u : data.entry->units) {
 		if (u.unit.owner_id != p.rowset_id) {
 			continue;

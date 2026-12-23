@@ -576,8 +576,9 @@ bool RecordStager::UnlessPending(WALK &&walk) {
 		walk();
 		return true;
 	} catch (PendingPageError &e) {
-		if (!pending_as_null_) {
-			throw PendingValueError(e.what(), e.store);
+		const bool file = dynamic_cast<UnreadableFileError *>(&e) != nullptr;
+		if (!pending_as_null_ && !(file && files_as_null_)) {
+			throw PendingValueError(e.what(), e.store, file);
 		}
 		if (dynamic_cast<UnreadablePageError *>(&e)) {
 			if (unreadable_values_++ == 0) {
@@ -623,8 +624,8 @@ OffRowNeed RecordStager::PrepareRow(const RowRecord &row) {
 		}
 		p.off_row = true;
 		p.pointer = ParseOffRowPointer(v.data, v.size, c.name);
-		if (p.pointer.form == OffRowForm::RootPointer) {
-			// Its length (and whether it is NULL) is its root record's: read now, so it is reserved
+		if (p.pointer.form == OffRowForm::RootPointer || p.pointer.form == OffRowForm::File) {
+			// Its length (and whether it is NULL) is its root record's, or its file's: read now, so it is reserved
 			// before it is assembled.
 			NoSink none;
 			LobValue root;
