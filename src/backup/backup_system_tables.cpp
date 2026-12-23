@@ -1102,7 +1102,7 @@ RowsetLayout BootstrapTables::BaseLayout(int32_t object_id) const {
 }
 
 void BootstrapTables::EncryptedColumns(uint64_t rowset_id, std::set<int32_t> &marked,
-									   std::set<int32_t> &varbinary) const {
+									   std::map<int32_t, uint16_t> &varbinary) const {
 	const std::vector<SysRsCol> &rc = rscols;
 	auto it = std::lower_bound(rscol_order_.begin(), rscol_order_.end(), rowset_id,
 							   [&rc](size_t i, uint64_t rowset) { return rc[i].rowset_id < rowset; });
@@ -1115,7 +1115,7 @@ void BootstrapTables::EncryptedColumns(uint64_t rowset_id, std::set<int32_t> &ma
 		if (c.Encrypted()) {
 			marked.insert(rc[*it].rscolid);
 		} else if ((static_cast<uint32_t>(rc[*it].ti) & 0xFF) == XTYPE_VARBINARY) {
-			varbinary.insert(rc[*it].rscolid);
+			varbinary[rc[*it].rscolid] = static_cast<uint16_t>(static_cast<uint32_t>(rc[*it].ti) >> 8);
 		}
 	}
 }

@@ -93,16 +93,20 @@ FROM (SELECT unnest(columns) AS c FROM mssql_backup_tables('test/data/backup/alw
 dc	106	9	18	4	NULL
 s_det	231	120	0	0	Latin1_General_BIN2
 
-# --- a memory-optimized table ---
+# --- a memory-optimized table (2017's asked for by its name alone) ---
+
+foreach dir . 2017
 
 query III
 WITH t AS (SELECT id, i_det, i_ran, s_det, dc, v8000, b_max, plain
-           FROM mssql_backup_scan('test/data/backup/always_encrypted/always_encrypted_mem_full.bak', 'dbo', 'm_ae')),
+           FROM mssql_backup_scan('test/data/backup/always_encrypted/${dir}/always_encrypted_mem_full.bak', 'dbo', 'm_ae')),
      s AS (SELECT id, i_det, i_ran, s_det, dc, v8000, b_max, plain
-           FROM mssql_backup_scan('test/data/backup/always_encrypted/always_encrypted_mem_full.bak', 'dbo', 'm_load'))
+           FROM mssql_backup_scan('test/data/backup/always_encrypted/${dir}/always_encrypted_mem_full.bak', 'dbo', 'm_load'))
 SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM (FROM t EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM t));
 ----
 120	0	0
+
+endloop
 
 # --- a differential over the full, as copied and recovered ---
 

@@ -411,9 +411,9 @@ struct BootstrapTables {
 	//! Every allocation unit rowset `rowset_id` owns, in sysallocunits' order.
 	std::vector<const SysAllocUnit *> UnitsOf(uint64_t rowset_id) const;
 	//! A rowset's live columns by rscolid that Always Encrypted may hold: those sysrscols marks (`marked`,
-	//! PhysicalColumn::Encrypted), and those it describes as varbinary (`varbinary`), as it does an encrypted one up to
-	//! SQL Server 2017.
-	void EncryptedColumns(uint64_t rowset_id, std::set<int32_t> &marked, std::set<int32_t> &varbinary) const;
+	//! PhysicalColumn::Encrypted), and those it describes as varbinary with their length (`varbinary`), as it does an
+	//! encrypted one up to SQL Server 2017.
+	void EncryptedColumns(uint64_t rowset_id, std::set<int32_t> &marked, std::map<int32_t, uint16_t> &varbinary) const;
 	//! The in-row allocation unit (type 1) of rowset `rowset_id`, or null.
 	const SysAllocUnit *FindInRowUnit(uint64_t rowset_id) const;
 	//! The LOB_DATA allocation unit (type 2) of rowset `rowset_id`, or null.

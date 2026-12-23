@@ -1229,7 +1229,7 @@ private:
 	void ReadDefaults();
 	std::string SchemaOf(const SysObject &o, std::string &reason) const;
 	CatalogColumn DescribeColumn(const SysObject &o, const SysColumn &c);
-	void EncryptedColumnsOf(int32_t object_id, std::set<int32_t> &marked, std::set<int32_t> &varbinary) const;
+	void EncryptedColumnsOf(int32_t object_id, std::set<int32_t> &marked, std::map<int32_t, uint16_t> &varbinary) const;
 	void MarkEncrypted(CatalogTable &t) const;
 	void AddRowset(const SysRowset &r, CatalogTable &t, RowsetSummary &summary) const;
 	//! A clustered columnstore's rowgroups onto its partitions (spec 088), the base tables read at the first.
@@ -1259,6 +1259,7 @@ private:
 	std::string texts_pending_;
 	std::map<std::pair<int32_t, int32_t>, ColumnEncryption> encryption_;  // by (table, column), ReadColumnEncryption
 	bool has_encryption_key_ = false;
+	bool encryption_unread_ = false;  // sysobjvalues could not be read for encryption_
 	PartitionCatalog partition_catalog_;
 	AddedDefaults defaults_;
 	//! syscsrowgroups, read when the first columnstore is described; a failure kept (every columnstore says it).
@@ -1302,8 +1303,9 @@ void ModelBuilder::ReadEncryption() {
 	try {
 		encryption_ = ReadColumnEncryption(store_, tables_);
 	} catch (PendingPageError &) {
-		// MarkEncrypted finds the columns without it, but a varbinary one up to SQL Server 2017.
+		// MarkEncrypted finds the columns without it, by how they are stored.
 		encryption_.clear();
+		encryption_unread_ = true;
 	}
 }
 
@@ -1370,7 +1372,7 @@ CatalogColumn ModelBuilder::DescribeColumn(const SysObject &o, const SysColumn &
 
 //! The columns of table `object_id` that Always Encrypted may hold, by its base rowsets (EncryptedColumns).
 void ModelBuilder::EncryptedColumnsOf(int32_t object_id, std::set<int32_t> &marked,
-									  std::set<int32_t> &varbinary) const {
+									  std::map<int32_t, uint16_t> &varbinary) const {
 	for (const SysRowset *r : tables_.RowsetsOf(object_id)) {
 		if ((r->index_id == 0 || r->index_id == 1) && r->owner_type == OWNER_PARTITION) {
 			tables_.EncryptedColumns(r->rowset_id, marked, varbinary);
@@ -1379,18 +1381,24 @@ void ModelBuilder::EncryptedColumnsOf(int32_t object_id, std::set<int32_t> &mark
 }
 
 //! The table's columns under Always Encrypted (spec 101, E10): by sysobjvalues, on every version; by sysrscols' mark,
-//! from 2019; and, where neither says it (2017 with sysobjvalues unreadable), a column of another type stored as
-//! varbinary. Described as the varbinary their values are, their declared type kept (CatalogColumn::declared).
+//! from 2019; and, where neither says it (2017 with sysobjvalues unreadable), a column stored as the varbinary its
+//! ciphertext needs. Described as the varbinary their values are, their declared type kept (CatalogColumn::declared).
 void ModelBuilder::MarkEncrypted(CatalogTable &t) const {
 	if (!has_encryption_key_) {
 		return;
 	}
-	std::set<int32_t> marked, varbinary;
+	std::set<int32_t> marked;
+	std::map<int32_t, uint16_t> varbinary;
 	EncryptedColumnsOf(t.object_id, marked, varbinary);
 	for (auto &c : t.columns) {
 		auto type = encryption_.find(std::make_pair(t.object_id, c.column_id));
+		auto stored = varbinary.find(c.column_id);
+		// A varbinary column is told by its length, its ciphertext's, and only where sysobjvalues does not say: a wrong
+		// guess is a wrong label alone, its bytes read alike.
 		const bool stored_so =
-			varbinary.count(c.column_id) && c.system_type_id != XTYPE_VARBINARY && c.system_type_id != XTYPE_CLR;
+			stored != varbinary.end() && c.system_type_id != XTYPE_CLR &&
+			(c.system_type_id != XTYPE_VARBINARY ||
+			 (encryption_unread_ && c.max_length > 0 && stored->second == CiphertextLength(c.max_length)));
 		if (type == encryption_.end() && !marked.count(c.column_id) && !stored_so) {
 			continue;
 		}
@@ -1780,7 +1788,8 @@ CatalogModel ModelBuilder::Build() {
 	for (size_t i = 0; has_encryption_key_ && !encryption_needed && i < table_objects.size(); i++) {
 		std::string reason;
 		if (scope_.WantsTable(SchemaOf(*table_objects[i], reason), table_objects[i]->name)) {
-			std::set<int32_t> marked, varbinary;
+			std::set<int32_t> marked;
+			std::map<int32_t, uint16_t> varbinary;
 			EncryptedColumnsOf(table_objects[i]->id, marked, varbinary);
 			encryption_needed = !marked.empty() || !varbinary.empty();
 		}
