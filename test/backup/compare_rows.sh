@@ -498,8 +498,10 @@ done
 # differential, a RESTORE starting a new recovery fork (the log backup across its fork point is no version, so no member
 # of chains.txt's line), the new fork's full and log backup, a tail-log backup (spec 090 C4b); chain_damaged: a tail-log
 # backup WITH NO_TRUNCATE of a database whose data file is gone (HasIncompleteMetaData; C4b-2).
+# versioned_chain: a chain under row versioning, REORGANIZE and SHRINKFILE. iam_moves: SHRINKFILE of two data files, their
+# tables' IAM pages moved.
 # RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
-RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain torn_page}"
+RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain torn_page versioned_chain iam_moves}"
 # Accelerated database recovery (2019 on): adr_chain, aborted transactions whose rows stay on the pages, two transactions
 # open across a log backup and a differential, the version cleaner; adr_on, it turned on and off between log backups.
 RECOVERY_CHAIN_ADR="${RECOVERY_CHAIN_ADR-adr_chain adr_on}"

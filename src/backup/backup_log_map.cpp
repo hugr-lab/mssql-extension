@@ -149,8 +149,8 @@ bool Same(const Lsn &a, const Lsn &b) {
 }  // namespace
 
 bool IsAllocationRecord(const LogRecord &r) {
-	return (r.op == log_op::MODIFY_ROW && r.context == 0x0b) ||
-		   ((r.op == log_op::SET_BITS || r.op == log_op::FORMAT_PAGE) && r.context == 0x0a);
+	return (r.op == log_op::MODIFY_ROW && (r.context == 0x0b || r.context == 0x0a)) ||
+		   ((r.op == log_op::SET_BITS || r.op == log_op::FORMAT_PAGE || r.op == 0x05) && r.context == 0x0a);
 }
 
 bool IsBootPageRecord(const LogRecord &r) {

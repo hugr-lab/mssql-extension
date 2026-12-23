@@ -238,10 +238,9 @@ struct RecoveredState {
 	//! The pages whose last FORMAT_PAGE laid them out for no rows -- an index's interior or nonclustered leaf page, an
 	//! IAM page --, by PageKey: a recovered table's scan passes over such a page it has no state of (review of #724).
 	std::unordered_set<uint64_t> rowless;
-	//! The IAM pages the tail laid out after their copies, by PageKey (pass 1): a FORMAT_PAGE of an IAM page carries
-	//! no image (the server lays it out from nothing, measured on 2025), so its copy, when there is one, is the page
-	//! of an earlier use -- never redone over; the IAM chain stops before it, its unit's pages there laid out in the
-	//! tail too.
+	//! The IAM pages the tail laid out after their copies whose FORMAT_PAGE does not say what they map, by PageKey
+	//! (pass 1): none measured. The copy, when there is one, is the page of an earlier use, never redone over: the IAM
+	//! chain stops before such a page. Any other is made from its FORMAT_PAGE and is among the pages.
 	std::unordered_set<uint64_t> laid_out_iam;
 	//! The guarded units (RecoveryPlan::guarded) whose rows the tail changed: a catalog table pass 1 does not recover
 	//! is exact as copied only without them (review of PR 2: 2017's syscsrowgroups is compressed).

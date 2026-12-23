@@ -1,0 +1,171 @@
+# name: test/sql/backup/mssql_backup_iam_moves.test
+# description: log versions after DBCC SHRINKFILE of two data files: IAM pages moved in chains of two pages and more
+# group: [mssql]
+#
+# test/backup/gen/iam_moves.sql (the committed sample, SQL Server 2025; each version compared with RESTORE on 2017 to
+# 2025 in the oracle lane, compare_rows.sh's RECOVERY_CHAIN). No row changes after the full: heaps (h), keyed tables (k),
+# tables of values off row (l) and small tables of single pages only (m) hold the same rows in every version.
+# No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '16GB';
+
+statement ok
+ATTACH 'test/data/backup/iam_moves/im_*.[bt][ar][kn]' AS h (TYPE mssql_backup, history true, recovery true, fuzzy 'error');
+
+query IIIIII
+SELECT ver, t[1], count(*), string_agg(DISTINCT n::VARCHAR, ' '), string_agg(DISTINCT d::VARCHAR, ' '), sum(other) FROM (
+SELECT 1 AS ver, 'h1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h1 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'h2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h2 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'h3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h3 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'h4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h4 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'h5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h5 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'h6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h6 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'k1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k1 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'k2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k2 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'k3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k3 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'k4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k4 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'k5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k5 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'k6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k6 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'l1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l1 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'l2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l2 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'l3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l3 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'l4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l4 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'l5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l5 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'l6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l6 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'm1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m1 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'm2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m2 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'm3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m3 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'm4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m4 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'm5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m5 AT (VERSION => 1)
+UNION ALL SELECT 1 AS ver, 'm6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m6 AT (VERSION => 1)
+UNION ALL SELECT 2 AS ver, 'h1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h1 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'h2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h2 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'h3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h3 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'h4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h4 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'h5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h5 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'h6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h6 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'k1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k1 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'k2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k2 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'k3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k3 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'k4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k4 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'k5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k5 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'k6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k6 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'l1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l1 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'l2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l2 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'l3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l3 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'l4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l4 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'l5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l5 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'l6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l6 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'm1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m1 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'm2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m2 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'm3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m3 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'm4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m4 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'm5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m5 AT (VERSION => 2)
+UNION ALL SELECT 2 AS ver, 'm6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m6 AT (VERSION => 2)
+UNION ALL SELECT 3 AS ver, 'h1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h1 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'h2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h2 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'h3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h3 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'h4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h4 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'h5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h5 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'h6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h6 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'k1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k1 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'k2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k2 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'k3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k3 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'k4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k4 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'k5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k5 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'k6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k6 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'l1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l1 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'l2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l2 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'l3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l3 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'l4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l4 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'l5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l5 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'l6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l6 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'm1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m1 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'm2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m2 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'm3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m3 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'm4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m4 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'm5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m5 AT (VERSION => 3)
+UNION ALL SELECT 3 AS ver, 'm6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m6 AT (VERSION => 3)
+UNION ALL SELECT 4 AS ver, 'h1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h1 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'h2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h2 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'h3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h3 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'h4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h4 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'h5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h5 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'h6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h6 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'k1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k1 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'k2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k2 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'k3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k3 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'k4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k4 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'k5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k5 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'k6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k6 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'l1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l1 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'l2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l2 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'l3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l3 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'l4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l4 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'l5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l5 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'l6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l6 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'm1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m1 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'm2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m2 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'm3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m3 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'm4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m4 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'm5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m5 AT (VERSION => 4)
+UNION ALL SELECT 4 AS ver, 'm6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m6 AT (VERSION => 4)
+UNION ALL SELECT 5 AS ver, 'h1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h1 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'h2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h2 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'h3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h3 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'h4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h4 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'h5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h5 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'h6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 7)::VARCHAR)) AS other FROM h.dbo.h6 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'k1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k1 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'k2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k2 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'k3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k3 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'k4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k4 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'k5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k5 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'k6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 9)::VARCHAR)) AS other FROM h.dbo.k6 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'l1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l1 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'l2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l2 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'l3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l3 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'l4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l4 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'l5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l5 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'l6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (c = repeat('L', 9000 + id))) AS other FROM h.dbo.l6 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'm1' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m1 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'm2' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m2 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'm3' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m3 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'm4' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m4 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'm5' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m5 AT (VERSION => 5)
+UNION ALL SELECT 5 AS ver, 'm6' AS t, count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (NOT (trim(c) = (id * 11)::VARCHAR)) AS other FROM h.dbo.m6 AT (VERSION => 5)
+) GROUP BY ALL ORDER BY ALL;
+----
+1	h	6	3000	3000	0
+1	k	6	3000	3000	0
+1	l	6	80	80	0
+1	m	6	20	20	0
+2	h	6	3000	3000	0
+2	k	6	3000	3000	0
+2	l	6	80	80	0
+2	m	6	20	20	0
+3	h	6	3000	3000	0
+3	k	6	3000	3000	0
+3	l	6	80	80	0
+3	m	6	20	20	0
+4	h	6	3000	3000	0
+4	k	6	3000	3000	0
+4	l	6	80	80	0
+4	m	6	20	20	0
+5	h	6	3000	3000	0
+5	k	6	3000	3000	0
+5	l	6	80	80	0
+5	m	6	20	20	0
+
+# The log does hold what the test is of: IAM pages made, links of others changed to them, single pages given to a chain's
+# new first page (a part of its header row, not zeros).
+query I
+SELECT count(*) FILTER (operation = 'LOP_FORMAT_PAGE') > 10 AND count(*) FILTER (operation = 'LOP_MODIFY_HEADER') > 10 AND count(*) FILTER (operation = 'LOP_MODIFY_ROW' AND octet_length(record) = 176 AND substr(hex(record), 249, 96) <> repeat('0', 96)) > 0 FROM mssql_backup_transaction_records('test/data/backup/iam_moves/im_log4.trn') WHERE context = 'LCX_IAM';
+----
+true
+
+statement ok
+DETACH h;

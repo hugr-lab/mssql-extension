@@ -206,8 +206,8 @@ struct RecoveredPages {
 	std::unordered_set<uint64_t> rowless;
 	//! The pages the tail laid out for each recovered unit's rows, by allocation unit (RecoveredState::formatted).
 	std::unordered_map<uint64_t, std::vector<PagePointer>> formatted;
-	//! The IAM pages the tail laid out after their copies (RecoveredState::laid_out_iam): Pending, their copies
-	//! another page's.
+	//! The IAM pages the tail laid out and recovery could not make (RecoveredState::laid_out_iam): Pending, their
+	//! copies another page's.
 	std::unordered_set<uint64_t> laid_out;
 	//! The LSN of each page's last FORMAT_PAGE in the tail (RecoveredState::laid_out_at): a copy older than it is an
 	//! earlier use's page, Pending where no state is recovered (CheckCopy).
@@ -235,6 +235,9 @@ struct RecoveredPages {
 	//! Page `key`'s recovered bytes into `out`, here (kept, or in the source) or in the base; false, `out` untouched,
 	//! when none holds it.
 	bool PageBytes(uint64_t key, std::vector<uint8_t> &out) const {
+		if (BaseHasIt(key)) {
+			return base->PageBytes(key, out);
+		}
 		auto p = pages.find(key);
 		if (p != pages.end()) {
 			out = p->second;
@@ -245,9 +248,18 @@ struct RecoveredPages {
 		}
 		return base && base->PageBytes(key, out);
 	}
+	//! Whether page `key` is the base's although the table's redo may hold it too: a page of the table's rows, freed in
+	//! the tail and laid out again for no rows -- as its IAM page, by SHRINKFILE (measured on 2017). The table's state
+	//! of it is of the earlier use.
+	bool BaseHasIt(uint64_t key) const {
+		return base && base->rowless.count(key) && (base->pages.count(key) || base->laid_out.count(key));
+	}
 	//! Whether page `key` is recovered here (kept, or in the source) or in the base: PageBytes with no copy made
 	//! (review of #811: a page compared by membership alone).
 	bool Holds(uint64_t key) const {
+		if (BaseHasIt(key)) {
+			return base->Holds(key);
+		}
 		return pages.count(key) || (source && source->HoldsPage(key)) || (base && base->Holds(key));
 	}
 	//! The pages the tail laid out for unit `unit`, here or in the base; null when none.

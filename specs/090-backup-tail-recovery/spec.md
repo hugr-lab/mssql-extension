@@ -624,7 +624,16 @@ log backups (R§8 phase 4 stays out).
       - `MODIFY_ROW` in LCX_IAM: an IAM page's header row (slot 0, the single-page slots) or its bitmap (slot 1)
         rewritten whole -- DBCC SHRINKFILE (`chain_c05`) and ALTER DATABASE COLLATE (`bc_log_collation`). Not
         redone: a unit's pages there come from the pages the tail laid out and the PFS bytes; the versions after
-        both compare equal to RESTORE in the lane (2022, 2025 measured locally).
+        both compare equal to RESTORE in the lane (2022, 2025 measured locally). *Revised 2026-12-22: wrong for
+        the shrink. An IAM page SHRINKFILE moves lists pages the log does not touch, and their rows were lost with no
+        error (`versioned_chain`, 2022's k_page and 2025's h_lob; `chain_c05`'s shrink touched every page). Such a
+        page's FORMAT_PAGE says the page before it in its chain (@52), the first page it maps (@68) and its number in
+        the chain (@76): every IAM page laid out in the log is made from it, and its rows, bits and links are redone
+        over it as over a copy (until then its chain ended before it). A table on several data files, or past 4 GB,
+        has a chain of such pages: their links are LCX_IAM MODIFY_HEADERs of six bytes at the header's offsets 8 and
+        16, and a chain's new first page is given the single pages of the one that leaves (a MODIFY_ROW of slot 0,
+        offset 46, 48 bytes; `iam_moves`, 2017 - 2025). A page of the table's own rows
+        may be freed and laid out again as its IAM page (2017): the catalog's state of it is read, not the table's.*
       - `SET_BITS` in LCX_PFS: bit 3 of a PFS byte (the page holds ghost records; measured on `chain_c05`: u16 @48
         the first bit counted from the record's start, every one `32 + 8n + 3`), not the allocated bit liveness
         reads.
@@ -1534,6 +1543,19 @@ n, n × u16 lengths, the elements 4-byte aligned. Op-specific fields: MODIFY_ROW
 u16 @58; DELETE_SPLIT rows u16 @54. Element layouts (E6 `wal.py`): INSERT_ROWS `[row…, '', lock]`
 (rows = all but the last two; a split moves many rows in one record); DELETE_ROWS `[before, lock]`;
 MODIFY_ROW `[before, after, key, lock, …]`. Every fact **(2025)**.
+
+*Under row versioning (2026-12-22; measured on 2017 - 2025, fixture `versioned_chain`):*
+
+- A heap's DELETE_ROWS (a LOB fragment's too) whose byte 59 has 0x04 leaves a version ghost in its slot: 15 bytes, first
+  byte `0x4E`, `0x07` in a ROW / PAGE heap, which the ghost cleanup takes with a second DELETE_ROWS. The record names
+  neither the ghost nor its tag (accelerated database recovery's names both, as a third element).
+- A PAGE heap's MODIFY_ROW in a rollback (a compensation) has byte 61 `0x00`, not `0x20`; its image is in ROW form all
+  the same.
+- A PAGE heap's page the rows of a SHRINKFILE fill gets a COMPRESSION_INFO of kind 1, in LCX_HEAP.
+
+*REORGANIZE (same measurements)* moves rows to a page laid out by a FORMAT_PAGE in LCX_UNLINKED_REORG_PAGE (0x1c), of type
+`0x13`; a MODIFY_HEADER in that context makes it type 1, an INSERT_ROWS puts the rows, and the page they were on becomes
+`0x13`. A swap open at LastLSN is undone with its page types.
 
 **Redo** — records with `page_lsn(copy) < lsn < LastLSN`, in LSN order, on contexts 1 HEAP,
 2 CLUSTERED, 5 TEXT_MIX, 6 TEXT_TREE, 19 MARK_AS_GHOST of a user table's base-rowset AUs, plus PFS:

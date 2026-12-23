@@ -775,7 +775,7 @@ PartitionCursor BuildPartition(const ScanBindData &data, const CatalogPartition 
 
 std::shared_ptr<const std::vector<PagePointer>> ListUnitPages(const ScanBindData &data, const SysAllocUnit &unit) {
 	if (data.recovered) {
-		// Spec 090: the unit's pages through the recovered store -- its IAM chain up to a page the tail laid out, with
+		// Spec 090: the unit's pages through the recovered store -- its IAM chain, with
 		// the pages the tail laid out for it, less those it freed or gave away (UnitPages), in page order, each once.
 		// Not the copies' cached list: a unit made in the tail (a REBUILD's) has none there.
 		return std::make_shared<const std::vector<PagePointer>>(UnitPages(data.Store(), unit));
