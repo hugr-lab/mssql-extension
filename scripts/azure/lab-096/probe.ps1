@@ -1,7 +1,8 @@
 # Spec 096's lab probe on Windows: probe.sh's twin, for the platforms that run a Windows process -- a Windows function
-# app (App Service on Windows) and a Service Fabric node. The same inputs, the same report: the identity variables, the
+# app (App Service on Windows), a Service Fabric node and a Windows VM. The same inputs, the same report: the identity variables, the
 # endpoint's answers without the token's text, then DuckDB with the extension attached with that token.
 $ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue' # Windows PowerShell 5.1 draws a bar per chunk: the 200 MB of downloads crawl
 # Windows PowerShell 5.1 (a Service Fabric node) as well as PowerShell 7 (a function app): TLS 1.2 for the downloads, no
 # -SkipHttpErrorCheck there (an error status is read from the exception), basic parsing (no browser engine).
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]'Tls13'
@@ -46,11 +47,16 @@ function Ask([string]$label, [string]$uri, [hashtable]$headers, [string]$method 
         $r = Invoke-WebRequest @call
         $status = [int]$r.StatusCode; $headersOut = $r.Headers; $content = [string]$r.Content
     } catch {
-        $resp = $_.Exception.Response
-        if (-not $resp) { Say "request failed after $($sw.ElapsedMilliseconds) ms: $($_.Exception.Message)"; return }
+        $failed = $_
+        $resp = $failed.Exception.Response
+        if (-not $resp) { Say "request failed after $($sw.ElapsedMilliseconds) ms: $($failed.Exception.Message)"; return }
         $status = [int]$resp.StatusCode; $headersOut = @{}
         foreach ($k in $resp.Headers.AllKeys) { $headersOut[$k] = $resp.Headers[$k] }
-        $content = (New-Object IO.StreamReader($resp.GetResponseStream())).ReadToEnd()
+        # Invoke-WebRequest has read the stream for its own error record: back to its start, else the body is empty.
+        $stream = $resp.GetResponseStream()
+        if ($stream.CanSeek) { $stream.Position = 0 }
+        $content = (New-Object IO.StreamReader($stream)).ReadToEnd()
+        if (-not $content -and $failed.ErrorDetails) { $content = [string]$failed.ErrorDetails.Message }
     }
     Say "status $status; elapsed $($sw.ElapsedMilliseconds) ms"
     foreach ($h in $headersOut.Keys) { if ($h -notmatch 'secret|authorization') { Say "${h}: $($headersOut[$h])" } }
@@ -106,16 +112,34 @@ public static class LabPin {
         Ask 'App Service form, user-assigned' "$($env:IDENTITY_ENDPOINT)?api-version=2019-08-01&$q&client_id=$($env:UAMI_CLIENT_ID)" @{ 'X-IDENTITY-HEADER' = $env:IDENTITY_HEADER }
     }
 }
-Ask 'IMDS, system-assigned' "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&$q" @{ Metadata = 'true' }
+$imds = "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&$q"
+$script:last = $null
+Ask 'IMDS, no id named' $imds @{ Metadata = 'true' }
+if (-not $env:IDENTITY_ENDPOINT -and -not $env:MSI_ENDPOINT) {
+    # A VM: each name of the lab's user-assigned identity, one not assigned, and the service's own cache (M2, M4).
+    $first = $script:last
+    if ($env:UAMI_CLIENT_ID) { Ask 'IMDS, user-assigned' "$imds&client_id=$($env:UAMI_CLIENT_ID)" @{ Metadata = 'true' } }
+    if ($env:UAMI_OBJECT_ID) { Ask 'IMDS, user-assigned by object_id' "$imds&object_id=$($env:UAMI_OBJECT_ID)" @{ Metadata = 'true' } }
+    if ($env:UAMI_RESOURCE_ID) { Ask 'IMDS, user-assigned by msi_res_id' "$imds&msi_res_id=$([Uri]::EscapeDataString($env:UAMI_RESOURCE_ID))" @{ Metadata = 'true' } }
+    Ask 'IMDS, an id not assigned' "$imds&client_id=00000000-0000-0000-0000-000000000001" @{ Metadata = 'true' }
+    if ($first) {
+        $script:last = $null
+        Ask 'IMDS, no id named, again' $imds @{ Metadata = 'true' }
+        if ($script:last -ceq $first) { Say '-> the same token as the first time' } else { Say '-> another token than the first time' }
+    }
+}
 
-if ($script:token -and $env:EXT_URL -and $env:CLI_URL -and $env:SQL_SERVER) {
-    Say ''; Say '== DuckDB with the extension, attached with the token'
+# A SQL file of your own runs with no token too: its secret asks the platform itself.
+if (($script:token -or $env:SQL_URL) -and $env:EXT_URL -and $env:CLI_URL -and $env:SQL_SERVER) {
+    Say ''; Say "== DuckDB with the extension, $(if ($env:SQL_URL) { 'your SQL file' } else { 'attached with the token' })"
     $ext = Join-Path $work 'mssql.duckdb_extension'; $cli = Join-Path $work 'duckdb.exe'; $sql = Join-Path $work 'probe.sql'
     Invoke-WebRequest -Uri $env:EXT_URL -OutFile $ext -TimeoutSec 300 -UseBasicParsing
     Invoke-WebRequest -Uri $env:CLI_URL -OutFile $cli -TimeoutSec 300 -UseBasicParsing
     $extSql = $ext.Replace('\', '/')
     if ($env:SQL_URL) {
-        (Invoke-WebRequest -Uri $env:SQL_URL -TimeoutSec 60 -UseBasicParsing).Content.Replace('{EXTENSION}', $extSql).Replace('{SQL_SERVER}', $env:SQL_SERVER).Replace('{SQL_DATABASE}', $env:SQL_DATABASE) | Set-Content $sql
+        # Through a file: the blob's type is not text, so .Content would be bytes.
+        Invoke-WebRequest -Uri $env:SQL_URL -OutFile "$sql.in" -TimeoutSec 60 -UseBasicParsing
+        (Get-Content -Raw -Encoding UTF8 "$sql.in").Replace('{EXTENSION}', $extSql).Replace('{SQL_SERVER}', $env:SQL_SERVER).Replace('{SQL_DATABASE}', $env:SQL_DATABASE) | Set-Content $sql
     } else {
         @("LOAD '$extSql';",
           "ATTACH 'Server=$($env:SQL_SERVER);Database=$($env:SQL_DATABASE)' AS lab (TYPE mssql, ACCESS_TOKEN '$($script:token)');",

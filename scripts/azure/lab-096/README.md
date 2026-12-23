@@ -20,12 +20,37 @@ extension. The answers are the measurements spec 096 asks for (M1 - M12); a repo
 ```bash
 cd scripts/azure/lab-096
 cp lab.env.example lab.env          # the subscription's name; the rest has defaults
-./lab.sh status
+./lab.sh check                      # what is missing on this machine or for your account, one line each
 ```
 
 Needs `az` (2.6x or newer, logged in), `python3`, `zip`, `openssl`, `gh` (for `artifacts`), and a DuckDB CLI with
 the extension -- a local build (`build/release/duckdb`) or `LAB_DUCKDB` -- for `sql` / `grant`, which every `up` runs
 (each identity gets its database user there).
+
+## Checking a pull request yourself
+
+From a branch whose CI built it, to the answer of every identity a VM can have:
+
+```bash
+./lab.sh check
+./lab.sh artifacts pr 890               # its newest Linux build; it says so if that is not the PR's head
+./lab.sh up vm                          # nothing to do if it is there; a run starts it
+./lab.sh matrix vm                      # the probe under each VM_IDENTITY, a table of the answers, the VM stopped
+./lab.sh run vm --sql sql/managed-identity-object-id.sql --stop    # the extension takes the token itself
+./lab.sh reports vm                     # the reports kept; ./lab.sh report <name> prints one
+```
+
+`sql/` has a file for each way to name the identity in a secret (none, `client_id`, `object_id`, `resource_id`) and the
+chain's step; copy one for a case of your own. They need a build that has the provider (spec 096's PR 2, the chain's
+PR 5); before it the extension refuses the secret by name, and the report shows that.
+
+A Windows build exists only for a CI run started by hand: `gh workflow run CI --ref <branch> -f run_windows_build=true`,
+then `./lab.sh artifacts pr <N> windows` once it is done. Another run by hand on the same branch cancels it; on main,
+any merge does.
+
+**Two people at once.** One lab: `VM_IDENTITY` changes the VM for everybody, `stop` takes it away, and `stop` removes
+the SQL firewall rules of everybody's address (the next command adds yours again). Say so before a `matrix`; runs on
+different components do not touch each other.
 
 ## Use
 
@@ -34,7 +59,7 @@ the extension -- a local build (`build/release/duckdb`) or `LAB_DUCKDB` -- for `
 ./lab.sh artifacts <ci-run-id> linux    # the extension and the CLI a CI run built (windows: a run with the Windows jobs)
 ./lab.sh run vm                     # the probe on the VM; the report is printed and kept in the storage account
 ./lab.sh run aks --sql mine.sql     # your own SQL instead of the token's ATTACH: {EXTENSION}, {SQL_SERVER},
-                                    # {SQL_DATABASE} are replaced -- spec 096's providers, once a PR builds them
+                                    # {SQL_DATABASE}, {UAMI_CLIENT_ID}, {UAMI_OBJECT_ID}, {UAMI_RESOURCE_ID} replaced
 ./lab.sh stop vm containerapp       # back to what costs nothing but disks
 ./lab.sh down aks                   # delete
 ./lab.sh status                     # what exists, its state, this month's spend
@@ -42,7 +67,8 @@ the extension -- a local build (`build/release/duckdb`) or `LAB_DUCKDB` -- for `
 
 | component | what | idle (`stop`) | `run` |
 |---|---|---|---|
-| `vm` | Ubuntu VM, system-assigned + the lab's user-assigned identity | deallocated | run-command |
+| `vm` | Ubuntu VM, system-assigned + the lab's user-assigned identity; a run adds the second one (below) | deallocated | run-command |
+| `vm-windows` | Windows Server 2022 (Core, small disk), the same identities: `probe.ps1` and the extension's Windows build | deallocated | run-command |
 | `arc` | an Ubuntu VM made an Arc-enabled server (Microsoft's evaluation path: the metadata service blocked after onboarding) | deallocated | run-command |
 | `containerapp` | a Container Apps job (manual trigger), both identities | nothing runs | a job execution |
 | `aks` | AKS, one node, OIDC issuer, workload identity: the lab identity federated with a service account | **deleted** (a cluster costs while it exists) | a Kubernetes job |
@@ -52,6 +78,16 @@ the extension -- a local build (`build/release/duckdb`) or `LAB_DUCKDB` -- for `
 | `ml` | an Azure ML workspace, a compute cluster (0..1) and a compute instance, both identities | **the instance deleted** (stopped, it still bills its disk, address and load balancer), the cluster at 0 | a command job (`ML_TARGET=instance` for the instance, made again if needed) |
 | `servicefabric` | a Service Fabric managed cluster (Basic, 3 nodes) | **deleted** | see below |
 | `cloudshell` | nothing: your own Cloud Shell | -- | prints what to paste there, then waits for its report |
+
+**Which identities a VM has for a run** (measurement M2): `VM_IDENTITY=all|user|user1|none ./lab.sh run vm` (or
+`vm-windows`) -- the system-assigned one and the lab's two user-assigned ones (the default), the two alone, one of them,
+or none. A run sets what it asks for and leaves it; the next one sets its own. The metadata service may answer from its
+cache for a while after a change: a token for an identity just removed, or a refusal for one just added, may be that,
+so run it again later. A run leaves the VM running: `./lab.sh stop vm-windows` (or `vm`) after the last one.
+
+**An identity made again** (a component deleted and brought back) is a new principal under the old name, so `up` drops
+its database user and makes it again; `./lab.sh grant <name> new` does the same by hand, after an `up` or a
+`run` that was cut short.
 
 `up all` makes every one; mind the region's vCPU quota (10 in North Europe): AKS, the VMs, ML and Service Fabric
 together pass it, so bring them up a few at a time.
@@ -82,7 +118,8 @@ no token, `IDENTITY_HEADER` or `MSI_SECRET`.
 - App Service and Functions: Sweden Central (`LAB_APPSERVICE_LOCATION`). The App Service quota is 0 in North Europe and
   Germany West Central.
 - VM sizes: the v7 AMD sizes alone are open to this subscription in North Europe (the B-series v2 families have no
-  quota): `Standard_F1als_v7` for the VMs, `Standard_D2als_v7` for AKS and Service Fabric.
+  quota): `Standard_F1als_v7` for the Linux VMs, `Standard_D2als_v7` for the Windows VM, AKS and Service
+  Fabric.
 
 ## What the probe found (2026-12-14, this subscription)
 
@@ -92,7 +129,7 @@ Windows build of the extension at hand (`lab.sh artifacts <run-id> windows` from
 
 | platform | identity variables | endpoint and form | notes |
 |---|---|---|---|
-| VM (Ubuntu 24.04) | none | IMDS, 2018-02-01, `Metadata: true`; `client_id` for the user-assigned one | |
+| VM (Ubuntu 24.04, Windows Server 2022) | none | IMDS, 2018-02-01, `Metadata: true`; `client_id`, `object_id` or `msi_res_id` for a user-assigned one | its answers for every set of identities: `specs/096-azure-managed-identity/measured/M2.md`, M4.md |
 | Container Apps job (Azure Linux image) | `IDENTITY_ENDPOINT`, `IDENTITY_HEADER` | the App Service form: 2019-08-01, `X-IDENTITY-HEADER`, `client_id` | an id not assigned: 400 with a JSON `message`; IMDS refused (connection) |
 | App Service, Linux | `IDENTITY_ENDPOINT=http://169.254.129.2:8081/msi/token`, `IDENTITY_HEADER` | the App Service form | **a link-local address, not loopback** |
 | Functions, Linux (Flex Consumption) | `IDENTITY_ENDPOINT=http://169.254.255.2:8081/msi/token` | the App Service form | link-local too |
