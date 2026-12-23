@@ -275,8 +275,8 @@ bool CheckDifferentialRanks(const RandomAccess &stream, const PassMap &first, co
 uint32_t PageChecksum(const uint8_t *page);
 
 //! A TDE page whose plaintext does not verify after its decryption: its checksum (when its header says it has
-//! one) is not the decrypted page's -- a page under another DEK (a backup taken while the key was regenerated),
-//! or a damaged or crafted one (review of #670). Its rows are not read: PageStore makes it an
+//! one) is not the decrypted page's -- a page under another DEK (neither of the two of a backup taken while the key was
+//! regenerated), or a damaged or crafted one (review of #670). Its rows are not read: PageStore makes it an
 //! UnreadablePageError, which the readers pass over as they do a Pending page.
 class PageVerifyError : public FormatError {
 public:
@@ -486,14 +486,33 @@ public:
 	void SetPageKey(std::shared_ptr<const ContentKey> key) {
 		page_key_ = std::move(key);
 	}
+	//! Spec 101 E7: the DEK before the one SetPageKey gave, for the pages the server had not re-encrypted yet when the
+	//! backup was taken (after ALTER DATABASE ENCRYPTION KEY REGENERATE): those of the other flag (FindKeyFlag), or,
+	//! where the flags are not told apart, those whose checksum only it gives. Null: such a page is refused. `named`:
+	//! the backup itself names it; one only likely (a log backup's base's) is used on pages with a checksum, which
+	//! tells; once there is an earlier DEK, a page neither its flag nor a checksum tells the DEK of is refused.
+	void SetEarlierPageKey(std::shared_ptr<const ContentKey> key, bool named) {
+		earlier_key_ = std::move(key);
+		earlier_named_ = named;
+	}
+	//! For a log backup over `base`, after FindKeyFlag: the base's DEK when it is another than this backup's, as
+	//! one only likely; else the base's earlier one, as sure as the base is of it, and the base's flag where this
+	//! backup told none.
+	void TakeEarlierPageKeyOf(const PageIndex &base);
+	const std::shared_ptr<const ContentKey> &PageKey() const {
+		return page_key_;
+	}
+	const std::shared_ptr<const ContentKey> &EarlierPageKey() const {
+		return earlier_key_;
+	}
 	bool Encrypted() const {
 		return page_key_ != nullptr;
 	}
 	//! The flag of the pages under SetPageKey's DEK, told by the first GAM, SGAM, DCM and BCM pages: the flag of one
 	//! whose checksum, or whose bytes known beforehand, it decrypts to, or the other one when none does. Not told for a
 	//! backup carrying none of the four. A page with the other flag is under an earlier DEK (a backup taken while the
-	//! server re-encrypts), refused by DecryptPage with no checksum needed. Called once the pages are placed, before
-	//! any other is read.
+	//! server re-encrypts): decrypted with it (SetEarlierPageKey), refused without, no checksum needed. Called once the
+	//! pages are placed, before any other is read.
 	void FindKeyFlag();
 
 	size_t PassCount() const {
@@ -636,6 +655,8 @@ private:
 	//! is, refused under fuzzy := 'error' (owner, 2026-12-01; review of #699).
 	void VerifyChecksum(const uint8_t *page, uint16_t file, uint32_t id, uint32_t family) const;
 	std::shared_ptr<const ContentKey> page_key_;
+	std::shared_ptr<const ContentKey> earlier_key_;
+	bool earlier_named_ = false;
 	uint8_t key_flag_ = 0;	// 0: not known, a page's checksum alone tells
 	bool verify_checksums_ = false;
 	const PageIndex *base_ = nullptr;

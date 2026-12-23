@@ -2484,6 +2484,20 @@ void PageIndex::FindKeyFlag() {
 	}
 }
 
+void PageIndex::TakeEarlierPageKeyOf(const PageIndex &base) {
+	if (!page_key_ || !base.page_key_) {
+		return;
+	}
+	const SecretBytes &own = page_key_->key, &other = base.page_key_->key;
+	const bool same = own.size() == other.size() && std::memcmp(own.data(), other.data(), own.size()) == 0;
+	// Under the base's DEK, the one before it is the base's to name; under another, two changes may lie between.
+	SetEarlierPageKey(same ? base.earlier_key_ : base.page_key_, same && base.earlier_named_);
+	if (same && !key_flag_) {
+		// A DEK's pages keep their flag, a change gives the new one's the other (2019 and 2025, measured).
+		key_flag_ = base.key_flag_;
+	}
+}
+
 void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const {
 	PutBackTornBits(page);
 	// The 96-byte header stays in clear: version 1, its flag saying the rest is encrypted; a zero unit
@@ -2501,13 +2515,36 @@ void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const {
 						  ") is encrypted (TDE, by its header's flags) and the reader found no DEK for the "
 						  "backup: neither its data files' SFIN nor its boot page names one in a form it knows");
 	}
-	if (key_flag_ && (page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH) != key_flag_) {
-		throw PageVerifyError("backup: page (" + std::to_string(file) + ":" + std::to_string(id) +
-								  ") is encrypted (TDE) under an earlier DEK than the backup's (taken while the server "
-								  "re-encrypted the database after its DEK was regenerated)",
+	const uint8_t flag = page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH;
+	const bool earlier = key_flag_ && flag != key_flag_;
+	auto where = [&]() { return "backup: page (" + std::to_string(file) + ":" + std::to_string(id) + ")"; };
+	if (earlier && (!earlier_key_ || flag == PAGE_FLAG_ENCRYPTED_HIGH)) {
+		throw PageVerifyError(where() +
+								  " is encrypted (TDE) under an earlier DEK than the backup's (taken while the server "
+								  "re-encrypted the database after its DEK was regenerated), which the reader "
+								  "did not find",
 							  file, id);
 	}
-	DecryptWhole(*page_key_, page);
+	if (earlier_key_ && !HasChecksum(page) && (earlier ? !earlier_named_ : !key_flag_)) {
+		throw PageVerifyError(where() +
+								  " is encrypted (TDE) under one of two DEKs (taken while the server re-encrypted the "
+								  "database after its DEK was regenerated), and it has no checksum to tell which",
+							  file, id);
+	}
+	uint8_t stored[PAGE_SIZE];
+	const bool either = !key_flag_ && earlier_key_ && HasChecksum(page);
+	if (either) {
+		std::memcpy(stored, page, PAGE_SIZE);
+	}
+	DecryptWhole(earlier ? *earlier_key_ : *page_key_, page);
+	if (either && !ChecksumHolds(page)) {
+		// Its flag does not say which of the two (a backup carrying no allocation page that would): its checksum does.
+		DecryptWhole(*earlier_key_, stored);
+		if (ChecksumHolds(stored)) {
+			std::memcpy(page, stored, PAGE_SIZE);
+			return;
+		}
+	}
 	// CBC under no padding takes any key: a page under another DEK decrypts to bytes all the same. Its checksum
 	// tells (review of #670, D7: a wrong key is never garbage pages). A page with no checksum (PAGE_VERIFY NONE
 	// or TORN_PAGE_DETECTION) is taken as decrypted: nothing in it to check.

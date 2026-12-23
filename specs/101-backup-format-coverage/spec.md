@@ -1,6 +1,6 @@
 # Spec 101: every correct backup reads -- the file forms refused today
 
-Status: **part 1 implemented**, 2026-12-18 (§ Part 1 as built); parts 4 and 5 built 2026-12-19; part 3 waits for a
+Status: **part 1 implemented**, 2026-12-18 (§ Part 1 as built); what is left to read: § Plan (2026-12-23); parts 4 and 5 built 2026-12-19; part 3 waits for a
 Windows sample; part 2 measured 2026-12-21 (E4), its step A built (§ Part 2 step A as built), step B specified.
 Draft of 2026-12-18. The work was handed to the 097 session by the 090 session's owner while spec 090 does chain
 mode's C2a. The owner chose all five parts on 2026-12-18. Amends spec 085 (the `position` parameter, "What is
@@ -1186,6 +1186,87 @@ Fixtures: `torn_page` (a heap, clustered, PAGE, columnstore and `varchar(max)` t
 was set, an uncompressed full and a compressed one, two log backups and
 a differential; compared with RESTORE in the oracle lane, and before it on 2017, 2019, 2022 and 2025: every table of
 every version equal) and `torn_page_tde` (uncompressed, under the sample certificate).
+
+## E7 -- a TDE database backed up during a key change (2026-12-23; 2019 15.0.4500.2, 2022 16.0.4305.5, 2025 17.0.5035.5)
+
+After `ALTER DATABASE ENCRYPTION KEY REGENERATE` the server re-encrypts the pages in the background. An uncompressed
+backup taken meanwhile holds pages under both DEKs, told apart by `m_flagBits` 0x0800 / 0x0400 (step B-2).
+
+**Measured.**
+- Trace flag 5004 stops the scan where it is, so a small database can be held half way (`ENCRYPTION SUSPEND` was refused
+  there with 33561; an exclusive table lock does not hold the scan).
+- **The boot page keeps the earlier DEK under the new one:** at 1372 64 bytes -- the IV (16), then CBC over a 44-byte
+  PLAINTEXTKEYBLOB (zeros after a shorter key) and 4 bytes of padding --, at 1448 their length (64; 0 before any
+  change), at 1452 the current DEK's CALG id, at 1456 its bits. The same for AES 128 -> 256, 256 -> 128, 256 -> 256 and
+  192 -> 128 on the three versions, and after the DEK was wrapped by a certificate again. It stays there once the scan
+  is over.
+- **Never more than two:** a second `REGENERATE` before the scan ends is refused (33110). TRIPLE_DES_3KEY is a syntax
+  error for a DEK on these versions; not measured.
+- The copy of the old DEK B-2 found in the log's area is only the log's: with the log turned over it is gone, and the
+  server still restores the backup.
+- A log backup with bulk-loaded extents carries no boot page. Its file list named the DEK of its pages, but for some
+  pages of the same extents still under the other one (2019: 47 beside 1,002). Newly loaded pages are under the new DEK
+  once the scan passed the file's allocation pages.
+- **A DEK's pages keep their flag, and the next DEK's have the other** (2019 and 2025, after four finished changes,
+  PAGE_VERIFY NONE and TORN_PAGE_DETECTION): 0x08, 0x04, 0x08, and 0x08 again after two changes between two backups.
+- **A log backup with bulk-loaded extents carried extent 0 of file 1**, its GAM, SGAM, DCM and BCM pages, in all 24
+  looked at, with the load in another file too: its own flag is told. A compressed backup's pages carry no flag (E4c).
+
+**As built.**
+- `UnwrapEarlierDek` (`backup_crypto`) and `ApplyEarlierDek` (`backup_opened`): the current DEK gives the earlier one, so
+  no other secret is asked for. Bytes that are no key blob give none, and such a page is refused as before.
+- `PageIndex::DecryptPage` takes the DEK of the page's flag; where the flags are not told apart, the one whose checksum
+  holds. For a log backup the earlier DEK is that of the version before it on its path, or the one before that when both
+  have the same; under another DEK nothing names it, so it is used on a page with a checksum only. A page neither its flag nor a checksum
+  tells the DEK of is refused. A log backup under the DEK of the version before it is as sure of the earlier one as that
+  version is, and takes its flag, where known, when it told none of its own (review of #902; such a log was not seen):
+  a page of its with no checksum is then read, not refused because of a change that ended long ago.
+
+**Checked.** After finished changes and with no checksums (review of #902), every one of six versions of three databases
+on 2019 and 2025 (two fulls, four bulk-logged logs, two of them after another change) has the server's count and sums. Rows equal to `RESTORE`'s, the full and the differential over it, on 2019 and 2025, and the same values from
+2022's committed sample (`tde_regenerate`); a full 12 % into the scan of 1.8 million rows (2022): count and sum the
+server's. A bulk load of 40,000 rows in a log backup during the change, on 2019 and 2025: count and sums the server's; the
+old DEK's pages in that log (7 in 2019's) were no live table's, so a live row under a log's earlier DEK is covered by the
+unit test alone. Not measured: 2017 (its image does not start under emulation here, and the oracle lane holds no key).
+
+## Plan: what is left to read (2026-12-23)
+
+Asked by the owner: every format and kind of backup read to the maximum. Sizes: S up to a day, M a few days, L more.
+
+**Stage 1 -- on Linux, in the release:**
+
+| # | what | today | to do | size |
+|---|---|---|---|---|
+| 1 | a TDE backup during a key change | -- | **done, E7** | S |
+| 2 | ZSTD + TDE + `WITH ENCRYPTION` | refused: flags word `0xAF` not seen (087 E4c) | a sample from 2025, admit it, a fixture | S |
+| 3a | a partial backup alone | refused whole; `mssql_backup_info` only | read the tables of the filegroups it carries, list the others with the reason | M |
+| 3b | a partial backup with the read-only filegroups' and a differential | refused | the database put together from its parts | M |
+| 3c | file / filegroup backups and their differentials in a history | left out with a WARNING | over a full, brought to one point by the logs | L |
+| 4 | a columnstore's log versions under ADR | not checked | a fixture with logs, compared with `RESTORE` | M |
+
+**Stage 2 -- proposed:**
+
+| # | what | today | size |
+|---|---|---|---|
+| 5 | backups of SQL Server 2016 and older | tried, never checked (measured on database versions 869, 904, 957, 998) | S to measure, then by what it shows |
+| 6 | a history across a restore's fork | the log over the fork point is left out, and those after it until a new full or differential | M |
+| 7 | tables recovery calls `unrecoverable` (a deleted row put back under a string key, among others) | read as copied, with a WARNING | first a list with how often each occurs |
+| 8 | blocks under 4 KB; a key changed along a log chain | read by the general rule, not measured | S |
+
+**Stage 3 -- samples from SQL Server on Windows** (asked of the session that has the Azure lab, 2026-12-23): QAT_DEFLATE
+(#822); FILESTREAM and FileTable (first the database's other tables, then the files); Always Encrypted columns; 2008 R2
+to 2016 for item 5, and their full-text files. The first samples came the same day (2022, 16.0.4255.1):
+- FILESTREAM: no backup of such a database opens, `mssql_backup_info` included ("a PH6S file record's piece leaves its
+  1-byte file") -- before the refusal by file type this spec describes. To be read first, ahead of item 3.
+- Always Encrypted: the whole table is not decodable ("stored as a variable column, which its type is not"), its plain
+  columns too. First step: the ciphertext as BLOB, the other columns as they are.
+
+**Not planned:** other vendors' formats (LiteSpeed, Redgate). A snapshot backup (`METADATA_ONLY`, 2022 on) holds no pages
+by its documentation: to be checked, then named in its error.
+
+**Order:** 2; 3a, 3b, 3c; 4 (agreed with spec 090's session); the Windows samples as they come, with item 5; 6 to 8.
+**Open for the owner:** whether item 5 is in the release, and whether a partial backup lists the tables it does not carry
+(proposed: yes to both).
 
 ## Tasks
 

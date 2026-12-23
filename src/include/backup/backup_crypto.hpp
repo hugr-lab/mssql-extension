@@ -168,6 +168,12 @@ ContentKey UnwrapContentKey(const PrivateKey &key, const uint8_t *blob, size_t b
 //! wrong certificate's key). Exposed for the fuzz harness (spec 087 task 8).
 ContentKey ReadPlaintextKeyBlob(const uint8_t *blob, size_t size, const std::string &what);
 
+//! Spec 101 E7: the DEK a database had before ALTER DATABASE ENCRYPTION KEY REGENERATE, which its boot page keeps under
+//! the new one, `dek`: `size` bytes at `blob`, the IV (16 bytes), then a 44-byte PLAINTEXTKEYBLOB (zeros after a
+//! shorter key) and 4 bytes of padding, CBC. False, `out` untouched, when they are not that: `dek` is not the one that
+//! wrapped it, or nothing did. `out` is held under the secret `dek` came from.
+bool UnwrapEarlierDek(const ContentKey &dek, const uint8_t *blob, size_t size, ContentKey &out);
+
 //! `size` bytes at `data` decrypted in place with `key`, CBC, no padding; `size` a multiple of the block,
 //! `iv` the block's own (16 bytes read; 3DES takes the first 8).
 void DecryptCbc(const ContentKey &key, const uint8_t *iv, uint8_t *data, size_t size);

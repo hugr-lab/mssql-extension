@@ -1907,7 +1907,9 @@ flowchart BT
   v1.5 (2019's and 2022's `CERTIFICATE`) with OpenSSL's implicit rejection only, every failure one message
   (`UnwrapContentKey`). An uncompressed TDE backup's pages are decrypted by `PageIndex::ReadPage` with the DEK
   its data file's SFIN names, else its boot page's (`OpenPagesOptions::tde_key`, `ApplyTde`), wherever
-  `m_flagBits` 0x0800 or 0x0400 (a regenerated DEK's) says so. The header is then the server's for a page in clear, so both forms read the same
+  `m_flagBits` 0x0800 or 0x0400 (a regenerated DEK's) says so -- the pages of a backup taken half way
+  through a key change each under its flag's DEK, the earlier one unwrapped from the boot page by the current one
+  (`ApplyEarlierDek`, spec 101 E7). The header is then the server's for a page in clear, so both forms read the same
   page, and a page with a checksum is verified against it: one that does not verify (another DEK, damage) is a
   `PageVerifyError`, which `PageStore` makes an `UnreadablePageError`. The scan passes over such a page as it
   does a Pending one (its rows not read, one WARNING, refused under `fuzzy := 'error'`). Without a key,
