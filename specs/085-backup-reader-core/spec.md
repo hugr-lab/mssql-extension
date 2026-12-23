@@ -511,7 +511,7 @@ Common named parameters of every function, and ATTACH options of the same names:
 | `position` | `INTEGER` | SSET data set number |
 | `backup_type` | `VARCHAR` | `'full'` / `'differential'` / `'log'`: the trailer SCIN's type letter at +87 (msdb `backupset.type`: `D` / `F` / `P` full, `I` / `G` / `Q` differential, `L` log; E25: a log backup whose log holds bulk-logged changes carries their extents as an MSDA block). An unknown letter leaves the streams' answer: SSET attribute 0x8 differential (E1§3); a full and a log backup both carry 0x4 (task 3), and a log backup is the one with no MSDA block (X§3) |
 | `is_copy_only` | `BOOLEAN` | SSET attribute 0x2 (E2: 0x6 = copy-only full, over 37 files) |
-| `backup_set_guid` | `UUID` | SSET +100 (E1§3) |
+| `backup_set_guid` | `UUID` | SSET +100 (E1§3); the SSET's date, +88, is BackupStartDate, checked (spec 090 D12) |
 | `first_lsn`, `last_lsn`, `checkpoint_lsn`, `database_backup_lsn` | `DECIMAL(25,0)` | trailer SCIN (MSLS / MQCI) +32 / +42 / +52 / +62, 10 bytes each (E1§3) |
 | `differential_base_lsn`, `differential_base_guid` | `DECIMAL(25,0)`, `UUID` | a differential's base: trailer SCIN +260 / +200 (task 3; E1's "+830 / +842" were offsets in the MQCI stream, which move with the SCIN's length, 41 of 41 differentials); NULL for any other backup, as HEADERONLY (a full establishes the base its own `checkpoint_lsn` and `backup_set_guid` name) |
 | `database_name`, `server_name` | `VARCHAR` | trailer SCIN string descriptors (u16 byte length, u16 offset) at +104 / +108 (task 9: HEADERONLY's DatabaseName / ServerName on 8 of 8 truths, present in every sample); the boot page's `dbi_dbname` cross-checks the first (task 11) |

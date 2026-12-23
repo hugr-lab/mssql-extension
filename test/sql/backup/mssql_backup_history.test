@@ -49,6 +49,58 @@ SELECT count(*) FROM mssql_backup_snapshots(['test/data/backup/full.bak', 'test/
 ----
 1
 
+# A backup being written over an older file (WITH INIT) keeps the old one's end until it finishes: the start of
+# chain_c10's log backup over chain_c03's, of one size, walks whole. It would be a version with the one's GUID and the
+# other's LSNs; the two starts' dates tell it. Left out as a file still being written is, refused by its own name.
+statement ok
+COPY (SELECT (SELECT content[1:49152] FROM read_blob('test/data/backup/chain/chain_c10_log.trn'))
+             || (SELECT content[49153:] FROM read_blob('test/data/backup/chain/chain_c03_log.trn')) AS b)
+TO '{TEST_DIR}/backup_over_older.trn' (FORMAT blob);
+
+query I
+SELECT size FROM read_blob('{TEST_DIR}/backup_over_older.trn');
+----
+110592
+
+statement error
+SELECT * FROM mssql_backup_info('{TEST_DIR}/backup_over_older.trn');
+----
+its start is of a backup begun at 2026-12-20 11:38:38
+
+# A compressed one alike: its head is decompressed, its blocks located from the old file's end.
+statement ok
+COPY (SELECT (SELECT content[1:65536] FROM read_blob('test/data/backup/chain_shapes/csh_full2.bak'))
+             || (SELECT content[65537:] FROM read_blob('test/data/backup/chain_shapes/csh_full3.bak')) AS b)
+TO '{TEST_DIR}/backup_over_older.bak' (FORMAT blob);
+
+statement error
+SELECT * FROM mssql_backup_info('{TEST_DIR}/backup_over_older.bak');
+----
+a backup still being written, or copied, over an older file
+
+statement ok
+CALL enable_logging(level := 'warning', storage := 'memory');
+
+query IT
+SELECT snapshot_id, log_files[-1] FROM mssql_backup_snapshots([
+    'test/data/backup/chain/chain_c00_full.bak', 'test/data/backup/chain/chain_c00_log.trn',
+    'test/data/backup/chain/chain_c01_log.trn', 'test/data/backup/chain/chain_c02_log.trn',
+    '{TEST_DIR}/backup_over_older.trn']) ORDER BY 1;
+----
+1	NULL
+2	test/data/backup/chain/chain_c00_log.trn
+3	test/data/backup/chain/chain_c01_log.trn
+4	test/data/backup/chain/chain_c02_log.trn
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs
+WHERE message LIKE '%backup_over_older.trn%not read as a backup%over an older file%left out until a refresh%';
+----
+true
+
+statement ok
+CALL disable_logging();
+
 # A file given by name that is not there fails the history, named (only a glob's file removed since its listing is
 # left out).
 statement error

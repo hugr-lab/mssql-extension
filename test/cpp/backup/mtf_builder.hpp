@@ -225,6 +225,8 @@ struct Options {
 	size_t msda_header = 60;
 	//! The MQDA stream's bytes, when not empty (else mqda_bytes of 0x5A).
 	Bytes mqda_content;
+	//! The second the SSET is dated at; the trailer's BackupStartDate is 2026-11-09 08:40:38. Negative: no date.
+	int sset_second = 38;
 	//! SCIN +87, msdb's type letter ('D', 'I', 'L', ...); 0 leaves the byte zero, an unknown letter.
 	uint8_t type_letter = 0;
 	//! Spec 101 part 2: a PH6S block after MSDA with this tree, when not empty.
@@ -250,6 +252,9 @@ inline Bytes BuildImage(const Options &o) {
 	sset[48] = o.string_type;
 	Put32(sset, 52, o.sset_attributes);
 	Put16(sset, 62, 1);
+	if (o.sset_second >= 0) {
+		PutDate(sset, 88, 2026, 11, 9, 8, 40, o.sset_second);
+	}
 	sset[93] = 17;
 	sset[94] = 0;
 	PutGuid(sset, 100, 0x20);
