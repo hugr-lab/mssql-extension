@@ -297,8 +297,8 @@ key, the error names the first one and its certificate. A refresh after `CREATE 
 the backup's pages are read with the current certificate's key. The log, and the files of memory-optimized tables in a
 backup taken `WITH` neither `COMPRESSION` nor `CHECKSUM`, can still be under an earlier certificate: give its key as a
 second secret. Without it, `mssql_backup_tables` says `decodable` false for the memory-optimized tables, naming the
-certificate, and the other tables are read. A backup taken while the server is still re-encrypting after `REGENERATE` holds pages under the
-earlier key: their rows are left out with a warning, and a table whose allocation pages are among them is refused.
+certificate, and the other tables are read. A backup taken while the server is still re-encrypting after `REGENERATE` holds pages under
+both keys, and is read whole with the current certificate's key: the backup keeps the earlier key under the new one.
 
 **A TDE database's log** is read under its DEK, with the same secret its pages need: its tail's fuzzy status, restore
 mode (`recovery := true`), a log version of a history whose log backups belong to a TDE database, and

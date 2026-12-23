@@ -196,7 +196,7 @@ SQL Server source), structure only. **(2025)** throughout.
   - **Then the content.** For an encrypted backup, the first decrypted block must start with a valid SSET DBLK
     (checksum included). A TDE page is one whose header has `m_flagBits` 0x0800 (E4c), whatever its type; once
     decrypted, a page whose header has a checksum (`m_flagBits` 0x0200) must match it. One that does not (under
-    another DEK, a backup taken while the DEK was regenerated, or damaged) is not read (`PageVerifyError`, made
+    another DEK than the two a backup taken while the DEK was regenerated names, or damaged) is not read (`PageVerifyError`, made
     `UnreadablePageError` by the page store): its rows are passed over with one WARNING per table and scan,
     under `fuzzy := 'warn'` and `'ignore'` alike (it is no fuzziness), the table's other pages are read, and
     `fuzzy := 'error'` refuses (owner, 2026-11-28: read the utmost). A value stored off row on such a page is
@@ -594,7 +594,8 @@ the secret type, the selection rule, the CI fixtures and the docs are the rest.
   old. Its SFIN, boot page and MSTL blocks name the new DEK alone; the old one was found once, in the log's area. So the old
   pages are not read (D7; a table whose PFS or IAM page is one is refused), told by their bit, with a checksum or without: the first GAM, SGAM, DCM and BCM pages say which bit is the new
   DEK's: the bit of one that decrypts to its checksum, or to bytes known beforehand (the same on 2017, 2019, 2022 and 2025), or,
-  when none does -- the scan had not come to them yet --, the other bit. A backup carrying none of the four leaves it untold (`PageIndex::FindKeyFlag`; review of #877). **Open:** find the old DEK there and read them, the bit saying which.
+  when none does -- the scan had not come to them yet --, the other bit. A backup carrying none of the four leaves it untold (`PageIndex::FindKeyFlag`; review of #877). *Since spec 101 E7 (2026-12-23) they are read: the
+  boot page keeps the old DEK under the new one, and the copy found in the log's area was only the log not yet turned over.*
 - **PFX**: produced on 17.0.5035.5 (E4b, PBES2 / AES-256); an old Windows export under RC2 / RC4 needs
   OpenSSL's legacy provider and is refused by name (D6).
 - **TDE with compression (E4c)**: decoded (2026-11-27). Open: `[24:28]` of a block header (unchecked) and

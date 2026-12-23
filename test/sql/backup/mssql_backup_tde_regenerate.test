@@ -1,0 +1,76 @@
+# name: test/sql/backup/mssql_backup_tde_regenerate.test
+# description: A TDE database backed up while its key was being changed, its pages under two DEKs (spec 101 E7)
+# group: [mssql]
+#
+# test/data/backup/tde_regenerate (test/backup/gen/tde_regenerate.sql, SQL Server 2022): ALTER DATABASE ENCRYPTION KEY
+# REGENERATE from AES_256 to AES_128 stopped half way, a full, then rows changed and a differential. The numbers are
+# RESTORE's of the same script on 2019 and 2025. The secret holds the certificate alone: the earlier DEK is in the
+# backup, under the new one. No SQL Server is needed.
+
+require mssql
+
+statement ok
+CREATE SECRET regenerate_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/tde_regenerate/');
+
+query I
+SELECT count(*) FROM mssql_backup_tables('test/data/backup/tde_regenerate/tde_regenerate_full.bak') WHERE NOT decodable;
+----
+0
+
+# fuzzy := 'error': no page is passed over.
+foreach t r_low r_high
+
+query III
+SELECT count(*), sum(v), sum(id * ascii(substr(pad, id % 60 + 1, 1)))
+FROM mssql_backup_scan('test/data/backup/tde_regenerate/tde_regenerate_full.bak', 'dbo', '${t}', fuzzy := 'error');
+----
+2000	2001006003000	117092947
+
+endloop
+
+query III
+SELECT count(*), sum(v), sum(id * ascii(substr(pad, id % 60 + 1, 1)))
+FROM mssql_backup_scan('test/data/backup/tde_regenerate/tde_regenerate_full.bak', 'dbo', 'r_low',
+	diff := 'test/data/backup/tde_regenerate/tde_regenerate_diff.bak', fuzzy := 'error');
+----
+2000	1959005877000	117092947
+
+query III
+SELECT count(*), sum(v), sum(id * ascii(substr(pad, id % 60 + 1, 1)))
+FROM mssql_backup_scan('test/data/backup/tde_regenerate/tde_regenerate_full.bak', 'dbo', 'r_high',
+	diff := 'test/data/backup/tde_regenerate/tde_regenerate_diff.bak', fuzzy := 'error');
+----
+1990	1943050829135	115887672
+
+query III
+SELECT count(*), sum(v), sum(id * ascii(substr(pad, 12, 1)))
+FROM mssql_backup_scan('test/data/backup/tde_regenerate/tde_regenerate_full.bak', 'dbo', 'r_page',
+	diff := 'test/data/backup/tde_regenerate/tde_regenerate_diff.bak', fuzzy := 'error');
+----
+2000	99000	115666463
+
+query III
+SELECT count(*), sum(length(t)), sum(id * ascii(substr(t, 12000 + id, 1)))
+FROM mssql_backup_scan('test/data/backup/tde_regenerate/tde_regenerate_full.bak', 'dbo', 'r_lob',
+	diff := 'test/data/backup/tde_regenerate/tde_regenerate_diff.bak', fuzzy := 'error');
+----
+12	153600	4807
+
+# --- attached, the differential's changes: 20 rows changed in each table, 10 deleted from r_high ---
+
+statement ok
+ATTACH 'test/data/backup/tde_regenerate/*.bak' AS bk (TYPE mssql_backup, history true);
+
+query TTI
+SELECT 'r_low', change_type, count(*) FROM mssql_backup_table_changes('bk', 'dbo', 'r_low', start_version := 1, end_version := 2) GROUP BY ALL
+UNION ALL
+SELECT 'r_high', change_type, count(*) FROM mssql_backup_table_changes('bk', 'dbo', 'r_high', start_version := 1, end_version := 2) GROUP BY ALL
+ORDER BY ALL;
+----
+r_high	delete	10
+r_high	update_postimage	19
+r_high	update_preimage	19
+r_low	update_postimage	20
+r_low	update_preimage	20

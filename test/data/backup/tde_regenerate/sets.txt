@@ -1,0 +1,2 @@
+tde_regenerate_full|tde_regenerate_full.bak
+tde_regenerate_diff|tde_regenerate_diff.bak

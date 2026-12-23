@@ -525,6 +525,34 @@ ContentKey UnwrapContentKey(const PrivateKey &key, const uint8_t *blob, size_t b
 	}
 }
 
+bool UnwrapEarlierDek(const ContentKey &dek, const uint8_t *blob, size_t size, ContentKey &out) {
+	static constexpr size_t IV = 16;
+	static constexpr size_t KEY_BLOB = 44;
+	static constexpr size_t PADDING = 4;
+	if (size != IV + KEY_BLOB + PADDING) {
+		return false;
+	}
+	SecretBytes plain(blob + IV, KEY_BLOB + PADDING);
+	DecryptCbc(dek, blob, plain.data(), plain.size());
+	const uint8_t *p = plain.data();
+	for (size_t i = KEY_BLOB; i < KEY_BLOB + PADDING; i++) {
+		if (p[i] != PADDING) {
+			return false;
+		}
+	}
+	ContentKey key;
+	try {
+		key = ReadPlaintextKeyBlob(p, KEY_BLOB, "the earlier DEK");
+	} catch (FormatError &) {
+		return false;
+	}
+	key.origin_storage = dek.origin_storage;
+	key.origin_name = dek.origin_name;
+	key.computed = dek.computed;
+	out = std::move(key);
+	return true;
+}
+
 ContentKey ReadPlaintextKeyBlob(const uint8_t *p, size_t size, const std::string &what) {
 	// PLAINTEXTKEYBLOB: bType 8, bVersion 2, reserved, aiKeyAlg, then u32 the key's length and the key (E4b: 44
 	// bytes whatever the key's length, the rest zeros).

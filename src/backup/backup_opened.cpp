@@ -850,6 +850,37 @@ static void ApplyTde(PageIndex &index, const OpenPagesOptions &options, const st
 	index.SetPageKey(options.tde_key(thumbprint, blob));
 }
 
+//! Spec 101 E7: a TDE backup taken while the server re-encrypted the database after ALTER DATABASE ENCRYPTION KEY
+//! REGENERATE holds pages under both DEKs. Its boot page keeps the earlier one under the new one, 64 bytes at 1372,
+//! their length at 1448 (2019, 2022 and 2025, every pair of AES lengths; the server starts no second change before the
+//! first ends, error 33110, so there are never three). A log backup carries no boot page: the DEK before its own is the
+//! one its base (`log_base`, the version before it on its path) had, or had before the same one; nothing names it, so
+//! only a page's checksum proves it.
+static void ApplyEarlierDek(PageIndex &index, const PageIndex *log_base) {
+	static constexpr size_t WRAPPED_LENGTH_AT = 912 + 24;
+	static constexpr size_t EARLIER_AT = 1372;
+	static constexpr size_t EARLIER_LENGTH_AT = 1448;
+	if (!index.Encrypted()) {
+		return;
+	}
+	if (log_base) {
+		index.TakeEarlierPageKeyOf(*log_base);
+		return;
+	}
+	std::vector<uint8_t> boot;
+	if (index.ReadPage(1, 9, boot, true) && boot.size() == PAGE_SIZE && boot[0] == TDE_PAGE_VERSION &&
+		boot[1] == TDE_PAGE_BOOT) {
+		ByteReader r(boot.data(), boot.size(), "the boot page's earlier DEK");
+		const uint32_t wrapped = r.U32(WRAPPED_LENGTH_AT);
+		const uint32_t length = r.U32(EARLIER_LENGTH_AT);
+		ContentKey earlier;
+		if (wrapped <= EARLIER_AT - WRAPPED_LENGTH_AT - 4 && length <= EARLIER_LENGTH_AT - EARLIER_AT &&
+			UnwrapEarlierDek(*index.PageKey(), boot.data() + EARLIER_AT, length, earlier)) {
+			index.SetEarlierPageKey(std::make_shared<const ContentKey>(std::move(earlier)), true);
+		}
+	}
+}
+
 std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const OpenPagesOptions &options) {
 	const auto &set = headers.Set();
 	const std::string &first = headers.Path(headers.families.front()->file);
@@ -955,6 +986,7 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 		pages->index.SetBase(options.base);
 		ApplyTde(pages->index, options, first);
 		pages->index.FindKeyFlag();
+		ApplyEarlierDek(pages->index, log_extents ? options.base : nullptr);
 		// A file marked removed (SFIN flag 0x20, a hint: DatabaseFile::marked_removed) is one only when
 		// the backup carries no page 0 of it -- asked as an expected page, so a searched pass is mapped
 		// rather than trusted --; else it is a live file, read as any other (its id reused by a later ADD
