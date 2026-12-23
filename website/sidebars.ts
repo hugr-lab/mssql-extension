@@ -13,7 +13,7 @@ const sidebars: SidebarsConfig = {
     {
       type: 'category',
       label: 'Reading Data',
-      items: ['reading/catalog', 'reading/queries', 'reading/types', 'reading/backups'],
+      items: ['reading/catalog', 'reading/queries', 'reading/types', 'reading/backups', 'reading/ducklake-import'],
     },
     {
       type: 'category',

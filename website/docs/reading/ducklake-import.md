@@ -1,0 +1,254 @@
+---
+title: Backups into DuckLake
+sidebar_position: 5
+---
+
+# Backups into DuckLake
+
+`mssql_backup_apply` keeps a [DuckLake](https://ducklake.select) in step with a SQL Server database from its backup
+files alone: no SQL Server instance, no `RESTORE`, no load on the source. Each backup -- a full, a differential or a log
+backup -- becomes a snapshot of the lake, and that snapshot holds the rows `RESTORE` gives at that backup.
+
+```sql
+INSTALL ducklake;
+LOAD ducklake;
+
+ATTACH 's3://backups/sales/*' AS bk (TYPE mssql_backup, history true, recovery true);
+ATTACH 'ducklake:sales.ducklake' AS lake (DATA_PATH 's3://lake/sales/');
+
+SELECT version, backup_type, backup_finish_date, snapshot_id, tables_changed, rows_inserted, rows_updated, rows_deleted
+FROM mssql_backup_apply('bk', 'lake');
+```
+
+| version | backup_type | backup_finish_date | snapshot_id | tables_changed | rows_inserted | rows_updated | rows_deleted |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 1 | full | 2026-12-22 10:31:29 | 3 | 2 | 0 | 0 | 0 |
+| 2 | log | 2026-12-22 10:31:31 | 4 | 1 | 0 | 0 | 20 |
+| 3 | log | 2026-12-22 10:31:32 | 5 | 1 | 5 | 1 | 5 |
+
+The first call loads the tables, each in a snapshot of its own before the first version's; the `rows_*` columns do not
+count those rows. Run the same call again after new backups arrive, on a schedule for example: it reads the folder anew,
+applies the versions after the last one applied, and returns one row for each. With nothing new it returns no row. A
+backup that arrives after a newer one was applied gets no snapshot; the newer one has its changes already.
+
+```mermaid
+flowchart LR
+  F[".bak / .trn files"] --> H["ATTACH … history true, recovery true"]
+  H --> A["mssql_backup_apply"]
+  A --> L["DuckLake: a snapshot per backup"]
+  A --> R["__mssql_backup: what was applied"]
+```
+
+## What it needs
+
+- **The source** is a [history of backups](backups.md#a-history-of-backups) attached with `history true` and
+  `recovery true`. The second makes every version read
+  [as `RESTORE` gives it](backups.md#reading-a-table-as-restore-gives-it); without it the call is refused. Encrypted and
+  TDE backups need their key in a secret, as for any other read ([Encrypted and TDE backups](backups.md#encrypted-and-tde-backups)).
+- **The target** is an attached DuckLake, writable. No other catalog type is accepted.
+- **No open transaction**: each version is committed in a transaction of its own, so the call is refused between `BEGIN`
+  and `COMMIT`.
+
+Only the changes between two versions are read and written where the backups tell them, so a step costs what changed,
+not what the database holds. Keep the files of the version the lake holds -- its full backup, and the differential and
+log backups over it -- until a newer full backup that is not `COPY_ONLY` is applied (differentials are never based on a
+copy-only one); older files can be removed. If that version is no longer
+among the files, or the database was restored to an earlier point, the next version is compared with the lake row by row
+and only the differences are written.
+
+## Which versions and which tables
+
+| Parameter | Default | Description |
+|---|---|---|
+| `step` | `'each'` | `'each'` applies every version after the last one applied, `'latest'` only the newest, an `INTERVAL` a version that finished at least that long after the last one applied |
+| `until` | | Stop at this backup set (its GUID) or at the last version finished by this `TIMESTAMP` |
+| `schemas`, `tables` | all user tables | Patterns: `schemas := 'sales'`, `tables := ['dbo.*', 'sales.orders']`. Fixed at the first call |
+| `initial_load` | `'per_table'` | A new table is loaded in a commit of its own before its version's; `'atomic'` loads it in the version's commit |
+| `dry_run` | `false` | Return the statements instead of running them, as `mssql_backup_apply_plan('bk', 'lake')` does |
+
+Memory-optimized tables are not applied yet: `tables_skipped` names them at every version.
+
+## What a table looks like in the lake
+
+A lake table has its source's schema, name and column names. The types are those the backup is
+[read as](types.md), but for what DuckLake does not store as it is:
+
+- a `vector` is a `LIST`;
+- a `geography` is a `GEOMETRY` without its CRS, which the registry keeps;
+- a `json` column is a `VARIANT`, or its text as `VARCHAR` when its documents hold more than 1000 distinct keys at the
+  time the column is made in the lake. `json_type := 'varchar'` makes every one text.
+
+A table with a primary key or another unique key is followed by it. A table with none gets a column `_mssql_rid`, the
+place of the row in the source file, and is followed by that.
+
+The lake table is sorted by the clustered key and partitioned after the source's partition function where that fits.
+`sorting := MAP {'dbo.orders': 'customer_id'}` and `partitioning := MAP {'dbo.orders': 'month(created)'}` set another
+layout, in DuckLake's own syntax.
+
+**Schema changes are made in place.** A column renamed, added, dropped or changed at the source is changed so in the lake
+table, and a renamed table is renamed. Earlier snapshots keep the schema they had. An added column comes last, so
+`SELECT *` can order columns otherwise than the source does.
+
+## Reading the lake as of a backup
+
+Each version is a snapshot, so DuckLake's time travel reads the database as it was.
+`mssql_backup_lake_snapshot('lake', t)` finds the snapshot of the newest version that had finished by `t`:
+
+```sql
+SET VARIABLE at_noon = (SELECT snapshot_id FROM mssql_backup_lake_snapshot('lake', TIMESTAMP '2026-12-22 12:00:00'));
+
+SELECT count(*) FROM lake.dbo.orders AT (VERSION => getvariable('at_noon'));
+```
+
+Take the snapshot from this function, not from a commit's time: a version is committed when it was applied, which can be
+long after the backup finished. Finish times are the source server's local time, as in every backup.
+
+## Keeping deleted rows
+
+By default a lake table mirrors its source: a row deleted there is deleted in the lake's next snapshot. For a source that
+purges old rows, a table can keep them instead:
+
+```sql
+FROM mssql_backup_apply('bk', 'lake',
+    modes  := MAP {'dbo.audit_log': 'accumulate'},
+    retain := MAP {'dbo.orders': {'column': 'created_at', 'older_than': INTERVAL 1 YEAR}});
+```
+
+| Mode | A row deleted at the source |
+|---|---|
+| `mirror` (default) | is deleted |
+| `accumulate` | stays |
+| `retain` | stays if its date was older than `older_than` when the backup finished (a purge), else, or with no date (`NULL`), is deleted |
+
+A table that keeps rows has a column `_mssql_deleted_at`: `NULL` in a live row, the finish time of the backup that no
+longer had it in a kept one.
+
+```sql
+SELECT * FROM lake.dbo.orders WHERE _mssql_deleted_at IS NULL;   -- what the source has
+SELECT * FROM lake.dbo.orders;                                   -- and what it had
+```
+
+- The rows a `TRUNCATE` or a `SWITCH OUT` removed are kept in both modes, whatever their age, and so are those missing
+  when a table is compared as a whole (after a rebuild or a restore).
+- `retain` compares a `datetimeoffset` in UTC, but the backup's finish time is the source server's local time, so the age
+  is off by the server's UTC offset.
+- A column dropped at the source stays, with the values the kept rows had. When the source uses its name again the new
+  column is `<name>__v2`.
+- A table dropped at the source keeps its lake table, every row marked as deleted.
+- A key deleted and used again between two versions reads as an update, so its older row is not kept.
+  In a table with no key, any new row stored in the place of a deleted one does the same, so many deleted rows can be
+  lost. [`keep_history`](#every-change-of-a-table) keeps them, and the values an update replaced: use it as well where
+  that matters.
+
+`modes`, `retain` and `keep_history` take the exact names of tables, not patterns, and are remembered, so later calls need
+not repeat them. A new setting takes effect with the next version applied: a call with nothing to apply refuses it.
+
+:::warning
+Setting a table back to `mirror` deletes its kept rows and the columns only they had, and drops the lake table of a table
+already gone at the source. Only older snapshots still have them, until they are expired.
+:::
+
+A table never keeps less because of a rename: going back to a mode that keeps less takes a call that gives the table's
+current name that mode.
+
+## Every change of a table
+
+`keep_history` writes every row change of a table to a second lake table beside it, `<table>__history`:
+
+```sql
+FROM mssql_backup_apply('bk', 'lake', keep_history := ['dbo.orders']);
+
+SELECT _mssql_time, _mssql_op, _mssql_cause, order_id, status
+FROM lake.dbo.orders__history WHERE order_id = 4711 ORDER BY _mssql_lsn;
+```
+
+| Column | Description |
+|---|---|
+| `_mssql_op` | `insert`, `delete`, or `update_preimage` and `update_postimage`: an update's old and new row |
+| `_mssql_cause` | `NULL` for an ordinary change; otherwise what removed or changed the rows, below |
+| `_mssql_backup_set`, `_mssql_lsn`, `_mssql_time` | The backup the change came with: its backup set, last LSN and finish time |
+| the table's columns | The row |
+
+| `_mssql_cause` | Meaning |
+|---|---|
+| `truncate`, `switch_out` | The rows went with a `TRUNCATE` or a `SWITCH OUT` |
+| `drop` | The table was dropped at the source |
+| `reload` | The table was compared as a whole: it was rebuilt, got another key, or the database was restored |
+| `as_read`, `as_read_healed` | See [below](#tables-that-cannot-be-recovered) |
+
+The rows a table is first loaded with are not logged. The history starts at the version that turned it on:
+`history_since` in `mssql_backup_import_status`. The list given replaces the one before it; `keep_history := []` turns
+every history off and leaves the tables there. Changes made and undone between two versions applied are in no backup's
+state, so are not in the history either.
+
+### A table as of a time, from its history
+
+Time travel needs the snapshot. Once `ducklake_expire_snapshots` has removed it, the history still gives the table as it
+was: take the live rows, put back what was removed after the time, and take away what was added after it. The time must
+not be before the table's `history_since` (in `mssql_backup_import_status`): the changes before it are not in the
+history, and the query would return wrong rows without an error.
+
+```sql
+SET VARIABLE t = TIMESTAMP '2026-12-22 10:31:31';
+
+(
+    SELECT order_id, status FROM lake.dbo.orders
+    UNION ALL
+    SELECT order_id, status FROM lake.dbo.orders__history
+    WHERE _mssql_op IN ('delete', 'update_preimage') AND _mssql_time > getvariable('t')
+)
+EXCEPT ALL
+SELECT order_id, status FROM lake.dbo.orders__history
+WHERE _mssql_op IN ('insert', 'update_postimage') AND _mssql_time > getvariable('t');
+```
+
+`UNION ALL` and `EXCEPT ALL` matter: a table with no key can hold equal rows. Things to adjust:
+
+- **A table that keeps deleted rows**: read its live rows only, `FROM lake.dbo.orders WHERE _mssql_deleted_at IS NULL`.
+- **A column that changed its type** since `t`: if the history has a column `<name>__v1`, the older values are there, in
+  their old type, and `<name>` is `NULL` in those rows. Read both in the two history parts, `coalesce(status, status__v1::VARCHAR) AS status`,
+  with the type the table has now.
+- **A column added since `t`** did not exist then: leave it out. One dropped since is in no live row, so it cannot be put
+  together this way. Where the snapshot is still there, `AT (VERSION => …)` has it.
+- **A table dropped at the source** since `t`: a mirrored one has no lake table any more, so leave out the first `SELECT`.
+  Its last rows are in the history, as `delete` with the cause `drop`.
+
+## Tables that cannot be recovered
+
+A backup taken under writes is recovered from the log it carries. Should a table's part of that log be something the
+reader cannot follow, `unrecoverable` decides:
+
+| `unrecoverable` | What happens |
+|---|---|
+| `'skip'` (default) | The table stays at the version it holds, named in `tables_skipped`, and catches up at the first version that recovers it |
+| `'as_read'` | The table is taken as the backup copied it, with a warning: changes that never committed may show, others may be missing. The first version that recovers it puts it right. After a log backup it stays behind as under `'skip'` |
+| `'strict'` | The call stops before that version |
+
+What was taken as read stays marked: `tables_as_read` and `tables_healed` in the call's result and in
+`lake.__mssql_backup.imports` name the tables of each version, and a history has the causes `as_read` and
+`as_read_healed`. Rows with these two causes can also be the source's own changes of that step: the two are not told
+apart.
+
+## Checking and running it
+
+`mssql_backup_import_status('lake')` lists the tables the lake follows: whether each is live, its mode and key, the
+version it holds, and why it is behind if it is.
+
+```sql
+SELECT table_name, status, mode, key_columns, lagging, reason, history_since
+FROM mssql_backup_import_status('lake');
+```
+
+- **Several calls at once are safe.** No version is applied twice: the later call sees the other's commit and goes on
+  from there. A DuckLake conflict is tried again, `conflict_retries := 3` times by default.
+- **A call cut short loses nothing committed.** The next one goes on from the last version applied.
+- **The applied tables belong to `mssql_backup_apply`.** Rows or columns another writer changed in them stop the next
+  call, which names the table. `foreign_writes := 'ignore'` accepts such changes and goes on. Tables of your own in
+  the same lake are not touched, and neither compaction nor inlined-data flushes count as a change.
+- **The registry** is the schema `__mssql_backup` of the lake: the versions applied (`imports`), the tables and their
+  columns with their SQL Server types, and the views' T-SQL definitions, which the lake cannot run. Do not change it: a
+  lake that lost it is refused rather than loaded again.
+- **Old snapshots** are removed with DuckLake's own functions. `mssql_backup_apply` expires none.
+
+Graph tables' `$node_id`, `$from_id` and `$to_id` are applied as text. Renaming or moving a node table changes that text at
+the source but no row, so the lake keeps the old text until the table is loaded again.
