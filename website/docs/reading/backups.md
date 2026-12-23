@@ -79,6 +79,8 @@ Each of these is refused by name, before any value is returned:
 - **A `position` past the file's backup sets** (or below 1): the error names how many it holds. A file whose last
   block lists no filemarks (cut short, or still being written) is read up to its last whole set when it is plain;
   a compressed one only at position 1.
+- **A backup still being written over an older file** (`WITH INIT` or `FORMAT`): its start is the new backup's and
+  its end the old one's until it finishes. A history leaves it out with a WARNING until a refresh.
 - **A compressed format the reader does not know** (`QAT_DEFLATE`, an encrypted `ZSTD` backup of a TDE
   database): refused naming the container's flag word.
 - **A database file of a type other than data, log or a memory-optimized filegroup's container** in the file list

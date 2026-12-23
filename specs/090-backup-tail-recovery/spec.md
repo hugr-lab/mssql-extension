@@ -419,7 +419,14 @@ log backups (R§8 phase 4 stays out).
       never switches it, so a stray file cannot, and it fails naming the database when none of its fulls is
       left. A backup of another database is left out, named.
     - A file that does not read as a backup (one still being written or copied in) is left out, named, and read
-      again at the next refresh. A glob's file that fails to open and is no longer listed is dropped; a file named
+      again at the next refresh. So is one a backup is being written over (`WITH INIT` / `FORMAT` keep the older
+      backup's end until they finish; measured 2026-12-23 on 2022): its SSET's date is not its trailer's
+      BackupStartDate, as it is, to the second, in every finished backup measured (1,600 sets of 2017 - 2025).
+      The file's size and times tell nothing: the server allocates it near its final size at once, and both stood
+      still for 12 s of a 14 s backup. Two things are not seen here (C6): a hole left by a copy written out of
+      order, and a file kept by its size and time (a refresh, the opened-file cache) that a backup began to
+      overwrite without moving either.
+      A glob's file that fails to open and is no longer listed is dropped; a file named
       outright that fails to open still fails.
     - Whether a file is gone is decided by a fresh listing, never by an existence check (httpfs answers
       "absent" on any error), and an interrupt is never "gone".

@@ -423,6 +423,21 @@ void RequireStripedIfStreamless(const std::string &file_name, const BackupSetHea
 	}
 }
 
+//! A BACKUP ... WITH INIT (or FORMAT) over a file that is there writes from its start and leaves the old file's end
+//! until it finishes (measured, 2022): read meanwhile, the blocks of two backups of one layout make one that walks
+//! whole, the new one's backup set GUID (SSET) beside the old one's LSNs and dates (the trailer). The SSET's date is
+//! the trailer's BackupStartDate in every finished backup measured (1,600 sets of 2017 - 2025: plain, compressed,
+//! encrypted, striped, appended), to the second. A head with no date is not judged.
+static void RequireOneBackup(const RandomAccess &file, const MtfDate &head, const BackupSetHeader &set) {
+	if (head.IsZero() || head.ToString() == set.backup_start_date.ToString()) {
+		return;
+	}
+	throw FormatError("backup file \"" + file.Name() + "\": its start is of a backup begun at " + head.ToString() +
+					  " (backup set " + set.backup_set_guid.ToString() + "), its end of one begun at " +
+					  set.backup_start_date.ToString() +
+					  ": a backup still being written, or copied, over an older file");
+}
+
 BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout) {
 	BackupSetHeader set;
 	set.soft_filemark_bytes = layout.soft_filemark_bytes;
@@ -494,6 +509,7 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 		set.backup_size = msls.offset - sset.offset + set.head_filemark;
 	}
 	ReadTrailer(file, msls, set);
+	RequireOneBackup(file, ReadMtfDate(s, 88), set);
 	if (!streams_tell && !(set.kind_recorded && set.kind == BackupKind::Log)) {
 		throw FormatError("backup file \"" + file.Name() +
 						  "\" carries neither a data stream (MSDA) nor a log stream (MQTL), and its trailer does not "

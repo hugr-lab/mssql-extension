@@ -154,6 +154,21 @@ int main() {
 			  "a log backup whose first LSN is the fork point spans the fork");
 	}
 	{
+		// A backup being written over an older file of the same layout: its start is the new one's, its end the old's.
+		Options o;
+		o.sset_second = 41;
+		auto image = BuildImage(o);
+		MemoryAccess file("over.bak", image.data(), image.size());
+		const auto error = ErrorOf([&] { ReadBackupSet(file, WalkMtf(file)); });
+		Check(error.find("its start is of a backup begun at 2026-11-09 08:40:41") != std::string::npos &&
+				  error.find("its end of one begun at 2026-11-09 08:40:38") != std::string::npos,
+			  "a start and an end of two backups are refused, both named");
+		o.sset_second = -1;
+		image = BuildImage(o);
+		MemoryAccess undated("undated.bak", image.data(), image.size());
+		Check(ErrorOf([&] { ReadBackupSet(undated, WalkMtf(undated)); }).empty(), "an SSET with no date is not judged");
+	}
+	{
 		// The trailer's type letter decides (E25): a log backup whose log holds bulk-logged changes carries their
 		// extents as an MSDA block, and its SSET says 0x4 as a full's does.
 		Options o;
