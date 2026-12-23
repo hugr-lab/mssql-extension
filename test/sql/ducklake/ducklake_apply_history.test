@@ -1,0 +1,640 @@
+# name: test/sql/ducklake/ducklake_apply_history.test
+# description: Spec 089 PR 2d (D10): mssql_backup_apply's keep_history -- every row change of a table appended to <table>__history with its cause. "As of" every earlier version, computed backwards from the live rows and the history, equals the source at that version, in mirror and accumulate, a step a version and all of them in one; the schema of a history only grows
+# group: [ducklake]
+#
+# test/data/backup/lake_modes and lake_history (test/backup/gen/lake_modes.sql and lake_history.sql list each version's
+# changes).
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+ATTACH 'test/data/backup/lake_modes/lm_*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+CREATE TABLE v AS SELECT snapshot_id AS version, backup_set_guid AS guid, '''' || snapshot_time::VARCHAR || '''::TIMESTAMP' AS taken FROM mssql_backup_snapshots('src');
+
+# The tables whose history is kept, the columns no DDL changes ("as of" is over those), and the versions they are at
+statement ok
+CREATE TABLE given AS FROM (VALUES
+('acc', 'id, created', [1, 2, 3, 4, 5, 6]), ('slots', 'n, v', [1, 2, 3, 4, 5, 6]), ('trunc', 'id', [1, 2, 3, 4, 5, 6]),
+('part', 'd, id, v', [1, 2, 3, 4, 5, 6]), ('gone', 'id, v', [1, 2, 3]), ('back', 'id, v', [1, 2, 3, 5, 6]),
+('rr', 'id, v', [1, 2, 3, 4, 5, 6]), ('alt', 'id', [1, 2, 3, 4, 5, 6]), ('instants', 'id, "at"', [1, 2, 3, 4, 5, 6])) t(name, cols, versions);
+
+statement ok
+SET VARIABLE names = (SELECT list('dbo.' || name) FROM given);
+
+statement ok
+SET VARIABLE v1 = (SELECT guid FROM v WHERE version = 1);
+
+foreach mode mirror accumulate
+
+foreach step each latest
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/h_{mode}_{step}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/h_{mode}_{step}/');
+
+statement ok
+SET VARIABLE modes = (SELECT map_from_entries(list({'k': 'dbo.' || name, 'v': '{mode}'})) FROM given);
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), keep_history := getvariable('names'), modes := getvariable('modes'));
+----
+0
+
+# No baseline: the initial load logs nothing
+query I
+SELECT count(*) FROM lake.dbo.acc__history;
+----
+0
+
+# The registry keeps the list: the later versions are applied without it
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', step := '{step}');
+----
+0
+
+# "As of" a version: the live rows and those removed after it, less those added after it
+loop n 1 7
+
+statement ok
+SET VARIABLE cmp = (SELECT string_agg(format('SELECT {} AS t, (SELECT count(*) FROM (FROM ({}) EXCEPT ALL FROM ({}))) + (SELECT count(*) FROM (FROM ({}) EXCEPT ALL FROM ({}))) AS differ', '''' || name || '''', as_of, source, source, as_of), ' UNION ALL ')
+  FROM (SELECT name, none, CASE WHEN list_contains(versions, {n}) THEN format('SELECT {} FROM src.dbo.{} AT (VERSION => {})', cols, name, {n}) ELSE none END AS source,
+          format('({} UNION ALL SELECT {} FROM lake.dbo.{}__history WHERE _mssql_op IN (''delete'', ''update_preimage'') AND _mssql_time > {}) EXCEPT ALL SELECT {} FROM lake.dbo.{}__history WHERE _mssql_op IN (''insert'', ''update_postimage'') AND _mssql_time > {}',
+            CASE WHEN name = 'gone' THEN none ELSE format('SELECT {} FROM lake.dbo.{} {}', cols, name, CASE '{mode}' WHEN 'mirror' THEN '' ELSE 'WHERE _mssql_deleted_at IS NULL' END) END,
+            cols, name, taken, cols, name, taken) AS as_of
+        FROM (SELECT *, format('SELECT {} FROM lake.dbo.{}__history WHERE false', cols, name) AS none FROM given), v WHERE version = {n}));
+
+# (under 'latest' no version between the two applied can be asked for)
+query II
+SELECT count(*), sum(CASE WHEN '{step}' = 'each' OR {n} IN (1, 6) THEN differ ELSE 0 END) FROM query(getvariable('cmp'));
+----
+9	0
+
+endloop
+
+statement ok
+DETACH lake;
+
+endloop
+
+endloop
+
+# The history tells the same whatever the mode, but where the tables themselves part: a rebuilt table (rr) and one made
+# again (back) go on in the archive, and are made anew in mirror
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/h_mirror_each.ducklake' AS lake (DATA_PATH '{TEST_DIR}/h_mirror_each/');
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/h_accumulate_each.ducklake' AS arch (DATA_PATH '{TEST_DIR}/h_accumulate_each/');
+
+foreach table acc slots trunc part gone alt instants
+
+query I
+SELECT count(*) FROM ((FROM lake.dbo.{table}__history EXCEPT ALL FROM arch.dbo.{table}__history) UNION ALL (FROM arch.dbo.{table}__history EXCEPT ALL FROM lake.dbo.{table}__history));
+----
+0
+
+endloop
+
+# What was logged, and why. trunc: TRUNCATEd and loaded again; part: its oldest partition switched out; gone: dropped
+query TITTI
+SELECT 'trunc', version, _mssql_op, _mssql_cause, count(*) FROM lake.dbo.trunc__history h JOIN v ON v.guid = h._mssql_backup_set GROUP BY ALL
+UNION ALL SELECT 'part', version, _mssql_op, _mssql_cause, count(*) FROM lake.dbo.part__history h JOIN v ON v.guid = h._mssql_backup_set GROUP BY ALL
+UNION ALL SELECT 'gone', version, _mssql_op, _mssql_cause, count(*) FROM lake.dbo.gone__history h JOIN v ON v.guid = h._mssql_backup_set GROUP BY ALL
+UNION ALL SELECT 'back', version, _mssql_op, _mssql_cause, count(*) FROM lake.dbo.back__history h JOIN v ON v.guid = h._mssql_backup_set GROUP BY ALL
+ORDER BY ALL;
+----
+back	4	delete	drop	3
+back	5	insert	NULL	3
+back	6	delete	NULL	1
+gone	4	delete	drop	3
+part	3	delete	switch_out	30
+part	6	delete	NULL	1
+trunc	3	delete	truncate	50
+trunc	3	insert	NULL	40
+trunc	6	delete	NULL	1
+
+# A type change that rounds (trunc's v at version 4), a rename, an added default: no row change
+query ITI
+SELECT version, _mssql_op, count(*) FROM lake.dbo.acc__history h JOIN v ON v.guid = h._mssql_backup_set GROUP BY ALL ORDER BY ALL;
+----
+2	delete	20
+3	delete	5
+3	insert	5
+3	update_postimage	1
+3	update_preimage	1
+4	update_postimage	42
+4	update_preimage	42
+5	delete	5
+5	insert	1
+6	delete	1
+6	update_postimage	6
+6	update_preimage	6
+
+query TT
+SELECT DISTINCT _mssql_lsn = last_lsn, _mssql_time = snapshot_time FROM lake.dbo.acc__history h JOIN mssql_backup_snapshots('src') s ON s.backup_set_guid = h._mssql_backup_set;
+----
+true	true
+
+# The schema only grows: the columns are named as the table's, an older one of a name gives it up; none is rewritten
+query TT
+SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = 'lake' AND table_name = 'acc__history' ORDER BY column_index;
+----
+_mssql_op	VARCHAR
+_mssql_cause	VARCHAR
+_mssql_backup_set	UUID
+_mssql_lsn	DECIMAL(25,0)
+_mssql_time	TIMESTAMP
+id	INTEGER
+created	DATE
+dropped__v1	VARCHAR
+renamed2	VARCHAR
+widened	BIGINT
+narrowed__v1	INTEGER
+retyped__v1	VARCHAR
+narrowed	SMALLINT
+retyped	INTEGER
+dropped__v2	INTEGER
+dropped	DATE
+
+# A row deleted in the backup whose step changes its columns keeps the values it was deleted with
+query ITTTIIT
+SELECT id, conv__v1, mixed__v1, dec__v1, conv, mixed, dec FROM lake.dbo.alt__history ORDER BY id;
+----
+1	1	x1	1.125	NULL	NULL	NULL
+2	2	2	2.500	NULL	NULL	NULL
+3	NULL	NULL	NULL	NULL	NULL	NULL
+
+# The status names the history, and since when it has no gap
+query TTTTI
+SELECT table_name, status, history_table, keep_history, history_since = (SELECT snapshot_time FROM mssql_backup_snapshots('src') WHERE snapshot_id = 1)
+FROM mssql_backup_import_status('lake') WHERE table_name IN ('acc', 'gone', 'back', 'sw') ORDER BY ALL;
+----
+acc	live	acc__history	true	true
+back	dropped	NULL	true	NULL
+back	live	back__history	true	true
+gone	dropped	gone__history	true	true
+sw	dropped	NULL	false	NULL
+sw	live	NULL	false	NULL
+
+statement ok
+DETACH lake;
+
+statement ok
+DETACH arch;
+
+# Turned off and on: what the table became meanwhile is not in it, and history_since says so; the history itself stays
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/off.ducklake' AS lake (DATA_PATH '{TEST_DIR}/off/');
+
+statement ok
+SET VARIABLE v2 = (SELECT guid FROM v WHERE version = 2);
+
+statement ok
+SET VARIABLE v4 = (SELECT guid FROM v WHERE version = 4);
+
+statement ok
+SET VARIABLE v5 = (SELECT guid FROM v WHERE version = 5);
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v2'), tables := ['dbo.acc', 'dbo.trunc'], keep_history := ['DBO.Acc', 'dbo.trunc']);
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v4'), keep_history := ['dbo.trunc']);
+
+query TTTI
+SELECT table_name, keep_history, history_table, (SELECT snapshot_id FROM mssql_backup_snapshots('src') WHERE snapshot_time = history_since) FROM mssql_backup_import_status('lake') ORDER BY 1;
+----
+acc	false	acc__history	1
+trunc	true	trunc__history	1
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v5'), keep_history := ['dbo.acc', 'dbo.trunc']);
+
+query TTTI
+SELECT table_name, keep_history, history_table, (SELECT snapshot_id FROM mssql_backup_snapshots('src') WHERE snapshot_time = history_since) FROM mssql_backup_import_status('lake') ORDER BY 1;
+----
+acc	true	acc__history	5
+trunc	true	trunc__history	1
+
+query II
+SELECT version, count(*) FROM lake.dbo.acc__history h JOIN v ON v.guid = h._mssql_backup_set GROUP BY ALL ORDER BY ALL;
+----
+2	20
+5	6
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', keep_history := []);
+
+query I
+SELECT count(*) FILTER (WHERE keep_history) FROM mssql_backup_import_status('lake');
+----
+0
+
+# No version left to apply: a list that changes a table's history is refused, the registry's own is not
+statement error
+FROM mssql_backup_apply('src', 'lake', keep_history := ['dbo.acc']);
+----
+keep_history takes effect at a version applied
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake', keep_history := []);
+----
+0
+
+statement ok
+DETACH lake;
+
+# A name of no table
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/names.ducklake' AS lake (DATA_PATH '{TEST_DIR}/names/');
+
+statement error
+FROM mssql_backup_apply('src', 'lake', keep_history := ['dbo.accc']);
+----
+modes / retain / keep_history name dbo.accc, no user table of the source
+
+# The warning is given where a step passes versions over, and not under 'each', which loses nothing
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v2'), tables := ['dbo.acc'], keep_history := ['dbo.acc'], modes := MAP {'dbo.acc': 'accumulate'});
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%spec 089 D%10)%';
+----
+0
+
+# A history changed by another writer is a foreign write
+statement ok
+DELETE FROM lake.dbo.acc__history WHERE id = 1;
+
+statement error
+FROM mssql_backup_apply('src', 'lake');
+----
+acc__history
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', foreign_writes := 'ignore');
+
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/names2.ducklake' AS lake (DATA_PATH '{TEST_DIR}/names2/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v2'), tables := ['dbo.acc'], keep_history := ['dbo.acc'], step := 'latest');
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%dbo.acc in mode%its changes logged in its history%';
+----
+1
+
+statement ok
+CALL disable_logging();
+
+statement ok
+DETACH lake;
+
+# rot_old is dropped and rot renamed to it, twice: each table's history is its own, and stays when its table is dropped
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/rot.ducklake' AS lake (DATA_PATH '{TEST_DIR}/rot/');
+
+query IT
+SELECT version, list_transform(tables_skipped, lambda s: s.reason) FROM mssql_backup_apply('src', 'lake', tables := ['dbo.rot', 'dbo.rot_old'], keep_history := ['dbo.rot', 'dbo.rot_old']) ORDER BY 1;
+----
+1	[]
+2	[]
+3	['it is now the table the lake holds as dbo.rot_old, which has a history of its own: both histories stay, the newer one following the source']
+4	[]
+5	['it is now the table the lake holds as dbo.rot_old, which has a history of its own: both histories stay, the newer one following the source']
+6	[]
+
+query TTT
+SELECT table_name, status, history_table FROM mssql_backup_import_status('lake') ORDER BY ALL;
+----
+rot	live	rot__history
+rot_old	dropped	rot_old__history
+rot_old	dropped	rot_old__history__v2
+rot_old	live	rot_old__history__v3
+
+# rot's rows 'A' under its own name until version 3, as rot_old after, and dropped with it at 5
+query ITTIT
+SELECT version, _mssql_op, _mssql_cause, id, h.v FROM lake.dbo.rot_old__history__v2 h JOIN v ON v.guid = h._mssql_backup_set ORDER BY ALL;
+----
+2	delete	NULL	1	A
+3	delete	NULL	2	A
+4	delete	NULL	3	A
+5	delete	drop	4	A
+
+statement ok
+DETACH lake;
+
+# A table renamed out of the scope the first step fixed is gone from the lake's view: an archive table is kept and its
+# rows are deletes of the drop's kind; another made under the name goes on in both
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/scope.ducklake' AS lake (DATA_PATH '{TEST_DIR}/scope/');
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', tables := ['dbo.rr_new'], keep_history := ['dbo.rr_new'], modes := MAP {'dbo.rr_new': 'accumulate'});
+----
+0
+
+query TTT
+SELECT table_name, status, history_table FROM mssql_backup_import_status('lake') ORDER BY ALL;
+----
+rr_new	inactive	rr_new__history
+
+query ITI
+SELECT id, a.v, (SELECT version FROM v WHERE v.taken = '''' || _mssql_deleted_at::VARCHAR || '''::TIMESTAMP') FROM lake.dbo.rr_new a ORDER BY ALL;
+----
+1	second	3
+1	third	5
+2	second	3
+2	third	5
+3	second	3
+3	third	5
+
+query ITTIT
+SELECT version, _mssql_op, _mssql_cause, count(*), min(h.v) FROM lake.dbo.rr_new__history h JOIN v ON v.guid = h._mssql_backup_set GROUP BY ALL ORDER BY ALL;
+----
+3	delete	drop	3	second
+4	insert	reload	3	third
+5	delete	drop	3	third
+
+statement ok
+DETACH lake;
+
+# An empty list turns every history off, one of a table renamed since it was listed too; another list leaves that one on
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/renamed.ducklake' AS lake (DATA_PATH '{TEST_DIR}/renamed/');
+
+statement ok
+SET VARIABLE v3 = (SELECT guid FROM v WHERE version = 3);
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v3'), keep_history := ['dbo.rot']);
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v4'), keep_history := ['dbo.rot', 'dbo.acc']);
+
+query TTT
+SELECT table_name, keep_history, history_table FROM mssql_backup_import_status('lake') WHERE status = 'live' AND history_table IS NOT NULL ORDER BY ALL;
+----
+acc	true	acc__history
+rot	true	rot__history
+rot_old	true	rot_old__history
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v5'), keep_history := []);
+
+query I
+SELECT count(*) FILTER (WHERE keep_history) FROM mssql_backup_import_status('lake');
+----
+0
+
+statement ok
+DETACH lake;
+
+# A list recorded while the table lagged (as such a step leaves the registry) is followed when it moves under another name
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/lagged.ducklake' AS lake (DATA_PATH '{TEST_DIR}/lagged/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v2'), tables := ['dbo.rot', 'dbo.rot_old']);
+
+statement ok
+INSERT INTO lake.__mssql_backup.config (key, value) VALUES ('keep_history:dbo.rot', 'true');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v3'), foreign_writes := 'ignore');
+
+query TTT
+SELECT table_name, keep_history, history_table FROM mssql_backup_import_status('lake') WHERE status = 'live' ORDER BY ALL;
+----
+rot	true	rot__history
+rot_old	true	rot_old__history
+
+statement ok
+DETACH lake;
+
+# The history of a table dropped at the source may be dropped by hand: the registry forgets it, and the table made again
+# under the name has one of its own
+foreach load per_table atomic
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/byhand_{load}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/byhand_{load}/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v4'), tables := ['dbo.back'], keep_history := ['dbo.back']);
+
+statement ok
+DROP TABLE lake.dbo.back__history;
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', initial_load := '{load}');
+
+query TT
+SELECT status, history_table FROM lake.__mssql_backup.tables ORDER BY ALL;
+----
+dropped	NULL
+live	back__history
+
+query II
+SELECT count(*), count(DISTINCT object_id) FROM lake.__mssql_backup.history_columns;
+----
+2	1
+
+query TI
+SELECT _mssql_op, count(*) FROM lake.dbo.back__history GROUP BY ALL;
+----
+delete	1
+
+statement ok
+DETACH lake;
+
+endloop
+
+# A table loaded ahead of its step (see ducklake_apply_modes.test) is loaded again, and its history has its name
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ahead.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ahead/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', step := 'latest', tables := ['dbo.acc', 'dbo.trunc'], keep_history := ['dbo.acc', 'dbo.trunc']);
+
+statement ok
+UPDATE lake.__mssql_backup.tables SET applied_backup_set = (SELECT guid FROM v WHERE version = 6);
+
+statement ok
+UPDATE lake.__mssql_backup.config SET value = NULL WHERE key = 'head';
+
+statement ok
+UPDATE lake.__mssql_backup.imports SET role = 'loading';
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', foreign_writes := 'ignore');
+
+query TTI
+SELECT table_name, history_table, (SELECT version FROM v WHERE taken = '''' || history_since::VARCHAR || '''::TIMESTAMP') FROM mssql_backup_import_status('lake') ORDER BY ALL;
+----
+acc	acc__history	1
+trunc	trunc__history	1
+
+query TI
+SELECT _mssql_op, count(*) FROM lake.dbo.trunc__history GROUP BY ALL ORDER BY ALL;
+----
+delete	51
+insert	40
+
+statement ok
+DETACH lake;
+
+# lake_history: names a history would have, and columns widened in a step that compares the rows
+statement ok
+ATTACH 'test/data/backup/lake_history/lh_*.[bt][ar][kn]' AS lh (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+CREATE TABLE w AS SELECT snapshot_id AS version, backup_set_guid AS guid FROM mssql_backup_snapshots('lh');
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/lh.ducklake' AS lake (DATA_PATH '{TEST_DIR}/lh/');
+
+# A table with a column named as one of the history's own is not applied, by name
+query IT
+SELECT version, unnest(tables_skipped, recursive := true) FROM (SELECT version, list_transform(tables_skipped, lambda s: s.table_name || ': ' || s.reason) AS tables_skipped
+  FROM mssql_backup_apply('lh', 'lake', keep_history := ['dbo.wide', 'dbo.t', 'dbo.own', 'dbo.named', 'dbo.retyped', 'dbo.retyped2', 'dbo.retyped3', 'dbo.retyped4'])) ORDER BY 1;
+----
+1	dbo.own: its column _mssql_op is named as one of its history's own: not applied
+2	dbo.own: its column _mssql_op is named as one of its history's own: not applied
+3	dbo.own: its column _mssql_op is named as one of its history's own: not applied
+
+# The source's own t__history keeps the name it had first
+query TTTT
+SELECT table_name, lake_table, status, history_table FROM mssql_backup_import_status('lake') ORDER BY ALL;
+----
+named	named	live	named__history
+retyped	retyped	live	retyped__history
+retyped2	retyped2	live	retyped2__history
+retyped3	retyped3	live	retyped3__history
+retyped4	retyped4	live	retyped4__history
+t	t	live	t__history__v2
+t__history	t__history	dropped	NULL
+wide	wide	live	wide__history
+
+# wide, built anew with wider columns: the rows whose values changed are updates, id 3 is none
+query ITTITITTI
+SELECT version, _mssql_op, _mssql_cause, id, s, n, at__v1, "at", more FROM lake.dbo.wide__history h JOIN w ON w.guid = h._mssql_backup_set ORDER BY ALL;
+----
+2	delete	reload	4	four	4	2026-01-04 00:00:00	NULL	NULL
+2	insert	reload	5	five	5	NULL	2026-01-05 00:00:00	7
+2	update_postimage	reload	1	one, updated	1	NULL	2026-01-01 00:00:00	7
+2	update_postimage	reload	2	two	22	NULL	2026-01-02 00:00:00	7
+2	update_preimage	reload	1	one	1	2026-01-01 00:00:00	NULL	NULL
+2	update_preimage	reload	2	two	2	2026-01-02 00:00:00	NULL	NULL
+3	delete	NULL	2	two	22	NULL	2026-01-02 00:00:00	7
+
+# named's x made a varchar: x__v1 is the source's own column, so the older x is x__v2
+query ITIIIT
+SELECT version, _mssql_op, id, x__v2, x__v1, x FROM lake.dbo.named__history h JOIN w ON w.guid = h._mssql_backup_set ORDER BY ALL;
+----
+2	delete	1	10	100	NULL
+2	update_postimage	3	NULL	300	thirty
+2	update_preimage	3	30	300	NULL
+3	delete	2	NULL	200	20
+
+query ITIT
+SELECT version, _mssql_op, id, v FROM lake.dbo.t__history__v2 h JOIN w ON w.guid = h._mssql_backup_set ORDER BY ALL;
+----
+2	update_postimage	1	t1, updated
+2	update_preimage	1	t1
+3	delete	2	t2
+
+# A column of another type in a compared step: a row changed in it alone is an update, one only converted is not;
+# one the new type does not take (retyped2's 4) or rounds (retyped3's 1) is
+query TTITT
+SELECT 'retyped', _mssql_op, id, x__v1::VARCHAR, x::VARCHAR FROM lake.dbo.retyped__history
+UNION ALL SELECT 'retyped2', _mssql_op, id, x__v1, x::VARCHAR FROM lake.dbo.retyped2__history
+UNION ALL SELECT 'retyped3', _mssql_op, id, x__v1::VARCHAR, x::VARCHAR FROM lake.dbo.retyped3__history
+UNION ALL SELECT 'retyped4', _mssql_op, id, x__v1::VARCHAR, x FROM lake.dbo.retyped4__history ORDER BY ALL;
+----
+retyped	update_postimage	1	NULL	99
+retyped	update_preimage	1	5	NULL
+retyped2	update_postimage	1	NULL	99
+retyped2	update_postimage	3	NULL	6
+retyped2	update_postimage	4	NULL	NULL
+retyped2	update_preimage	1	5	NULL
+retyped2	update_preimage	3	six	NULL
+retyped2	update_preimage	4	seven	NULL
+retyped3	update_postimage	1	NULL	1.23
+retyped3	update_preimage	1	1.2345	NULL
+retyped4	update_postimage	3	NULL	0
+retyped4	update_preimage	3	true	NULL
+
+# "As of" version 1 across the type change: the history's older column where the current one has nothing
+query IT
+SELECT id, x FROM (
+  (SELECT id, x FROM lake.dbo.retyped
+   UNION ALL SELECT id, coalesce(x, x__v1::VARCHAR) FROM lake.dbo.retyped__history
+     WHERE _mssql_op IN ('delete', 'update_preimage') AND _mssql_time > (SELECT snapshot_time FROM mssql_backup_snapshots('lh') WHERE snapshot_id = 1))
+  EXCEPT ALL SELECT id, coalesce(x, x__v1::VARCHAR) FROM lake.dbo.retyped__history
+     WHERE _mssql_op IN ('insert', 'update_postimage') AND _mssql_time > (SELECT snapshot_time FROM mssql_backup_snapshots('lh') WHERE snapshot_id = 1))
+ORDER BY id;
+----
+1	5
+2	6
+3	NULL
+
+statement ok
+DETACH lake;
+
+# A table held at an earlier version than the lake's (as one unrecoverable there leaves it; dbo.alt did not change at 3)
+# has the versions between as one step in its history: said when it moves
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/lags.ducklake' AS lake (DATA_PATH '{TEST_DIR}/lags/');
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', until := getvariable('v3'), tables := ['dbo.alt', 'dbo.acc'], keep_history := ['dbo.alt', 'dbo.acc']);
+
+statement ok
+UPDATE lake.__mssql_backup.tables SET applied_backup_set = getvariable('v2')::UUID WHERE table_name = 'alt';
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+FROM mssql_backup_apply('src', 'lake', foreign_writes := 'ignore');
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%was held at an earlier version%';
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%table dbo.alt was held at an earlier version than the lake''s%';
+----
+1
+
+statement ok
+CALL disable_logging();
+
+statement ok
+DETACH lake;

@@ -69,6 +69,9 @@
 # lake_modes.sql, what the applier's modes accumulate and retain keep -- deletes, a TRUNCATE, a SWITCH OUT, columns
 # dropped, added again and of another type, tables dropped and moved -- (spec 089 PR 2d: lm_full1, lm_log2 ... lm_log6;
 # not run by default; committed under test/data/backup/lake_modes);
+# lake_history.sql, what keep_history logs beyond lake_modes -- columns widened in a step the applier compares, a table and
+# columns named as a history's -- (spec 089 PR 2d: lh_full1, lh_log2, lh_log3; not run by default; committed under
+# test/data/backup/lake_history);
 # clr.sql, CLR columns of every storage form: a Format.Native user type (test/clr's assembly) stored at a fixed
 # offset as binary, a user type past 8000 bytes, hierarchyid and geometry, uncompressed, ROW, PAGE and a heap
 # (clr_full; not run by default; committed under test/data/backup/clr, made by its generate.sh); clr_types.sql,
@@ -1876,6 +1879,10 @@ for fixture in ${FIXTURES}; do
 		# What the applier's modes accumulate and retain keep (spec 089 PR 2d).
 		sets+=("lm_full1|lm_full1.bak" "lm_log2|lm_log2.trn" "lm_log3|lm_log3.trn" "lm_log4|lm_log4.trn"
 			"lm_log5|lm_log5.trn" "lm_log6|lm_log6.trn")
+		;;
+	lake_history)
+		# What keep_history logs beyond lake_modes (spec 089 PR 2d).
+		sets+=("lh_full1|lh_full1.bak" "lh_log2|lh_log2.trn" "lh_log3|lh_log3.trn")
 		;;
 	clr)
 		# CLR columns of every storage form (a Format.Native user type at a fixed offset, described as binary).

@@ -1,0 +1,3 @@
+lh_full1|lh_full1.bak
+lh_log2|lh_log2.trn
+lh_log3|lh_log3.trn

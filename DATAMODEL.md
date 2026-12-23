@@ -2342,7 +2342,12 @@ the caller's transaction. The steps come from `PlanSteps` (`backup_apply_steps`,
   old lake column beside it, so an archived row keeps the value it had. The modes are declarative: `config` holds one a
   table name, a call's over it, and a table keeps less than its registry row says only by a mode newly given for the
   name it already has. A lake name an archive table holds for good makes another's `<name>__v2` (`tables.lake_table`).
-- **Still to come in 2d**: `keep_history`, `as_read`.
+- **A history is the step's changes, logged before they are made** (PR 2d, `keep_history`, `backup_apply_history`): the
+  removed rows' values are read from the lake table's own live rows, the added ones' from the change set or Q, both in the
+  step's transaction. So the live rows and `<table>__history` always add up to every version since `history_since`. Its
+  columns only grow and are never rewritten; the current ones bear the lake table's names, an older one of a name is
+  `<name>__v1`. It outlives its table, and a table made again under the name goes on in it.
+- **Still to come in 2d**: `as_read`.
 
 ```mermaid
 flowchart LR

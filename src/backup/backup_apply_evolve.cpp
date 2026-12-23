@@ -8,6 +8,8 @@
 
 #include "backup/backup_apply_evolve.hpp"
 
+#include "backup/backup_apply_history.hpp"
+
 #include <functional>
 
 #include "backup/backup_apply_sql.hpp"
@@ -116,12 +118,19 @@ bool Convert(const std::string &from, const std::string &to, const std::string &
 	return true;
 }
 
-//! Whether a type DuckLake promotes to holds not every value of `from`: a REAL or a DOUBLE an integer's or a decimal's.
-bool MayRound(const std::string &from, const std::string &to) {
-	const auto source = ScalarType(from).id();
-	const auto target = ScalarType(to).id();
-	return (target == LogicalTypeId::FLOAT || target == LogicalTypeId::DOUBLE) && source != LogicalTypeId::FLOAT &&
-		   source != LogicalTypeId::DOUBLE;
+//! Whether P's `was`, of lake type `from`, and Q's `now`, of type `to`, are two values: in either type. In the new one
+//! alone a value it does not take reads as a NULL of Q's, and one it rounds as the rounded (review of #881).
+std::string RetypedDiffers(const std::string &from, const std::string &was, const std::string &to,
+						   const std::string &now) {
+	std::string was_there, now_back, unused;
+	if (Convert(from, to, was, was_there, unused) && Convert(to, from, now, now_back, unused)) {
+		return was_there + " IS DISTINCT FROM " + now + " OR " + now_back + " IS DISTINCT FROM " + was;
+	}
+	// By their text; a bit's is SQL Server's, 1 or 0.
+	auto text = [](const std::string &type, const std::string &value) {
+		return "CAST(" + (type == "BOOLEAN" ? "CAST(" + value + " AS INTEGER)" : value) + " AS VARCHAR)";
+	};
+	return text(from, was) + " IS DISTINCT FROM " + text(to, now);
 }
 
 //! Whether every row's value of lake column `was` converts to `type` and back (DQ-49): the live rows' too, any of which
@@ -219,6 +228,13 @@ bool PromotesInPlace(const std::string &from, const std::string &to) {
 	return LogicalType::DefaultTryGetMaxLogicalTypeUnchecked(source, target, widest) && widest == target;
 }
 
+bool MayRound(const std::string &from, const std::string &to) {
+	const auto source = ScalarType(from).id();
+	const auto target = ScalarType(to).id();
+	return (target == LogicalTypeId::FLOAT || target == LogicalTypeId::DOUBLE) && source != LogicalTypeId::FLOAT &&
+		   source != LogicalTypeId::DOUBLE;
+}
+
 bool LayoutHolds(const std::string &from, const std::string &to) {
 	const auto source = ScalarType(from).id();
 	const auto target = ScalarType(to).id();
@@ -271,6 +287,7 @@ TableEvolution EvolveTable(const std::string &name, const RegisteredTable &regis
 		return nullptr;
 	};
 	const bool archives = table.mode.Archives();
+	const bool logs = table.history.keep;
 	auto drop = [&](const RegisteredColumn &was) {
 		// Dropped last, under another name when its own is taken.
 		auto holds = was.lake_name;
@@ -289,7 +306,9 @@ TableEvolution EvolveTable(const std::string &name, const RegisteredTable &regis
 		}
 		const bool same_type = now && now->lake_type == was.lake_type;
 		const auto *kept = kept_as(was);
-		const bool promoted = now && !same_type && !kept && PromotesInPlace(was.lake_type, now->lake_type);
+		const bool promoted = now && !same_type && !kept && PromotesInPlace(was.lake_type, now->lake_type) &&
+							  // A history logs the value the row had: not one rounded in place.
+							  (archives || !logs || !MayRound(was.lake_type, now->lake_type));
 		const bool judged = archives && was.column_id == table.judged_id;
 		if (!now || (!same_type && !promoted)) {
 			// Gone, or of a type DuckLake does not change into: dropped, or kept beside the new one (an archive mode).
@@ -297,12 +316,14 @@ TableEvolution EvolveTable(const std::string &name, const RegisteredTable &regis
 				away.push_back(alter + "RENAME " + Id(was.lake_name) + " TO " + Id(kept->lake_name));
 			}
 			const auto holds = kept ? kept->lake_name : drop(was);
+			e.during[was.column_id] = {holds, was.lake_type};
 			if (judged) {
 				e.judged_column = holds;
 				e.judged_type = was.lake_type;
 			}
 			if (now) {
 				e.filled.insert(now->column_id);
+				e.made.insert(now->column_id);
 				adds.push_back(alter + "ADD COLUMN " + Id(now->lake_name) + " " + now->lake_type);
 				if (in_key(now->column_id)) {
 					// Through its text: a cast every pair of types has. A proposal for D7's pairing, not the value.
@@ -327,6 +348,7 @@ TableEvolution EvolveTable(const std::string &name, const RegisteredTable &regis
 			}
 			continue;
 		}
+		e.during[was.column_id] = {now->lake_name, now->lake_type};
 		if (judged) {
 			e.judged_column = now->lake_name;
 			e.judged_type = now->lake_type;
@@ -363,6 +385,7 @@ TableEvolution EvolveTable(const std::string &name, const RegisteredTable &regis
 		if (!there) {
 			adds.push_back(alter + "ADD COLUMN " + Id(c.lake_name) + " " + c.lake_type);
 			e.filled.insert(c.column_id);
+			e.made.insert(c.column_id);
 		}
 	}
 	e.kept_rid = table.key.empty() && registered.key.empty();
@@ -392,7 +415,7 @@ TableEvolution EvolveTable(const std::string &name, const RegisteredTable &regis
 		e.after.push_back(std::move(s));
 	}
 	for (auto &s : drops) {
-		(archives ? e.after : e.last).push_back(std::move(s));
+		(archives || logs ? e.after : e.last).push_back(std::move(s));
 	}
 	return e;
 }
@@ -486,17 +509,64 @@ std::vector<std::string> FillSql(const std::string &lake, const std::string &sou
 
 std::vector<std::string> CompareSql(const std::string &lake, const std::string &source, int64_t version,
 									const SourceTable &table, const RegisteredTable &registered,
-									const TableEvolution &evolution, bool kept_key) {
+									const TableEvolution &evolution, bool kept_key, const HistoryLog *log) {
 	const auto name = LakeTableName(lake, registered.lake_schema, registered.lake_table);
 	const auto from = SourceTableName(source, table) + " AS s" + At(version);
 	const bool keyless = table.key.empty();
 	const auto columns = JoinIds(LakeColumnNames(table));
 	const auto values = JoinIds(LakeColumnNames(table), "s");
+	// What the history has of the comparison: `lake_side` the lake's rows with none of Q's, `both` the pairs,
+	// `new_side` Q's rows with none of the lake's.
+	auto log_into = [&](std::vector<std::string> &sql, const std::string &lake_side, const std::string &both,
+						const std::string &new_side) {
+		if (!log) {
+			return;
+		}
+		std::string differ;
+		for (const auto &c : table.columns) {
+			// A value a type change altered cannot be told from an update here: logged, never an update lost.
+			if (evolution.made.count(c.column_id)) {
+				// Of another type: P's value, held in the older column until the step's rows are done. One added in the
+				// step: P had none.
+				auto held = evolution.during.find(c.column_id);
+				if (held != evolution.during.end()) {
+					differ += (differ.empty() ? "" : " OR ") + RetypedDiffers(held->second.second,
+																			  Column("l", held->second.first),
+																			  c.lake_type, Column("s", c.lake_name));
+				}
+				continue;
+			}
+			// Parquet changes a VARIANT's tags (T7): by its text.
+			const bool variant = c.lake_type == "VARIANT";
+			auto side = [&](const char *of) {
+				return (variant ? "CAST(" : "") + Column(of, c.lake_name) + (variant ? " AS VARCHAR)" : "");
+			};
+			differ += (differ.empty() ? "" : " OR ") + side("l") + " IS DISTINCT FROM " + side("s");
+		}
+		std::string values_at_q;
+		for (const auto &c : table.columns) {
+			values_at_q += (values_at_q.empty() ? "" : ", ") + Column("s", c.lake_name);
+		}
+		const auto live = AndLive(table, "l");
+		sql.push_back(log->Removed("delete", "'reload'", lake_side + live));
+		if (!differ.empty()) {
+			const auto changed = both + " WHERE (" + differ + ")" + live;
+			sql.push_back(log->Removed("update_preimage", "'reload'", changed));
+			sql.push_back(log->Added("update_postimage", "'reload'", table, values_at_q, changed));
+		}
+		sql.push_back(log->Added("insert", "'reload'", table, LakeSelectList(table, "s"), new_side));
+	};
 	if (kept_key && !keyless) {
-		auto sql = RemoveRowsSql(name, table,
-								 "NOT EXISTS (SELECT 1 FROM " + from + " WHERE " +
-									 KeyMatch(table.key, "l", "s", NamesOf::LAKE, NamesOf::SOURCE) + ")",
-								 false);
+		const auto key = KeyMatch(table.key, "l", "s", NamesOf::LAKE, NamesOf::SOURCE);
+		const auto gone = "NOT EXISTS (SELECT 1 FROM " + from + " WHERE " + key + ")";
+		std::vector<std::string> sql;
+		log_into(sql, name + " AS l WHERE " + gone,
+				 name + " AS l JOIN (SELECT " + LakeSelectList(table, "s") + " FROM " + from + ") AS s ON " +
+					 KeyMatch(table.key, "l", "s"),
+				 from + " WHERE NOT EXISTS (SELECT 1 FROM " + name + " AS l WHERE " + key + AndLive(table, "l") + ")");
+		for (auto &s : RemoveRowsSql(name, table, gone, false)) {
+			sql.push_back(std::move(s));
+		}
 		sql.push_back("MERGE INTO " + name + " AS l USING (SELECT " + LakeSelectList(table, "s") + " FROM " + from +
 					  ") AS s ON " + KeyMatch(table.key, "l", "s") + AndLive(table, "l") + " WHEN MATCHED AND " +
 					  ValuesDiffer(table, "l", "s") + " THEN UPDATE SET " + SetList(table, "s") +
@@ -509,7 +579,7 @@ std::vector<std::string> CompareSql(const std::string &lake, const std::string &
 	const auto told =
 		Only(table, [&](const SourceColumn &c) { return holds(c.column_id) && c.lake_type != "VARIANT"; });
 	if (told.columns.empty()) {
-		return ReloadSql(lake, source, version, table, registered);
+		return ReloadSql(lake, source, version, table, registered, log);
 	}
 	std::string lake_hash, source_hash, key_columns, lake_keys, source_keys;
 	for (const auto &c : told.columns) {
@@ -567,9 +637,13 @@ std::vector<std::string> CompareSql(const std::string &lake, const std::string &
 		differ = "(" + differ + " OR l." + RID + " IS DISTINCT FROM s." + RID + ")";
 	}
 	std::vector<std::string> sql = {pairs};
-	for (auto &s :
-		 RemoveRowsSql(name, table,
-					   "NOT EXISTS (SELECT 1 FROM " + Id(PAIRS_TABLE) + " AS p WHERE p.lake_row = l.rowid)", false)) {
+	const auto gone = "NOT EXISTS (SELECT 1 FROM " + Id(PAIRS_TABLE) + " AS p WHERE p.lake_row = l.rowid)";
+	log_into(sql, name + " AS l WHERE " + gone,
+			 name + " AS l JOIN " + Id(PAIRS_TABLE) + " AS p ON p.lake_row = l.rowid JOIN (SELECT " +
+				 LakeSelectList(table, "s") + ", s." + RID + " AS __mssql_rid FROM " + from +
+				 ") AS s ON s.__mssql_rid = p.rid",
+			 from + " WHERE NOT EXISTS (SELECT 1 FROM " + Id(PAIRS_TABLE) + " AS p WHERE p.rid = s." + RID + ")");
+	for (auto &s : RemoveRowsSql(name, table, gone, false)) {
 		sql.push_back(std::move(s));
 	}
 	sql.push_back("MERGE INTO " + name + " AS l USING (SELECT " + LakeSelectList(table, "s") + ", s." + RID +

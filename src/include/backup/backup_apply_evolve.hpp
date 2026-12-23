@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -28,7 +29,8 @@ struct TableEvolution {
 	std::vector<std::string> last;
 	//! In an archive mode, what follows the step's row work: a column of another type is made beside the old one, which
 	//! holds the rows' values until then -- any row may be archived in the step, and `retain` judges by them --; then
-	//! the archived rows' values are cast into it and the old one is dropped.
+	//! the archived rows' values are cast into it and the old one is dropped. A table that keeps a history drops its
+	//! columns here too: the rows the step removes are logged with them.
 	std::vector<std::string> after;
 	//! SourceTable::judged_id's: the lake column holding its values during the step, and its type.
 	std::string judged_column;
@@ -38,8 +40,12 @@ struct TableEvolution {
 	std::set<int32_t> filled;
 	//! Those of `filled` that hold a value before the fill: a type DuckLake promoted, a key column cast.
 	std::set<int32_t> converted;
+	//! Those of `filled` made in the step, a key column cast among them: P's values, if it had any, are in `during`'s.
+	std::set<int32_t> made;
 	//! The names of the lake columns dropped (one made again in another type among them), as the registry has them.
 	std::vector<std::string> dropped;
+	//! The lake column that holds each of P's columns (ids) until the step's rows are done, and its type.
+	std::map<int32_t, std::pair<std::string, std::string>> during;
 	//! Keyless before and after: the lake's rows hold rids.
 	bool kept_rid = false;
 };
@@ -49,6 +55,9 @@ struct TableEvolution {
 //! reader's TimeZone (T7), and one into TIMESTAMP_NS fails every read of a table holding a date outside 1677-2262
 //! (a sentinel's 9999-12-31), so neither is one.
 bool PromotesInPlace(const std::string &from, const std::string &to);
+
+//! Whether a type DuckLake promotes to holds not every value of `from`: a REAL or a DOUBLE an integer's or a decimal's.
+bool MayRound(const std::string &from, const std::string &to);
 
 //! Whether a layout given for a column of type `from` holds for it in type `to`: the same, one it promotes to, or a
 //! date made a timestamp of any kind (DuckLake's transforms of a date are there for each).
@@ -85,10 +94,12 @@ std::vector<std::string> FillSql(const std::string &lake, const std::string &sou
 //! differs. By the key when it is the one the lake's rows were matched by (`kept_key`); else each row of the lake is
 //! paired with one of the source holding the same values, then those left over by the key where one lake row holds it,
 //! or by the rid of a table keyless before and after; a pair
-//! found is only a proposal -- its values are compared and set.
+//! found is only a proposal -- its values are compared and set. `log`: the table's history, given the changes first,
+//! cause 'reload'; a value of a column added in the step is none, one of a column of another type is told by the older
+//! value, compared in both types.
 std::vector<std::string> CompareSql(const std::string &lake, const std::string &source, int64_t version,
 									const SourceTable &table, const RegisteredTable &registered,
-									const TableEvolution &evolution, bool kept_key);
+									const TableEvolution &evolution, bool kept_key, const HistoryLog *log = nullptr);
 
 }  // namespace backup
 }  // namespace mssql

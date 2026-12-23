@@ -119,7 +119,10 @@ const std::vector<RegistryColumns> &RegistryLayout() {
 		  {"reason", "VARCHAR"},
 		  // retain's lake column and age (an INTERVAL's text)
 		  {"retain_column", "VARCHAR"},
-		  {"retain_older_than", "VARCHAR"}}},
+		  {"retain_older_than", "VARCHAR"},
+		  // D10's history: its lake table (in lake_schema), and the first version logged without a gap up to now
+		  {"history_table", "VARCHAR"},
+		  {"history_since", "TIMESTAMP"}}},
 		{"columns",
 		 {{"object_id", "INTEGER"},
 		  {"column_id", "INTEGER"},
@@ -143,6 +146,14 @@ const std::vector<RegistryColumns> &RegistryLayout() {
 		  // the lake column that holds it, and whether the lake alone has it still (an archive mode: dropped at the
 		  // source, or of another type there)
 		  {"lake_name", "VARCHAR"},
+		  {"kept", "BOOLEAN"}}},
+		// a history's columns, those the table no longer has (or has in another type) `kept`
+		{"history_columns",
+		 {{"object_id", "INTEGER"},
+		  {"column_id", "INTEGER"},
+		  {"duckdb_name", "VARCHAR"},
+		  {"lake_type", "VARCHAR"},
+		  {"history_name", "VARCHAR"},
 		  {"kept", "BOOLEAN"}}},
 		// the source's views as of the head (an older version's: AT its snapshot), their T-SQL (PR 2c)
 		{"views",
@@ -205,23 +216,41 @@ std::vector<std::string> ModeRulesSql(const std::string &lake, const std::map<st
 	return sql;
 }
 
+std::vector<std::string> HistoryNamesSql(const std::string &lake, const std::set<std::string> &recorded,
+										 const std::set<std::string> &names) {
+	std::vector<std::string> sql;
+	for (const auto &name : names) {
+		if (!recorded.count(name)) {
+			sql.push_back("INSERT INTO " + RegistryTable(lake, "config") + " (key, value, commits) VALUES (" +
+						  SQLString::ToString(HISTORY_KEY + name) + ", 'true', NULL)");
+		}
+	}
+	for (const auto &name : recorded) {
+		if (!names.count(name)) {
+			sql.push_back("DELETE FROM " + RegistryTable(lake, "config") +
+						  " WHERE key = " + SQLString::ToString(HISTORY_KEY + name));
+		}
+	}
+	return sql;
+}
+
 RegistryState ReadRegistry(ApplySession &session, const std::string &lake) {
 	RegistryState state;
 	// duckdb_tables() takes these filters into its scan: only the lake's schema is listed.
 	const auto found = session.Query(
 		"SELECT count(*) FILTER (WHERE table_name = 'config'), count(*) FROM duckdb_tables() WHERE database_name = " +
 		SQLString::ToString(lake) + " AND schema_name = " + SQLString::ToString(REGISTRY_SCHEMA) +
-		" AND table_name IN ('imports', 'config', 'tables', 'columns', 'views')");
+		" AND table_name IN ('imports', 'config', 'tables', 'columns', 'history_columns', 'views')");
 	state.exists = found.size() == 1 && found[0][0].GetValue<int64_t>() > 0;
 	state.complete = found.size() == 1 && found[0][1].GetValue<int64_t>() == int64_t(RegistryLayout().size());
 	if (!state.complete) {
 		return state;
 	}
-	const auto config =
-		session.Query("SELECT key, value, commits, TRY_CAST(value AS VARCHAR[]) FROM " + RegistryTable(lake, "config") +
-					  " WHERE key IN ('head', 'source_family', 'source_database', 'tables', 'schemas', 'json_type', "
-					  "'registry_version') OR starts_with(key, " +
-					  SQLString::ToString(MODE_KEY) + ")");
+	const auto config = session.Query(
+		"SELECT key, value, commits, TRY_CAST(value AS VARCHAR[]) FROM " + RegistryTable(lake, "config") +
+		" WHERE key IN ('head', 'source_family', 'source_database', 'tables', 'schemas', 'json_type', "
+		"'registry_version') OR starts_with(key, " +
+		SQLString::ToString(MODE_KEY) + ") OR starts_with(key, " + SQLString::ToString(HISTORY_KEY) + ")");
 	for (size_t i = 0; i < config.size(); i++) {
 		const auto key = Text(config[i][0]);
 		if (key == "tables" || key == "schemas") {
@@ -241,6 +270,8 @@ RegistryState ReadRegistry(ApplySession &session, const std::string &lake) {
 			state.version = std::strtoll(Text(config[i][1]).c_str(), nullptr, 10);
 		} else if (StringUtil::StartsWith(key, MODE_KEY)) {
 			state.rules[key.substr(std::string(MODE_KEY).size())] = ModeRequest::FromText(Text(config[i][1]));
+		} else if (StringUtil::StartsWith(key, HISTORY_KEY)) {
+			state.histories.insert(key.substr(std::string(HISTORY_KEY).size()));
 		} else if (key == "json_type") {
 			state.json_type = Text(config[i][1]);
 		} else if (key == "source_family") {
