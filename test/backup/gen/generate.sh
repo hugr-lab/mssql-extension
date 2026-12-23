@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_cci"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -54,23 +54,23 @@
 # its generate.sh);
 # diffs.sql, a full and a differential over it after E2's changes (spec 085 PR 4c: diffs_full, diffs_diff and
 # diffs_diff_xpress, paired in overlays.txt); schema_changes.sql, truncates, a shrink and a sliding window between a
-# full and its differential (PR 4c-3: schema_full, schema_diff; not run by default); lob_changes.sql, values stored
-# off row changed in every form, then a shrink (PR 4c-3: lob_changes_full, lob_changes_diff, lob_changes_shrink; not run by default; committed under test/data/backup/lob_changes, made by its generate.sh); switch_in.sql, a
-# partition switched in with no shrink (PR 4c-3: switch_full, switch_diff; not run by default; committed under test/data/backup/switch_in, made by its generate.sh);
+# full and its differential (PR 4c-3: schema_full, schema_diff); lob_changes.sql, values stored
+# off row changed in every form, then a shrink (PR 4c-3: lob_changes_full, lob_changes_diff, lob_changes_shrink; committed under test/data/backup/lob_changes, made by its generate.sh); switch_in.sql, a
+# partition switched in with no shrink (PR 4c-3: switch_full, switch_diff; committed under test/data/backup/switch_in, made by its generate.sh);
 # history_break.sql, a full restored over its database between two fulls (review of #612: break_before, break_after;
-# not run by default; committed under test/data/backup/history_break, made by its generate.sh);
+# committed under test/data/backup/history_break, made by its generate.sh);
 # lake_identity.sql, a column dropped and added again under its name and type, and a table dropped, then back under its
-# object id after a RESTORE of an earlier full (review of #851: li_full1, li_log1, li_full2, li_diff2; not run by default;
+# object id after a RESTORE of an earlier full (review of #851: li_full1, li_log1, li_full2, li_diff2;
 # committed under test/data/backup/lake_identity, made by its generate.sh);
 # lake_ddl.sql, the schema changes the applier turns into a lake table's DDL and the steps it compares rows at (spec 089
-# PR 2c: ld_full1, ld_log2 ... ld_log5, ld_diff6; not run by default; committed under test/data/backup/lake_ddl);
+# PR 2c: ld_full1, ld_log2 ... ld_log5, ld_diff6; committed under test/data/backup/lake_ddl);
 # lake_partitions.sql, the partition functions the applier proposes a lake table's partitioning from (spec 089 D12:
-# lp_full1, lp_log2, lp_log3; not run by default; committed under test/data/backup/lake_partitions);
+# lp_full1, lp_log2, lp_log3; committed under test/data/backup/lake_partitions);
 # lake_modes.sql, what the applier's modes accumulate and retain keep -- deletes, a TRUNCATE, a SWITCH OUT, columns
 # dropped, added again and of another type, tables dropped and moved -- (spec 089 PR 2d: lm_full1, lm_log2 ... lm_log6;
-# not run by default; committed under test/data/backup/lake_modes);
+# committed under test/data/backup/lake_modes);
 # lake_history.sql, what keep_history logs beyond lake_modes -- columns widened in a step the applier compares, a table and
-# columns named as a history's -- (spec 089 PR 2d: lh_full1, lh_log2, lh_log3; not run by default; committed under
+# columns named as a history's -- (spec 089 PR 2d: lh_full1, lh_log2, lh_log3; committed under
 # test/data/backup/lake_history);
 # clr.sql, CLR columns of every storage form: a Format.Native user type (test/clr's assembly) stored at a fixed
 # offset as binary, a user type past 8000 bytes, hierarchyid and geometry, uncompressed, ROW, PAGE and a heap
@@ -227,7 +227,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -542,6 +542,7 @@ for fixture in ${FIXTURES}; do
 		# before it (load_full / _xpress are COPY_ONLY), and over a full taken under it too, whose own tail changes
 		# pages -- the pair that tests that its redo can be skipped.
 		overlays+=("load_over|load_base|load_diff" "load_live_over|load_live|load_live_diff")
+		chains+=("load|load_base,load_full,load_xpress,load_diff,load_log,load_live,load_live_diff")
 		;;
 	fuzzy)
 		# Spec 085 PR 5: E3's controls under load. The workload in the background (three sessions), then the open transaction
@@ -815,6 +816,7 @@ for fixture in ${FIXTURES}; do
 		run_sql columnstore_rebuild_changes.sql
 		sets+=("columnstore_rebuild_full|columnstore_rebuild_full.bak" "columnstore_rebuild_diff|columnstore_rebuild_diff.bak")
 		overlays+=("columnstore_rebuild_over|columnstore_rebuild_full|columnstore_rebuild_diff")
+		chains+=("columnstore_rebuild|columnstore_rebuild_full,columnstore_rebuild_diff")
 		;;
 	columnstore_gated)
 		# Spec 088 task 8's leftover: an ordered clustered columnstore (2022 on), json and vector ones (2025); compared
@@ -843,12 +845,14 @@ for fixture in ${FIXTURES}; do
 		# What the catalog alone shows between a full and its differential (spec 085 PR 4c-3): truncates, a
 		# delete of every row, pages moved by a shrink, a sliding window. Not an overlay compare_rows takes.
 		sets+=("schema_full|schema_full.bak" "schema_diff|schema_diff.bak")
+		chains+=("schema_changes|schema_full,schema_diff")
 		;;
 	lob_changes)
 		# Values stored off row changed in every form (spec 085 PR 4c-3, the LOB tail): a differential with no
 		# shrink, then one after a shrink that moves the LOB pages, both over the full.
 		sets+=("lob_changes_full|lob_changes_full.bak" "lob_changes_diff|lob_changes_diff.bak"
 			"lob_changes_shrink|lob_changes_shrink.bak")
+		chains+=("lob_changes|lob_changes_full,lob_changes_diff,lob_changes_shrink")
 		;;
 	diff_layouts)
 		# Differentials over a striped full of a database of three data files: to one file, in two stripes, and
@@ -861,6 +865,7 @@ for fixture in ${FIXTURES}; do
 	switch_in)
 		# A partition switched in with no shrink after it (spec 085 PR 4c-3): only the catalog tells.
 		sets+=("switch_full|switch_full.bak" "switch_diff|switch_diff.bak")
+		chains+=("switch_in|switch_full,switch_diff")
 		;;
 	clr_types)
 		# Then clr_types_changes.sql's changes and differential (review of #621: the change listing on two states).
@@ -1947,28 +1952,34 @@ for fixture in ${FIXTURES}; do
 	history_break)
 		# A full restored over its database between two fulls (review of #612): a new recovery fork.
 		sets+=("break_before|break_before.bak" "break_after|break_after.bak")
+		chains+=("history_break|break_before,break_after")
 		;;
 	lake_identity)
 		# A column dropped and added again under its name, a table dropped and back after a RESTORE (review of #851).
 		sets+=("li_full1|li_full1.bak" "li_log1|li_log1.trn" "li_full2|li_full2.bak" "li_diff2|li_diff2.bak")
+		chains+=("lake_identity|li_full1,li_log1,li_full2,li_diff2")
 		;;
 	lake_ddl)
 		# D5's DDL and D7's compares, a kind or several a log backup (spec 089 PR 2c).
 		sets+=("ld_full1|ld_full1.bak" "ld_log2|ld_log2.trn" "ld_log3|ld_log3.trn" "ld_log4|ld_log4.trn"
 			"ld_log5|ld_log5.trn" "ld_diff6|ld_diff6.bak")
+		chains+=("lake_ddl|ld_full1,ld_log2,ld_log3,ld_log4,ld_log5,ld_diff6")
 		;;
 	lake_partitions)
 		# Partitioned tables the applier proposes a DuckLake partitioning for (spec 089 D12).
 		sets+=("lp_full1|lp_full1.bak" "lp_log2|lp_log2.trn" "lp_log3|lp_log3.trn")
+		chains+=("lake_partitions|lp_full1,lp_log2,lp_log3")
 		;;
 	lake_modes)
 		# What the applier's modes accumulate and retain keep (spec 089 PR 2d).
 		sets+=("lm_full1|lm_full1.bak" "lm_log2|lm_log2.trn" "lm_log3|lm_log3.trn" "lm_log4|lm_log4.trn"
 			"lm_log5|lm_log5.trn" "lm_log6|lm_log6.trn")
+		chains+=("lake_modes|lm_full1,lm_log2,lm_log3,lm_log4,lm_log5,lm_log6")
 		;;
 	lake_history)
 		# What keep_history logs beyond lake_modes (spec 089 PR 2d).
 		sets+=("lh_full1|lh_full1.bak" "lh_log2|lh_log2.trn" "lh_log3|lh_log3.trn")
+		chains+=("lake_history|lh_full1,lh_log2,lh_log3")
 		;;
 	clr)
 		# CLR columns of every storage form (a Format.Native user type at a fixed offset, described as binary).

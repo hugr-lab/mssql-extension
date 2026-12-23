@@ -1,12 +1,12 @@
 -- Spec 085 PR 4c-3 (task 24c, DQ-47 / DQ-49): what mssql_backup_schema_changes says of the changes the
--- catalog alone shows, for the oracle lane and local development only. A full, then: a table of more
+-- catalog alone shows, for the oracle lane and local development. A full, then: a table of more
 -- than 128 extents truncated (a deferred drop) and nothing inserted; a small one truncated and nothing
 -- inserted; a clustered columnstore truncated; every row of a table deleted (no TRUNCATE: no event); a
 -- table allocated late, its pages moved by a shrink once an early one is dropped (no event); a
 -- partitioned table's sliding window -- its oldest partition switched out to an archive table the full
 -- already has, the low boundary merged, a new one split at the top (a switch out, the archive's switch
--- in, nothing else) -- then the differential. Not in overlays.txt: a columnstore is not read yet
--- (spec 088), so compare_rows does not take this pair.
+-- in, nothing else) -- then the differential. A chain of chains.txt (spec 089 task 13),
+-- so not in overlays.txt.
 SET NOCOUNT ON;
 SET QUOTED_IDENTIFIER ON;
 GO

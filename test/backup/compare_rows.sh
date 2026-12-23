@@ -18,19 +18,26 @@ DIR="$(cd "${1:?usage: compare_rows.sh DIR}" && pwd)"
 : "${VERSION:?set VERSION (2017, 2019, 2022 or 2025)}"
 DUCKDB="${DUCKDB:-build/release/duckdb}"
 # PARTS: what this run compares, any of rows (QUIET, OVERLAYS, FUZZY, RECOVERY and their overlays: the sets restored
-# and their tables read), log (LOG_SETS: every set's log against fn_dump_dblog) and chain (RECOVERY_CHAIN: every
-# version of a history); all three by default. A part left out empties its lists, whatever they were set to -- the
+# and their tables read), log (LOG_SETS: every set's log against fn_dump_dblog), chain (RECOVERY_CHAIN: every
+# version of a history) and lake (LAKE_CHAIN: the same of the histories made for mssql_backup_apply); all by default. A part left out empties its lists, whatever they were set to -- the
 # oracle lane runs each part as a job of its own, on a server of its own.
-PARTS="${PARTS-rows log chain}"
+PARTS="${PARTS-rows log chain lake}"
 [ -n "${PARTS//[[:space:]]/}" ] || { echo "ERROR: PARTS is empty: nothing to compare" >&2; exit 1; }
 for part in ${PARTS}; do
-	case "${part}" in rows | log | chain) ;; *) { echo "ERROR: PARTS: '${part}' is not rows, log or chain" >&2; exit 1; } ;; esac
+	case "${part}" in rows | log | chain | lake) ;; *) { echo "ERROR: PARTS: '${part}' is not rows, log, chain or lake" >&2; exit 1; } ;; esac
 done
 case " ${PARTS} " in *" rows "*) ;; *)
 	QUIET="" OVERLAYS="" FUZZY="" FUZZY_OVERLAYS="" RECOVERY="" RECOVERY_OVERLAYS="" ;;
 esac
 case " ${PARTS} " in *" log "*) ;; *) LOG_SETS="" ;; esac
 case " ${PARTS} " in *" chain "*) ;; *) RECOVERY_CHAIN="" ;; esac
+case " ${PARTS} " in *" lake "*) ;; *) LAKE_CHAIN="" ;; esac
+# APPLY: whether the chains are applied to DuckLakes too (compare_apply.py, below): asked before a server is started.
+APPLY="${APPLY-1}"
+if [ -n "${RECOVERY_CHAIN-all}${LAKE_CHAIN-all}" ] && [ "${APPLY}" != 0 ] && ! "${DUCKDB}" -no-agent -bail -c "LOAD ducklake" >/dev/null 2>&1; then
+	echo "ERROR: ${DUCKDB} has no DuckLake (make backup-oracle-build links it in), or set APPLY=0" >&2
+	exit 1
+fi
 QUIET="${QUIET-full init_over_full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full undo_keys_base row_window_after page_window_after xml_window_after keys_full moves_full vardecimal_full in_memory_full in_memory_xpress in_memory_alter_full}"
 # Spec 085 PR 4c: the full + differential pairs of overlays.txt (name|full set|differential set) compared
 # too: the full restored WITH NORECOVERY, the differential WITH RECOVERY, against
@@ -119,7 +126,7 @@ memory=()
 [ -z "${MSSQL_MEMORY_LIMIT_MB:-}" ] || memory=(-e MSSQL_MEMORY_LIMIT_MB)
 id="$(docker create --name "${CONTAINER}" -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD ${memory[@]+"${memory[@]}"} \
 	-p "127.0.0.1:${PORT}:1433" "${IMAGE}")"
-cleanup() { docker rm -f "${id}" >/dev/null 2>&1 || true; }
+cleanup() { docker rm -f "${id}" >/dev/null 2>&1 || true; [ -z "${lakes:-}" ] || rm -rf "${lakes}"; }
 trap cleanup EXIT
 docker start "${id}" >/dev/null
 if docker exec "${CONTAINER}" test -x /opt/mssql-tools18/bin/sqlcmd; then
@@ -500,12 +507,23 @@ done
 # backup WITH NO_TRUNCATE of a database whose data file is gone (HasIncompleteMetaData; C4b-2).
 # versioned_chain: a chain under row versioning, REORGANIZE and SHRINKFILE. iam_moves: SHRINKFILE of two data files, their
 # tables' IAM pages moved.
+# Spec 089 task 13: each chain is also applied to DuckLakes (compare_apply.py apply: every step, the latest version alone,
+# accumulate with histories, compared with each other), and the lake's snapshot of each version compared with the same
+# RESTOREd database (compare_apply.py version); APPLY=0 leaves both out (a DuckDB with no DuckLake linked in).
+# LAKE_CHAIN: the chains of fixtures an applier needs, compared as RECOVERY_CHAIN's are, a part of their own (the lane's
+# time): load (under a workload), columnstore_rebuild, schema_changes, history_break, lob_changes, switch_in, lake_*.
 # RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
 RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain torn_page versioned_chain iam_moves}"
 # Accelerated database recovery (2019 on): adr_chain, aborted transactions whose rows stay on the pages, two transactions
 # open across a log backup and a differential, the version cleaner; adr_on, it turned on and off between log backups.
 RECOVERY_CHAIN_ADR="${RECOVERY_CHAIN_ADR-adr_chain adr_on}"
 [ -z "${RECOVERY_CHAIN}" ] || [ "${VERSION}" -lt 2019 ] || RECOVERY_CHAIN="${RECOVERY_CHAIN} ${RECOVERY_CHAIN_ADR}"
+LAKE_CHAIN="${LAKE_CHAIN-load columnstore_rebuild schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history}"
+RECOVERY_CHAIN="${RECOVERY_CHAIN}${LAKE_CHAIN:+ ${LAKE_CHAIN}}"
+lakes=""
+if [ -n "${RECOVERY_CHAIN}" ] && [ "${APPLY}" != 0 ]; then
+	lakes="$(mktemp -d "${TMPDIR:-/tmp}/compare_apply.XXXXXX")"
+fi
 for want in ${RECOVERY_CHAIN}; do
 	chain="$(awk -F'|' -v n="${want}" '$1 == n { print $2 }' "${DIR}/chains.txt" 2>/dev/null || true)"
 	if [ -z "${chain}" ]; then
@@ -534,6 +552,18 @@ for want in ${RECOVERY_CHAIN}; do
 	too_early=0
 	approximate=""
 	case " ${RECOVERY_CHAIN_ADR} " in *" ${want} "*) approximate="--row-counts-approximate" ;; esac
+	applied=""
+	if [ "${APPLY}" != 0 ]; then
+		echo ">> ${want} (applied to DuckLake)"
+		if python3 -I "${HERE}/compare_apply.py" apply --duckdb "${DUCKDB}" --lake "${lakes}/${want}" --name "${want}" \
+			--versions "$(wc -l <<<"${paths}" | tr -d ' ')" "${chain_files}"; then
+			compared=$((compared + 1))
+		else
+			failed=$((failed + 1))
+		fi
+		# Written once every version is applied: a lake whose own checks failed is still compared with RESTORE.
+		[ ! -f "${lakes}/${want}/snapshots.json" ] || applied=1
+	fi
 	while IFS='|' read -r k kind path; do
 		versions=$((versions + 1))
 		echo ">> ${want} version ${k} (${kind}: ${path}, recovery)"
@@ -572,6 +602,13 @@ for want in ${RECOVERY_CHAIN}; do
 		else
 			failed=$((failed + 1))
 		fi
+		if [ "${ok}" = 1 ] && [ -n "${applied}" ]; then
+			if python3 -I "${HERE}/compare_apply.py" version --duckdb "${DUCKDB}" --lake "${lakes}/${want}" --version "${k}"; then
+				compared=$((compared + 1))
+			else
+				failed=$((failed + 1))
+			fi
+		fi
 		sql -Q "IF DB_ID('cmp') IS NOT NULL BEGIN ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp END" \
 			>/dev/null 2>&1 || sql -Q "IF DB_ID('cmp') IS NOT NULL DROP DATABASE cmp" >/dev/null 2>&1 || true
 	done <<<"${paths}"
@@ -582,6 +619,7 @@ for want in ${RECOVERY_CHAIN}; do
 		failed=$((failed + 1))
 	fi
 	docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
+	[ "${APPLY}" = 0 ] || rm -rf "${lakes:?}/${want}"
 done
 for want in ${FUZZY_OVERLAYS}; do
 	pair="$(awk -F'|' -v n="${want}" '$1 == n { print $2 "|" $3 }' "${DIR}/overlays.txt" 2>/dev/null || true)"

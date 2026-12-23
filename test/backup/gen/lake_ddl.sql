@@ -1,5 +1,5 @@
 -- Spec 089 PR 2c: the schema changes an applier turns into a lake table's DDL (D5), one kind or several a log backup,
--- rows changed beside them, and the steps no change set tells, whose rows it compares (D7). For local development only,
+-- rows changed beside them, and the steps no change set tells, whose rows it compares (D7). For the oracle lane and local development,
 -- compressed; committed under test/data/backup/lake_ddl, read by test/sql/ducklake/ducklake_apply_ddl.test.
 --   ld_full1  the tables as made
 --   ld_log2   ev: columns a and b swap names, e and f (NOT NULL DEFAULT) added; hv, keyless with rows alike: g added

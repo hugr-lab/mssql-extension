@@ -1,4 +1,4 @@
--- Spec 085 PR 4c-3: a partition switched in with no shrink after it, for local development only. A
+-- Spec 085 PR 4c-3: a partition switched in with no shrink after it, for the oracle lane and local development. A
 -- partitioned table and a staging table of its shape, both in the full; then the staging table's rows
 -- switched into the table's empty partition and a row of another partition updated, then the
 -- differential. The switched-in pages keep their LSNs (older than the full's checkpoint): only the

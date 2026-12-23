@@ -950,14 +950,11 @@ D3's statements, a compaction and a re-attach on one, its files encrypted
   chain mode's paths over several log backups, and a transaction spanning two of them, are tested too
   (090 D12).
 - **The oracle lane** applies each chain fixture and checks every step's lake against RESTORE of that
-  point (`EXCEPT ALL` both ways, LOBs by digest, as `compare_rows`). The chains are the fulls and
-  differentials of `load`, `schema_changes`, `history_break`, `columnstore_rebuild`, `lob_changes`,
-  `switch_in` and `chain` now, and `chain`'s log backups once 090's chain mode is in. `schema_changes`,
-  `history_break`, `lob_changes` and `switch_in` are not in `generate.sh`'s default `FIXTURES`, which
-  the lane uses, so task 13 adds them and checks their sets on every version (the lane's per-set
-  compares then run on them too). Measured on 2022 on 2026-12-18, one fixture per run: 10–17 s each with
-  the server's start, which the lane pays once; 45 MB together (second review of #802). A
-  route-independent check: applying every version and applying `step := 'latest'` leave equal mirror
+  point (`EXCEPT ALL` both ways, LOBs by digest, as `compare_rows`). The chains are `load`, `schema_changes`,
+  `history_break`, `columnstore_rebuild`, `lob_changes`, `switch_in`, `chain` and its log backups, spec
+  090's chains and the applier's own `lake_*` fixtures; `generate.sh` makes them all by default since task
+  13, so the lane's per-set compares run on them too. A route-independent check: applying every version
+  and applying `step := 'latest'` leave equal mirror
   tables.
 - **Modes**: a purge fixture (rows deleted by age, a TRUNCATE, a SWITCH OUT of the oldest partition):
   - `accumulate` keeps every purged row, except those D3's limit overwrites;
@@ -1403,6 +1400,31 @@ is applied by D7's comparison at each step that lists it: correct, slower)
     default, checked on every version; the mode, evolution, key, failure and unrecoverable tests, the
     purge fixture's cases of the second review of #802 among them; the initial-load measurement that
     decides the export — 6 d
+
+    In two PRs. The first, as built (2026-12-23): `test/backup/compare_apply.py`, called by `compare_rows.sh` for every
+    chain of its `RECOVERY_CHAIN` and `LAKE_CHAIN`, the lane's parts chain and lake (a job of its own for the time: 2025's
+    chain part took 37 of its 60 minutes before this).
+    - `apply` applies the chain to three DuckLakes, each in a DuckDB of its own: `step := 'each'`, `step := 'latest'`,
+      and every table in `accumulate` with `keep_history`. The first two end with equal tables (the route). The third's
+      live rows equal the first's at every version, and its histories undone back to each version ("as of", by the backup
+      sets after it) give the first's tables there, over the columns that are the same column then and at the end; a
+      table live there with no history fails, and the ones gone by the end are counted. Each lake's own tables, columns
+      and types are checked against its registry, which the comparisons go by.
+    - `version` compares the first lake's snapshot of a version with the database RESTOREd to it, the one
+      `compare_rows.py` has just compared the reader with: the same tables, the same columns, the same rows, and
+      each column of the type `TYPE mssql` reads (json, a VARIANT in the lake, alone is another). The other
+      two lakes are compared with RESTORE through the first.
+    - The chains are all of the lane's: spec 090's and `chain` in the one; in the other `load`,
+      `columnstore_rebuild`, `schema_changes`, `history_break`, `lob_changes`, `switch_in` and the five `lake_*`
+      fixtures, of which `generate.sh` now makes the last nine too by default on every version (`lake_identity`'s json
+      table on 2025 alone).
+    - A table a step skips fails the lane unless a list in the script names it; the lists name nine tables, all of the
+      lake in `accumulate`, which their own column names or a table renamed over another leave out.
+    - The oracle build links DuckLake beside httpfs (`MSSQL_TEST_DUCKLAKE`), their vcpkg manifests merged as `ci.yml`'s
+      build merges them.
+
+    The second: a step killed before its COMMIT, two appliers at once and what else § Testing lists and no test has yet;
+    the initial-load measurement.
 
 **PR 3 — retention**
 

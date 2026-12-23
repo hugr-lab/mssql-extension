@@ -1763,13 +1763,14 @@ test-backup-golden:
 # Spec 085 PR 2a: the release build the backup oracle lane tests with -- httpfs linked in
 # statically (test/backup/httpfs_extension_config.cmake, at the duckdb pin's own httpfs commit), so
 # the lane reads its backups from R2 through s3://. Like bench-build, a later plain `make`
-# reconfigures without it.
-# curl comes from vcpkg through a manifest of its own (test/backup/oracle_vcpkg_manifest.py), so
-# nothing in it links the system's libcurl or OpenSSL.
+# reconfigures without it. DuckLake too (MSSQL_TEST_DUCKLAKE), for compare_apply.py (spec 089 task 13).
+# httpfs's curl and DuckLake's roaring come from vcpkg, their manifests merged with ours
+# (scripts/ci/merged_vcpkg_manifest.sh), so nothing in it links the system's libcurl or OpenSSL.
 backup-oracle-build:
-	python3 -I $(PROJ_DIR)test/backup/oracle_vcpkg_manifest.py $(PROJ_DIR)build/backup-oracle-vcpkg
+	$(PROJ_DIR)scripts/ci/merged_vcpkg_manifest.sh $(PROJ_DIR)build/backup-oracle-vcpkg \
+	    '$(PROJ_DIR)test/backup/httpfs_extension_config.cmake;$(PROJ_DIR)extension_config.cmake' -DMSSQL_TEST_DUCKLAKE=ON
 	EXTRA_EXTENSION_CONFIGS='$(PROJ_DIR)test/backup/httpfs_extension_config.cmake' $(MAKE) release \
-	    EXT_FLAGS='-DCMAKE_TOOLCHAIN_FILE="$(VCPKG_TOOLCHAIN)" -DVCPKG_MANIFEST_DIR="$(PROJ_DIR)build/backup-oracle-vcpkg"'
+	    EXT_FLAGS='-DCMAKE_TOOLCHAIN_FILE="$(VCPKG_TOOLCHAIN)" -DVCPKG_MANIFEST_DIR="$(PROJ_DIR)build/backup-oracle-vcpkg" -DMSSQL_TEST_DUCKLAKE=ON'
 # LeakSanitizer over the DuckDB-free fuzz harnesses' stored corpora
 # (scripts/ci/leak_check.sh). LSan ships inside ASan and is ON BY DEFAULT on
 # Linux; the one lane that would run it passes detect_leaks=0, because libduckdb
@@ -1827,7 +1828,7 @@ help:
 	@echo "  make fuzz-encode-replay   - Replay the BCP/PLP encode corpus under ASan+UBSan (fuzz/README.md)"
 	@echo "  make fuzz-backup-replay   - Replay the backup reader's corpora (mtf, container, xpress, page, catalog)"
 	@echo "  make test-backup-golden   - mssql_backup_info against the samples' golden RESTORE output"
-	@echo "  make backup-oracle-build  - Release build with httpfs linked in, for the backup oracle lane"
+	@echo "  make backup-oracle-build  - Release build with httpfs and DuckLake linked in, for the backup oracle lane"
 	@echo "  make leak-check           - LeakSanitizer over the DuckDB-free fuzz corpora (Linux only)"
 	@echo "  make check-credential-logging - Gate: no credential value reaches a log, exception or format call"
 	@echo "  make test-all             - Run all tests"

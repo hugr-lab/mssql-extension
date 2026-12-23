@@ -26,7 +26,7 @@
 --             differential (metadata only, the records as they were, then moved by the shrink), and one
 --             row's new int set: that row alone updated;
 --   filler    dropped after the first differential, so the shrink has room to move pages into.
--- Compressed (MS_XPRESS): the three are committed under test/data/backup/lob_changes. Not run by default.
+-- Compressed (MS_XPRESS): the three are committed under test/data/backup/lob_changes.
 SET NOCOUNT ON;
 SET QUOTED_IDENTIFIER ON;
 GO
