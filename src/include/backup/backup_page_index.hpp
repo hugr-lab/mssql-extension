@@ -30,6 +30,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace duckdb {
@@ -452,9 +453,11 @@ public:
 	//! A searched pass's "absent" rests on its order, which a search sees only where it looks: with
 	//! `expected` (the page is live, or an allocation page: a full's pass 1 carries every one, E12),
 	//! an answer of absent maps every searched pass by its headers and asks again, so a break the
-	//! search did not see cannot hide a page. With a base (SetBase), a page this index's passes do not
-	//! carry is located in the base: `location` is then the base's, for its answer only (ReadPage reads
-	//! through the index that holds the copy).
+	//! search did not see cannot hide a page. Not where the backup's own GAM says the page's extent is free
+	//! (FreeAsCopied): pass 1 copied what that GAM marks, so a page taken into use after it -- in the tail, or in a
+	//! log backup after the full -- is absent as it should be (spec 090 C3: one such page read a whole full again).
+	//! With a base (SetBase), a page this index's passes do not carry is located in the base: `location` is then the
+	//! base's, for its answer only (ReadPage reads through the index that holds the copy).
 	bool Locate(uint16_t file, uint32_t page, PageLocation &location, bool expected = false) const;
 	//! Locate over this index's own passes only, never its base's: whether this backup carries the page.
 	bool LocateOwn(uint16_t file, uint32_t page, PageLocation &location, bool expected = false) const;
@@ -584,18 +587,36 @@ private:
 		struct Group {
 			uint32_t family = 0;
 			uint64_t block = 0;
+			//! The extent whose pages the group was seen to hold when decoded (GroupContradicts): a hit for
+			//! another one is none (review of #879: a resync may place two extents at one block).
+			uint16_t file = 0;
+			uint32_t first = 0;
 			std::shared_ptr<const std::vector<uint8_t>> units;
 		};
-		std::shared_ptr<const std::vector<uint8_t>> Find(uint32_t family, uint64_t block) const;
-		void Keep(uint32_t family, uint64_t block, std::shared_ptr<const std::vector<uint8_t>> units);
+		std::shared_ptr<const std::vector<uint8_t>> Find(uint32_t family, uint64_t block, uint16_t file,
+														 uint32_t first) const;
+		void Keep(uint32_t family, uint64_t block, uint16_t file, uint32_t first,
+				  std::shared_ptr<const std::vector<uint8_t>> units);
 		mutable std::mutex lock;
 		std::vector<Group> groups;
 		size_t next = 0;
 		uint64_t decoded = 0;  // groups ReadPage decoded so far
 	};
 
+	//! Whether this backup's own GAM (its last copy in its passes, no base's) marks the extent of page `file`:`page`
+	//! free: an extent pass 1 did not copy, or one freed since, which a search finds where the pass's order holds.
+	//! False for an extent of an allocation page, which is copied whatever the GAM says, and where the GAM is not found
+	//! or does not read.
+	bool FreeAsCopied(uint16_t file, uint32_t page) const;
+	//! FreeAsCopied's GAM bitmaps, by (file << 32) | interval, each read once (empty: not read as one).
+	struct CopiedGams {
+		std::mutex lock;
+		std::unordered_map<uint64_t, std::vector<uint8_t>> bits;
+	};
+	std::unique_ptr<CopiedGams> gams_;
+
 	std::vector<FamilyStream> families_;
-	mutable std::unique_ptr<RecentGroups> recent_;
+	std::unique_ptr<RecentGroups> recent_;	// as gams_: null in an index moved from, which nothing reads
 	//! PageIndexOptions::mapper, for FallBack.
 	PassMapper mapper_;
 	//! This index among every one made, for the thread's last extent located (LocateOnce).

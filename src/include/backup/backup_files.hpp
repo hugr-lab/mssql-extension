@@ -117,6 +117,22 @@ LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, id
 //! Spec 097 task 5: WarmUpsPay's gate (registered at load) -- files bound on the calling thread, DuckDB's threads more
 //! than 1 (RunOnAsyncPool reads side by side) and every bound binding's files' reads kept (KeepsReads).
 bool StatementWarmUpsPay();
+//! Spec 090 C3: whether pages a statement is about to read one at a time (a table's redo) are worth fetching ahead side
+//! by side: StatementWarmUpsPay, and a file bound on the calling thread is remote (or ReadsAheadLocally, test-only).
+bool StatementReadsAheadPay();
+//! What such a window fetches at most: 16 ranges of 8 MiB, a sixteenth of the operator budget (as a sweep's), counted
+//! in blocks of DuckDB's external file cache, which reads a whole one (2 MiB) for an extent: by the stretches of a data
+//! file, each a block's worth of pages, that the window's pages lie in (a compressed backup holds one in less; a
+//! striped one, or a differential over its full, may hold one in a block of each file). Two blocks at least.
+struct ReadAheadWindow {
+	explicit ReadAheadWindow(ClientContext &context);
+	uint64_t StretchOf(uint16_t file, uint32_t page) const {
+		return (static_cast<uint64_t>(file) << 32) | (page / stretch_pages);
+	}
+	uint32_t stretch_pages;
+	size_t stretches;	  // a window's
+	size_t most_at_once;  // what is fetched before any of it is read: a quarter of the budget
+};
 //! SetWarmUpErrorSink's sink: a warm-up's error that is neither I/O (DuckDB's IO / HTTP) nor an interrupt, logged as
 //! a WARNING through the calling thread's statement files' context; whether it was (the second review of #725).
 bool LogWarmUpError(std::exception_ptr error);

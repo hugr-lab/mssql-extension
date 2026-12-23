@@ -1753,7 +1753,8 @@ static uint64_t NextIndexId() {
 	return next.fetch_add(1);
 }
 
-PageIndex::PageIndex() : recent_(new RecentGroups()), id_(NextIndexId()), fallback_lock_(new std::mutex()) {}
+PageIndex::PageIndex()
+	: gams_(new CopiedGams()), recent_(new RecentGroups()), id_(NextIndexId()), fallback_lock_(new std::mutex()) {}
 PageIndex::PageIndex(PageIndex &&) = default;
 PageIndex &PageIndex::operator=(PageIndex &&) = default;
 PageIndex::~PageIndex() = default;
@@ -1866,8 +1867,16 @@ bool PageIndex::LocateOwn(uint16_t file, uint32_t page, PageLocation &location, 
 	}
 	// A page that must be there and is not: a searched pass's absence rests on an order it may not
 	// have, so map every searched pass by its headers and ask again (E12: a full's pass 1 carries
-	// every live page and every allocation page).
+	// every live page and every allocation page). But an extent the backup's own GAM marks free is
+	// one its pass 1 did not copy: absent, with no pass read whole to say so.
 	bool searched = false;
+	for (const auto &p : passes_) {
+		searched = searched || p.Searched();
+	}
+	if (!searched || FreeAsCopied(file, page)) {
+		return false;
+	}
+	searched = false;
 	for (size_t i = 0; i < passes_.size(); i++) {
 		if (passes_[i].Searched()) {
 			FallBack(i);
@@ -1875,6 +1884,44 @@ bool PageIndex::LocateOwn(uint16_t file, uint32_t page, PageLocation &location, 
 		}
 	}
 	return searched && LocateOnce(file, page, location);
+}
+
+bool PageIndex::FreeAsCopied(uint16_t file, uint32_t page) const {
+	ExtentId e;
+	e.file = file;
+	e.extent = page / PAGES_PER_EXTENT;
+	if (HoldsAllocationPage(e)) {
+		return false;
+	}
+	const uint32_t interval = page / GAM_INTERVAL_PAGES;
+	const uint32_t within = (page % GAM_INTERVAL_PAGES) / PAGES_PER_EXTENT;
+	const uint64_t key = (static_cast<uint64_t>(file) << 32) | interval;
+	{
+		std::lock_guard<std::mutex> guard(gams_->lock);
+		auto kept = gams_->bits.find(key);
+		if (kept != gams_->bits.end()) {
+			return !kept->second.empty() && ((kept->second[within / 8] >> (within % 8)) & 1);
+		}
+	}
+	// Read outside the lock (a search of the file); two threads that miss it read it both.
+	std::vector<uint8_t> bits;
+	const uint32_t gam_page = interval == 0 ? 2 : interval * GAM_INTERVAL_PAGES;
+	try {
+		PageLocation at;
+		std::vector<uint8_t> gam;
+		if (LocateOnce(file, gam_page, at) && ReadPage(file, gam_page, gam) && gam[1] == PAGE_TYPE_GAM &&
+			ByteReader(gam.data(), gam.size(), "a GAM page", 0).U32(32) == gam_page &&
+			ByteReader(gam.data(), gam.size(), "a GAM page", 0).U16(36) == file) {
+			bits.assign(gam.begin() + GAM_BITMAP_AT, gam.begin() + GAM_BITMAP_AT + GAM_BITMAP_BYTES);
+		}
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &) {
+		bits.clear();  // no GAM to go by: the passes are mapped by their headers
+	}
+	std::lock_guard<std::mutex> guard(gams_->lock);
+	const auto &kept = gams_->bits.emplace(key, std::move(bits)).first->second;
+	return !kept.empty() && ((kept[within / 8] >> (within % 8)) & 1);
 }
 
 bool PageIndex::LocateOnce(uint16_t file, uint32_t page, PageLocation &location) const {
@@ -1949,27 +1996,31 @@ bool PageIndex::BlockOfFallenPass(const PageLocation &location) const {
 	return false;
 }
 
-std::shared_ptr<const std::vector<uint8_t>> PageIndex::RecentGroups::Find(uint32_t family, uint64_t block) const {
+std::shared_ptr<const std::vector<uint8_t>> PageIndex::RecentGroups::Find(uint32_t family, uint64_t block,
+																		  uint16_t file, uint32_t first) const {
 	std::lock_guard<std::mutex> guard(lock);
 	for (const auto &g : groups) {
-		if (g.block == block && g.family == family) {
+		if (g.block == block && g.family == family && g.file == file && g.first == first) {
 			return g.units;
 		}
 	}
 	return nullptr;
 }
 
-void PageIndex::RecentGroups::Keep(uint32_t family, uint64_t block, std::shared_ptr<const std::vector<uint8_t>> units) {
+void PageIndex::RecentGroups::Keep(uint32_t family, uint64_t block, uint16_t file, uint32_t first,
+								   std::shared_ptr<const std::vector<uint8_t>> units) {
 	std::lock_guard<std::mutex> guard(lock);
 	decoded++;
 	for (const auto &g : groups) {
-		if (g.block == block && g.family == family) {
+		if (g.block == block && g.family == family && g.file == file && g.first == first) {
 			return;	 // another reader kept it meanwhile
 		}
 	}
 	Group kept;
 	kept.family = family;
 	kept.block = block;
+	kept.file = file;
+	kept.first = first;
 	kept.units = std::move(units);
 	if (groups.size() < SLOTS) {
 		groups.push_back(std::move(kept));
@@ -2005,15 +2056,16 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 		return true;
 	}
 	// A block a resync found (trust_layout): decode its group, take the page's unit.
-	auto group = recent_->Find(at.family, at.block);
+	const uint32_t first = page - page % PAGES_PER_EXTENT;
+	auto group = recent_->Find(at.family, at.block, file, first);
 	if (!group) {
 		auto units = std::make_shared<std::vector<uint8_t>>();
 		size_t pass_index = 0;
-		if (!DecodeLocatedGroup(at, file, page - page % PAGES_PER_EXTENT, *units, nullptr, pass_index)) {
+		if (!DecodeLocatedGroup(at, file, first, *units, nullptr, pass_index)) {
 			return ReadPage(file, page, out, expected);	 // the pass mapped by its headers: located again from the map
 		}
 		group = std::move(units);
-		recent_->Keep(at.family, at.block, group);
+		recent_->Keep(at.family, at.block, file, first, group);
 	}
 	std::memcpy(out.data(), group->data() + static_cast<size_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE, PAGE_SIZE);
 	DecryptPage(out.data(), file, page);
@@ -2493,6 +2545,8 @@ size_t PageIndex::MemoryBytes() const {
 	for (const auto &g : recent_->groups) {
 		bytes += g.units->size();
 	}
+	std::lock_guard<std::mutex> gams(gams_->lock);
+	bytes += gams_->bits.size() * (GAM_BITMAP_BYTES + 64);
 	return bytes;
 }
 

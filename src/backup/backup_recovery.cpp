@@ -1447,7 +1447,8 @@ private:
 				(state_.row_count_base.size() + state_.row_delta.size() + no_row_inserts_.size()) * 48 +
 				logged_rows_.size() * sizeof(LoggedRows) + pending_bases_.size() * sizeof(PendingBase);
 			// Step 1.5b's bookkeeping: the pages handed (by unit and as a set), the bucket's pages under redo.
-			const uint64_t spilling = handled_keys_.size() * 112 + bucket_bytes_ + (spill_ ? spill_->HeapBytes() : 0);
+			const uint64_t spilling = handled_keys_.size() * 112 + bucket_bytes_ + bucket_pages_count_ * 40 +
+									  (spill_ ? spill_->HeapBytes() : 0);
 			grow_(pages_bytes_ + held_bytes_ + moved_bytes_ + maps + spilling);
 		}
 	}
@@ -1731,7 +1732,34 @@ private:
 		if (r.length) {	 // a record of no bytes (a built one) has no pointer to copy from
 			std::memcpy(e + ENTRY_HEADER, r.bytes, r.length);
 		}
-		spill_->Keep(BucketOf(key, spill_->Buckets()), entry_.data(), entry_.size());
+		const size_t bucket = BucketOf(key, spill_->Buckets());
+		if (read_ahead_) {
+			bucket_pages_.resize(spill_->Buckets());
+			bucket_pages_count_ += bucket_pages_[bucket].insert(key).second ? 1 : 0;
+		}
+		spill_->Keep(bucket, entry_.data(), entry_.size());
+	}
+
+public:
+	// RecoveryContext::read_ahead, set before the records are read.
+	void ReadAheadBy(const std::function<void(std::vector<PagePointer> &&)> &read_ahead) {
+		read_ahead_ = read_ahead;
+	}
+
+private:
+	// Spec 090 C3: the pages bucket `b`'s records name handed to read_ahead_, once, before their redo.
+	void ReadBucketAhead(size_t b) {
+		if (!read_ahead_ || b >= bucket_pages_.size() || bucket_pages_[b].empty()) {
+			return;
+		}
+		std::vector<PagePointer> pages;
+		pages.reserve(bucket_pages_[b].size());
+		for (uint64_t key : bucket_pages_[b]) {
+			pages.push_back(PagePointer{static_cast<uint32_t>(key), static_cast<uint16_t>(key >> 32)});
+		}
+		bucket_pages_count_ -= pages.size();
+		std::unordered_set<uint64_t>().swap(bucket_pages_[b]);
+		read_ahead_(std::move(pages));
 	}
 
 	// The pages undo may reach: the open transactions' records' pages, and those a split moved their rows to. Kept on
@@ -1776,6 +1804,7 @@ private:
 			std::unordered_map<uint64_t, BucketPage> pages;
 			bucket_bytes_ = 0;
 			carry.clear();
+			ReadBucketAhead(b);
 			spill_->Read(b, [&](const uint8_t *data, size_t size) {
 				// An entry cut by the piece before is finished from this one's head; the rest parsed in place, an
 				// entry cut at this piece's end kept for the next (review: copying every piece cost a memcpy each).
@@ -3502,6 +3531,10 @@ private:
 	//! Step 1.5b: where the records are deferred by page and the pages handed; the pages handed, by unit and as a set;
 	//! the entry being built and the page being rendered; the bucket read now.
 	PageSpill *spill_ = nullptr;
+	//! RecoveryContext::read_ahead, and, with it, the pages each bucket's records name (their number in all).
+	std::function<void(std::vector<PagePointer> &&)> read_ahead_;
+	std::vector<std::unordered_set<uint64_t>> bucket_pages_;
+	uint64_t bucket_pages_count_ = 0;
 	//! Where each unit given up while the records were read, or while they were redone by page, was given up (the LSN
 	//! of the record then): redo by page stops there, as the heap's did (Skipped).
 	std::unordered_map<uint64_t, Lsn> failed_from_;
@@ -4622,6 +4655,9 @@ RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetc
 							  const RecoveryContext *context) {
 	Recovery recovery(fetch, plan, grow, context ? context->map : nullptr, context ? context->allocated : nullptr,
 					  context ? context->spill : nullptr, context ? context->row_count_base : nullptr);
+	if (context && context->spill) {
+		recovery.ReadAheadBy(context->read_ahead);
+	}
 	return recovery.Run(next, bounds);
 }
 

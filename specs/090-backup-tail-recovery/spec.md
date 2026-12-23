@@ -1374,6 +1374,33 @@ log backups (R§8 phase 4 stays out).
       version 2 9.2 to 3.2 s, its requests 93 to 51 and its bytes 190 to 102 MB, table_changes `big` 1 to 2 7.8 to 3.4 s,
       1 to 7 5.3 to 3.9 s, `heap_t` 1 to 2 2.5 to 1.2 s, these three with the same requests; `big` at version 2 at 100 ms
       23.3 to 10.6 s. `lob_t`, `big` at version 5 and 4 to 5 as before.
+    - *PR 5 as built (the BULK_LOGGED step's pages are PR 6 now): pages read ahead side by side over a remote backup.*
+      Traced at 100 ms each way: a recovery of `lob_t` at version 3 took 21 s, 19 of them 85 requests of one 2 MB cache
+      block of the full, each after the last; the log was read side by side already.
+      - Redo (`RedoReadAhead`, RecoverRows): a second cursor over the table's records, which the file cache then holds,
+        runs a window ahead -- of pages, or of log -- and notes the pages they name; their extents are fetched by
+        `LeavesAheadFor`'s read (up to 16 jobs on DuckDB's ASYNC pool, into its external file cache; no thread of ours).
+        By page (a spill), each bucket's pages are noted as its records are kept (`RecoveryContext::read_ahead`), fetched
+        before its redo.
+      - The change collector (`ReadAhead`): its tasks waited for one another at the one search of a pass. The task that
+        first comes to a page past what was fetched fetches the next window for all; the older version of a page only where
+        the pages written are known (the step's log, the differential): it is read only once the newer one is seen
+        written since.
+      - A window is 128 MiB at most, a sixteenth of the operator budget, counted in the file cache's 2 MB blocks, which
+        one extent brings whole (`ReadAheadWindow`; review); a bucket spread over more than a quarter of the budget is
+        not fetched ahead. Only for a statement
+        with a remote file and more than one thread (`StatementReadsAheadPay`), or under MSSQL_TEST_BACKUP_READ_AHEAD;
+        never under strict_layout. What fails in it is dropped: the reader meets it again, in its own words.
+      - `PageIndex::LocateOwn`: a page asked for as one that must be there, and not found, had every searched pass mapped
+        by its headers, the whole full read again (`lob_t` at version 3: 97 MB for one page a log backup took into use
+        after the full). An extent the backup's own GAM marks free is one its pass 1 did not copy (E12): absent, the
+        passes left as they are (`FreeAsCopied`). What it gives up: in a pass whose order is broken where no search
+        looked, a page pass 1 carries though the backup's last GAM marks it free (freed since) is no longer found; no such
+        break has been seen in a server's backup.
+      The big chain over S3 at 100 ms each way, a process a statement, before (PR 4) and after: `lob_t` at version 3
+      21.3 to 5.5 s (109 to 63 requests, 222 to 125 MB), its changes 2 to 3 21.5 to 6 s; `big` at version 2 10.6 to
+      4.3 s, its changes 1 to 2 11.3 to 4.5 s, 1 to 7 12.0 to 5 s; `heap_t` 1 to 2 3.5 to 2.1 s; `big` at version 5 and
+      4 to 5 as before. At 20 ms `lob_t` at version 3 7.4 to 2.5 s.
   - **C5, a point in time** (2-3 d): D12's item. Its PR records the change of `AT (TIMESTAMP)`'s meaning in
     CLAUDE_FUNCTIONS.md and the CHANGELOG.
   - **C6, a backup folder as a catalog** (3-4 d), after C2b: D12's last item. The TTL setting and ATTACH option,

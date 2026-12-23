@@ -378,6 +378,9 @@ struct RecoveryContext {
 	PageSpill *spill = nullptr;
 	//! The rows' pass: pass 1's RecoveredState::row_count_base, the rows after which a unit's records count.
 	const std::unordered_map<uint64_t, Lsn> *row_count_base = nullptr;
+	//! Under a spill (spec 090 C3): called before a bucket's redo with the pages its records name, whose copies redo
+	//! then reads one at a time -- to fetch them side by side. Null: never. It answers nothing and raises nothing.
+	std::function<void(std::vector<PagePointer> &&pages)> read_ahead;
 };
 RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetch, const TailBounds &bounds,
 							  const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,

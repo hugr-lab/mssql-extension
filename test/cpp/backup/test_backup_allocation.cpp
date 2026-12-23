@@ -315,7 +315,11 @@ int main() {
 				order.push_back(e);
 			}
 			std::swap(order[150], order[200]);
-			auto swapped = Build(1, Header(1, 4000), pfs, &gam, order);
+			// Its GAM marks what the pass carries, as a full's does (E12), and one extent no pass does: 300.
+			std::vector<uint32_t> marked = order;
+			marked.push_back(300);
+			const Bytes carried = Gam(marked);
+			auto swapped = Build(1, Header(1, 4000), pfs, &carried, order);
 			MemoryAccess sw("swapped.bak", swapped.stream.data(), swapped.stream.size());
 			auto group_of = [&](uint32_t e) {
 				return static_cast<uint64_t>(std::find(order.begin(), order.end(), e) - order.begin());
@@ -334,6 +338,27 @@ int main() {
 				all = all && idx.Locate(1, e * 8 + 3, at, true) && at.offset == 2 + (group_of(e) * 8 + 3) * 8192;
 			}
 			Check(all, "a break the search did not see: every expected page is still found, where it is");
+			// Spec 090 C3: an extent the backup's own GAM marks free is absent with no pass mapped to say so (a
+			// page a log backup after the full took into use), one it marks allocated is looked for.
+			int mapped = 0;
+			PageIndexOptions counted;
+			counted.full_backup = true;
+			counted.mapper = [&mapped](const RandomAccess &stream, uint64_t offset, uint64_t length, uint32_t number) {
+				mapped++;
+				return BuildPassMap(stream, offset, length, number);
+			};
+			std::vector<FamilyStream> one(1);
+			one[0].stream = &sw;
+			one[0].layout = &swapped.layout;
+			auto asked = BuildPageIndex(one, counted);
+			const int at_build = mapped;
+			const bool searched_pass = asked.Pass(0).Searched();
+			const bool absent = !asked.Locate(1, 301 * 8 + 3, at, true);
+			Check(searched_pass && absent && mapped == at_build && asked.Pass(0).Searched(),
+				  "a page of an extent the backup's GAM marks free: absent, no pass mapped");
+			const bool missing = !asked.Locate(1, 300 * 8 + 3, at, true);
+			Check(missing && mapped == at_build + 1,
+				  "a page of an extent it marks allocated and no pass carries: absent once the pass is mapped");
 		}
 	}
 
