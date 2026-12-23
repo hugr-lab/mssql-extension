@@ -711,6 +711,16 @@ void RegisterMSSQLSettings(DBConfig &config) {
 							  "(default: true)",
 							  LogicalType::BOOLEAN, Value::BOOLEAN(true));
 
+	// mssql_backup_cache_ttl - Spec 090 C6: how long a history of backups attached (ATTACH ... (TYPE mssql_backup,
+	// history true)) is read before a transaction's first touch of it looks at its files again: new and changed ones
+	// read, gone ones out. An ATTACH's cache_ttl wins.
+	config.AddExtensionOption(
+		"mssql_backup_cache_ttl",
+		"Seconds after which a transaction's first use of an attached backup history looks for new, "
+		"changed and removed backup files (default: 300; 0 = only mssql_backup_refresh does; an "
+		"ATTACH's cache_ttl option wins)",
+		LogicalType::BIGINT, Value::BIGINT(300), ValidateNonNegative, SetScope::GLOBAL);
+
 	// mssql_backup_sweep - Spec 097 task 6 (*Many tables*): a backup's searched data passes (a compressed container's,
 	// under the default layout) read whole as parallel ranges when it is opened, every block placed: for an importer
 	// reading every table. A call's backup only where the opened-file cache keeps it. Without it a remote pass is swept

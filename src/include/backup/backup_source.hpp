@@ -165,6 +165,8 @@ public:
 	//! the file system gives neither (such a file is never cached).
 	std::string VersionTag(size_t file) const;
 	bool IsRemote(size_t file) const;
+	//! Its last-modified time in microseconds of the epoch; 0 when the file system gives none.
+	int64_t LastModified(size_t file) const;
 	//! Whether `file`'s reads are kept for the reads that follow (a warm-up pays only then: spec 097 task 5). A local
 	//! file's are, by the OS's page cache. A remote one's are where DuckDB's CachingFileHandle reads through its
 	//! external file cache (its CanUseCache, which is private), asked through what it makes public: the cache on and

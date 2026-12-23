@@ -27,6 +27,7 @@
 #include "duckdb/transaction/transaction.hpp"
 #include "duckdb/transaction/transaction_manager.hpp"
 
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <map>
@@ -38,6 +39,7 @@
 namespace duckdb {
 
 class MSSQLBackupSchemaEntry;
+class MSSQLBackupTransaction;
 
 //! The catalog of an attached backup. Each version's entries are built whole (the model, its schemas
 //! and tables) at its first lookup and never changed after; a version's entries are kept for the
@@ -49,10 +51,10 @@ public:
 	//! strict_layout := of the call that opens it (-1 none; spec 097 D2), checked against the catalog's layout first.
 	using Opener = std::function<std::shared_ptr<const mssql::backup::AttachedBackup>(
 		ClientContext &, const mssql::backup::BackupHistory &, const mssql::backup::HistoryVersion &, int8_t)>;
-	//! How the history is read again (mssql_backup_refresh), from the one read last; none for a backup
-	//! attached without `history`.
+	//! How the history is read again, from the one read last: mssql_backup_refresh, or an `automatic` check (spec 090
+	//! C6); none for a backup attached without `history`.
 	using Reader = std::function<std::shared_ptr<const mssql::backup::BackupHistory>(
-		ClientContext &, const mssql::backup::BackupHistory &previous)>;
+		ClientContext &, const mssql::backup::BackupHistory &previous, bool automatic)>;
 
 	//! The history and the version read without AT, as of now: replaced whole by a refresh.
 	struct Versions {
@@ -154,10 +156,22 @@ public:
 		return form_options_;
 	}
 
-	//! The versions now. A version named by number or time is resolved against them when a query is bound and
-	//! pinned by its key (BackupAt::key) in the bind data, serialized with the plan (owner, 2026-11-19: no
-	//! transaction keeps versions, and no connection state either): a refresh reaches the next bind.
-	std::shared_ptr<const Versions> CurrentVersions() const;
+	//! Spec 090 C6: the ATTACH's cache_ttl in seconds, over the setting mssql_backup_cache_ttl (-1: the setting's).
+	void SetCacheTtl(int64_t seconds) {
+		cache_ttl_ = seconds;
+	}
+
+	//! The ATTACH's latest version did not read: the first check tries it again.
+	void RetryLatest() {
+		unread_checks_ = 1;
+	}
+
+	//! The versions `context`'s transaction reads (spec 090 C6): those of its first touch of the catalog, which looks
+	//! for new, changed and gone files first when the last check is older than the TTL, kept to its end -- a refresh or
+	//! a check of another transaction reaches its next one, its own refresh its next statement. The latest with no
+	//! transaction. A version named by number or time is resolved against them when a query is bound and pinned by its
+	//! key (BackupAt::key) in the bind data, serialized with the plan.
+	std::shared_ptr<const Versions> VersionsOf(optional_ptr<ClientContext> context);
 	//! A query's bind: the version `at` names resolved, its state held by the query to its end, and its key
 	//! (PinAttachedVersion), from one read of the versions.
 	std::string Pin(ClientContext &context, const mssql::backup::BackupAt &at);
@@ -204,6 +218,20 @@ public:
 	};
 
 private:
+	//! The versions read last, whatever a transaction keeps.
+	std::shared_ptr<const Versions> CurrentVersions() const;
+	//! The transaction `context` has on this catalog, begun now when it has none; null outside a transaction, and where
+	//! its transaction used another database of this name (detached since).
+	optional_ptr<MSSQLBackupTransaction> TransactionOf(optional_ptr<ClientContext> context);
+	//! Spec 090 C6: the files read again when the last check is older than the TTL and no one else is reading them. A
+	//! failure keeps the versions as they are, with a WARNING.
+	void CheckIfDue(ClientContext &context);
+	bool CheckDue(int64_t ttl) const;
+	//! The files read again and the versions swapped; under refresh_lock_. The numbers of versions before and after.
+	std::pair<uint64_t, uint64_t> ReadAgain(ClientContext &context, bool automatic);
+	//! The newest version of `refreshed` below its default, which does not read, that does: made its default, and its
+	//! entries. `before`: the versions until now, whose default is known to read. Null when none is found.
+	std::shared_ptr<State> NewestReadable(ClientContext &context, Versions &refreshed, const Versions &before);
 	//! The state `at` names in `versions` (its default when none): a version, or a point in time (spec 090 C5), the
 	//! latest of which are kept by their time, so that a statement's lookups search the log once.
 	mssql::backup::HistoryVersion Resolve(const std::shared_ptr<const Versions> &versions,
@@ -234,8 +262,22 @@ private:
 	Opener opener_;
 	Reader reader_;
 	std::vector<std::pair<std::string, unique_ptr<MacroFunction>>> macros_;
-	//! One refresh at a time, across its read and its swap.
+	int64_t cache_ttl_ = -1;
+	//! One refresh or check at a time, across its read and its swap.
 	std::mutex refresh_lock_;
+	//! The history the last refresh or check read, what the next one starts from: a check that finds no change swaps
+	//! nothing, but its sightings and what it left out are kept here. Null: the ATTACH's. Under refresh_lock_.
+	std::shared_ptr<const mssql::backup::BackupHistory> last_read_;
+	//! What was warned of already: the last failed check's error; the version chosen at ATTACH being gone; the
+	//! latest version not read.
+	std::string failed_check_;
+	std::string unread_latest_;
+	//! Checks until a latest version that did not read is tried again (0: it read), and the gap to double.
+	int64_t unread_checks_ = 0;
+	int64_t unread_gap_ = 1;
+	bool pinned_lost_ = false;
+	//! When the files were read last; under lock_.
+	std::chrono::steady_clock::time_point checked_ = std::chrono::steady_clock::now();
 	mutable std::mutex lock_;
 	std::shared_ptr<const Versions> versions_;
 	//! By StateKey. A refresh drops the states of versions the history no longer has; a query that read one
@@ -350,11 +392,17 @@ public:
 	std::map<const MSSQLBackupCatalog *, std::map<std::string, std::shared_ptr<MSSQLBackupCatalog::State>>> states;
 };
 
-//! A backup is read, never written: a transaction holds nothing (a query keeps what it reads,
-//! MSSQLBackupQueryStates).
+//! A backup is read, never written: a transaction holds what it reads -- the versions its first touch saw (spec 090
+//! C6), and their states, which another transaction's refresh may drop from the catalog.
 class MSSQLBackupTransaction : public Transaction {
 public:
 	MSSQLBackupTransaction(TransactionManager &manager, ClientContext &context) : Transaction(manager, context) {}
+
+	//! Held across the first touch's check, which may look the catalog up again.
+	std::recursive_mutex lock;
+	std::shared_ptr<const MSSQLBackupCatalog::Versions> versions;
+	//! By StateKey; of the points in time (a transaction may name any number of them) the default state's only.
+	std::map<std::string, std::shared_ptr<MSSQLBackupCatalog::State>> states;
 };
 
 class MSSQLBackupTransactionManager : public TransactionManager {

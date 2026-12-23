@@ -488,6 +488,7 @@ HistoryPoint PointAt(const BackupHistory &history, const MtfDate &when, const Fi
 		point.inexact = "no log backup among the files holds what followed version " + std::to_string(by.number) +
 						" (finished at " + end.ToString() + ") up to it";
 	}
+	point.open_ended = history.logs_readable && CompareDates(end, when) == 0;
 	return point;
 }
 

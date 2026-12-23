@@ -721,6 +721,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/backup/test_backup_boot.cpp \
     test/cpp/backup/test_backup_bytes.cpp \
     test/cpp/backup/test_backup_cache.cpp \
+    test/cpp/backup/test_backup_discovery.cpp \
     test/cpp/backup/test_backup_unit_pages.cpp \
     test/cpp/backup/test_backup_catalog_model.cpp \
     test/cpp/backup/test_backup_columnstore.cpp \

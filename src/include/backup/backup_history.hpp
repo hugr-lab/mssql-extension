@@ -103,6 +103,15 @@ struct HistorySkipped {
 	std::string reason;
 };
 
+//! Spec 090 C6: a local file an automatic check found modified a moment ago, as it was then: the next check takes it
+//! when it is still so.
+struct HistorySighting {
+	std::string path;
+	uint64_t size = 0;
+	std::string version_tag;
+	int64_t since = 0;	// when a check first found it so (microseconds since 1970)
+};
+
 struct BackupHistory {
 	//! Every file read, as it was read (a refresh reads again only the files that are new or changed).
 	std::vector<HistoryFamily> families;
@@ -113,6 +122,7 @@ struct BackupHistory {
 	std::vector<HistoryBackup> backups;
 	std::vector<HistoryVersion> versions;
 	std::vector<HistorySkipped> skipped;
+	std::vector<HistorySighting> sighted;
 	//! Spec 090 C2a (owner, 2026-12-18): log versions are read under recovery only -- their state is their path's
 	//! recovered -- so a history read for a reader under recovery (an ATTACH's recovery, a call's recovery := true)
 	//! reads them, and one read without lists them and refuses them by name, the default and AT (TIMESTAMP) choosing
@@ -164,6 +174,9 @@ struct HistoryPoint {
 	HistoryVersion state;  // a point (IsPoint), or a version of the history whose state it is
 	//! Why the state is not the time's own, as far as the files tell; empty when it is.
 	std::string inexact;
+	//! The files end in the time's own second, their last finish having no fraction: a later log backup may still hold
+	//! what came before the time (review of #901).
+	bool open_ended = false;
 };
 
 //! The state `RESTORE ... WITH STOPAT` gives at a time of second `when` (its fraction is `find`'s), over the files of

@@ -254,7 +254,7 @@ std::shared_ptr<const BackupHistory> HistoryOf(ClientContext &context, const std
 	if (paths.size() == 1) {
 		auto db = DatabaseManager::Get(context).GetDatabase(Identifier(paths.front()));
 		if (db && db->GetCatalog().GetCatalogType() == MSSQLBackupCatalog::TYPE) {
-			const auto versions = db->GetCatalog().Cast<MSSQLBackupCatalog>().CurrentVersions();
+			const auto versions = db->GetCatalog().Cast<MSSQLBackupCatalog>().VersionsOf(context);
 			default_version = versions->default_version;
 			if (attached) {
 				*attached = true;

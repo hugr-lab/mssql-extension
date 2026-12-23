@@ -1043,8 +1043,14 @@ FileBinding BindingFor(const OpenedHeaders &headers, const StatementFiles &files
 //! mssql_backup_key secret holds the key of -- unless no full is left: then a MissingBackupKey naming the first
 //! such encrypted file, else a FormatError naming the first other. A file removed since the listing is not
 //! among the files.
+//! A local file is taken from `previous` only when its first backup set is still the one read then: BACKUP ... WITH
+//! INIT writes a new one over it without changing its size until the end.
+//! `automatic` (spec 090 C6): a check no one asked for, which waits for a local file that is new or changed until it
+//! was not modified, or the checks saw it the same (`previous->sighted`), for SETTLED_SECONDS: a copy written out of
+//! order can hold a whole head and trailer with a hole between. The sets a changed file still holds are kept.
+constexpr int64_t SETTLED_SECONDS = 60;
 BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::string> &paths,
-								const BackupHistory *previous = nullptr);
+								const BackupHistory *previous = nullptr, bool automatic = false);
 //! Spec 101 (the review of #815): a WARNING, once per query, when the files `headers` holds several backup sets and the
 //! call named no `parameter` (position / diff_position): RESTORE's default, the first, is read, and nothing else says
 //! the file holds more. `reader` names the call.
@@ -1053,7 +1059,9 @@ void WarnUnnamedBackupSet(ClientContext &context, const OpenedHeaders &headers, 
 //! One WARNING per file `history` left out (`skipped`: a log backup no base reaches, an orphan differential, a
 //! copy, a backup of another database, a file not read as a backup, an encrypted file with no key), as `reader`
 //! names the history: every reader of one logs them (review of #670), each message once in a query.
-void LogHistorySkipped(ClientContext &context, const std::string &reader, const BackupHistory &history);
+//! `previous` (an automatic check's): what it left out for the same reason was said then.
+void LogHistorySkipped(ClientContext &context, const std::string &reader, const BackupHistory &history,
+					   const BackupHistory *previous = nullptr);
 
 //! A backup opened for one call (the tests, and nothing cached): ReadBackupHeaders over files opened
 //! from `paths`, which the headers keep (own_files) and read through on any thread.
