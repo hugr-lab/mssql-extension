@@ -431,6 +431,8 @@ struct ApplyBindData : public TableFunctionData {
 	bool atomic_load = false;
 	//! `unrecoverable := 'strict'`: an unrecoverable table refuses the step; 'skip' (the default) lets it lag (D2, D8).
 	bool strict_unrecoverable = false;
+	//! 'as_read': such a table is applied from the backup's copies as they are, and compared when it recovers.
+	bool as_read = false;
 	//! D12's overrides at a table's creation, by `schema.table` (lower case): `SET SORTED BY` / `SET PARTITIONED BY`
 	//! text.
 	std::map<std::string, std::string> sorting;
@@ -606,14 +608,11 @@ unique_ptr<FunctionData> BindApply(ClientContext &context, TableFunctionBindInpu
 			data->atomic_load = load == "atomic";
 		} else if (name == "unrecoverable") {
 			const auto policy = kv.second.IsNull() ? std::string("skip") : StringUtil::Lower(kv.second.ToString());
-			if (policy == "as_read") {
-				throw InvalidInputException(
-					"%s: unrecoverable := 'as_read' is not built yet (spec 089 PR 2d); 'skip' or 'strict'", function);
-			}
-			if (policy != "skip" && policy != "strict") {
-				throw InvalidInputException("%s: unrecoverable is 'skip' or 'strict', not '%s'", function,
+			if (policy != "skip" && policy != "as_read" && policy != "strict") {
+				throw InvalidInputException("%s: unrecoverable is 'skip', 'as_read' or 'strict', not '%s'", function,
 											kv.second.ToString());
 			}
+			data->as_read = policy == "as_read";
 			data->strict_unrecoverable = policy == "strict";
 		} else if (name == "json_type") {
 			if (!kv.second.IsNull()) {
@@ -973,6 +972,7 @@ RegisteredTable RegisteredFrom(const SourceTable &table) {
 	r.partitioning = table.partitioning;
 	r.layout_reason = table.layout_reason;
 	r.history = table.history;
+	r.as_read = table.as_read;
 	return r;
 }
 
@@ -1160,8 +1160,7 @@ void ProposePartitions(ApplySession &session, const ApplyBindData &bind, int64_t
 													 table.partitions_unread + ")");
 		return;
 	}
-	const auto from =
-		" FROM " + SourceTableName(bind.source, table) + " AS s AT (VERSION => " + std::to_string(version) + ")";
+	const auto from = " FROM " + SourceRowsAt(bind.source, table, version);
 	// The columns of a fixed width added up here, the others a list's sum: a term a column would pass the parser's
 	// expression depth on a table of a thousand.
 	int64_t fixed = 0;
@@ -1732,7 +1731,7 @@ void SettleRetain(const RuleOfTable &rule, const RegisteredTable *row, SourceTab
 																 : std::string("(none)");
 	const auto message = NoRetainColumn(QualifiedName(table.schema_name, table.table_name),
 										column ? column->duckdb_name : named, column ? column->sql_type : "");
-	if (rule.news) {
+	if (rule.news && !(table.as_copied && !column)) {
 		throw InvalidInputException("%s: %s", APPLY, message);
 	}
 	table.keeps_all = true;
@@ -1963,15 +1962,16 @@ std::vector<std::string> KeepGoneSql(const std::string &lake, const TableMove &m
 //! (D11), in the step's transaction when the source made it in the step or under 'atomic', else in a commit of its own
 //! first. A table's columns are brought to Q's in place (D5, PR 2c), then its rows: by the feed's change set (D3), or
 //! compared with Q's where none holds (D7: a reload, another key, a break, a lost P). Only a table moved to another
-//! schema is made again: DuckLake has no ALTER for it. An unrecoverable table is skipped (it lags, D8) or refuses the
-//! step
-//! (`unrecoverable := 'strict'`).
+//! schema is made again: DuckLake has no ALTER for it. An unrecoverable table is skipped (it lags, D8), applied as read
+//! (`unrecoverable := 'as_read'`, D2: compared with Q on every step until one recovers it) or refuses the step
+//! ('strict').
 StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplyState &state, const PlannedStep &step,
 					  const TableScope &scope, const std::string &json_type,
 					  const std::vector<RegisteredTable> &registered, const std::vector<SourceView> &views) {
 	StepWork work;
 	const auto &q = state.versions[step.q];
-	auto source_tables = ReadSourceTables(session, bind.source, q.number, scope, json_type == "variant");
+	auto source_tables =
+		ReadSourceTables(session, bind.source, q.number, scope, json_type == "variant", bind.as_read, q.kind == "log");
 	std::map<int32_t, SourceTable *> by_id;
 	for (auto &t : source_tables) {
 		by_id[t.object_id] = &t;
@@ -2034,10 +2034,28 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		if (unrecoverable && bind.strict_unrecoverable) {
 			throw InvalidInputException(
 				"%s: table %s is unrecoverable at version %lld (%s); unrecoverable := 'skip' "
-				"lets it lag until a version recovers it (spec 089 D2, D8)",
+				"lets it lag until a version recovers it, 'as_read' takes it as the backup copied it "
+				"(spec 089 D2, D8)",
 				APPLY, name, static_cast<long long>(q.number), reason);
 		}
 		work.skipped.emplace_back(name, reason);
+	};
+	for (auto &t : source_tables) {
+		// The listing names the state alone; the changes of the step say why.
+		auto why = t.unrecoverable || t.as_read ? head_changes.find(t.object_id) : head_changes.end();
+		if (why != head_changes.end() && why->second.unrecoverable && !why->second.reason.empty() &&
+			StringUtil::StartsWith(t.reason, "unrecoverable")) {
+			t.reason = why->second.reason + t.reason.substr(std::string("unrecoverable").size());
+		}
+	}
+	auto warn_as_read = [&](const SourceTable &t, std::vector<std::string> &warnings) {
+		if (t.as_read) {
+			warnings.push_back(StringUtil::Format(
+				"%s: table %s is applied as read at version %lld, not as RESTORE gives it (%s): changes of "
+				"transactions that did not commit may show, others may be missing; the first version that recovers it "
+				"puts it right (unrecoverable := 'as_read')",
+				APPLY, QualifiedName(t.schema_name, t.table_name), static_cast<long long>(q.number), t.reason));
+		}
 	};
 	auto lower_name = [](const std::string &schema, const std::string &table) {
 		return std::make_pair(StringUtil::Lower(schema), StringUtil::Lower(table));
@@ -2223,7 +2241,8 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 			// a later version (a step cut short before), or of this one in another shape (a json_type given since):
 			// made Q's, as the snapshot says.
 			m.holds_q = own_known && m.own == step.q && !m.made_anew && !m.mode_changed &&
-						m.keep_history == r.history.keep && !ShapeChanged(m.registered, as_loaded);
+						r.as_read == m.at_q->as_read && m.keep_history == r.history.keep &&
+						!ShapeChanged(m.registered, as_loaded);
 			ahead = own_known && m.own >= step.q;
 			if (ahead && !m.holds_q && (m.mode.Archives() || m.keep_history) &&
 				(m.own > step.q || m.made_anew || ShapeChanged(m.registered, as_loaded)) && !m.at_q->unrecoverable &&
@@ -2238,8 +2257,11 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 				continue;
 			}
 		}
-		// A table gone at the source and back: no change set tells its rows.
-		m.same_chain = own_known && !ahead && !m.made_anew && r.status == "live" && (m.lagging || follows);
+		// A table gone at the source and back: no change set tells its rows. Nor of one read as it is, at P or at Q
+		// (D2): a page split between two copies holds a row twice, and a change set that takes one away would take
+		// both.
+		m.same_chain = own_known && !ahead && !m.made_anew && r.status == "live" && (m.lagging || follows) &&
+					   !r.as_read && !m.at_q->as_read;
 		if (m.same_chain && m.lagging) {
 			for (size_t v = m.own + 1; v <= step.q; v++) {
 				if (state.versions[v].history_break) {
@@ -2252,16 +2274,19 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 			const auto &changes = m.lagging ? changed_from(m.own) : head_changes;
 			auto c = changes.find(r.object_id);
 			m.changed = c == changes.end() ? nullptr : &c->second;
+			if (m.changed && m.changed->unrecoverable && !m.at_q->unrecoverable) {
+				// Unrecoverable at P alone: only Q is judged, and its rows compared (review of #802).
+				m.same_chain = false;
+				m.changed = nullptr;
+			}
 		}
 		if (!m.holds_q) {
 			const auto &at_q = *m.at_q;
-			m.unrecoverable =
-				at_q.unreadable.empty() && (at_q.unrecoverable || (m.changed && m.changed->unrecoverable));
+			m.unrecoverable = at_q.unreadable.empty() && at_q.unrecoverable;
 			if (!at_q.unreadable.empty()) {
 				m.stays = at_q.unreadable;
 			} else if (m.unrecoverable) {
-				m.stays = at_q.unrecoverable ? at_q.reason : m.changed->reason;
-				m.stays = m.stays.empty() ? "unrecoverable" : m.stays;
+				m.stays = at_q.reason.empty() ? "unrecoverable" : at_q.reason;
 			}
 			if (!m.stays.empty() && !off.empty()) {
 				work.histories_not_applied.insert(off);
@@ -2405,7 +2430,20 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		r.history = TableHistory();
 		r.history.keep = keep;
 	}
+	// The lagging tables last, by the P they move from: a P's recovered state is held only while its tables run (D8).
+	std::vector<const TableMove *> ordered;
 	for (const auto &m : moves) {
+		ordered.push_back(&m);
+	}
+	std::stable_sort(ordered.begin(), ordered.end(), [](const TableMove *a, const TableMove *b) {
+		const auto p_of = [](const TableMove &m) {
+			return m.lagging && m.same_chain && m.stays.empty() ? std::make_pair(true, m.own)
+																: std::make_pair(false, size_t(0));
+		};
+		return p_of(*a) < p_of(*b);
+	});
+	for (const auto *move : ordered) {
+		const auto &m = *move;
 		const auto &r = m.registered;
 		const auto lake_name = LakeTableName(bind.lake, r.lake_schema, r.lake_table);
 		const auto name = QualifiedName(r.schema_name, r.table_name);
@@ -2520,6 +2558,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 			continue;
 		}
 		WarnUnfollowed(m.rule, QualifiedName(m.at_q->schema_name, m.at_q->table_name), m.mode, work.warnings);
+		warn_as_read(*m.at_q, work.warnings);
 		auto table = *m.at_q;
 		KeepJsonDecisions(r, table);
 		table.history.lake_table = m.history_table;
@@ -2752,6 +2791,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		}
 		std::vector<std::string> warnings;
 		WarnUnfollowed(rule, name, t.mode, warnings);
+		warn_as_read(t, warnings);
 		SettleRetain(rule, was, t, warnings);
 		if (t.mode.Archives()) {
 			WarnOfNanoseconds(name, t, warnings);
@@ -3537,8 +3577,9 @@ void RegisterBackupApplyFunctions(ExtensionLoader &loader) {
 			 "the source dropped. modes := MAP {'dbo.t': 'accumulate'} keeps every row the source deletes, marked in "
 			 "_mssql_deleted_at, and retain := MAP {'dbo.t': {'column': 'created_at', 'older_than': INTERVAL 1 "
 			 "YEAR}} those older than that; keep_history := ['dbo.t'] appends every row change of the table to "
-			 "dbo.t__history; an unrecoverable table lags (unrecoverable := 'skip') or refuses the step "
-			 "('strict'). The versions after the lake's registry head (schema __mssql_backup), by step := 'each' "
+			 "dbo.t__history; a table recovery does not cover lags (unrecoverable := 'skip'), is "
+			 "applied as the backup copied it until a version recovers it ('as_read') or refuses the step ('strict'). "
+			 "The versions after the lake's registry head (schema __mssql_backup), by step := 'each' "
 			 "(default), 'latest' or an INTERVAL, up to until := a backup set or a TIMESTAMP; a DuckLake transaction "
 			 "conflict is retried (conflict_retries, default 3), another writer's change to the registry or an "
 			 "imported table refused (foreign_writes := 'refuse' | 'ignore'). Returns a row per version applied. "
@@ -3571,7 +3612,8 @@ void RegisterBackupApplyFunctions(ExtensionLoader &loader) {
 			 "A row per source table the registry of mssql_backup_apply follows in a DuckLake: its lake table, status "
 			 "(live / dropped / inactive), mode, key, the backup set it holds (the head's, or its own when it lags "
 			 "behind an "
-			 "unrecoverable step) and why (spec 089 D8).",
+			 "unrecoverable step), whether its rows are as read (unrecoverable := 'as_read') and why (spec 089 D2, "
+			 "D8).",
 			 {"SELECT * FROM mssql_backup_import_status('lake')"},
 			 {"backup"}});
 	}

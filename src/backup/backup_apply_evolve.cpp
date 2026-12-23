@@ -29,10 +29,6 @@ namespace {
 constexpr const char *PAIRS_TABLE = "__mssql_apply_pairs";
 constexpr const char *RID = "_mssql_rid";
 
-std::string At(int64_t version) {
-	return " AT (VERSION => " + std::to_string(version) + ")";
-}
-
 //! `table` cut to the columns of `ids`.
 SourceTable Only(const SourceTable &table, const std::function<bool(const SourceColumn &)> &keep) {
 	auto cut = table;
@@ -502,16 +498,15 @@ std::vector<std::string> FillSql(const std::string &lake, const std::string &sou
 	}
 	return {"MERGE INTO " + LakeTableName(lake, registered.lake_schema, registered.lake_table) +
 			" AS l USING (SELECT " + select + (select.empty() ? "" : ", ") + LakeSelectList(filled, "s") + " FROM " +
-			SourceTableName(source, table) + " AS s" + At(version) + where + ") AS s ON " + match +
-			AndLive(table, "l") + " WHEN MATCHED AND " + ValuesDiffer(filled, "l", "s") + " THEN UPDATE SET " +
-			SetList(filled, "s")};
+			SourceRowsAt(source, table, version) + where + ") AS s ON " + match + AndLive(table, "l") +
+			" WHEN MATCHED AND " + ValuesDiffer(filled, "l", "s") + " THEN UPDATE SET " + SetList(filled, "s")};
 }
 
 std::vector<std::string> CompareSql(const std::string &lake, const std::string &source, int64_t version,
 									const SourceTable &table, const RegisteredTable &registered,
 									const TableEvolution &evolution, bool kept_key, const HistoryLog *log) {
 	const auto name = LakeTableName(lake, registered.lake_schema, registered.lake_table);
-	const auto from = SourceTableName(source, table) + " AS s" + At(version);
+	const auto from = SourceRowsAt(source, table, version);
 	const bool keyless = table.key.empty();
 	const auto columns = JoinIds(LakeColumnNames(table));
 	const auto values = JoinIds(LakeColumnNames(table), "s");

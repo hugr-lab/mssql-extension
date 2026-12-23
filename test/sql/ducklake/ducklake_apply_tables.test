@@ -37,14 +37,9 @@ statement ok
 ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
 
 statement error
-SELECT * FROM mssql_backup_apply('src', 'lake', unrecoverable := 'as_read');
-----
-is not built yet
-
-statement error
 SELECT * FROM mssql_backup_apply('src', 'lake', unrecoverable := 'never');
 ----
-unrecoverable is 'skip' or 'strict'
+unrecoverable is 'skip', 'as_read' or 'strict', not 'never'
 
 statement error
 SELECT * FROM mssql_backup_apply('src', 'lake', initial_load := 'later');

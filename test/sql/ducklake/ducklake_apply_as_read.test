@@ -1,0 +1,493 @@
+# name: test/sql/ducklake/ducklake_apply_as_read.test
+# description: Spec 089 PR 2d (D2, D8): a table recovery does not cover at a version, under each unrecoverable policy -- 'skip' lets it lag and catch up from its own version, 'as_read' applies it as the backup copied it, compares it on every step and puts it right at the first version that recovers it, 'strict' refuses the step; a log version is never read as it is; tables that lag move grouped by the version each holds
+# group: [ducklake]
+#
+# No backup SQL Server wrote is known to leave a user table unrecoverable, so the test damages copies of uncompressed
+# ones: a record of the table in the log given an operation there is none of (its byte 22), which recovery refuses.
+# test/data/backup/open_tail: open_tail_full and open_tail_diff taken while one transaction is open, which updated ten
+# rows of dbo.changed, deleted three and inserted three; base is before it.
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+CREATE MACRO damaged(f, l) AS TABLE (
+SELECT unhex(replace(h, rec, rec[1:44] || '7F' || rec[47:])) AS content
+FROM (SELECT upper(hex(content)) AS h FROM read_blob(f)), (SELECT upper(hex(record)) AS rec FROM mssql_backup_transaction_records(f) WHERE lsn = l));
+
+# full: the first full whole, the second's record damaged, the differential whole; both: the differential's too;
+# diff: only the differential's
+foreach dir full both diff
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/open_tail/open_tail_base.bak')) TO '{TEST_DIR}/ar_{dir}_1.bak' (FORMAT blob);
+
+endloop
+
+foreach dir full both
+
+statement ok
+COPY (FROM damaged('test/data/backup/open_tail/open_tail_full.bak', 44000000066400009)) TO '{TEST_DIR}/ar_{dir}_2.bak' (FORMAT blob);
+
+endloop
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/open_tail/open_tail_full.bak')) TO '{TEST_DIR}/ar_diff_2.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/open_tail/open_tail_diff.bak')) TO '{TEST_DIR}/ar_full_3.bak' (FORMAT blob);
+
+foreach dir both diff
+
+statement ok
+COPY (FROM damaged('test/data/backup/open_tail/open_tail_diff.bak', 44000000066400009)) TO '{TEST_DIR}/ar_{dir}_3.bak' (FORMAT blob);
+
+endloop
+
+foreach dir full both diff
+
+statement ok
+ATTACH '{TEST_DIR}/ar_{dir}_*.bak' AS s_{dir} (TYPE mssql_backup, history true, recovery true);
+
+endloop
+
+# The versions at which dbo.changed is unrecoverable: the damage is what makes it so, and its alone
+query III
+SELECT 'full', v, list(table_name) FROM (SELECT 2 AS v, * FROM mssql_backup_tables('s_full', version := 2) UNION ALL SELECT 3, * FROM mssql_backup_tables('s_full', version := 3)) WHERE fuzzy_status = 'unrecoverable' GROUP BY v
+UNION ALL
+SELECT 'both', v, list(table_name) FROM (SELECT 2 AS v, * FROM mssql_backup_tables('s_both', version := 2) UNION ALL SELECT 3, * FROM mssql_backup_tables('s_both', version := 3)) WHERE fuzzy_status = 'unrecoverable' GROUP BY v
+UNION ALL
+SELECT 'diff', v, list(table_name) FROM (SELECT 2 AS v, * FROM mssql_backup_tables('s_diff', version := 2) UNION ALL SELECT 3, * FROM mssql_backup_tables('s_diff', version := 3)) WHERE fuzzy_status = 'unrecoverable' GROUP BY v
+ORDER BY 1, 2;
+----
+both	2	[changed]
+both	3	[changed]
+diff	3	[changed]
+full	2	[changed]
+
+# As RESTORE gives it (every version alike: the transaction never committed), and as its copies are
+query II
+SELECT count(*), sum(v) FROM s_full.dbo.changed AT (VERSION => 3);
+----
+100	5050
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan('s_full', 'dbo', 'changed', version := 2, recovery := false, fuzzy := 'ignore');
+----
+100	15503
+
+# as_read, a step a version
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar1.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar1/');
+
+statement ok
+SET VARIABLE v2 = (SELECT backup_set_guid::VARCHAR FROM mssql_backup_snapshots('s_full') WHERE snapshot_id = 2);
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('s_full', 'lake', unrecoverable := 'as_read', until := getvariable('v2'));
+----
+1	0
+2	0
+
+query II
+SELECT count(*), sum(v) FROM lake.dbo.changed;
+----
+100	15503
+
+query I
+SELECT count(*) FROM ((FROM lake.dbo.changed) EXCEPT ALL (FROM mssql_backup_scan('s_full', 'dbo', 'changed', version := 2, recovery := false, fuzzy := 'ignore')));
+----
+0
+
+query TTTT
+SELECT table_name, lagging, as_read, reason LIKE '%an operation of unknown effect%' FROM mssql_backup_import_status('lake') ORDER BY table_name;
+----
+changed	false	true	true
+control	false	false	NULL
+static	false	false	NULL
+variant_rows	false	false	NULL
+
+statement ok
+SET VARIABLE as_read_at = (SELECT max(snapshot_id) FROM lake.snapshots());
+
+# The next version recovers it: put right whatever the call's policy
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('s_full', 'lake');
+----
+3	0
+
+query I
+SELECT count(*) FROM ((FROM lake.dbo.changed) EXCEPT ALL (FROM s_full.dbo.changed AT (VERSION => 3)));
+----
+0
+
+query III
+SELECT count(*), sum(v), count(DISTINCT id) FROM lake.dbo.changed;
+----
+100	5050	100
+
+query III
+SELECT lagging, as_read, reason FROM mssql_backup_import_status('lake') WHERE table_name = 'changed';
+----
+false	false	NULL
+
+# Every snapshot stays as it was applied
+query I
+SELECT sum(v) FROM lake.dbo.changed AT (VERSION => getvariable('as_read_at'));
+----
+15503
+
+statement ok
+DETACH lake;
+
+# From a version recovered with the transaction open (its changes undone) to one read as it is: pages written before
+# P's end hold the changes, so no change set between the two tells them (D2); and it said so
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar2.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar2/');
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+statement ok
+SET VARIABLE d2 = (SELECT backup_set_guid::VARCHAR FROM mssql_backup_snapshots('s_diff') WHERE snapshot_id = 2);
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('s_diff', 'lake', unrecoverable := 'as_read', until := getvariable('d2'));
+----
+1	0
+2	0
+
+query I
+SELECT sum(v) FROM lake.dbo.changed;
+----
+5050
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('s_diff', 'lake', unrecoverable := 'AS_READ');
+----
+3	0
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%table dbo.changed is applied as read at version 3, not as RESTORE gives it (%an operation of unknown effect%';
+----
+1
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT sum(v) FROM lake.dbo.changed;
+----
+15503
+
+statement ok
+DETACH lake;
+
+# One version read as it is after another; then a call that skips: the table keeps the version it holds, marked as read
+# still, and one that is strict refuses the step
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar3.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar3/');
+
+statement ok
+SET VARIABLE b2 = (SELECT backup_set_guid::VARCHAR FROM mssql_backup_snapshots('s_both') WHERE snapshot_id = 2);
+
+statement ok
+FROM mssql_backup_apply('s_both', 'lake', unrecoverable := 'as_read', until := getvariable('b2'));
+
+statement error
+FROM mssql_backup_apply('s_both', 'lake', unrecoverable := 'strict');
+----
+dbo.changed is unrecoverable at version 3
+
+query II
+SELECT version, list_transform(tables_skipped, lambda t: t.table_name) FROM mssql_backup_apply('s_both', 'lake');
+----
+3	[dbo.changed]
+
+query III
+SELECT lagging, as_read, applied_backup_set::VARCHAR = getvariable('b2') FROM mssql_backup_import_status('lake') WHERE table_name = 'changed';
+----
+true	true	true
+
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar4.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar4/');
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('s_both', 'lake', unrecoverable := 'as_read');
+----
+1	0
+2	0
+3	0
+
+query I
+SELECT count(*) FROM ((FROM lake.dbo.changed) EXCEPT ALL (FROM mssql_backup_scan('s_both', 'dbo', 'changed', version := 3, recovery := false, fuzzy := 'ignore')));
+----
+0
+
+query II
+SELECT as_read, lagging FROM mssql_backup_import_status('lake') WHERE table_name = 'changed';
+----
+true	false
+
+statement ok
+DETACH lake;
+
+# A table first seen where it is unrecoverable: not loaded under 'skip', loaded as read under 'as_read', with its key
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar5.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar5/');
+
+query II
+SELECT version, list_transform(tables_skipped, lambda t: t.table_name) FROM mssql_backup_apply('s_both', 'lake', step := 'latest');
+----
+3	[dbo.changed]
+
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar6.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar6/');
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('s_both', 'lake', step := 'latest', unrecoverable := 'as_read', initial_load := 'per_table');
+----
+3	0
+
+query IIII
+SELECT as_read, key_columns, (SELECT sum(v) FROM lake.dbo.changed), lagging FROM mssql_backup_import_status('lake') WHERE table_name = 'changed';
+----
+true	[id]	15503	false
+
+statement ok
+DETACH lake;
+
+# Its history has what the lake held: the changes read, then taken back
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar7.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar7/');
+
+statement ok
+FROM mssql_backup_apply('s_full', 'lake', unrecoverable := 'as_read', keep_history := ['dbo.changed']);
+
+query III
+SELECT dense_rank() OVER (ORDER BY _mssql_lsn), _mssql_op, count(*) FROM lake.dbo.changed__history GROUP BY _mssql_lsn, _mssql_op ORDER BY 1, 2;
+----
+1	delete	3
+1	insert	3
+1	update_postimage	10
+1	update_preimage	10
+2	delete	3
+2	insert	3
+2	update_postimage	10
+2	update_preimage	10
+
+statement ok
+DETACH lake;
+
+# An archive mode keeps what each comparison removes: the three rows the open transaction had deleted in the copy, which
+# come back live at the next version, and the three it had inserted, which RESTORE does not have
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar8.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar8/');
+
+statement ok
+FROM mssql_backup_apply('s_full', 'lake', unrecoverable := 'as_read', modes := MAP {'dbo.changed': 'accumulate'});
+
+query II
+SELECT _mssql_deleted_at IS NOT NULL, count(*) FROM lake.dbo.changed GROUP BY 1 ORDER BY 1;
+----
+false	100
+true	6
+
+query I
+SELECT sum(v) FROM lake.dbo.changed WHERE _mssql_deleted_at IS NULL;
+----
+5050
+
+statement ok
+DETACH lake;
+
+# A clustered columnstore whose own pages are exact, its rowgroups' catalog table (syscsrowgroups) damaged in the log:
+# recovery cannot describe it, its copy can. 'strict' refuses it, 'skip' leaves it out, 'as_read' takes the copy
+
+statement ok
+COPY (FROM damaged('test/data/backup/columnstore_window/columnstore_window_full.bak', 48000001245600008)) TO '{TEST_DIR}/cw.bak' (FORMAT blob);
+
+statement ok
+ATTACH '{TEST_DIR}/cw.bak' AS cw (TYPE mssql_backup, history true, recovery true);
+
+query III
+SELECT fuzzy_status, decodable, reason LIKE '%syscsrowgroups could not be recovered%' FROM mssql_backup_tables('cw') WHERE table_name = 'cs_static';
+----
+consistent	false	true
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar9.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar9/');
+
+statement error
+FROM mssql_backup_apply('cw', 'lake', tables := ['dbo.cs_static', 'dbo.filler'], unrecoverable := 'strict');
+----
+dbo.cs_static is unrecoverable at version 1
+
+query I
+SELECT list_transform(tables_skipped, lambda t: t.table_name) FROM mssql_backup_apply('cw', 'lake', tables := ['dbo.cs_static', 'dbo.filler']);
+----
+[dbo.cs_static]
+
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar10.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar10/');
+
+query I
+SELECT len(tables_skipped) FROM mssql_backup_apply('cw', 'lake', unrecoverable := 'as_read');
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM lake.dbo.cs_static), (SELECT count(*) FROM (FROM mssql_backup_scan('cw', 'dbo', 'cs_static', recovery := false) EXCEPT ALL SELECT COLUMNS(lambda c: c <> '_mssql_rid') FROM lake.dbo.cs_static));
+----
+5100	0
+
+query II
+SELECT as_read, count(*) FROM mssql_backup_import_status('lake') GROUP BY as_read ORDER BY as_read;
+----
+false	1
+true	10
+
+statement ok
+DETACH lake;
+
+# A table read as it is has its copy's columns: one the tail added is not there yet, and a rule of retain on it keeps every
+# deleted row meanwhile rather than fail the step
+
+statement ok
+COPY (FROM damaged('test/data/backup/ddl_window/ddl_window_full.bak', 70000000012000003)) TO '{TEST_DIR}/dw.bak' (FORMAT blob);
+
+statement ok
+ATTACH '{TEST_DIR}/dw.bak' AS dw (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar11.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar11/');
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('dw', 'lake', tables := ['dbo.added_null'], unrecoverable := 'as_read', retain := MAP {'dbo.added_null': {'column': 'c', 'older_than': INTERVAL 1 YEAR}});
+----
+1	0
+
+query II
+SELECT as_read, mode FROM mssql_backup_import_status('lake');
+----
+true	retain
+
+query II
+SELECT (SELECT list_transform(columns, lambda c: c.name) FROM mssql_backup_tables('dw') WHERE table_name = 'added_null'), (SELECT list(column_name ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'lake' AND table_name = 'added_null');
+----
+[id, v, c]	[id, v, _mssql_deleted_at]
+
+statement ok
+DETACH lake;
+
+# A log version is not read as it is: the pages copied are its full's. test/data/backup/chain_fulls, a record of dbo.k
+# damaged in the first log backup and one of dbo.h in the second: k lags at version 1 and h at 2, until the next full
+
+statement ok
+SET VARIABLE k = (SELECT min(lsn) FROM mssql_backup_transaction_records('test/data/backup/chain_fulls/cf_log1.trn') WHERE operation = 'LOP_MODIFY_ROW' AND context = 'LCX_CLUSTERED' AND allocation_unit = 72057594053984256);
+
+statement ok
+SET VARIABLE h = (SELECT min(lsn) FROM mssql_backup_transaction_records('test/data/backup/chain_fulls/cf_log2.trn') WHERE operation IN ('LOP_MODIFY_ROW', 'LOP_MODIFY_COLUMNS') AND context = 'LCX_HEAP' AND allocation_unit = 72057594054049792);
+
+statement ok
+COPY (FROM damaged('test/data/backup/chain_fulls/cf_log1.trn', getvariable('k'))) TO '{TEST_DIR}/cf_log1.trn' (FORMAT blob);
+
+statement ok
+COPY (FROM damaged('test/data/backup/chain_fulls/cf_log2.trn', getvariable('h'))) TO '{TEST_DIR}/cf_log2.trn' (FORMAT blob);
+
+foreach file cf_full1.bak cf_full2.bak cf_diff2.bak cf_log3.trn cf_log4.trn
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/chain_fulls/{file}')) TO '{TEST_DIR}/{file}' (FORMAT blob);
+
+endloop
+
+statement ok
+ATTACH '{TEST_DIR}/cf_*.[bt][ar][kn]' AS cf (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+CREATE TABLE cfv AS SELECT snapshot_id AS version, backup_type, backup_set_guid AS guid FROM mssql_backup_snapshots('cf');
+
+query I
+SELECT list(backup_type ORDER BY version) FROM cfv;
+----
+[full, log, log, full, log, differential, log]
+
+foreach policy skip as_read
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cf_{policy}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/cf_{policy}/');
+
+statement ok
+SET VARIABLE c3 = (SELECT guid::VARCHAR FROM cfv WHERE version = 3);
+
+statement ok
+SET VARIABLE c4 = (SELECT guid::VARCHAR FROM cfv WHERE version = 4);
+
+query II
+SELECT version, list_sort(list_transform(tables_skipped, lambda t: t.table_name)) FROM mssql_backup_apply('cf', 'lake', unrecoverable := '{policy}', until := getvariable('c3'));
+----
+1	[]
+2	[dbo.k]
+3	[dbo.h, dbo.k]
+
+query IIII
+SELECT table_name, version, lagging, as_read FROM mssql_backup_import_status('lake') s JOIN cfv ON guid = s.applied_backup_set WHERE table_name IN ('h', 'k', 'r') ORDER BY table_name;
+----
+h	2	true	false
+k	1	true	false
+r	3	false	false
+
+# The next full recovers both: each moves from its own version by the change feed, those of one version together and
+# after the tables that move with the lake (D8)
+query I
+SELECT list(regexp_extract(statement, 'start_version := ([0-9]+)', 1)::INTEGER ORDER BY statement_index) FROM (SELECT row_number() OVER () AS statement_index, statement FROM mssql_backup_apply_plan('cf', 'lake', unrecoverable := '{policy}', until := getvariable('c4'))) WHERE statement LIKE '%mssql_backup_table_changes(%' AND (statement LIKE '%''k''%' OR statement LIKE '%''h''%');
+----
+[1, 2]
+
+query I
+SELECT count(*) FROM mssql_backup_apply('cf', 'lake', unrecoverable := '{policy}') WHERE len(tables_skipped) > 0;
+----
+0
+
+foreach t h k r lob tr
+
+query II
+SELECT (SELECT count(*) FROM (SELECT COLUMNS(lambda c: c <> '_mssql_rid') FROM lake.dbo.{t} EXCEPT ALL SELECT * FROM cf.dbo.{t} AT (VERSION => 7))), (SELECT count(*) FROM (SELECT * FROM cf.dbo.{t} AT (VERSION => 7) EXCEPT ALL SELECT COLUMNS(lambda c: c <> '_mssql_rid') FROM lake.dbo.{t}))
+----
+0	0
+
+endloop
+
+query I
+SELECT count(*) FROM mssql_backup_import_status('lake') WHERE lagging OR as_read;
+----
+0
+
+statement ok
+DETACH lake;
+
+endloop

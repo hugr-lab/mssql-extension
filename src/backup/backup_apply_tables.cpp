@@ -12,6 +12,8 @@
 
 #include "backup/backup_apply_registry.hpp"
 #include "backup/backup_apply_sql.hpp"
+#include "backup/backup_apply_steps.hpp"
+#include "backup/backup_system_tables.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/sql_identifier.hpp"
@@ -74,8 +76,26 @@ std::string LakeSelectList(const SourceTable &table, const std::string &qualifie
 	return out;
 }
 
-std::string SourceTableName(const std::string &source, const SourceTable &table) {
-	return Id(source) + "." + Id(table.schema_name) + "." + Id(table.table_name);
+std::string SourceRowsAt(const std::string &source, const SourceTable &table, int64_t version) {
+	const auto at = "version := " + std::to_string(version);
+	if (!table.as_read) {
+		return Id(source) + "." + Id(table.schema_name) + "." + Id(table.table_name) + " AS s AT (VERSION => " +
+			   std::to_string(version) + ")";
+	}
+	// The policy says what is read: the ATTACH's fuzzy 'error' does not refuse it.
+	const auto &schema = table.as_copied ? table.copy_schema : table.schema_name;
+	const auto &name = table.as_copied ? table.copy_name : table.table_name;
+	std::string sql = "(SELECT *, r._mssql_rid FROM mssql_backup_scan(" + SQLString::ToString(source) + ", " +
+					  SQLString::ToString(schema) + ", " + SQLString::ToString(name) + ", " + at +
+					  ", recovery := " + (table.as_copied ? "false" : "true") + ", fuzzy := 'ignore') AS r";
+	if (table.as_copied && !table.key.empty()) {
+		std::string key;
+		for (const auto &k : table.key) {
+			key += (key.empty() ? "" : ", ") + Column("r", k.duckdb_name);
+		}
+		sql += " QUALIFY row_number() OVER (PARTITION BY " + key + " ORDER BY r._mssql_rid) = 1";
+	}
+	return sql + ") AS s";
 }
 
 std::string KeyMatch(const std::vector<KeyColumn> &key, const std::string &a, const std::string &b, NamesOf a_names,
@@ -330,8 +350,7 @@ std::string DistinctJsonKeysSql(const std::string &source, int64_t version, cons
 								const SourceColumn &column) {
 	const auto text = JsonText(column, Column("s", column.duckdb_name));
 	return "SELECT count(*) FROM (SELECT DISTINCT k FROM (SELECT unnest(" + JsonKeys(text) + ") AS k FROM " +
-		   SourceTableName(source, table) + " AS s AT (VERSION => " + std::to_string(version) + ")) LIMIT " +
-		   std::to_string(MAX_VARIANT_KEYS + 1) + ")";
+		   SourceRowsAt(source, table, version) + ") LIMIT " + std::to_string(MAX_VARIANT_KEYS + 1) + ")";
 }
 
 std::string LakeValueExpression(const SourceColumn &column, const std::string &qualifier) {
@@ -401,9 +420,10 @@ static std::vector<std::string> TransformsOf(const Value &type, const Value &ran
 	return PartitionTransforms(boundaries);
 }
 
-std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::string &source, int64_t version,
-										  const TableScope &scope, bool json_variant) {
-	const auto at = ", version := " + std::to_string(version) + ", recovery := true)";
+//! The source's user tables that meet `where`, as recovery gives them or, without it, as the backup's copy has them.
+static std::vector<SourceTable> ReadTables(ApplySession &session, const std::string &source, int64_t version,
+										   const std::string &where, bool json_variant, bool recovery) {
+	const auto at = ", version := " + std::to_string(version) + ", recovery := " + (recovery ? "true)" : "false)");
 	const auto rows = session.Query(
 		"SELECT object_id, schema_name, table_name, fuzzy_status, decodable, reason, list_transform(columns, lambda c: "
 		"{'column_id': c.column_id, 'name': c.name, 'duckdb_name': c.duckdb_name, 'sql_type': c.sql_type, "
@@ -419,7 +439,7 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 		"WHEN partitioning.parameter_type LIKE '%datetime%' THEN epoch_us(TRY_CAST(b AS TIMESTAMP)) WHEN "
 		"partitioning.parameter_type LIKE '%int' THEN TRY_CAST(b AS BIGINT) END), shape, is_memory_optimized FROM "
 		"mssql_backup_tables(" +
-		Str(source) + at + " WHERE type = 'U' AND NOT is_ms_shipped AND " + ScopeFilter(scope) + " ORDER BY object_id");
+		Str(source) + at + " WHERE type = 'U' AND NOT is_ms_shipped AND " + where + " ORDER BY object_id");
 	std::vector<SourceTable> tables;
 	std::map<int32_t, size_t> by_id;
 	for (const auto &row : rows) {
@@ -427,19 +447,26 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 		t.object_id = Int(row[0]);
 		t.schema_name = Text(row[1]);
 		t.table_name = Text(row[2]);
+		auto reading = recovery ? ReadingOf(Text(row[3])) : TableReading::RECOVERED;
+		if (recovery && !Bool(row[4]) && StringUtil::Contains(Text(row[5]), CATALOG_NOT_RECOVERED)) {
+			// Its own pages may be exact: recovery failed on a catalog table that describes it (a clustered
+			// columnstore's syscsrowgroups), which the copy may still read.
+			reading = TableReading::AS_COPIED;
+		}
 		if (Bool(row[14])) {
 			// Memory-optimized (spec 101 part 2): no change of its rows is listed yet (step B-3), so nothing could
 			// bring a lake's table on. Asked first: at a version of a log backup its fuzzy_status is unrecoverable, and
 			// it is skipped at every version, named, whatever the unrecoverable policy.
 			t.unreadable = row[5].IsNull() ? std::string("memory-optimized: the changes of its rows are not listed yet")
 										   : Text(row[5]);
-		} else if (Text(row[3]) == "unrecoverable") {
+		} else if (reading == TableReading::AS_COPIED) {
 			t.unrecoverable = true;
+			t.as_copied = true;
 			t.reason = row[5].IsNull() ? Text(row[3]) : Text(row[5]);
 		} else if (!Bool(row[4])) {
 			// A table the scan does not read at all: skipped, named, whatever the unrecoverable policy.
 			t.unreadable = row[5].IsNull() ? std::string("the scan does not read it") : Text(row[5]);
-		} else if (Text(row[3]) == "unknown") {
+		} else if (reading == TableReading::IN_DOUBT) {
 			t.unrecoverable = true;
 			t.reason = UNKNOWN_STATE;
 		}
@@ -539,12 +566,60 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 	return tables;
 }
 
+std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::string &source, int64_t version,
+										  const TableScope &scope, bool json_variant, bool as_read, bool log_version) {
+	auto tables = ReadTables(session, source, version, ScopeFilter(scope), json_variant, true);
+	if (!as_read) {
+		return tables;
+	}
+	std::string ids;
+	for (auto &t : tables) {
+		if (t.unrecoverable && !t.as_copied) {
+			t.unrecoverable = false;
+			t.as_read = true;
+		} else if (t.unrecoverable && log_version) {
+			t.reason +=
+				"; a log backup's version is not read as it is: the pages copied are its full's or differential's";
+		} else if (t.unrecoverable) {
+			ids += (ids.empty() ? "" : ", ") + std::to_string(t.object_id);
+		}
+	}
+	if (ids.empty()) {
+		return tables;
+	}
+	std::map<int32_t, SourceTable> copies;
+	for (auto &t : ReadTables(session, source, version, "object_id IN (" + ids + ")", json_variant, false)) {
+		copies.emplace(t.object_id, std::move(t));
+	}
+	for (auto &t : tables) {
+		if (!t.unrecoverable) {
+			continue;
+		}
+		auto found = copies.find(t.object_id);
+		if (found == copies.end()) {
+			t.reason += "; made after the backup copied its catalog: there is no copy to read as it is";
+			continue;
+		}
+		// Its columns and key as the copied pages have them; its name is the version's, as every other table's.
+		auto copy = std::move(found->second);
+		copy.copy_schema = std::move(copy.schema_name);
+		copy.copy_name = std::move(copy.table_name);
+		copy.schema_name = t.schema_name;
+		copy.table_name = t.table_name;
+		copy.reason = std::move(t.reason);
+		copy.as_copied = true;
+		copy.as_read = true;
+		t = std::move(copy);
+	}
+	return tables;
+}
+
 std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const std::string &lake) {
 	std::vector<RegisteredTable> tables;
 	const auto rows = session.Query(
 		"SELECT object_id, schema_name, table_name, lake_schema, lake_table, mode, key_columns, "
 		"applied_backup_set::VARCHAR, status, sorting, partitioning, layout_reason, retain_column, "
-		"retain_older_than, keep_history, history_table, history_since::VARCHAR FROM " +
+		"retain_older_than, keep_history, history_table, history_since::VARCHAR, as_read FROM " +
 		RegistryTable(lake, "tables") + " ORDER BY object_id");
 	std::set<std::pair<std::string, std::string>> present;
 	for (const auto &row :
@@ -565,6 +640,7 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const s
 		t.key = KeyColumns(row[6]);
 		t.applied_backup_set = Text(row[7]);
 		t.status = Text(row[8]);
+		t.as_read = Bool(row[17]);
 		t.sorting = Text(row[9]);
 		t.partitioning = Text(row[10]);
 		t.layout_reason = Text(row[11]);
@@ -676,9 +752,10 @@ std::map<int32_t, ChangedTable> ReadChangedTables(ApplySession &session, const s
 			}
 		}
 		const auto status = Text(row[3]);
-		c.unrecoverable = status == "unrecoverable" || status == "unknown";
+		const auto reading = ReadingOf(status);
+		c.unrecoverable = reading != TableReading::RECOVERED;
 		c.reason = Text(row[4]);
-		if (status == "unknown") {
+		if (reading == TableReading::IN_DOUBT) {
 			c.reason = std::string(UNKNOWN_STATE) + (c.reason.empty() ? std::string() : ": " + c.reason);
 		}
 		changed[c.object_id] = std::move(c);
@@ -776,7 +853,7 @@ std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::st
 		select += std::string(table.columns.empty() ? "" : ", ") + "s._mssql_rid";
 	}
 	sql.push_back("INSERT INTO " + name + " (" + JoinIds(LakeColumnNames(table)) + ") SELECT " + select + " FROM " +
-				  SourceTableName(source, table) + " AS s AT (VERSION => " + std::to_string(version) + ")");
+				  SourceRowsAt(source, table, version));
 	return sql;
 }
 
@@ -791,8 +868,7 @@ std::vector<std::string> ReloadSql(const std::string &lake, const std::string &s
 	if (log) {
 		sql.push_back(log->Removed("delete", "'reload'", name + " AS l WHERE true" + AndLive(table, "l")));
 		sql.push_back(
-			log->Added("insert", "'reload'", table, LakeSelectList(table, "s"),
-					   SourceTableName(source, table) + " AS s AT (VERSION => " + std::to_string(version) + ")"));
+			log->Added("insert", "'reload'", table, LakeSelectList(table, "s"), SourceRowsAt(source, table, version)));
 	}
 	if (table.mode.Archives()) {
 		for (auto &s : RemoveRowsSql(name, table, "true", false)) {
@@ -802,7 +878,7 @@ std::vector<std::string> ReloadSql(const std::string &lake, const std::string &s
 		sql.push_back("DELETE FROM " + name);
 	}
 	sql.push_back("INSERT INTO " + name + " (" + JoinIds(LakeColumnNames(table)) + ") SELECT " + select + " FROM " +
-				  SourceTableName(source, table) + " AS s AT (VERSION => " + std::to_string(version) + ")");
+				  SourceRowsAt(source, table, version));
 	return sql;
 }
 
@@ -926,9 +1002,10 @@ std::vector<std::string> RegisterTableSql(const std::string &lake, const SourceT
 				  "retain_older_than, history_table, history_since) VALUES (" +
 				  id + ", " + Str(table.schema_name) + ", " + Str(table.table_name) + ", " + Str(lake_schema) + ", " +
 				  Str(lake_table) + ", " + Str(table.mode.mode) + (table.history.keep ? ", true, " : ", false, ") +
-				  key + ", " + (backup_set.empty() ? std::string("NULL") : Str(backup_set) + "::UUID") +
-				  ", 'live', false, " + nullable(table.sorting) + ", " + nullable(table.partitioning) + ", " +
-				  nullable(table.layout_reason) + ", NULL, " + nullable(table.mode.retain_column) + ", " +
+				  key + ", " + (backup_set.empty() ? std::string("NULL") : Str(backup_set) + "::UUID") + ", 'live', " +
+				  (table.as_read ? "true" : "false") + ", " + nullable(table.sorting) + ", " +
+				  nullable(table.partitioning) + ", " + nullable(table.layout_reason) + ", " +
+				  (table.as_read ? nullable(table.reason) : "NULL") + ", " + nullable(table.mode.retain_column) + ", " +
 				  nullable(table.mode.older_than) + ", " + nullable(table.history.lake_table) + ", " +
 				  (table.history.since.empty() ? std::string("NULL") : Str(table.history.since) + "::TIMESTAMP") + ")");
 	for (auto &s : RegisterHistorySql(lake, table.object_id, table.history)) {
@@ -979,7 +1056,8 @@ std::string SetTableStateSql(const std::string &lake, int32_t object_id, const s
 							 const std::string &status) {
 	return "UPDATE " + RegistryTable(lake, "tables") +
 		   " SET applied_backup_set = " + (backup_set.empty() ? std::string("NULL") : Str(backup_set) + "::UUID") +
-		   ", status = " + Str(status) + " WHERE object_id = " + std::to_string(object_id);
+		   ", status = " + Str(status) + (status == "dropped" ? ", as_read = false, reason = NULL" : "") +
+		   " WHERE object_id = " + std::to_string(object_id);
 }
 
 }  // namespace backup

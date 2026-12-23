@@ -473,6 +473,9 @@ void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, con
 //! The pages the IAM chain of `unit` lists, in chain order (its single pages, then every page of its
 //! extents): each may hold none of the unit's rows (not live, an IAM page, an upper index level).
 std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit);
+//! In the FormatError of a catalog table recovery left inexact, so in the reason of a table it describes: without
+//! recovery the copy may read (spec 089 D2, the applier's 'as_read').
+constexpr const char *CATALOG_NOT_RECOVERED = "could not be recovered";
 //! UnitPages' two halves, for a caller that reserves the list's memory before it is made (spec 089's
 //! mssql_backup_changed_tables, review of #811): the IAM chain of `unit`, its page count checked against what the
 //! backup carries and the tail laid out (a FormatError, nothing made); the most pages UnitPages lists from it; the

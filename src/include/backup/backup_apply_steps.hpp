@@ -36,6 +36,21 @@ struct SourceVersion {
 	std::string database_name;
 };
 
+//! How a table reads at a version under recovery.
+enum class TableReading {
+	//! As RESTORE gives it: what the lake takes.
+	RECOVERED,
+	//! Recovery does not cover it: its pages are the backup's copies, changes of open transactions among them, others
+	//! missing.
+	AS_COPIED,
+	//! Recovered, but which rows an aborted transaction left (accelerated database recovery) is not known.
+	IN_DOUBT
+};
+
+//! `status` is mssql_backup_tables' fuzzy_status or mssql_backup_changed_tables' status, read under recovery; empty:
+//! none given. A status from before recovery in the listing ('dirty', 'stale') is a table recovery left as copied.
+TableReading ReadingOf(const std::string &status);
+
 //! Whether LSN `a` comes after `b`, both in RESTORE HEADERONLY's decimal form (no leading zeros; empty is none).
 bool LsnAfter(const std::string &a, const std::string &b);
 

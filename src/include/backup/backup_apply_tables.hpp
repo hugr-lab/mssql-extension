@@ -129,6 +129,12 @@ struct SourceTable {
 	//! Under recovery the table is unrecoverable at Q (mssql_backup_tables' fuzzy_status), and why.
 	bool unrecoverable = false;
 	std::string reason;
+	//! Read as it is under `unrecoverable := 'as_read'` (D2), `reason` why; `unrecoverable` is then false.
+	bool as_read = false;
+	//! Its rows are the backup's copies, read without recovery under the copy's name for it; else in doubt, under it.
+	bool as_copied = false;
+	std::string copy_schema;
+	std::string copy_name;
 	//! Why the applier cannot read the table whatever the policy (memory-optimized; a column named as the change feed's
 	//! own), else empty: skipped, never refusing the step.
 	std::string unreadable;
@@ -181,6 +187,8 @@ struct RegisteredTable {
 	std::string applied_backup_set;
 	//! live / dropped (no lake table) / inactive (gone at the source, its lake table kept: an archive mode)
 	std::string status = "live";
+	//! Its rows are a version's read as it is (D2): the next step compares them with Q's.
+	bool as_read = false;
 	//! A plan's: an earlier step it lists makes or alters the lake table, which is not as this says yet.
 	bool planned = false;
 	bool InLake() const {
@@ -230,9 +238,11 @@ std::string LakeValueExpression(const SourceColumn &column, const std::string &q
 extern const char *const LAKE_VARIANT;
 
 //! The source's tables at version `version` in `scope`, each with its columns and D4's key; read under recovery. A
-//! json column (SQL Server 2025's type) is a VARIANT in the lake under `json_variant`, else a VARCHAR.
+//! json column (SQL Server 2025's type) is a VARIANT in the lake under `json_variant`, else a VARCHAR. With `as_read` a
+//! table recovery does not cover is described as its copy has it, to be read as it is; not in a log version
+//! (`log_version`), whose pages as copied are another version's: it stays unrecoverable.
 std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::string &source, int64_t version,
-										  const TableScope &scope, bool json_variant);
+										  const TableScope &scope, bool json_variant, bool as_read, bool log_version);
 
 //! The registry's `tables` rows (live and dropped), with their `columns`.
 std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const std::string &lake);
