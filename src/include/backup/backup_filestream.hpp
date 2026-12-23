@@ -35,7 +35,9 @@ public:
 	void SetBase(const FileStreams *base) {
 		base_ = base;
 	}
-	//! The pieces of a PH6S block of `stream`; Finish once all are added.
+	//! The pieces of a PH6S block of `stream`, in its order; Finish once all are added. A file carried more than once
+	//! (a log backup does so) is then one whole copy, a
+	//! stream's last (PutInOrder).
 	void Add(const RandomAccess &stream, const std::vector<FileStreamPiece> &found);
 	void Finish();
 

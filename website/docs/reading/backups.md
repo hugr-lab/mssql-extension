@@ -106,11 +106,10 @@ read from the backup under it. A value whose file none of them carries, or one l
 `fuzzy := 'error'` refuses the table instead. Leave the column out of the query when its values are not needed: a scan
 then does not read their files (a change listing reads those of the changed rows all the same). Opening a backup lists its files, so one of millions of files opens slowly over a network.
 
-The change functions tell such a value by its file's name: an `UPDATE` writes a file of another name.
+The change functions tell such a value by its file's name: an `UPDATE` writes a file of another name. A FileTable's file
+changed through the share keeps its name, and is told by the row's other columns alone (its size and times).
 
-Checked on backups of SQL Server 2022. Not checked: other versions, a FILESTREAM filegroup of several containers, a
-striped backup, a partitioned or compressed table with such a column, a TDE database, and a file changed in place
-(`.WRITE`, or through a FileTable's share), a change the change functions may miss.
+Checked on backups of SQL Server 2022; other versions were not checked.
 
 ## Files of several backup sets
 

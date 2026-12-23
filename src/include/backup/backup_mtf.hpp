@@ -138,14 +138,14 @@ struct FileStreamName {
 	std::string Text() const;
 };
 //! A piece of one, as a PH6S block's tree carries it (one of no bytes for an empty file): a database holds millions, so
-//! no path is kept (its directories, the rowset's GUID and the column's, are taken to say no more than the LSN; two
-//! files of one LSN are neither read, FileStreams::Find).
+//! its path is kept as a hash alone, to tell one file carried twice from two files of one LSN (FileStreams).
 struct FileStreamPiece {
 	FileStreamName name;
 	uint32_t length = 0;
 	uint64_t size = 0;	// the whole file's
 	uint64_t file_offset = 0;
 	uint64_t data_offset = 0;
+	uint64_t path_hash = 0;	 // FNV-1a of the path the tree gives
 	//! What it is read from (FileStreams::Add).
 	const RandomAccess *stream = nullptr;
 };

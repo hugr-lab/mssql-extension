@@ -276,10 +276,49 @@ void FileStreamValues() {
 	};
 	unread(3, &full, "in one run of pieces (byte 4)");
 	unread(4, &full, "carries 4 bytes of its FILESTREAM file 00000027-000001c8-0004, not 9");
+	// Of one LSN: two paths are two files, neither read (1; 2 with other sizes; two empty ones, 3, are one value).
+	auto other = [&](FileStreamPiece f) {
+		f.path_hash = 1;
+		return f;
+	};
+	FileStreams two;
+	two.Add(file, {piece(1, 4, 0, 4, 0), other(piece(1, 4, 0, 4, 4)), piece(2, 0, 0, 0, 0), other(piece(2, 4, 0, 4, 4)),
+				   piece(3, 0, 0, 0, 0), other(piece(3, 0, 0, 0, 0))});
+	two.Finish();
+	unread(1, &two, "carries two files named 00000027-000001c8-0001");
+	unread(2, &two, "carries two files named 00000027-000001c8-0002");
+	Check(walk(pointer(3), &two, LobWalk::Assemble, n).empty() && n == 0, "two empty files of one LSN");
+	// One path is one file, its last whole copy: 1 the same again, 2 grown and in pieces, 3 its later copy cut short,
+	// 4 once empty, 5 no copy whole, 6 the later copy of another size cut short: not the older bytes in silence.
 	FileStreams twice;
-	twice.Add(file, {piece(1, 4, 0, 4, 0), piece(1, 4, 0, 4, 4)});
+	twice.Add(file, {piece(1, 4, 0, 4, 0), piece(1, 4, 0, 4, 4), piece(2, 3, 0, 3, 0), piece(2, 5, 0, 3, 10),
+					 piece(2, 5, 3, 2, 13), piece(3, 4, 0, 4, 0), piece(3, 4, 0, 2, 10), piece(4, 0, 0, 0, 0),
+					 piece(4, 2, 0, 2, 6), piece(5, 6, 0, 4, 0), piece(5, 6, 0, 4, 10), piece(6, 4, 0, 4, 0),
+					 piece(6, 8, 0, 4, 0)});
 	twice.Finish();
-	unread(1, &twice, "carries two files named 00000027-000001c8-0001");
+	auto read = [&](const FileStreams &files, uint16_t slot) {
+		return walk(pointer(slot), &files, LobWalk::Assemble, n);
+	};
+	Check(read(twice, 1) == "4567" && n == 4, "a file carried twice, its last copy");
+	Check(read(twice, 2) == "abcde" && n == 5, "a file carried again after it grew");
+	Check(read(twice, 3) == "0123", "a file whose later copy is cut short");
+	Check(read(twice, 4) == "67", "a file carried empty, then with its bytes");
+	unread(5, &twice, "in one run of pieces (byte 4)");
+	unread(6, &twice, "in one run of pieces (byte 4)");
+	// Striped, the pieces added stripe by stripe: 1 one copy over both, 2 two copies, one of them whole in a stripe, 3
+	// two copies over both, 4 of two sizes.
+	const std::string more = "0123456789abcdefghij";
+	MemoryAccess stripe("stripe", reinterpret_cast<const uint8_t *>(more.data()), more.size());
+	FileStreams striped;
+	striped.Add(file, {piece(1, 8, 4, 4, 4), piece(2, 8, 4, 4, 14), piece(2, 8, 0, 8, 0), piece(3, 8, 0, 4, 0),
+					   piece(3, 8, 0, 4, 0), piece(4, 8, 0, 8, 0)});
+	striped.Add(stripe, {piece(1, 8, 0, 4, 0), piece(2, 8, 0, 4, 10), piece(3, 8, 4, 4, 4), piece(3, 8, 4, 4, 4),
+						 piece(4, 4, 0, 4, 0)});
+	striped.Finish();
+	Check(read(striped, 1) == "01234567", "a file over two stripes");
+	Check(read(striped, 2) == "01234567", "a copy whole in one stripe, none of the other's pieces");
+	Check(read(striped, 3) == "01234567", "a file carried twice over two stripes");
+	unread(4, &striped, "in one run of pieces (byte 8)");
 	unread(7, &diff, "does not carry its FILESTREAM file 00000027-000001c8-0007");
 	unread(1, nullptr, "is not read here");
 	unread(1, &full, "more than the 9 a value holds", 9);

@@ -287,7 +287,7 @@ static void KeepContainerPiece(const RandomAccess &file, const ByteReader &r, ui
 	}
 	// A FILESTREAM file's last piece is padded to 4 KB, the padding counted in its length (a checkpoint file's is not).
 	if (file_stream && piece.file_offset <= size && piece.length > size - piece.file_offset &&
-		piece.length - (size - piece.file_offset) < TREE_PIECE_UNIT) {
+		piece.length % TREE_PIECE_UNIT == 0 && piece.length - (size - piece.file_offset) < TREE_PIECE_UNIT) {
 		piece.length = size - piece.file_offset;
 	}
 	if (!file_stream && (piece.file_offset > size || piece.length > size - piece.file_offset)) {
@@ -303,6 +303,10 @@ static void KeepContainerPiece(const RandomAccess &file, const ByteReader &r, ui
 		value.size = size;
 		value.file_offset = piece.file_offset;
 		value.data_offset = piece.data_offset;
+		value.path_hash = 14695981039346656037ULL;
+		for (const char c : path) {
+			value.path_hash = (value.path_hash ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
+		}
 		block.file_streams.push_back(value);
 		return;
 	}

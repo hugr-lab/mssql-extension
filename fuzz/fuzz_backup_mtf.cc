@@ -5,13 +5,16 @@
 // (TAPE / SSET / VOLB / the trailer's SCIN, SFGI and SFIN records), and the TAPE-only walk a
 // compressed container's media label takes, and (spec 101) a set of a file of several, placed by the filemark
 // list of its last block, and its SSET's identity read where it is placed. Every malformed input must end in a
-// FormatError;
+// FormatError. The FILESTREAM files its PH6S trees carry are found and read as a row's value is (E8): what Find
+// takes as whole, Read gives in as many bytes;
 // any sanitizer report, signal or other exception is a real bug.
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 #include "backup/backup_bytes.hpp"
+#include "backup/backup_filestream.hpp"
 #include "backup/backup_mtf.hpp"
 #include "backup/backup_set.hpp"
 
@@ -25,6 +28,33 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		auto layout = WalkMtf(file);
 		auto set = ReadBackupSet(file, layout);
 		g_sink += set.files.size() + set.backup_size + set.database_name.size();
+	} catch (FormatError &) {
+	}
+	try {
+		const auto layout = WalkMtf(file);
+		// Twice, as a file carried by two stripes.
+		for (int stripes = 1; stripes <= 2; stripes++) {
+			FileStreams files;
+			for (int i = 0; i < stripes; i++) {
+				for (const auto &block : layout.blocks) {
+					files.Add(file, block.file_streams);
+				}
+			}
+			files.Finish();
+			for (const auto &block : layout.blocks) {
+				for (const auto &piece : block.file_streams) {
+					uint64_t length = 0, read = 0;
+					std::string why;
+					if (!files.Find(piece.name, length, why)) {
+						continue;
+					}
+					files.Read(piece.name, [&](const uint8_t *, size_t n) { read += n; });
+					if (read != length) {
+						__builtin_trap();
+					}
+				}
+			}
+		}
 	} catch (FormatError &) {
 	}
 	try {

@@ -1236,32 +1236,42 @@ backup and a differential, plain and compressed. Before E8 none of its backups o
   what the walk refused;
 - an empty value has a file of 0 bytes, a NULL none;
 - the full and the differential of this small database each carry every file, unchanged ones too; a log backup carries
-  those made since the one before it. A name in a log backup's tree has other bytes after its zero, not read.
+  those made since the one before it. A name in a log backup's tree has other bytes after its zero, not read;
+- **a log backup can carry one file twice**: a file made through a FileTable's share, its path, size and bytes the same.
 
 **The row.** The value is a complex variable column of 48 bytes: u32 3 first, and at +36 the LSN that names its file
 (u32, u32, u16). `sys.columns.is_filestream` is syscolpars status 0x20, as assumed. An UPDATE writes a file of another
 name, so the record changes with the value.
 
-**Built.** `ReadContainerTree` keeps the FILESTREAM files apart from a checkpoint's, by the LSN of their name, 48 bytes a
-piece and no path. `FileStreams` (`backup_filestream`) finds a file in the backup, else in the one under it (a
+**Built.** `ReadContainerTree` keeps the FILESTREAM files apart from a checkpoint's, by the LSN of their name, 56 bytes a
+piece, its path as a hash. `FileStreams` (`backup_filestream`) finds a file in the backup, else in the one under it (a
 differential's full, the version before a log backup on its path). `WalkLob` reads one as `OffRowForm::File`, so the scan,
 the change listing and the `_mssql_lob` map take it as any off-row value.
 - A file no backup of the path carries whole, or one past 2^31 - 1 bytes, leaves its value NULL with a WARNING, its row
   read; `fuzzy := 'error'` refuses the table.
 - The change listing does the same, whatever columns it is asked for: its values' files are read with the row.
-- It tells a FILESTREAM value by its file's name, not its bytes. A file changed in place under its name, if the server
-  ever does that, is told by the row's other columns alone.
+- It tells a FILESTREAM value by its file's name, not its bytes. A file changed in place under its name (a FileTable's,
+  through the share) is told by the row's other columns alone; its size and times changed in the measured case.
 - A record that does not fit its file leaves that one value unread, not the backup; a file of another name than an LSN
   (the container's own) is passed over.
-- Two files of one LSN in a backup are neither read: the directories' GUIDs are not looked at.
+- One path carried more than once is one file: a whole copy is read, the last of its stream. Copies of two sizes are
+  read as the last where they lie in one stream; in two stripes, or with the last cut short, the value is unread, nothing
+  saying which is the row's. Two paths of one LSN are neither read (not seen; two empty files are an empty value).
 
 **Compared:** every row of the three tables equal to the server's, from the full, the compressed full, the full and either
 differential, and the log version of either log backup; every header field equal to RESTORE's.
 
-**Not measured:** several containers; partitioned, PAGE and ROW compressed tables; TDE; striped sets; `.WRITE` and a file
-changed in place through a FileTable's share; other server versions. A second sample is asked for.
+**A second sample** (same server, 2026-12-23; kept out of the repository, 13 MB for the full and the log), with a full striped over
+two files, two FILESTREAM filegroups, one of two containers, PAGE and ROW compressed partitioned tables with a partition
+switched out, a TDE full, and between the full and the differential a value appended to through SqlFileStream (a file of
+another name), a FileTable's file appended to in place and one made through the share. Six tables read as the full, the
+full and the differential, the log version and the TDE full, the full and the TDE full with recovery too: all 36 equal to the server's rows, the
+file carried twice being what the first reading missed. The change listing has the right numbers of each change. The server
+refuses `.WRITE` on a FILESTREAM column.
 
-**Open:** the walk reads each file's record (two small reads) and keeps 48 bytes a piece (twice), on every open: a container of
+**Not measured:** other server versions; how a striped log backup lays out a file carried twice; a file changed in place whose row the change listing has to tell by it alone.
+
+**Open:** the walk reads each file's record (two small reads) and keeps 56 bytes a piece (twice), on every open: a container of
 millions of files takes long over the network, `mssql_backup_info` included.
 
 ## Plan: what is left to read (2026-12-23)
