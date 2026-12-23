@@ -1004,6 +1004,7 @@ check() {
 	}
 	for c in zip openssl curl shasum ssh-keygen; do command -v "${c}" >/dev/null 2>&1 && ok "${c}" || no "${c}"; done
 	if gh auth status >/dev/null 2>&1; then ok "gh, logged in (artifacts)"; else no "gh, logged in: gh auth login (artifacts alone need it)"; fi
+	# Always ok here: with no az or no login the script has already ended above, saying so.
 	ok "az, on subscription ${LAB_SUBSCRIPTION}"
 	if az group show -n "${LAB_RG}" >/dev/null 2>&1; then ok "resource group ${LAB_RG}"; else no "resource group ${LAB_RG}: not there, or not yours to see (az login --tenant <tenant>)"; fi
 	if [ -x "${LAB_DUCKDB}" ]; then

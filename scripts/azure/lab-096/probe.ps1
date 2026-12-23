@@ -139,11 +139,11 @@ if (($script:token -or $env:SQL_URL) -and $env:EXT_URL -and $env:CLI_URL -and $e
     if ($env:SQL_URL) {
         # Through a file: the blob's type is not text, so .Content would be bytes.
         Invoke-WebRequest -Uri $env:SQL_URL -OutFile "$sql.in" -TimeoutSec 60 -UseBasicParsing
-        (Get-Content -Raw -Encoding UTF8 "$sql.in").Replace('{EXTENSION}', $extSql).Replace('{SQL_SERVER}', $env:SQL_SERVER).Replace('{SQL_DATABASE}', $env:SQL_DATABASE) | Set-Content $sql
+        (Get-Content -Raw -Encoding UTF8 "$sql.in").Replace('{EXTENSION}', $extSql).Replace('{SQL_SERVER}', $env:SQL_SERVER).Replace('{SQL_DATABASE}', $env:SQL_DATABASE) | Set-Content -Encoding UTF8 $sql
     } else {
         @("LOAD '$extSql';",
           "ATTACH 'Server=$($env:SQL_SERVER);Database=$($env:SQL_DATABASE)' AS lab (TYPE mssql, ACCESS_TOKEN '$($script:token)');",
-          "SELECT * FROM mssql_scan('lab', 'SELECT SUSER_SNAME() AS login_name, DB_NAME() AS database_name');") | Set-Content $sql
+          "SELECT * FROM mssql_scan('lab', 'SELECT SUSER_SNAME() AS login_name, DB_NAME() AS database_name');") | Set-Content -Encoding UTF8 $sql
     }
     $out = & $cli -unsigned -no-agent -csv -bail -c ".read $($sql.Replace('\', '/'))" 2>&1 | Out-String
     Say "duckdb exit $LASTEXITCODE"
