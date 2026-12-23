@@ -27,6 +27,7 @@ LOP_CTR_NEST_ABORT|LCX_NULL|ignored|a rollback to a savepoint that leaves its ro
 LOP_FORGET_XACT|LCX_CTR_XACT_CLEANUP|ignored|accelerated database recovery's transaction bookkeeping (adr_chain, adr_on: no allocation unit, no page of the database)
 LOP_FORGET_XACT|LCX_TRY_TRANSITION_TO_NON_CTR|ignored|the same (adr_chain)
 LOP_SLOG_CKPT|LCX_NULL|ignored|a checkpoint's record of the secondary log (accelerated database recovery; no page)
+LOP_COPY_VERSION_INFO|LCX_NULL|ignored|a row's version pointer under row versioning (versioned_chain, 2017 - 2025): the LSN of the change before it, the row's page and slot; no byte of a row's values
 LOP_CSI_DBMP_INVALIDATION|LCX_NULL|ignored|met under accelerated database recovery (adr_chain: no allocation unit, no page of the database)
 LOP_BUF_WRITE|LCX_NULL|ignored|a buffer written (no page change)
 LOP_INVALIDATE_CACHE|LCX_NULL|ignored|DDL's metadata cache invalidated (no page)

@@ -119,6 +119,7 @@ const CodeName OPERATION_NAMES[] = {
 	{0x8d, "LOP_LOCK_XACT"},
 	{0x8f, "LOP_MIGRATE_LOCKS"},
 	{0x92, "LOP_MODIFY_STREAMFILE_HDR"},  // spec 101 part 2 (E4): a memory-optimized filegroup's container
+	{0x95, "LOP_COPY_VERSION_INFO"},	  // met on 2017 - 2025 (versioned_chain; fn_dump_dblog names it, 2022)
 	{0x96, "LOP_BEGIN_CKPT"},
 	{0x98, "LOP_XACT_CKPT"},
 	{0x99, "LOP_END_CKPT"},
