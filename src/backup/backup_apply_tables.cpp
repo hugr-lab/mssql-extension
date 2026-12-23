@@ -866,9 +866,9 @@ std::vector<std::string> ReloadSql(const std::string &lake, const std::string &s
 	}
 	std::vector<std::string> sql;
 	if (log) {
-		sql.push_back(log->Removed("delete", "'reload'", name + " AS l WHERE true" + AndLive(table, "l")));
-		sql.push_back(
-			log->Added("insert", "'reload'", table, LakeSelectList(table, "s"), SourceRowsAt(source, table, version)));
+		sql.push_back(log->Removed("delete", log->compared, name + " AS l WHERE true" + AndLive(table, "l")));
+		sql.push_back(log->Added("insert", log->compared, table, LakeSelectList(table, "s"),
+								 SourceRowsAt(source, table, version)));
 	}
 	if (table.mode.Archives()) {
 		for (auto &s : RemoveRowsSql(name, table, "true", false)) {
@@ -1056,7 +1056,7 @@ std::string SetTableStateSql(const std::string &lake, int32_t object_id, const s
 							 const std::string &status) {
 	return "UPDATE " + RegistryTable(lake, "tables") +
 		   " SET applied_backup_set = " + (backup_set.empty() ? std::string("NULL") : Str(backup_set) + "::UUID") +
-		   ", status = " + Str(status) + (status == "dropped" ? ", as_read = false, reason = NULL" : "") +
+		   ", status = " + Str(status) + (status == "live" ? "" : ", as_read = false, reason = NULL") +
 		   " WHERE object_id = " + std::to_string(object_id);
 }
 

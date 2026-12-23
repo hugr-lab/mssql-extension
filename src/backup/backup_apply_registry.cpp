@@ -91,6 +91,10 @@ const std::vector<RegistryColumns> &RegistryLayout() {
 		  {"foreign_snapshots", "BIGINT[]"},
 		  // the lake snapshot through which the step checked for foreign writes
 		  {"checked_through", "BIGINT"},
+		  // D2: the tables whose rows this version took as the backup copied them, and those it put right (as read
+		  // until then), kept when `tables.as_read` is cleared and the snapshot has expired
+		  {"tables_as_read", "STRUCT(table_name VARCHAR, reason VARCHAR)[]"},
+		  {"tables_healed", "VARCHAR[]"},
 		  // a snapshot pruning dropped (PR 3)
 		  {"expired", "BOOLEAN"}}},
 		{"config", {{"key", "VARCHAR"}, {"value", "VARCHAR"}, {"commits", "BIGINT"}}},
@@ -349,17 +353,30 @@ std::vector<SourceVersion> ReadVersions(ApplySession &session, const std::string
 
 std::string InsertImportsSql(const std::string &lake, const std::vector<const std::vector<Value> *> &rows,
 							 const std::string &role, const std::string &applied_from, const std::string &transition,
-							 const std::vector<int64_t> &foreign_snapshots, int64_t checked_through) {
+							 const std::vector<int64_t> &foreign_snapshots, int64_t checked_through,
+							 const StepReadings &readings) {
 	std::string sql = "INSERT INTO " + RegistryTable(lake, "imports") + " (";
 	for (const auto &column : SnapshotColumns()) {
 		sql += SQLIdentifier::ToString(column == "snapshot_time" ? std::string("backup_finish_date") : column) + ", ";
 	}
-	sql += "role, applied_from, transition, foreign_snapshots, checked_through, expired) VALUES ";
+	sql +=
+		"role, applied_from, transition, foreign_snapshots, checked_through, tables_as_read, tables_healed, expired) "
+		"VALUES ";
 	std::string foreign = "[";
 	for (size_t i = 0; i < foreign_snapshots.size(); i++) {
 		foreign += (i ? ", " : "") + std::to_string(foreign_snapshots[i]);
 	}
 	foreign += "]::BIGINT[]";
+	std::string as_read = "[", healed = "[";
+	for (const auto &t : readings.as_read) {
+		as_read += (as_read.size() > 1 ? ", " : "") + std::string("{'table_name': ") + SQLString::ToString(t.first) +
+				   ", 'reason': " + SQLString::ToString(t.second) + "}";
+	}
+	for (const auto &t : readings.healed) {
+		healed += (healed.size() > 1 ? ", " : "") + SQLString::ToString(t);
+	}
+	as_read += "]::STRUCT(table_name VARCHAR, reason VARCHAR)[]";
+	healed += "]::VARCHAR[]";
 	for (size_t r = 0; r < rows.size(); r++) {
 		sql += r ? ", (" : "(";
 		for (const auto &value : *rows[r]) {
@@ -370,7 +387,7 @@ std::string InsertImportsSql(const std::string &lake, const std::vector<const st
 		sql += transition.empty() ? "NULL, " : SQLString::ToString(transition) + ", ";
 		sql += foreign + ", ";
 		sql += checked_through < 0 ? "NULL, " : std::to_string(checked_through) + ", ";
-		sql += "false)";
+		sql += as_read + ", " + healed + ", false)";
 	}
 	return sql;
 }

@@ -2350,7 +2350,8 @@ the caller's transaction. The steps come from `PlanSteps` (`backup_apply_steps`,
 - **A table read as it is** (PR 2d, `unrecoverable := 'as_read'`) is a `SourceTable` whose rows come from the backup's
   copies (`SourceRowsAt`) and whose registry row says `as_read`. No change set holds against such rows, at P or at Q, so
   it is compared with Q at every step, and the first version that recovers it puts it right. `ReadingOf` says which
-  statuses read how. A log version has no copies of its own: the table lags there.
+  statuses read how. The registry row's mark goes then; the version's `imports` row keeps `tables_as_read` and
+  `tables_healed` for good, and a history logs such comparisons as `as_read` and `as_read_healed`. A log version has no copies of its own: the table lags there.
 - **The tables that lag and move by the feed go last, by their own P**: a P's recovered state is held only while its tables run.
 
 ```mermaid

@@ -543,13 +543,13 @@ std::vector<std::string> CompareSql(const std::string &lake, const std::string &
 			values_at_q += (values_at_q.empty() ? "" : ", ") + Column("s", c.lake_name);
 		}
 		const auto live = AndLive(table, "l");
-		sql.push_back(log->Removed("delete", "'reload'", lake_side + live));
+		sql.push_back(log->Removed("delete", log->compared, lake_side + live));
 		if (!differ.empty()) {
 			const auto changed = both + " WHERE (" + differ + ")" + live;
-			sql.push_back(log->Removed("update_preimage", "'reload'", changed));
-			sql.push_back(log->Added("update_postimage", "'reload'", table, values_at_q, changed));
+			sql.push_back(log->Removed("update_preimage", log->compared, changed));
+			sql.push_back(log->Added("update_postimage", log->compared, table, values_at_q, changed));
 		}
-		sql.push_back(log->Added("insert", "'reload'", table, LakeSelectList(table, "s"), new_side));
+		sql.push_back(log->Added("insert", log->compared, table, LakeSelectList(table, "s"), new_side));
 	};
 	if (kept_key && !keyless) {
 		const auto key = KeyMatch(table.key, "l", "s", NamesOf::LAKE, NamesOf::SOURCE);

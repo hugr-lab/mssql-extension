@@ -158,16 +158,33 @@ std::string ExtraInfoPrefix(const std::string &backup_set) {
 
 //! The step's commit: its author, a message naming the version, and files-as-base's JSON in extra_info -- Q's
 //! mssql_backup_snapshots values (`row`, SnapshotColumns()' order, backup_set_guid first: mssql_backup_lake_snapshot
-//! finds a version's commit by that prefix), P and how Q follows it.
+//! finds a version's commit by that prefix), P and how Q follows it, the tables read as the backup copied them.
 std::string CommitMessageSql(const std::string &lake, const SourceVersion &q, const std::vector<Value> &row,
-							 const PlannedStep &step) {
+							 const PlannedStep &step, const StepReadings &readings) {
 	const auto &columns = SnapshotColumns();
 	std::string extra = "{";
 	for (size_t i = 0; i < columns.size(); i++) {
 		extra += (i ? "," : "") + JsonString(columns[i]) + ":" + JsonValue(row[i]);
 	}
 	extra += ",\"applied_from\":" + (step.p_backup_set.empty() ? std::string("null") : JsonString(step.p_backup_set));
-	extra += ",\"transition\":" + JsonString(StepTransitionName(step.transition)) + "}";
+	extra += ",\"transition\":" + JsonString(StepTransitionName(step.transition));
+	// Only of a step that has them.
+	if (!readings.as_read.empty()) {
+		std::string tables;
+		for (const auto &t : readings.as_read) {
+			tables += (tables.empty() ? "" : ",") + std::string("{\"table_name\":") + JsonString(t.first) +
+					  ",\"reason\":" + JsonString(t.second) + "}";
+		}
+		extra += ",\"tables_as_read\":[" + tables + "]";
+	}
+	if (!readings.healed.empty()) {
+		std::string tables;
+		for (const auto &t : readings.healed) {
+			tables += (tables.empty() ? "" : ",") + JsonString(t);
+		}
+		extra += ",\"tables_healed\":[" + tables + "]";
+	}
+	extra += "}";
 	const auto message =
 		StringUtil::Format("%s version %lld, backup set %s", q.kind, static_cast<long long>(q.number), q.backup_set);
 	return "CALL ducklake_set_commit_message(" + SQLString::ToString(lake) + ", " + SQLString::ToString(APPLY_AUTHOR) +
@@ -525,6 +542,9 @@ const vector<std::pair<std::string, LogicalType>> &ApplyColumns() {
 		{"rows_deleted", LogicalType::BIGINT},
 		{"tables_skipped", LogicalType::LIST(LogicalType::STRUCT(
 							   {{"table_name", LogicalType::VARCHAR}, {"reason", LogicalType::VARCHAR}}))},
+		{"tables_as_read", LogicalType::LIST(LogicalType::STRUCT(
+							   {{"table_name", LogicalType::VARCHAR}, {"reason", LogicalType::VARCHAR}}))},
+		{"tables_healed", LogicalType::LIST(LogicalType::VARCHAR)},
 		{"foreign_snapshots", LogicalType::LIST(LogicalType::BIGINT)},
 		{"retries", LogicalType::INTEGER},
 		{"duration", LogicalType::INTERVAL}};
@@ -752,8 +772,8 @@ void RequireUsableRegistry(ApplySession &session, const ApplyBindData &bind, con
 	}
 	if (registry.complete) {
 		throw InvalidInputException(
-			"%s: the lake's registry (schema %s) is of layout %lld, made by a build before keep_history (spec 089 PR "
-			"2d); this one reads layout %lld: apply into another lake",
+			"%s: the lake's registry (schema %s) is of layout %lld, made by an earlier build; this one reads layout "
+			"%lld: apply into another lake",
 			APPLY, REGISTRY_SCHEMA, static_cast<long long>(registry.version), static_cast<long long>(REGISTRY_VERSION));
 	}
 	if (registry.exists) {
@@ -827,6 +847,8 @@ struct StepWork {
 	std::vector<TableLoad> loads;
 	std::vector<PlannedStatement> statements;
 	std::vector<std::pair<std::string, std::string>> skipped;
+	//! The tables whose rows at Q are the copy's (D2), and those Q put right: kept with the version for good.
+	StepReadings readings;
 	//! The rules a load's commit leaves out, and the step's: one that makes a table keep less is recorded with the step
 	//! that follows it, so that a call cut short before it, or whose table lags, gives it as new again.
 	std::set<std::string> rules_not_loaded;
@@ -2048,7 +2070,13 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 			t.reason = why->second.reason + t.reason.substr(std::string("unrecoverable").size());
 		}
 	}
+	auto note_as_read = [&](const SourceTable &t) {
+		if (t.as_read) {
+			work.readings.as_read.emplace_back(QualifiedName(t.schema_name, t.table_name), t.reason);
+		}
+	};
 	auto warn_as_read = [&](const SourceTable &t, std::vector<std::string> &warnings) {
+		note_as_read(t);
 		if (t.as_read) {
 			warnings.push_back(StringUtil::Format(
 				"%s: table %s is applied as read at version %lld, not as RESTORE gives it (%s): changes of "
@@ -2482,6 +2510,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 			if (r.status == "live") {
 				body.push_back({SetTableStateSql(bind.lake, r.object_id, "", "inactive"), ""});
 				gone.status = "inactive";
+				gone.as_read = false;
 				gone.applied_backup_set.clear();
 				work.tables_changed++;
 			}
@@ -2510,6 +2539,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 			auto gone = r;
 			gone.history = gone_history;
 			gone.status = "dropped";
+			gone.as_read = false;
 			if (r.mode.Archives()) {
 				gone.mode = TableMode();
 				body.push_back({SetModeSql(bind.lake, r.object_id, gone.mode), ""});
@@ -2521,6 +2551,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		followed.insert(m.at_q->object_id);
 		if (m.holds_q) {
 			work.resets_loaded = true;
+			note_as_read(*m.at_q);
 			auto loaded = r;
 			loaded.applied_backup_set.clear();
 			work.after.push_back(std::move(loaded));
@@ -2528,6 +2559,11 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		}
 		if (!m.stays.empty()) {
 			skip(name, m.stays, m.unrecoverable);
+			if (r.as_read && m.lagging && m.own == step.q) {
+				// Loaded ahead of this step as the backup copied it, by a call under 'as_read': Q's copy is what the
+				// lake holds.
+				work.readings.as_read.emplace_back(QualifiedName(m.at_q->schema_name, m.at_q->table_name), m.stays);
+			}
 			// It keeps the version it holds: its own, or the step's P (a lost one too: the next step then cannot find
 			// it and compares its rows). As the registry has it, whatever took its name at the source.
 			RegisteredTable lags;
@@ -2559,6 +2595,9 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		}
 		WarnUnfollowed(m.rule, QualifiedName(m.at_q->schema_name, m.at_q->table_name), m.mode, work.warnings);
 		warn_as_read(*m.at_q, work.warnings);
+		if (r.as_read && !m.at_q->as_read) {
+			work.readings.healed.push_back(QualifiedName(m.at_q->schema_name, m.at_q->table_name));
+		}
 		auto table = *m.at_q;
 		KeepJsonDecisions(r, table);
 		table.history.lake_table = m.history_table;
@@ -2654,6 +2693,8 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		}
 		const auto history_name_after = LakeTableName(bind.lake, r.lake_schema, m.history_table);
 		HistoryLog history_log(history_name_after, stamp);
+		// A comparison finds the source's changes of the step and what the copy has otherwise, not told apart.
+		history_log.compared = m.at_q->as_read ? "'as_read'" : r.as_read ? "'as_read_healed'" : "'reload'";
 		if (m.keep_history) {
 			live_history(table.history, r.history.keep);
 			if (m.lagging && m.own < step.q && r.history.keep) {
@@ -2853,7 +2894,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 					loaded += (loaded.empty() ? "" : ", ") + Column("l", column.lake_name);
 				}
 				history_sql.push_back(HistoryLog(history_table, stamp)
-										  .Added("insert", "NULL", t, loaded,
+										  .Added("insert", t.as_read ? "'as_read'" : "NULL", t, loaded,
 												 LakeTableName(bind.lake, t.schema_name, lake_table) + " AS l"));
 			}
 		}
@@ -2948,7 +2989,7 @@ std::vector<std::string> LoadCommitStatements(const ApplyBindData &bind, const A
 	}
 	statements.push_back(DropLoadingSql(bind.lake, q.backup_set));
 	statements.push_back(
-		InsertImportsSql(bind.lake, {&state.version_rows[step.q]}, "loading", step.p_backup_set, "", {}, -1));
+		InsertImportsSql(bind.lake, {&state.version_rows[step.q]}, "loading", step.p_backup_set, "", {}, -1, {}));
 	statements.push_back(HeadSql(bind.lake, "", !registry.head_row));
 	const auto message = StringUtil::Format("table %s loaded for %s version %lld, backup set %s", load.table, q.kind,
 											static_cast<long long>(q.number), q.backup_set);
@@ -3015,13 +3056,14 @@ std::vector<PlannedStatement> StepStatements(const ApplyBindData &bind, const Ap
 		for (const auto i : step.skipped) {
 			rows.push_back(&state.version_rows[i]);
 		}
-		statements.push_back({InsertImportsSql(bind.lake, rows, "skipped", "", "", {}, -1), ""});
+		statements.push_back({InsertImportsSql(bind.lake, rows, "skipped", "", "", {}, -1, {}), ""});
 	}
-	statements.push_back({InsertImportsSql(bind.lake, {&state.version_rows[step.q]}, "snapshot", step.p_backup_set,
-										   StepTransitionName(step.transition), foreign_snapshots, checked_through),
-						  ""});
+	statements.push_back(
+		{InsertImportsSql(bind.lake, {&state.version_rows[step.q]}, "snapshot", step.p_backup_set,
+						  StepTransitionName(step.transition), foreign_snapshots, checked_through, work.readings),
+		 ""});
 	statements.push_back({HeadSql(bind.lake, q.backup_set, !registry.head_row), ""});
-	statements.push_back({CommitMessageSql(bind.lake, q, state.version_rows[step.q], step), ""});
+	statements.push_back({CommitMessageSql(bind.lake, q, state.version_rows[step.q], step, work.readings), ""});
 	return statements;
 }
 
@@ -3310,6 +3352,13 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 	for (const auto &s : work.skipped) {
 		skipped.push_back(Value::STRUCT(skipped_type, {Value(s.first), Value(s.second)}));
 	}
+	vector<Value> as_read, healed;
+	for (const auto &t : work.readings.as_read) {
+		as_read.push_back(Value::STRUCT(skipped_type, {Value(t.first), Value(t.second)}));
+	}
+	for (const auto &t : work.readings.healed) {
+		healed.push_back(Value(t));
+	}
 	row = {Value::BIGINT(q.number),
 		   Value::UUID(q.backup_set),
 		   Value(q.kind),
@@ -3324,6 +3373,8 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 		   Value::BIGINT(counts[1]),
 		   Value::BIGINT(counts[2]),
 		   Value::LIST(skipped_type, std::move(skipped)),
+		   Value::LIST(skipped_type, std::move(as_read)),
+		   Value::LIST(LogicalType::VARCHAR, std::move(healed)),
 		   Value::LIST(LogicalType::BIGINT, std::move(foreign)),
 		   Value::INTEGER(retries),
 		   Value::INTERVAL(Interval::FromMicro(elapsed))};

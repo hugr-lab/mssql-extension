@@ -1362,7 +1362,8 @@ is applied by D7's comparison at each step that lists it: correct, slower)
    - **A table read as it is is compared with Q at every step, not moved by the feed in between** (D2 had the feed, P and Q
      as read). Copies taken while a page split can hold a row twice: the lake has it once, and a change set that takes one
      of the two away would delete the live row. The price is one read of the table a step while it stays unrecoverable.
-   - **Of a key the copies hold twice, the row of the lowest `_mssql_rid` is taken.** A table with no key keeps both.
+   - **Of a key the copies hold twice, one row is taken, of the lowest `_mssql_rid`**: an arbitrary one of the two, the
+     old values or the new. A table with no key keeps both.
    - Its columns, key and indexes are the copy's (`recovery := false`), its name the version's.
    - **A log version is not read as it is**: its pages are those of its full or differential, so the table lags under
      `as_read` too, until a full or differential. So does a table made in the tail, which has no copy.
@@ -1374,6 +1375,13 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      damaging `adr_on`'s records made none; `ReadingOf` is unit-tested, and a build with every table forced into the state
      gave the source's rows over every committed history that opens without a secret.
    - `accumulate` / `retain` archive what healing removes, dirt included (D7), and a history logs it.
+   - **What was read as it is stays marked** (review of #895): `tables.as_read` is the table's state now, cleared when it
+     is put right. The version's `imports` row keeps `tables_as_read` (name, reason) and `tables_healed` (names), past the
+     snapshot's expiry; the commit's `extra_info` has both when not empty, and the call's row returns them. A history's
+     `_mssql_cause` is `as_read` for a comparison with the copy's rows and `as_read_healed` for the one that puts them
+     right; either holds the source's own changes of the step too, not told apart from what the copy had otherwise. An archived row is told by its `_mssql_deleted_at`, the
+     `backup_finish_date` of that `imports` row: whole seconds, so two versions finished in one second are told apart
+     by a history alone. The registry's version is 5.
    - The tables that lag and move by the feed run after the step's others, by the version each holds; one compared instead
      has no P to hold.
    - A table the listing cannot describe because a catalog table was not recovered (a clustered columnstore's

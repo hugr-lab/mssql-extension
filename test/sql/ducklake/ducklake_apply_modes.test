@@ -761,12 +761,12 @@ UPDATE lake.__mssql_backup.config SET value = '2' WHERE key = 'registry_version'
 statement error
 FROM mssql_backup_apply('src', 'lake');
 ----
-is of layout 2, made by a build before keep_history
+is of layout 2, made by an earlier build
 
 statement error
 FROM mssql_backup_import_status('lake');
 ----
-is of layout 2, made by a build before keep_history
+is of layout 2, made by an earlier build
 
 statement ok
 DETACH lake;

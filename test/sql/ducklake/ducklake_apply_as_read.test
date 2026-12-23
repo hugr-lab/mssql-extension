@@ -125,10 +125,10 @@ statement ok
 SET VARIABLE as_read_at = (SELECT max(snapshot_id) FROM lake.snapshots());
 
 # The next version recovers it: put right whatever the call's policy
-query II
-SELECT version, len(tables_skipped) FROM mssql_backup_apply('s_full', 'lake');
+query IIII
+SELECT version, len(tables_skipped), len(tables_as_read), tables_healed FROM mssql_backup_apply('s_full', 'lake');
 ----
-3	0
+3	0	0	[dbo.changed]
 
 query I
 SELECT count(*) FROM ((FROM lake.dbo.changed) EXCEPT ALL (FROM s_full.dbo.changed AT (VERSION => 3)));
@@ -144,6 +144,22 @@ query III
 SELECT lagging, as_read, reason FROM mssql_backup_import_status('lake') WHERE table_name = 'changed';
 ----
 false	false	NULL
+
+# What was read as it is stays named: in the version's registry row, and in its commit's extra_info, which has neither
+# list for a version without
+query IIII
+SELECT s.snapshot_id, list_transform(i.tables_as_read, lambda t: t.table_name), i.tables_as_read[1].reason LIKE '%an operation of unknown effect%', i.tables_healed FROM lake.__mssql_backup.imports i JOIN mssql_backup_snapshots('s_full') s USING (backup_set_guid) ORDER BY 1;
+----
+1	[]	NULL	[]
+2	[dbo.changed]	true	[]
+3	[]	NULL	[dbo.changed]
+
+query III
+SELECT e->>'$.tables_as_read[0].table_name', (e->>'$.tables_as_read[0].reason') LIKE '%an operation of unknown effect%', e->>'$.tables_healed[0]' FROM (SELECT snapshot_id, commit_extra_info::JSON AS e FROM lake.snapshots() WHERE starts_with(commit_extra_info, '{"backup_set_guid"')) ORDER BY snapshot_id;
+----
+NULL	NULL	NULL
+dbo.changed	true	NULL
+NULL	NULL	dbo.changed
 
 # Every snapshot stays as it was applied
 query I
@@ -229,12 +245,12 @@ DETACH lake;
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/ar4.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar4/');
 
-query II
-SELECT version, len(tables_skipped) FROM mssql_backup_apply('s_both', 'lake', unrecoverable := 'as_read');
+query IIII
+SELECT version, len(tables_skipped), len(tables_as_read), len(tables_healed) FROM mssql_backup_apply('s_both', 'lake', unrecoverable := 'as_read');
 ----
-1	0
-2	0
-3	0
+1	0	0	0
+2	0	1	0
+3	0	1	0
 
 query I
 SELECT count(*) FROM ((FROM lake.dbo.changed) EXCEPT ALL (FROM mssql_backup_scan('s_both', 'dbo', 'changed', version := 3, recovery := false, fuzzy := 'ignore')));
@@ -264,15 +280,60 @@ DETACH lake;
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/ar6.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar6/');
 
-query II
-SELECT version, len(tables_skipped) FROM mssql_backup_apply('s_both', 'lake', step := 'latest', unrecoverable := 'as_read', initial_load := 'per_table');
+query III
+SELECT version, len(tables_skipped), list_transform(tables_as_read, lambda t: t.table_name) FROM mssql_backup_apply('s_both', 'lake', step := 'latest', unrecoverable := 'as_read', initial_load := 'per_table');
 ----
-3	0
+3	0	[dbo.changed]
+
+query I
+SELECT list_transform(tables_as_read, lambda t: t.table_name) FROM lake.__mssql_backup.imports WHERE role = 'snapshot';
+----
+[dbo.changed]
 
 query IIII
 SELECT as_read, key_columns, (SELECT sum(v) FROM lake.dbo.changed), lagging FROM mssql_backup_import_status('lake') WHERE table_name = 'changed';
 ----
 true	[id]	15503	false
+
+statement ok
+DETACH lake;
+
+# Loaded as read ahead of its step by a call that failed on a later table, then a call that skips: the lake holds the
+# version's copy, and the version says so
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar12.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar12/');
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS lake.dbo;
+
+statement ok
+CREATE TABLE lake.dbo.variant_rows (i INTEGER);
+
+statement ok
+SET VARIABLE f2 = (SELECT backup_set_guid::VARCHAR FROM mssql_backup_snapshots('s_full') WHERE snapshot_id = 2);
+
+statement error
+FROM mssql_backup_apply('s_full', 'lake', step := 'latest', until := getvariable('f2'), unrecoverable := 'as_read');
+----
+variant_rows
+
+statement ok
+DROP TABLE lake.dbo.variant_rows;
+
+query III
+SELECT version, list_transform(tables_skipped, lambda t: t.table_name), list_transform(tables_as_read, lambda t: t.table_name) FROM mssql_backup_apply('s_full', 'lake', step := 'latest', until := getvariable('f2'), foreign_writes := 'ignore');
+----
+2	[dbo.changed]	[dbo.changed]
+
+query I
+SELECT sum(v) FROM lake.dbo.changed;
+----
+15503
+
+query II
+SELECT version, tables_healed FROM mssql_backup_apply('s_full', 'lake');
+----
+3	[dbo.changed]
 
 statement ok
 DETACH lake;
@@ -284,17 +345,17 @@ ATTACH 'ducklake:{TEST_DIR}/ar7.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar7/');
 statement ok
 FROM mssql_backup_apply('s_full', 'lake', unrecoverable := 'as_read', keep_history := ['dbo.changed']);
 
-query III
-SELECT dense_rank() OVER (ORDER BY _mssql_lsn), _mssql_op, count(*) FROM lake.dbo.changed__history GROUP BY _mssql_lsn, _mssql_op ORDER BY 1, 2;
+query IIII
+SELECT dense_rank() OVER (ORDER BY _mssql_lsn), _mssql_op, _mssql_cause, count(*) FROM lake.dbo.changed__history GROUP BY _mssql_lsn, _mssql_op, _mssql_cause ORDER BY 1, 2;
 ----
-1	delete	3
-1	insert	3
-1	update_postimage	10
-1	update_preimage	10
-2	delete	3
-2	insert	3
-2	update_postimage	10
-2	update_preimage	10
+1	delete	as_read	3
+1	insert	as_read	3
+1	update_postimage	as_read	10
+1	update_preimage	as_read	10
+2	delete	as_read_healed	3
+2	insert	as_read_healed	3
+2	update_postimage	as_read_healed	10
+2	update_preimage	as_read_healed	10
 
 statement ok
 DETACH lake;
@@ -317,6 +378,13 @@ query I
 SELECT sum(v) FROM lake.dbo.changed WHERE _mssql_deleted_at IS NULL;
 ----
 5050
+
+# Each of them is found by the time of a version that read the table as it is or put it right (these two finished in the
+# same second, so the time alone does not say which)
+query II
+SELECT count(*), count(DISTINCT _mssql_deleted_at) FROM lake.dbo.changed WHERE _mssql_deleted_at IN (SELECT backup_finish_date FROM lake.__mssql_backup.imports WHERE list_contains(tables_healed, 'dbo.changed') OR list_contains(list_transform(tables_as_read, lambda t: t.table_name), 'dbo.changed'));
+----
+6	1
 
 statement ok
 DETACH lake;
