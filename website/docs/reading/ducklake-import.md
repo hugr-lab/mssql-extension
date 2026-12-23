@@ -140,7 +140,7 @@ SELECT * FROM lake.dbo.orders;                                   -- and what it 
   lost. [`keep_history`](#every-change-of-a-table) keeps them, and the values an update replaced: use it as well where
   that matters.
 
-`modes`, `retain` and `keep_history` take the exact names of tables, not patterns, and are remembered, so later calls need
+`modes`, `retain` and `keep_history` take the full names of tables (in any case), not patterns, and are remembered, so later calls need
 not repeat them. A new setting takes effect with the next version applied: a call with nothing to apply refuses it.
 
 :::warning

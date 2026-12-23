@@ -2270,18 +2270,20 @@ cancelled upload's orphan included), and any other key once nothing under it has
 a week. `DONE` is read again before each delete, a whole key loses its `DONE`s before its files,
 and main's runs are never cancelled, so a delete cut short cannot leave a `DONE` whose files are
 gone. The reader is compared with the server's answers reading them from R2 through `s3://`,
-in a build with httpfs linked in statically and curl from vcpkg (`make backup-oracle-build`,
-`test/backup/oracle_vcpkg_manifest.py`): the reader's own I/O path, not a copy. The rows
+in a build with httpfs and DuckLake linked in statically and curl from vcpkg (`make backup-oracle-build`): the
+reader's own I/O path, not a copy. The rows
 (`test/backup/compare_rows.sh`, PR 2d) are compared against the database itself: every quiet full
 set restored on a throwaway server of its version, each table `EXCEPT ALL` both ways through
-`TYPE mssql`, a heap's `_mssql_rid` against `%%physloc%%`.
+`TYPE mssql`, a heap's `_mssql_rid` against `%%physloc%%`. Every chain of backups is applied to a DuckLake too
+(`mssql_backup_apply`, `test/backup/compare_apply.py`, spec 089), and the lake's snapshot of each version compared
+with the database restored to it.
 
 ```mermaid
 flowchart LR
   gen["test/backup/gen/<br/>generate.sh · samples.sql · images.txt"] --> key["key = hash(gen/)"]
   key -->|"no DONE for a version"| make["generate: throwaway SQL Server<br/>backups + RESTORE …ONLY"]
   make -->|"aws s3 cp, DONE last"| r2[("R2 oracle/&lt;key&gt;/&lt;version&gt;/&lt;run&gt;/")]
-  build["build: duckdb + mssql + httpfs (static)"] --> cmp["compare_info.py<br/>mssql_backup_info vs RESTORE"]
+  build["build: duckdb + mssql + httpfs + ducklake (static)"] --> cmp["compare_info.py<br/>mssql_backup_info vs RESTORE"]
   r2 -->|"s3:// through httpfs"| cmp
 ```
 

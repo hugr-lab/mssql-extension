@@ -1,4 +1,4 @@
--- Spec 085 PR 4c-3, review of #612: a history break, for local development only. One table, a full; then
+-- Spec 085 PR 4c-3, review of #612: a history break, for the oracle lane and local development. One table, a full; then
 -- that full restored over the database (WITH REPLACE: a new recovery fork), a row inserted, and a second
 -- full. mssql_backup_snapshots marks the second version's history_break, and mssql_backup_schema_changes
 -- reloads every table across it -- the user's and, since every table is in the catalog model, those of

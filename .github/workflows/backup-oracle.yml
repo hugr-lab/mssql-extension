@@ -36,11 +36,14 @@ on:
     paths:
       - 'src/backup/**'
       - 'src/include/backup/**'
+      - 'src/catalog/backup/**'
+      - 'src/include/catalog/backup/**'
       - 'src/codec/code_page/**'
       - 'src/include/codec/code_page/**'
       - 'extension_config.cmake'
       - 'Makefile'
       - 'scripts/ci/checkout_duckdb.sh'
+      - 'scripts/ci/merged_vcpkg_manifest.sh'
       - 'test/backup/**'
       - 'test/data/backup/**'
       - 'CMakeLists.txt'
@@ -51,11 +54,14 @@ on:
     paths:
       - 'src/backup/**'
       - 'src/include/backup/**'
+      - 'src/catalog/backup/**'
+      - 'src/include/catalog/backup/**'
       - 'src/codec/code_page/**'
       - 'src/include/codec/code_page/**'
       - 'extension_config.cmake'
       - 'Makefile'
       - 'scripts/ci/checkout_duckdb.sh'
+      - 'scripts/ci/merged_vcpkg_manifest.sh'
       - 'test/backup/**'
       - 'test/data/backup/**'
       - 'CMakeLists.txt'
@@ -238,7 +244,7 @@ jobs:
           echo "stored $(ls "${RUNNER_TEMP}/oracle" | wc -l) files under oracle/${{ needs.key.outputs.key }}/${{ matrix.version }}/${run}/"
 
   build:
-    name: Build (httpfs linked in)
+    name: Build (httpfs and DuckLake linked in)
     needs: key
     if: needs.key.outputs.enabled == 'true'
     # 24.04, not ci.yml's 22.04: httpfs returns a unique_ptr<Derived> as unique_ptr<Base>, which
@@ -301,9 +307,12 @@ jobs:
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
         run: |
           # As ci.yml's build, with httpfs's test-only config beside ours and curl in the vcpkg
-          # manifest (make backup-oracle-build), so nothing links the system's libcurl or OpenSSL.
-          python3 -I test/backup/oracle_vcpkg_manifest.py build/backup-oracle-vcpkg
+          # manifest (make backup-oracle-build), so nothing links the system's libcurl or OpenSSL. DuckLake too, at
+          # extension_config.cmake's commit (MSSQL_TEST_DUCKLAKE), for compare_apply.py (spec 089 task 13): the
+          # manifest is both configs' extensions' merged with ours, as ci.yml's build merges it.
           mkdir -p build/release vcpkg_bincache
+          configs="$(pwd)/test/backup/httpfs_extension_config.cmake;$(pwd)/extension_config.cmake"
+          scripts/ci/merged_vcpkg_manifest.sh build/backup-oracle-vcpkg "${configs}" -DMSSQL_TEST_DUCKLAKE=ON
           cd build/release
           cmake -G "Ninja" \
             -DCMAKE_BUILD_TYPE=Release \
@@ -311,14 +320,15 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_TOOLCHAIN_FILE="$(pwd)/../../vcpkg/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_MANIFEST_DIR="$(pwd)/../backup-oracle-vcpkg" \
-            -DDUCKDB_EXTENSION_CONFIGS="$(pwd)/../../test/backup/httpfs_extension_config.cmake;$(pwd)/../../extension_config.cmake" \
+            -DDUCKDB_EXTENSION_CONFIGS="${configs}" \
+            -DMSSQL_TEST_DUCKLAKE=ON \
             -DENABLE_UNITTEST_CPP_TESTS=FALSE \
             ../../duckdb
           cmake --build . --config Release --target duckdb
           ccache -s
-          # Both linked in, and no dynamic curl or OpenSSL beside the static ones.
-          linked=$(./duckdb -noheader -list -c "SELECT count(*) FROM duckdb_extensions() WHERE extension_name IN ('httpfs', 'mssql') AND install_mode = 'STATICALLY_LINKED'")
-          if [ "${linked}" != 2 ]; then echo "::error::httpfs and mssql are not both statically linked (${linked})"; exit 1; fi
+          # All linked in, and no dynamic curl or OpenSSL beside the static ones.
+          linked=$(./duckdb -noheader -list -c "SELECT count(*) FROM duckdb_extensions() WHERE extension_name IN ('httpfs', 'mssql', 'ducklake') AND install_mode = 'STATICALLY_LINKED'")
+          if [ "${linked}" != 3 ]; then echo "::error::httpfs, mssql and ducklake are not all statically linked (${linked})"; exit 1; fi
           if ldd ./duckdb | grep -E 'libcurl|libssl|libcrypto'; then echo "::error::the build links a system curl / OpenSSL"; exit 1; fi
       - name: Prune stale vcpkg binary archives
         if: always()
@@ -342,16 +352,17 @@ jobs:
     # were stored, or one version failing): a version with no DONE fails its own leg, by name.
     if: ${{ always() && needs.key.outputs.enabled == 'true' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
-    # Each version's comparison in four parts, a job each: reads -- mssql_backup_info and the catalog through s3:// --;
-    # rows, log and chain -- compare_rows.sh's PARTS, each on a server of its own, with the change feed and the census of
-    # log record kinds in chain's. One leg doing all four took 49-68 minutes in December 2026 (#835 raised its limit to
+    # Each version's comparison in five parts, a job each: reads -- mssql_backup_info and the catalog through s3:// --;
+    # rows, log, chain and lake -- compare_rows.sh's PARTS, each on a server of its own, with the change feed and the
+    # census of log record kinds in chain's; lake's histories are apart from chain's for the time alone, as both apply
+    # theirs to DuckLakes (spec 089 task 13). One leg doing the first four took 49-68 minutes in December 2026 (#835 raised its limit to
     # 90); in #834's run, 2025's parts took 22, 20, 14 and 14 minutes, and the longest, 2017's reads, 27.
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         version: ${{ fromJSON(needs.key.outputs.versions) }}
-        part: [reads, rows, log, chain]
+        part: [reads, rows, log, chain, lake]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -394,6 +405,8 @@ jobs:
             "s3://${MSSQL_R2_BUCKET_NAME}/oracle/${{ needs.key.outputs.key }}/${{ matrix.version }}"
       # Spec 085 PR 2d: every quiet full set restored on a server of its version (images.txt's, by
       # digest) and its tables compared with mssql_backup_scan through TYPE mssql (compare_rows.sh).
+      # Its chain and lake parts also apply every chain to DuckLakes and compare each version's snapshot with the same restored
+      # database (compare_apply.py, spec 089 task 13).
       - name: mssql_backup_scan against RESTORE + TYPE mssql (compare_rows.sh's ${{ matrix.part }})
         if: ${{ !cancelled() && matrix.part != 'reads' }}
         env:
@@ -409,7 +422,7 @@ jobs:
           # encoded against its compression information -- and compared with the server's bytes (the writer and the
           # PAGE encoder recovery renders pages with), on every version.
           MSSQL_TEST_BACKUP_CD_ROUNDTRIP: "1"
-          # This job's part of compare_rows.sh: the lists of the other two are emptied.
+          # This job's part of compare_rows.sh: the lists of the others are emptied.
           PARTS: ${{ matrix.part }}
         run: |
           export AWS_ACCESS_KEY_ID="${MSSQL_R2_ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${MSSQL_R2_ACCESS_SECRET_KEY}" \
