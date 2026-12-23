@@ -495,8 +495,9 @@ public:
 		earlier_key_ = std::move(key);
 		earlier_named_ = named;
 	}
-	//! For a log backup over `base`: the base's DEK when it is another than this backup's, else the base's earlier one,
-	//! as one only likely.
+	//! For a log backup over `base`, after FindKeyFlag: the base's DEK when it is another than this backup's, as
+	//! one only likely; else the base's earlier one, as sure as the base is of it, and the base's flag where this
+	//! backup told none.
 	void TakeEarlierPageKeyOf(const PageIndex &base);
 	const std::shared_ptr<const ContentKey> &PageKey() const {
 		return page_key_;

@@ -854,8 +854,8 @@ static void ApplyTde(PageIndex &index, const OpenPagesOptions &options, const st
 //! REGENERATE holds pages under both DEKs. Its boot page keeps the earlier one under the new one, 64 bytes at 1372,
 //! their length at 1448 (2019, 2022 and 2025, every pair of AES lengths; the server starts no second change before the
 //! first ends, error 33110, so there are never three). A log backup carries no boot page: the DEK before its own is the
-//! one its base (`log_base`, the version before it on its path) had, or had before the same one; nothing names it, so
-//! only a page's checksum proves it.
+//! one its base (`log_base`, the version before it on its path) had, or had before the same one; under another
+//! DEK nothing names it, so only a page's checksum proves it.
 static void ApplyEarlierDek(PageIndex &index, const PageIndex *log_base) {
 	static constexpr size_t WRAPPED_LENGTH_AT = 912 + 24;
 	static constexpr size_t EARLIER_AT = 1372;

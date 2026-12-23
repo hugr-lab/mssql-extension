@@ -130,44 +130,56 @@ static void RotatedDek(const PrivateKey &enc_key) {
 //! (tde_regenerate): its pages of both flags read, and what is refused.
 static void EarlierDek(const PrivateKey &tde_key) {
 	const auto bytes = Load("test/data/backup/tde_regenerate/tde_regenerate_full.bak");
-	auto pages = [&](const std::vector<uint8_t> &file_bytes, int with, uint8_t flag) {
-		MemoryAccess file("regenerate", file_bytes.data(), file_bytes.size());
-		PageIndex index = BuildPageIndex(file, WalkMtf(file), true);
-		std::vector<uint8_t> boot, out;
-		index.ReadPage(1, 9, boot, true);
-		uint32_t wrapped = 0;
-		std::memcpy(&wrapped, boot.data() + 936, 4);
-		auto dek = std::make_shared<ContentKey>(UnwrapContentKey(tde_key, boot.data() + 940, wrapped, "regenerate"));
-		ContentKey earlier;
-		Check(UnwrapEarlierDek(*dek, boot.data() + 1372, 64, earlier) && earlier.algorithm == KeyAlgorithm::Aes256 &&
-				  dek->algorithm == KeyAlgorithm::Aes128,
-			  "regenerate: the boot page's earlier DEK, AES-256 under the AES-128 one");
-		ContentKey none;
-		Check(!UnwrapEarlierDek(earlier, boot.data() + 1372, 64, none) && none.key.empty() &&
-				  !UnwrapEarlierDek(*dek, boot.data() + 1372, 48, none) &&
-				  !UnwrapEarlierDek(*dek, boot.data() + 1356, 64, none),
-			  "regenerate: another key, length or place gives none");
-		index.SetPageKey(dek);
-		if (with != 3) {
-			index.FindKeyFlag();  // 3: as a backup carrying none of the allocation pages that tell the flag
-		}
-		if (with) {
-			index.SetEarlierPageKey(std::make_shared<const ContentKey>(std::move(earlier)), with == 1);
-		}
-		// Every page of the flag, read; those that are not.
-		std::pair<size_t, size_t> read(0, 0);
-		std::set<uint32_t> ids;
-		for (size_t at = 0; at + PAGE_SIZE <= file_bytes.size(); at += 512) {
-			uint32_t id = 0;
-			std::memcpy(&id, &file_bytes[at + 32], 4);
-			if (file_bytes[at] == 1 && (file_bytes[at + 5] & 0x0C) == flag && file_bytes[at + 36] == 1 &&
-				file_bytes[at + 37] == 0 && id < 200000 && file_bytes[at + 1] < 20 && ids.insert(id).second) {
-				const std::string error = ErrorOf([&]() { index.ReadPage(1, id, out, true); });
-				(error.empty() ? read.first : read.second)++;
+	std::function<std::pair<size_t, size_t>(const std::vector<uint8_t> &, int, uint8_t)> pages =
+		[&](const std::vector<uint8_t> &file_bytes, int with, uint8_t flag) {
+			MemoryAccess file("regenerate", file_bytes.data(), file_bytes.size());
+			PageIndex index = BuildPageIndex(file, WalkMtf(file), true);
+			std::vector<uint8_t> boot, out;
+			index.ReadPage(1, 9, boot, true);
+			uint32_t wrapped = 0;
+			std::memcpy(&wrapped, boot.data() + 936, 4);
+			auto dek =
+				std::make_shared<ContentKey>(UnwrapContentKey(tde_key, boot.data() + 940, wrapped, "regenerate"));
+			ContentKey earlier;
+			Check(UnwrapEarlierDek(*dek, boot.data() + 1372, 64, earlier) &&
+					  earlier.algorithm == KeyAlgorithm::Aes256 && dek->algorithm == KeyAlgorithm::Aes128,
+				  "regenerate: the boot page's earlier DEK, AES-256 under the AES-128 one");
+			ContentKey none;
+			Check(!UnwrapEarlierDek(earlier, boot.data() + 1372, 64, none) && none.key.empty() &&
+					  !UnwrapEarlierDek(*dek, boot.data() + 1372, 48, none) &&
+					  !UnwrapEarlierDek(*dek, boot.data() + 1356, 64, none),
+				  "regenerate: another key, length or place gives none");
+			index.SetPageKey(dek);
+			if (with < 3) {
+				index.FindKeyFlag();  // 3, 4: as a backup carrying none of the allocation pages that tell the flag
 			}
-		}
-		return read;
-	};
+			PageIndex base = BuildPageIndex(file, WalkMtf(file), true);
+			if (with == 5) {  // a log backup's, over one under the DEK before
+				base.SetPageKey(std::make_shared<const ContentKey>(std::move(earlier)));
+				base.FindKeyFlag();
+				index.TakeEarlierPageKeyOf(base);
+			} else if (with == 4) {	 // over one under the same DEK
+				base.SetPageKey(dek);
+				base.FindKeyFlag();
+				base.SetEarlierPageKey(std::make_shared<const ContentKey>(std::move(earlier)), true);
+				index.TakeEarlierPageKeyOf(base);
+			} else if (with) {
+				index.SetEarlierPageKey(std::make_shared<const ContentKey>(std::move(earlier)), with == 1);
+			}
+			// Every page of the flag, read; those that are not.
+			std::pair<size_t, size_t> read(0, 0);
+			std::set<uint32_t> ids;
+			for (size_t at = 0; at + PAGE_SIZE <= file_bytes.size(); at += 512) {
+				uint32_t id = 0;
+				std::memcpy(&id, &file_bytes[at + 32], 4);
+				if (file_bytes[at] == 1 && (file_bytes[at + 5] & 0x0C) == flag && file_bytes[at + 36] == 1 &&
+					file_bytes[at + 37] == 0 && id < 200000 && file_bytes[at + 1] < 20 && ids.insert(id).second) {
+					const std::string error = ErrorOf([&]() { index.ReadPage(1, id, out, true); });
+					(error.empty() ? read.first : read.second)++;
+				}
+			}
+			return read;
+		};
 	const auto now = pages(bytes, 1, 0x04), before = pages(bytes, 1, 0x08);
 	Check(now.first > 100 && now.second == 0 && before.first > 50 && before.second == 0,
 		  "regenerate: " + std::to_string(now.first) + " pages under the DEK and " + std::to_string(before.first) +
@@ -188,6 +200,24 @@ static void EarlierDek(const PrivateKey &tde_key) {
 	Check(named.first == before.first && named.second == 0 && guess.first == 0,
 		  "regenerate: pages with no checksum read under the DEK the backup names, never under a likely one");
 	Check(pages(unchecked, 3, 0x08).first == 0, "regenerate: no checksum and the flag not told, refused");
+	auto none_checked = unchecked;
+	for (size_t at = 0; at + PAGE_SIZE <= none_checked.size(); at += 512) {
+		if (none_checked[at] == 1 && (none_checked[at + 5] & 0x0C) == 0x04 && none_checked[at + 1] < 20 &&
+			none_checked[at + 36] == 1) {
+			none_checked[at + 5] &= static_cast<uint8_t>(~0x02);
+		}
+	}
+	const auto after = pages(none_checked, 4, 0x04), under_named = pages(none_checked, 4, 0x08);
+	Check(pages(none_checked, 3, 0x04).first == 0 && after == now && under_named.first == before.first &&
+			  under_named.second == 0,
+		  "regenerate: a log backup's pages with no checksum, their flag and the earlier DEK told by the backup under "
+		  "it: both DEKs' read (" +
+			  std::to_string(after.first) + " and " + std::to_string(under_named.first) + ")");
+	Check(pages(none_checked, 5, 0x04).first == 0 && pages(none_checked, 5, 0x08).first == 0 &&
+			  pages(bytes, 5, 0x04) == now && pages(bytes, 5, 0x08) == before,
+		  "regenerate: over a backup under another DEK no flag is taken: read by checksum alone");
+	Check(pages(bytes, 4, 0x04) == now && pages(bytes, 4, 0x08) == before,
+		  "regenerate: with checksums, both DEKs' pages read by that flag");
 	auto both = unchecked;
 	for (size_t at = 0; at + PAGE_SIZE <= both.size(); at += 512) {
 		if (both[at] == 1 && (both[at + 5] & 0x0C) == 0x08 && both[at + 1] < 20 && both[at + 36] == 1) {

@@ -2490,7 +2490,12 @@ void PageIndex::TakeEarlierPageKeyOf(const PageIndex &base) {
 	}
 	const SecretBytes &own = page_key_->key, &other = base.page_key_->key;
 	const bool same = own.size() == other.size() && std::memcmp(own.data(), other.data(), own.size()) == 0;
-	SetEarlierPageKey(same ? base.earlier_key_ : base.page_key_, false);
+	// Under the base's DEK, the one before it is the base's to name; under another, two changes may lie between.
+	SetEarlierPageKey(same ? base.earlier_key_ : base.page_key_, same && base.earlier_named_);
+	if (same && !key_flag_) {
+		// A DEK's pages keep their flag, a change gives the new one's the other (2019 and 2025, measured).
+		key_flag_ = base.key_flag_;
+	}
 }
 
 void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const {

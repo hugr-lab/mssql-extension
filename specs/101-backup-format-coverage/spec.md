@@ -1207,16 +1207,23 @@ backup taken meanwhile holds pages under both DEKs, told apart by `m_flagBits` 0
 - A log backup with bulk-loaded extents carries no boot page. Its file list named the DEK of its pages, but for some
   pages of the same extents still under the other one (2019: 47 beside 1,002). Newly loaded pages are under the new DEK
   once the scan passed the file's allocation pages.
+- **A DEK's pages keep their flag, and the next DEK's have the other** (2019 and 2025, after four finished changes,
+  PAGE_VERIFY NONE and TORN_PAGE_DETECTION): 0x08, 0x04, 0x08, and 0x08 again after two changes between two backups.
+- **A log backup with bulk-loaded extents carried extent 0 of file 1**, its GAM, SGAM, DCM and BCM pages, in all 24
+  looked at, with the load in another file too: its own flag is told. A compressed backup's pages carry no flag (E4c).
 
 **As built.**
 - `UnwrapEarlierDek` (`backup_crypto`) and `ApplyEarlierDek` (`backup_opened`): the current DEK gives the earlier one, so
   no other secret is asked for. Bytes that are no key blob give none, and such a page is refused as before.
 - `PageIndex::DecryptPage` takes the DEK of the page's flag; where the flags are not told apart, the one whose checksum
   holds. For a log backup the earlier DEK is that of the version before it on its path, or the one before that when both
-  have the same; nothing names it, so it is used on a page with a checksum only. A page neither its flag nor a checksum
-  tells the DEK of is refused.
+  have the same; under another DEK nothing names it, so it is used on a page with a checksum only. A page neither its flag nor a checksum
+  tells the DEK of is refused. A log backup under the DEK of the version before it is as sure of the earlier one as that
+  version is, and takes its flag, where known, when it told none of its own (review of #902; such a log was not seen):
+  a page of its with no checksum is then read, not refused because of a change that ended long ago.
 
-**Checked.** Rows equal to `RESTORE`'s, the full and the differential over it, on 2019 and 2025, and the same values from
+**Checked.** After finished changes and with no checksums (review of #902), every one of six versions of three databases
+on 2019 and 2025 (two fulls, four bulk-logged logs, two of them after another change) has the server's count and sums. Rows equal to `RESTORE`'s, the full and the differential over it, on 2019 and 2025, and the same values from
 2022's committed sample (`tde_regenerate`); a full 12 % into the scan of 1.8 million rows (2022): count and sum the
 server's. A bulk load of 40,000 rows in a log backup during the change, on 2019 and 2025: count and sums the server's; the
 old DEK's pages in that log (7 in 2019's) were no live table's, so a live row under a log's earlier DEK is covered by the
