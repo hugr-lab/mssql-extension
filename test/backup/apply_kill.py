@@ -50,10 +50,11 @@ class Run:
         options = f"DATA_PATH {sql_string(path + '_files/')}, DATA_INLINING_ROW_LIMIT {self.limit}"
         return f"ATTACH {sql_string('ducklake:' + path + '.ducklake')} AS {alias} ({options}{', READ_ONLY' if read_only else ''});\n"
 
-    def command(self, name, until=None):
+    def command(self, name, until=None, kept=None):
         more = f", until := {sql_string(until)}" if until else ""
-        if self.kept:
-            names = "[" + ", ".join(sql_string(n) for n in self.kept) + "]"
+        kept = self.kept if kept is None else kept
+        if kept:
+            names = "[" + ", ".join(sql_string(n) for n in kept) + "]"
             more += (f", modes := map_from_entries(list_transform({names}, lambda n: {{'k': n, 'v': 'accumulate'}})), "
                      f"keep_history := {names}")
         sql = (f"SET memory_limit = '4GB'; SET threads = 4;\n{self.attach(name, 'lake', False)}"
@@ -62,8 +63,8 @@ class Run:
                f"{more})) TO {sql_string(os.path.join(self.directory, 'applied.json'))} (FORMAT json, ARRAY true);\n")
         return [self.args.duckdb, "-no-init", "-bail", "-batch", "-c", sql]
 
-    def start(self, name, until=None):
-        return subprocess.Popen(self.command(name, until), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    def start(self, name, until=None, kept=None):
+        return subprocess.Popen(self.command(name, until, kept), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                                 start_new_session=True)
 
     def query(self, sql, *attached):
@@ -85,9 +86,16 @@ class Run:
         return out
 
 
-def undisturbed(run, name, until=None):
+def names_by(run, snapshots):
+    """The tables a lake's registry names at these snapshots: a call may give a mode to no table past its `until`."""
+    at = " UNION ".join(f"SELECT schema_name || '.' || table_name AS n FROM lake.__mssql_backup.tables "
+                        f"AT (VERSION => {s})" for s in snapshots)
+    return [r["n"] for r in run.query(f"FROM ({at}) ORDER BY 1", ("whole", "lake"))]
+
+
+def undisturbed(run, name, until=None, kept=None):
     started = time.monotonic()
-    p = run.start(name, until)
+    p = run.start(name, until, kept)
     err = p.communicate()[1]
     if p.returncode:
         raise RuntimeError(f"an undisturbed run: {err.strip()[-600:]}")
@@ -158,7 +166,8 @@ def one_way(args, load, limit, kept, rng):
                 held = []
             further = len(versions) * min(killed, args.kills - 1) // args.kills
             if not from_empty and sum(1 for c in held if c[1]) < further:
-                undisturbed(run, "cut", versions[further - 1])
+                kept_by = names_by(run, [n for n, s, _ in reference if s][:further]) if kept else None
+                undisturbed(run, "cut", versions[further - 1], kept_by)
                 held = run.commits("cut")
             p = run.start("cut")
             try:
