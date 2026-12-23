@@ -138,6 +138,9 @@ struct BackupSetHeader {
 	uint64_t recorded_backup_size = 0;
 	Lsn first_lsn;
 	Lsn last_lsn;
+	//! Spec 090 C5: a log backup opened to a point in time has the LSN of the record it stops at as its last_lsn, and
+	//! its own LastLSN here; zero when it is read whole.
+	Lsn whole_last_lsn;
 	Lsn checkpoint_lsn;
 	Lsn database_backup_lsn;
 	MtfDate database_creation_date;

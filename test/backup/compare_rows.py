@@ -224,6 +224,9 @@ def main():
     parser.add_argument("--version", type=int, default=0,
                         help="spec 090 C4: a version of the history the files make (version := n; its log versions "
                              "with --recovery), the backup then every file of a chain, comma-separated")
+    parser.add_argument("--as-of", default="",
+                        help="spec 090 C5: a time of the history the files make (as_of := t, with --recovery), the "
+                             "database RESTOREd WITH STOPAT = t")
     parser.add_argument("--log", default="",
                         help="compare the backup's log with fn_dump_dblog over these server paths (comma-separated)")
     parser.add_argument("--geometry-as", default="",
@@ -273,6 +276,8 @@ def main():
         opts += f", diff_position := {args.diff_position}"
     if args.version:
         opts += f", version := {args.version}"
+    if args.as_of:
+        opts += f", as_of := TIMESTAMP {sql_string(args.as_of)}"
     # A table's status is checked from the listing; its scan reads it whatever the status (no WARNING in the output).
     scan_opts = opts + (", fuzzy := 'ignore'" if args.fuzzy else "")
     if args.recovery:

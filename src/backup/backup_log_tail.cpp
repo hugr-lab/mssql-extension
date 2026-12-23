@@ -839,6 +839,35 @@ std::unique_ptr<InOrderReads> StripedLog::ReadInOrder(uint64_t from, uint64_t to
 	return std::unique_ptr<InOrderReads>(new StripedReadsAhead(*this, from, to));
 }
 
+bool TransactionTime(const LogRecord &record, int64_t &ticks) {
+	size_t at;
+	if (record.op == log_op::BEGIN_XACT) {
+		at = 40;
+	} else if (record.op == log_op::COMMIT_XACT || record.op == log_op::ABORT_XACT) {
+		at = 24;
+	} else {
+		return false;
+	}
+	if (record.fixed_length < at + 8 || record.length < at + 8) {
+		return false;
+	}
+	uint32_t time = 0, days = 0;
+	for (size_t i = 0; i < 4; i++) {
+		time |= static_cast<uint32_t>(record.bytes[at + i]) << (8 * i);
+		days |= static_cast<uint32_t>(record.bytes[at + 4 + i]) << (8 * i);
+	}
+	ticks = static_cast<int64_t>(static_cast<int32_t>(days)) * 24 * 3600 * 300 + time;
+	return true;
+}
+
+StopKind StopsAt(const LogRecord &record, int64_t ticks) {
+	int64_t time;
+	if (!TransactionTime(record, time) || time < ticks) {
+		return StopKind::None;
+	}
+	return record.op == log_op::COMMIT_XACT && time == ticks ? StopKind::After : StopKind::Before;
+}
+
 std::vector<LogElement> RowLogElements(const LogRecord &record, const std::string &where) {
 	std::vector<LogElement> elements;
 	const size_t fixed = record.fixed_length;

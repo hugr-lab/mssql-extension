@@ -483,7 +483,7 @@ private:
 
 // What a redo stage begins and ends with, and its form's version: a stage of another form is not read.
 constexpr uint32_t STAGE_MAGIC = 0x53324332;  // "2C2S"
-constexpr uint32_t STAGE_FORM = 3;
+constexpr uint32_t STAGE_FORM = 4;
 
 class Recovery {
 	friend void backup::RedoRowRecord(RecoveredPage &page, const LogRecord &r, const RecoveryUnit &unit);
@@ -1022,6 +1022,8 @@ public:
 			w.Put(p.rowset);
 			w.PutLsn(p.lsn);
 			w.Put(p.transaction);
+			w.PutLsn(p.previous);
+			w.PutLsn(p.rolled_back);
 		}
 		w.Put<uint64_t>(failed_from_.size());
 		for (const auto &e : failed_from_) {
@@ -1186,6 +1188,8 @@ public:
 			p.rowset = in.Get<uint64_t>();
 			p.lsn = in.GetLsn();
 			p.transaction = in.Get<uint64_t>();
+			p.previous = in.GetLsn();
+			p.rolled_back = in.GetLsn();
 			pending_bases_.push_back(p);
 		}
 		for (uint64_t n = in.Count(); n; n--) {
@@ -2270,6 +2274,10 @@ private:
 			if (offset >= row_count_at_ + 8 || offset + size <= row_count_at_) {
 				return;	 // not its count
 			}
+			if (r.flags & LogRecord::COMPENSATION) {
+				NoteRowCountRolledBack(r);	// it carries no key element
+				return;
+			}
 			try {
 				const auto els = RowLogElements(r, "a sysrowsets row changed");
 				if (els.size() > 2 && els[2].length >= 9) {
@@ -2283,7 +2291,7 @@ private:
 			// A change undone at this LastLSN (a TRUNCATE left open): the count it set does not stand here. Kept for a
 			// later version built over this one's stage, which reads the transaction's end and none of these records
 			// again: FinishLoggedRows decides it at each LastLSN (review of #827).
-			pending_bases_.push_back(PendingBase{rowset, r.lsn, r.transaction});
+			pending_bases_.push_back(PendingBase{rowset, r.lsn, r.transaction, r.previous, Lsn()});
 			return;
 		}
 		if (rowset) {
@@ -2291,6 +2299,39 @@ private:
 			if (base.IsZero() || Less(base, r.lsn)) {
 				base = r.lsn;
 			}
+			if (r.op == log_op::MODIFY_ROW && r.transaction && r.fixed_length >= 60) {
+				ended_bases_.push_back(PendingBase{rowset, r.lsn, r.transaction, r.previous, Lsn()});
+			}
+		}
+	}
+
+	// A rollback's record (to a savepoint, a statement's, a whole transaction's) that gives a rowset's count back: the
+	// count as it stood before the change it undoes, the one whose previous record is the one undone next. What a
+	// checkpoint set between the two is gone, so the base is the change again.
+	void NoteRowCountRolledBack(const LogRecord &r) {
+		for (auto it = pending_bases_.rbegin(); it != pending_bases_.rend(); ++it) {
+			if (it->transaction == r.transaction && it->rolled_back.IsZero() && SameLsn(it->previous, r.previous)) {
+				it->rolled_back = r.lsn;  // decided at LastLSN (FinishLoggedRows)
+				return;
+			}
+		}
+		for (auto it = ended_bases_.rbegin(); it != ended_bases_.rend(); ++it) {
+			if (it->transaction == r.transaction && it->rolled_back.IsZero() && SameLsn(it->previous, r.previous)) {
+				it->rolled_back = r.lsn;
+				LowerRowCountBase(it->rowset, it->lsn);
+				return;
+			}
+		}
+	}
+
+	static bool SameLsn(const Lsn &a, const Lsn &b) {
+		return !Less(a, b) && !Less(b, a);
+	}
+
+	void LowerRowCountBase(uint64_t rowset, const Lsn &to) {
+		auto base = state_.row_count_base.find(rowset);
+		if (base != state_.row_count_base.end() && Less(to, base->second)) {
+			base->second = to;
 		}
 	}
 
@@ -2340,14 +2381,26 @@ private:
 		// version over an earlier one's stage), by the same rule as NoteRowCountSet's.
 		for (const auto &p : pending_bases_) {
 			if (BegunOpen(p.transaction)) {
-				continue;  // still open here: undone
+				continue;  // still open here: undone, below
 			}
 			auto &base = state_.row_count_base[p.rowset];
 			if (base.IsZero() || Less(base, p.lsn)) {
 				base = p.lsn;
 			}
 		}
+		// Spec 090 C5 (chain_open_ddl read inside its second log backup): one undone -- by the transaction's own
+		// rollback, or here, as it is open -- gives the count back as it stood at that record, whatever a checkpoint
+		// set between it and its undo: the base is that record. The transaction holds the table (a TRUNCATE's lock), so
+		// what is logged between the two is its own, undone with it. A base after its rollback stands.
+		for (const auto &p : pending_bases_) {
+			auto base = state_.row_count_base.find(p.rowset);
+			if (base != state_.row_count_base.end() &&
+				(p.rolled_back.IsZero() ? BegunOpen(p.transaction) : Less(base->second, p.rolled_back))) {
+				LowerRowCountBase(p.rowset, p.lsn);
+			}
+		}
 		pending_bases_.clear();
+		ended_bases_.clear();
 		for (const auto &l : logged_rows_) {
 			if (BegunOpen(l.transaction)) {
 				auto set = state_.row_count_base.find(l.rowset);
@@ -3612,8 +3665,12 @@ private:
 		uint64_t rowset;
 		Lsn lsn;
 		uint64_t transaction;
+		Lsn previous;	  //!< its transaction's record before it
+		Lsn rolled_back;  //!< the rollback's record that undid it, zero for none
 	};
 	std::vector<PendingBase> pending_bases_;
+	//! The same of transactions that ended by LastLSN, whose rollback may still give the count back (this run's only).
+	std::vector<PendingBase> ended_bases_;
 	std::unordered_map<uint64_t, std::vector<HeldRecord>> held_;
 	std::unordered_set<uint64_t> held_units_;  // the units an open transaction's record was held for (NoteMoves)
 	//! Where the tail's splits moved each planned clustered unit's rows (unit -> key -> pages, in LSN order): what undo

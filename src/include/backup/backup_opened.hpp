@@ -532,6 +532,11 @@ public:
 	//! cache holds the entry, whose estimate counts them (Reweigh), it is the cache's reservation. An entry not
 	//! cached keeps them for its life.
 	void ReleaseReservations() const;
+	//! Spec 090 C5: the first record a STOPAT of `ticks` (1/300 s since 1900-01-01) leaves out of this log backup's
+	//! log, looked for from `from` on (StopsAt), into `stop` -- its LastLSN when that is past its last record --; false
+	//! when the STOPAT does not stop in it. The log is read up to it, through the statement's files bound to the
+	//! thread; the answers are kept.
+	bool FindStop(ClientContext &context, int64_t ticks, const Lsn &from, Lsn &stop) const;
 	//! Whether the entry still holds a stage's memory reserved (ReleaseReservations not yet called).
 	bool HoldsReservations() const;
 	//! The tables' D11 status over this backup's tail and its own pages, kept per unit (FuzzinessMemo).
@@ -620,6 +625,9 @@ private:
 	mutable std::shared_ptr<const SpilledBytes> redo_stage_;
 	//! Spec 090 C2a: a log version's path merged (ChainMap), built once and kept, its memory reserved with it.
 	const LogMap &ChainMap(ClientContext &context, const std::vector<const OpenedBackup *> &path) const;
+	//! Spec 090 C5: FindStop's answers, by the time and where it began (zero: no stop).
+	mutable std::mutex stops_lock_;
+	mutable std::map<std::string, Lsn> stops_;
 	mutable std::mutex chain_lock_;
 	mutable std::unique_ptr<LogMap> chain_map_;
 	//! Under accelerated database recovery, the transactions its state is without (TailBounds::undone), of its path's
@@ -792,6 +800,8 @@ struct AttachedBackup {
 struct LogStep {
 	std::vector<std::string> paths;
 	uint32_t position = 1;
+	//! Spec 090 C5: the record it is read up to, left out (HistoryVersion::stop); zero for the whole log.
+	Lsn stop;
 };
 using LogSteps = std::vector<LogStep>;
 
@@ -841,6 +851,16 @@ bool StrictLayoutOf(ClientContext &context, const BackupAt &at);
 //! there is none: a number out of range, a time before the first version finished, another unit.
 uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext> context, const BackupAt &at,
 						const std::string &what);
+
+//! Spec 090 C5: the state `at` names in `history`: ResolveVersion's version, but for a TIMESTAMP under recovery (a
+//! history whose log versions are read) the state at that time -- RESTORE's STOPAT, PointAt --, its log backups
+//! searched for it through files opened now under `strict_layout`. A state that is not the time's own is said by a
+//! WARNING.
+//! `inexact`: set when the files do not reach the time (the WARNING).
+HistoryVersion ResolveState(ClientContext &context, const BackupHistory &history, const BackupAt &at,
+							const std::string &what, bool strict_layout, bool *inexact = nullptr);
+//! The log backups of `version` in path order, its last to its stop.
+LogSteps LogStepsOf(const BackupHistory &history, const HistoryVersion &version);
 
 //! `opened`, the backup of `version` opened after the history was read, is the history's: the same
 //! files (path, size, version tag) and backup sets. An InvalidInputException naming the file and the

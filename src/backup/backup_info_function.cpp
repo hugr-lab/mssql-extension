@@ -238,7 +238,7 @@ std::vector<Value> InfoRow(const OpenedHeaders &opened) {
 	row.push_back(Value::BOOLEAN(set.is_copy_only));
 	row.push_back(GuidValue(set.backup_set_guid));
 	row.push_back(LsnValue(set.first_lsn));
-	row.push_back(LsnValue(set.last_lsn));
+	row.push_back(LsnValue(set.whole_last_lsn.IsZero() ? set.last_lsn : set.whole_last_lsn));
 	row.push_back(LsnValue(set.checkpoint_lsn));
 	row.push_back(LsnValue(set.database_backup_lsn));
 	const bool differential = set.kind == BackupKind::Differential;

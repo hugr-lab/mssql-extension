@@ -50,8 +50,9 @@ using mssql::backup::CatalogTable;
 
 MSSQLBackupCatalog::MSSQLBackupCatalog(AttachedDatabase &db, std::string name,
 									   std::shared_ptr<const BackupHistory> history, mssql::backup::BackupAt default_at,
-									   uint64_t default_version, std::shared_ptr<const AttachedBackup> default_backup,
-									   Opener opener, Reader reader, mssql::backup::TypeFormOptions form_options)
+									   mssql::backup::HistoryVersion default_state,
+									   std::shared_ptr<const AttachedBackup> default_backup, Opener opener,
+									   Reader reader, mssql::backup::TypeFormOptions form_options)
 	: Catalog(db), name_(std::move(name)), opener_(std::move(opener)), reader_(std::move(reader)) {
 	form_options_ = std::move(form_options);  // before the first state's tables are built, below
 	// The file functions on the catalog's name as its own table functions (DuckLake's `db.snapshots()`),
@@ -120,10 +121,15 @@ MSSQLBackupCatalog::MSSQLBackupCatalog(AttachedDatabase &db, std::string name,
 	}
 	auto versions = std::make_shared<Versions>();
 	versions->history = std::move(history);
-	versions->default_version = default_version;
-	const auto &chosen = versions->history->versions[default_version - 1];
+	versions->default_version = default_state.number;
+	versions->default_state = std::move(default_state);
+	const auto &chosen = versions->default_state;
 	if (default_at.IsSet()) {
 		pinned_ = Identity(*versions->history, chosen);
+		if (chosen.IsPoint()) {
+			pinned_history_ = versions->history;
+			pinned_point_ = chosen;
+		}
 	}
 	states_[StateKey(*versions->history, chosen)] = std::shared_ptr<State>(MakeState(std::move(default_backup)));
 	versions_ = std::move(versions);
@@ -153,6 +159,9 @@ std::string MSSQLBackupCatalog::StateKey(const BackupHistory &history, const mss
 	for (const auto log : version.logs) {
 		key += '\x1e' + of(log);
 	}
+	if (version.IsPoint()) {
+		key += "\x1cstop=" + version.stop.ToDecimal();	// spec 090 C5
+	}
 	return key;
 }
 
@@ -181,6 +190,10 @@ std::string MSSQLBackupCatalog::StateKey(const AttachedBackup &backup) {
 	std::string key = data->Base() ? of(*data->Base()) + '\x1d' + of(*data) : of(*data);
 	for (auto it = logs.rbegin(); it != logs.rend(); ++it) {
 		key += '\x1e' + of(**it);
+	}
+	const auto &last = backup.backup->Headers().Set();
+	if (!last.whole_last_lsn.IsZero()) {
+		key += "\x1cstop=" + last.last_lsn.ToDecimal();	 // spec 090 C5: read to a point in time
 	}
 	return key;
 }
@@ -240,15 +253,14 @@ std::string MSSQLBackupCatalog::Pin(ClientContext &context, const mssql::backup:
 	// and its key taken from the same versions -- a refresh between two reads could leave the key in none
 	// of them (review of #580's merge).
 	const auto versions = CurrentVersions();
-	const auto number = Resolve(*versions, &context, at);
-	StateOf(&context, *versions, number, at.strict_layout);
-	return StateKey(*versions->history, versions->history->versions[number - 1]);
+	const auto chosen = Resolve(versions, &context, at);
+	StateOf(&context, *versions, chosen, at.strict_layout);
+	return StateKey(*versions->history, chosen);
 }
 
 std::shared_ptr<MSSQLBackupCatalog::State> MSSQLBackupCatalog::DefaultState() const {
 	std::lock_guard<std::mutex> guard(lock_);
-	const auto &history = *versions_->history;
-	return states_.at(StateKey(history, history.versions[versions_->default_version - 1]));
+	return states_.at(StateKey(*versions_->history, versions_->default_state));
 }
 
 unique_ptr<MSSQLBackupCatalog::State> MSSQLBackupCatalog::MakeState(std::shared_ptr<const AttachedBackup> backup) {
@@ -282,10 +294,10 @@ unique_ptr<MSSQLBackupCatalog::State> MSSQLBackupCatalog::MakeState(std::shared_
 }
 
 std::shared_ptr<MSSQLBackupCatalog::State> MSSQLBackupCatalog::StateOf(optional_ptr<ClientContext> context,
-																	   const Versions &versions, uint64_t version,
+																	   const Versions &versions,
+																	   const mssql::backup::HistoryVersion &entry,
 																	   int8_t call_layout) {
 	const auto &history = *versions.history;
-	const auto &entry = history.versions[version - 1];
 	const std::string key = StateKey(history, entry);
 	optional_ptr<MSSQLBackupQueryStates> query;
 	if (context) {
@@ -310,15 +322,24 @@ std::shared_ptr<MSSQLBackupCatalog::State> MSSQLBackupCatalog::StateOf(optional_
 	if (!found) {
 		if (!context) {
 			throw InternalException("%s: version %llu of the backup is first read without a client context", name_,
-									(unsigned long long)version);
+									(unsigned long long)entry.number);
 		}
 		std::shared_ptr<State> state(MakeState(opener_(*context, history, entry, call_layout)));
 		std::lock_guard<std::mutex> guard(lock_);
-		auto &slot = states_[key];
-		if (!slot) {
-			slot = std::move(state);
+		// Spec 090 C5: a point that went from points_ meanwhile (another connection's, a refresh) is the query's alone.
+		bool listed = !entry.IsPoint();
+		for (const auto &p : points_) {
+			listed = listed || p.key == key;
 		}
-		found = slot;
+		if (listed) {
+			auto &slot = states_[key];
+			if (!slot) {
+				slot = std::move(state);
+			}
+			found = slot;
+		} else {
+			found = std::move(state);
+		}
 	}
 	// The query keeps what it read, once (by key), to its end: a refresh meanwhile drops the state from the
 	// catalog only.
@@ -329,12 +350,69 @@ std::shared_ptr<MSSQLBackupCatalog::State> MSSQLBackupCatalog::StateOf(optional_
 	return found;
 }
 
-uint64_t MSSQLBackupCatalog::Resolve(const Versions &versions, optional_ptr<ClientContext> context,
-									 const mssql::backup::BackupAt &at) const {
+mssql::backup::HistoryVersion MSSQLBackupCatalog::Resolve(const std::shared_ptr<const Versions> &versions,
+														  optional_ptr<ClientContext> context,
+														  const mssql::backup::BackupAt &at) {
 	if (!at.IsSet()) {
-		return versions.default_version;
+		return versions->default_state;
 	}
-	return mssql::backup::ResolveVersion(*versions.history, context, at, "the backup attached as " + name_);
+	const std::string what = "the backup attached as " + name_;
+	const auto &history = *versions->history;
+	if (!context) {
+		return history.versions[mssql::backup::ResolveVersion(history, context, at, what) - 1];
+	}
+	// By the time it names in this session: a TIMESTAMPTZ is another in another time zone.
+	std::string time;
+	if (StringUtil::CIEquals(at.unit, "timestamp")) {
+		const auto local = at.value.TryCastAs(*context, LogicalType::TIMESTAMP);
+		if (local && !local->IsNull()) {
+			time = local->ToString();
+		}
+	}
+	{
+		std::lock_guard<std::mutex> guard(lock_);
+		if (points_of_ == versions && !time.empty()) {
+			for (auto it = points_.begin(); it != points_.end(); ++it) {
+				if (it->time == time) {
+					Point read = std::move(*it);  // the one read last, now
+					points_.erase(it);
+					points_.push_back(std::move(read));
+					return points_.back().state;
+				}
+			}
+		}
+	}
+	mssql::backup::HistoryVersion chosen;
+	// The search opens files too: as the call says, else as the ATTACH does.
+	mssql::backup::FileValidationScope validation(at.validate_cache >= 0 ? at.validate_cache : validate_cache_);
+	try {
+		chosen = mssql::backup::ResolveState(*context, history, at, what, strict_layout_);
+	} catch (mssql::backup::FormatError &e) {
+		throw InvalidInputException("%s: %s", what, e.what());
+	}
+	if (chosen.IsPoint()) {
+		std::lock_guard<std::mutex> guard(lock_);
+		if (points_of_ == versions || (points_.empty() && versions_ == versions)) {
+			points_of_ = versions;
+			points_.push_back(Point{time, StateKey(history, chosen), chosen});
+			DropOldPoints();
+		}
+	}
+	return chosen;
+}
+
+void MSSQLBackupCatalog::DropOldPoints() {
+	while (points_.size() > MAX_POINTS) {
+		const std::string key = points_.front().key;
+		points_.pop_front();
+		bool kept = key == StateKey(*versions_->history, versions_->default_state);
+		for (const auto &p : points_) {
+			kept = kept || p.key == key;
+		}
+		if (!kept) {
+			states_.erase(key);	 // a query that read it keeps it to its end (MSSQLBackupQueryStates)
+		}
+	}
 }
 
 std::shared_ptr<const AttachedBackup> MSSQLBackupCatalog::BackupAt(optional_ptr<ClientContext> context,
@@ -342,13 +420,13 @@ std::shared_ptr<const AttachedBackup> MSSQLBackupCatalog::BackupAt(optional_ptr<
 	mssql::backup::FileValidationScope validation(at.validate_cache);  // PR 3b (review): as Pin
 	const auto versions = CurrentVersions();
 	if (at.key.empty()) {
-		return StateOf(context, *versions, Resolve(*versions, context, at), at.strict_layout)->backup;
+		return StateOf(context, *versions, Resolve(versions, context, at), at.strict_layout)->backup;
 	}
 	// Pinned at bind: the version of that key, wherever it is now among the versions -- one that can be read (a log
 	// version has no state until chain mode reads it, and its key is its whole path).
 	for (const auto &v : versions->history->versions) {
 		if (versions->history->Readable(v) && StateKey(*versions->history, v) == at.key) {
-			return StateOf(context, *versions, v.number, at.strict_layout)->backup;
+			return StateOf(context, *versions, v, at.strict_layout)->backup;
 		}
 	}
 	// Dropped by a refresh since: still read while the query or the catalog holds its state.
@@ -370,6 +448,20 @@ std::shared_ptr<const AttachedBackup> MSSQLBackupCatalog::BackupAt(optional_ptr<
 			return it->second->backup;
 		}
 	}
+	// Spec 090 C5: a point in time whose state went for newer ones (a prepared statement run again): opened anew.
+	if (context && StringUtil::CIEquals(at.unit, "timestamp")) {
+		mssql::backup::HistoryVersion again;
+		bool found = false;
+		try {
+			again = Resolve(versions, context, at);
+			found = StateKey(*versions->history, again) == at.key;
+		} catch (BinderException &) {
+			// No version finished by it any more: named below.
+		}
+		if (found) {
+			return StateOf(context, *versions, again, at.strict_layout)->backup;
+		}
+	}
 	throw InvalidInputException(
 		"%s: the version this query was bound to is no longer among the backups' files "
 		"(a refresh dropped it): run the query again",
@@ -389,13 +481,41 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::Refresh(ClientContext &context
 	refreshed->history = reader_(context, *before->history);
 	const auto &versions = refreshed->history->versions;
 	refreshed->default_version = refreshed->history->Latest().number;
+	refreshed->default_state = refreshed->history->Latest();
 	if (!pinned_.empty()) {
 		// The version snapshot_version / snapshot_time chose, by its backups, wherever it is now.
 		bool found = false;
-		for (const auto &v : versions) {
-			if (Identity(*refreshed->history, v) == pinned_) {
-				refreshed->default_version = v.number;
+		if (!pinned_time_.IsNull()) {
+			// Spec 090 C5: a snapshot_time the ATTACH's files did not reach: a log backup since may (a WARNING if not).
+			mssql::backup::BackupAt at;
+			at.unit = "timestamp";
+			at.value = pinned_time_;
+			mssql::backup::FileValidationScope validation(validate_cache_);
+			try {
+				refreshed->default_state = mssql::backup::ResolveState(
+					context, *refreshed->history, at, "mssql_backup_refresh: " + name_, strict_layout_);
+				refreshed->default_version = refreshed->default_state.number;
 				found = true;
+			} catch (mssql::backup::FormatError &e) {
+				throw InvalidInputException("mssql_backup_refresh: %s: %s", name_, e.what());
+			} catch (BinderException &) {
+				// No version finished by it any more: the latest, named below.
+			}
+		} else if (pinned_history_) {
+			// Spec 090 C5: the point snapshot_time chose, by its backups and the record it stops at.
+			mssql::backup::HistoryVersion point;
+			if (mssql::backup::CarryPoint(*pinned_history_, pinned_point_, *refreshed->history, point)) {
+				refreshed->default_version = point.number;
+				refreshed->default_state = std::move(point);
+				found = true;
+			}
+		} else {
+			for (const auto &v : versions) {
+				if (Identity(*refreshed->history, v) == pinned_) {
+					refreshed->default_version = v.number;
+					refreshed->default_state = v;
+					found = true;
+				}
 			}
 		}
 		if (!found) {
@@ -410,9 +530,9 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::Refresh(ClientContext &context
 	// states without touching the catalog's (a version it read, dropped by another refresh, back since).
 	std::shared_ptr<State> default_state;
 	try {
-		default_state = StateOf(&context, *refreshed, refreshed->default_version);
+		default_state = StateOf(&context, *refreshed, refreshed->default_state);
 	} catch (InvalidInputException &e) {
-		const auto &latest = refreshed->history->versions[refreshed->default_version - 1];
+		const auto &latest = refreshed->default_state;
 		if (!latest.IsLog() || !pinned_.empty()) {
 			throw;
 		}
@@ -423,10 +543,10 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::Refresh(ClientContext &context
 			"latest full or differential version is read without AT",
 			name_, ErrorData(e).RawMessage());
 		refreshed->default_version = LatestDataVersion(*refreshed->history);
-		default_state = StateOf(&context, *refreshed, refreshed->default_version);
+		refreshed->default_state = versions[refreshed->default_version - 1];
+		default_state = StateOf(&context, *refreshed, refreshed->default_state);
 	}
-	const std::string default_key =
-		StateKey(*refreshed->history, refreshed->history->versions[refreshed->default_version - 1]);
+	const std::string default_key = StateKey(*refreshed->history, refreshed->default_state);
 	{
 		// The states of versions the history no longer has go (a rolling archive's oldest files gone); a query
 		// that read one keeps it to its end.
@@ -436,7 +556,10 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::Refresh(ClientContext &context
 				kept.insert(StateKey(*refreshed->history, v));
 			}
 		}
+		kept.insert(default_key);
 		std::lock_guard<std::mutex> guard(lock_);
+		points_.clear();  // of the history before: found again in the new one
+		points_of_ = nullptr;
 		auto &slot = states_[default_key];
 		if (!slot) {
 			slot = default_state;
@@ -495,7 +618,7 @@ optional_ptr<SchemaCatalogEntry> MSSQLBackupCatalog::LookupSchema(CatalogTransac
 		chosen.value = at->GetValue();
 	}
 	// The entry returned lives on in the query's states to its end.
-	const auto state = StateOf(transaction.context, *versions, Resolve(*versions, transaction.context, chosen));
+	const auto state = StateOf(transaction.context, *versions, Resolve(versions, transaction.context, chosen));
 	auto found = FindByName(state->schemas, lookup.GetEntryName());
 	if (!found && if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
 		throw CatalogException("Schema '%s' not found in the backup attached as %s", lookup.GetEntryName(), name_);
@@ -505,7 +628,7 @@ optional_ptr<SchemaCatalogEntry> MSSQLBackupCatalog::LookupSchema(CatalogTransac
 
 void MSSQLBackupCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
 	const auto versions = CurrentVersions();
-	const auto state = StateOf(&context, *versions, versions->default_version);
+	const auto state = StateOf(&context, *versions, versions->default_state);
 	for (auto &s : state->schemas) {
 		callback(*s.second);
 	}
@@ -1036,10 +1159,7 @@ MSSQLBackupCatalog::Opener OpenerOf(const std::string &catalog_name, const Wants
 		const std::vector<std::string> over =
 			version.IsDifferential() ? versions.backups[version.diff].paths : std::vector<std::string>();
 		// Spec 090 C2a: a log version's log backups, in path order, each over the version before it.
-		mssql::backup::LogSteps logs;
-		for (size_t step : version.logs) {
-			logs.push_back({versions.backups[step].paths, versions.backups[step].position});
-		}
+		const mssql::backup::LogSteps logs = mssql::backup::LogStepsOf(versions, version);
 		try {
 			auto opened = mssql::backup::OpenAttachedBackup(
 				c, catalog_name, full, wants_schema, wants_object, over, strict_layout, layout_given, recovery, sweep,
@@ -1138,16 +1258,20 @@ static unique_ptr<Catalog> MSSQLBackupAttach(optional_ptr<StorageExtensionInfo>,
 		}
 		MSSQLBackupCatalog::Opener opener = OpenerOf(catalog_name, wants_schema, wants_object, strict_layout,
 													 o.strict_layout >= 0, o.recovery, sweep, o.validate_cache);
-		uint64_t default_version =
-			mssql::backup::ResolveVersion(*history, context, o.default_at, "ATTACH " + name + " (TYPE mssql_backup)");
+		mssql::backup::HistoryVersion chosen;
+		bool inexact = false;
+		{
+			mssql::backup::FileValidationScope validation(o.validate_cache);
+			chosen = mssql::backup::ResolveState(context, *history, o.default_at,
+												 "ATTACH " + name + " (TYPE mssql_backup)", strict_layout, &inexact);
+		}
 		// The backup opened is the default version's only when their files say so (review of #579: under a
 		// clock set back, the latest by finish need not be the backup attached).
-		if (!attached || MSSQLBackupCatalog::StateKey(*attached) !=
-							 MSSQLBackupCatalog::StateKey(*history, history->versions[default_version - 1])) {
+		if (!attached || MSSQLBackupCatalog::StateKey(*attached) != MSSQLBackupCatalog::StateKey(*history, chosen)) {
 			try {
-				attached = opener(context, *history, history->versions[default_version - 1], o.strict_layout);
+				attached = opener(context, *history, chosen, o.strict_layout);
 			} catch (InvalidInputException &e) {
-				if (!history->versions[default_version - 1].IsLog() || o.default_at.IsSet()) {
+				if (!chosen.IsLog() || o.default_at.IsSet()) {
 					throw;
 				}
 				// Spec 090 C2a: the latest, a log version, cannot be recovered (a TDE database's log, a log not read
@@ -1158,8 +1282,8 @@ static unique_ptr<Catalog> MSSQLBackupAttach(optional_ptr<StorageExtensionInfo>,
 					"ATTACH %s (TYPE mssql_backup): the latest version, at the end of a log backup, is not "
 					"read (%s): the latest full or differential version is the default",
 					name, ErrorData(e).RawMessage());
-				default_version = LatestDataVersion(*history);
-				attached = opener(context, *history, history->versions[default_version - 1], o.strict_layout);
+				chosen = history->versions[LatestDataVersion(*history) - 1];
+				attached = opener(context, *history, chosen, o.strict_layout);
 			}
 		}
 		MSSQLBackupCatalog::Reader reader;
@@ -1167,12 +1291,15 @@ static unique_ptr<Catalog> MSSQLBackupAttach(optional_ptr<StorageExtensionInfo>,
 			reader = ReaderOf(catalog_name, info.path, o.recovery, o.validate_cache);
 		}
 		auto catalog =
-			make_uniq<MSSQLBackupCatalog>(db, catalog_name, std::move(history), o.default_at, default_version,
+			make_uniq<MSSQLBackupCatalog>(db, catalog_name, std::move(history), o.default_at, std::move(chosen),
 										  std::move(attached), std::move(opener), std::move(reader), o.form_options);
 		catalog->SetFuzzy(o.fuzzy);
 		catalog->SetRecovery(o.recovery);
 		catalog->SetLayout(strict_layout, o.strict_layout >= 0);
 		catalog->SetValidateCache(o.validate_cache);
+		if (inexact) {
+			catalog->SetPinnedTime(o.default_at.value.CastAs(context, LogicalType::TIMESTAMP));
+		}
 		return std::move(catalog);
 	} catch (mssql::backup::FormatError &e) {
 		throw InvalidInputException("ATTACH %s (TYPE mssql_backup): %s", name, e.what());

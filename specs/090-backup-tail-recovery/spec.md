@@ -657,28 +657,37 @@ log backups (R§8 phase 4 stays out).
   - *A point in time (C5; owner, 2026-12-18).* `AT (TIMESTAMP => t)` is the state `RESTORE ... WITH STOPAT = t`
     gives, where the history's files can give it. `snapshot_time` follows it, as the default's `AT (TIMESTAMP)`.
     - The fork is that of the last version finished by t, as today; with none, an error, as today.
-    - The stop is the first commit later than t in LSN order on that fork, among the records of the history's
-      files: the data backups' tails and the log backups alike, each record once (*One record stream*, above).
-      The point is found by LSN, so the history's finish times (whole seconds, `MtfDate`) decide nothing inside
-      the log.
-    - The base is the full or differential version of that fork with the highest LastLSN below the stop from which
-      C1's walk reaches the log backup holding the stop. A base whose own tail holds the stop is too late, as
-      RESTORE finds it: STOPAT before its end.
-    - Redo runs from the base up to the stop, that record left out, and the transactions open there are undone:
-      STOPAT's rule. The records between the last commit at or before t and the stop are redone, then undone, so
-      the rows are those of a stop at that last commit (review of #808). W is taken at the stop.
-    - No commit later than t on the fork: the newest version of the fork that a base reaches. No commit among the
-      files lies between t and its end, so it is the state at t as far as the files go. When t is past that
-      version's finish, the database may have changed after its last backup present: a WARNING says so (review of
-      #808), as RESTORE finds a STOPAT past the end of the log.
-    - A stop no base reaches (t before every base's end, or a hole before the stop, or the stop only in a data
-      backup's tail): the last version finished by t, as today, with a WARNING saying why the point is not exact.
-    - The time is the commit time a COMMIT_XACT carries: the server's local time, as STOPAT and the history's own
-      times use. t is compared at the commit record's precision, its fraction kept (C5 measures that precision).
-    - A stop inside a log backup with bulk-logged data is refused by name, with the nearest points.
+    - *The stop, as RESTORE finds it* (measured for C5 on SQL Server 2017, 2019, 2022 and 2025: 140 restores of 140
+      at a commit's own time, 87 of 87 at times holding several commits and rollbacks of concurrent sessions). t is a
+      `datetime`: the nearest 1/300 s. In LSN order, the first BEGIN_XACT, COMMIT_XACT or ABORT_XACT whose time is t
+      or later stops it, and is left out -- unless it is a COMMIT_XACT at exactly t, which is kept, and the redo stops
+      after it. So a transaction that began before t and commits at t is kept when its commit is the first record of
+      that 1/300 s; one that began and committed within it, or a second commit in it, is not. The times are the
+      server's local time as the record carries it (`u32` 1/300 s, `i32` days since 1900: BEGIN_XACT @40, the other
+      two @24), as STOPAT and the history's own times are. (Until C5 this text said "the first commit later than t".)
+    - It is looked for in the log backups of the history, not in the data backups' tails, on the path the state is
+      read by; one that finished more than an hour before t is not asked (its records are earlier; the hour is a
+      clock set back at the end of daylight saving time).
+    - The base is the full or differential version of the fork with the highest LastLSN among those finished before
+      t's second. A finish has no fraction, so one finished in t's own second may end past t: those are asked next,
+      the earliest first, and one that does end past t is read with a WARNING (RESTORE: 4335).
+    - Redo runs from the base up to the stop and the transactions open there are undone: the log version of the log
+      backup holding the stop, read with the stop for its LastLSN (`HistoryVersion::stop`, `LogStep::stop`,
+      `BackupSetHeader::whole_last_lsn`), so W, the undo and the log functions follow it. A stop at the log backup's
+      first record or past its last is the version before it or its own.
+    - No stop in the log backups a base reaches (t past the last of them, a hole before the stop): the last version
+      finished by t, and a WARNING when it finished in an earlier second than t: the database may have changed after
+      it (review of #808), as RESTORE leaves the database restoring for a STOPAT past the end of the log.
+      `'infinity'` asks for the latest and is given it with no WARNING. t before every version: an error, as today.
+    - A stop inside a log backup with bulk-logged data is refused by name, with the versions before and after it
+      (RESTORE: 4341). Where every record of it is before t its own version is read, which RESTORE refuses too when t
+      is before the backup's end.
+    - Read under recovery only, as log versions are: without it the last full or differential finished by t, as
+      before C5. A bound of the change functions given as a time stays the last full or differential version finished by it.
+    - A catalog keeps the states of the last 4 points read, beside its versions'.
     - *A change of meaning:* on a history with log backups, `AT (TIMESTAMP => t)` and `snapshot_time` become the
-      state at t, where until C5 they are the last version finished by t. C5's PR says so in its § Surface row,
-      CLAUDE_FUNCTIONS.md and the CHANGELOG.
+      state at t, where until C5 they were the last version finished by t. So a version's own `snapshot_time`, whole seconds, given as
+      t names a state up to a second before that version: `AT (VERSION)` names the version.
     - `AT (VERSION)` and 089's snapshots stay one per file.
   - *A backup folder as a catalog (C6; owner, 2026-12-18).* A folder (a glob over it) attached once with `history
     true` stays a catalog while backups are added and removed, fulls included. 089's importer names its files
@@ -1734,8 +1743,8 @@ rows.
 - Chain mode (D12): `mssql_backup_snapshots` lists log versions (`backup_type` `log`, `log_files` their path;
   C1). A version number is a place among the versions of the files listed now, moved by a log backup among
   them, a refresh, a file added or removed (C1, C6); the backups themselves are a version's lasting name.
-  `AT (TIMESTAMP => t)` on a history with log backups becomes the state at t (C5; until then the last version
-  finished by t). A `history true` ATTACH is checked again after `mssql_backup_cache_ttl` / `cache_ttl` (C6, 5
+  `AT (TIMESTAMP => t)`, `as_of :=` and `snapshot_time` on a history with log backups, under recovery, are the state
+  at t (C5; until then the last version finished by t). A `history true` ATTACH is checked again after `mssql_backup_cache_ttl` / `cache_ttl` (C6, 5
   minutes by default).
 
 What mssql-ducklake stores between files (its own tables; R§6.2, research-ducklake-import §9):

@@ -350,6 +350,47 @@ int main() {
 		Check(ScalarInt(con, "SELECT snapshot_id FROM hp.snapshots() WHERE is_default") == 1 &&
 				  ScalarInt(con, "SELECT count(*) FROM hp.items") == 2000,
 			  "snapshot_version 1 still the full (2000 items)");
+		// Spec 090 C5: a point in time chosen by snapshot_time is the default over every refresh -- a file touched or
+		// away for a while and back --, never its log backup's end.
+		{
+			const auto points = dir / "points";
+			std::filesystem::create_directories(points);
+			const std::string from = "test/data/backup/chain_shapes/";
+			for (const char *f : {"csh_full1.bak", "csh_log1.trn", "csh_log2.trn"}) {
+				std::filesystem::copy_file(from + f, points / f);
+			}
+			auto at = con.Query("ATTACH '" + InLiteral((points / "csh_*").string()) +
+								"' AS pt (TYPE mssql_backup, history true, recovery true, "
+								"snapshot_time TIMESTAMP '2026-12-20 22:54:30.203')");
+			Check(!at->HasError(), "a history at a point in time " + (at->HasError() ? at->GetError() : ""));
+			const std::string made = "SELECT count(*) FROM pt.dbo.made";
+			const auto rows = ScalarInt(con, made);
+			Check(rows != ScalarInt(con, "SELECT count(*) FROM pt.dbo.made AT (VERSION => 3)"),
+				  "whose rows are not the log backup's end's");
+			std::filesystem::last_write_time(
+				points / "csh_log1.trn",
+				std::filesystem::last_write_time(points / "csh_log1.trn") + std::chrono::seconds(10));
+			Check(!con.Query("SELECT * FROM mssql_backup_refresh('pt')")->HasError() && ScalarInt(con, made) == rows,
+				  "the same point after a file was touched");
+			std::filesystem::copy_file(from + "csh_full2.bak", points / "csh_full2.bak");
+			std::filesystem::rename(points / "csh_log2.trn", dir / "away");
+			Check(!con.Query("SELECT * FROM mssql_backup_refresh('pt')")->HasError(), "its log backup away");
+			std::filesystem::rename(dir / "away", points / "csh_log2.trn");
+			Check(!con.Query("SELECT * FROM mssql_backup_refresh('pt')")->HasError() && ScalarInt(con, made) == rows,
+				  "the same point once it is back");
+			con.Query("DETACH pt");
+			// One the files do not reach yet: asked again at a refresh that brings the log backup holding it.
+			std::filesystem::rename(points / "csh_log2.trn", dir / "away");
+			std::filesystem::remove(points / "csh_full2.bak");
+			at = con.Query("ATTACH '" + InLiteral((points / "csh_*").string()) +
+						   "' AS pt (TYPE mssql_backup, history true, recovery true, "
+						   "snapshot_time TIMESTAMP '2026-12-20 22:54:30.203')");
+			Check(!at->HasError() && con.Query(made)->HasError(), "a time past the files' end: the version before it");
+			std::filesystem::rename(dir / "away", points / "csh_log2.trn");
+			Check(!con.Query("SELECT * FROM mssql_backup_refresh('pt')")->HasError() && ScalarInt(con, made) == rows,
+				  "the point, once its log backup is there");
+			con.Query("DETACH pt");
+		}
 		// A file read before, touched: its version is a new state, opened and checked against the refresh.
 		std::filesystem::last_write_time(
 			dir / "a_full.bak", std::filesystem::last_write_time(dir / "a_full.bak") + std::chrono::seconds(10));
