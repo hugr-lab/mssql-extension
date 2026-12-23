@@ -191,6 +191,10 @@ following third-party components:
   licensing. © Meta Platforms, Inc. and affiliates. Version pinned via
   `vcpkg.json`.
   License text: [LICENSES/zstd-LICENSE-BSD.txt](LICENSES/zstd-LICENSE-BSD.txt)
+- The **libdeflate** library (decompressing `QAT_DEFLATE`-compressed
+  SQL Server backups), used under the MIT License. © Eric Biggers and
+  contributors. Version pinned via `vcpkg.json`.
+  License text: [LICENSES/libdeflate-LICENSE-MIT.txt](LICENSES/libdeflate-LICENSE-MIT.txt)
 
 ## License
 

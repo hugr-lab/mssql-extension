@@ -14,7 +14,7 @@
 // The chain index keeps a checkpoint every 64 blocks and at most one per 1 MiB of file (D4a); a
 // stream walks the span after a checkpoint as far as it is read, keeping a mark every 256 KiB of
 // the file it walked (a chain located from its tail starts with block 0 and the seek index's
-// entries). Decompression is the caller's (XPRESS task 5, ZSTD task 6). DuckDB-free.
+// entries). Decompression is the caller's (XPRESS task 5, ZSTD task 6, QAT_DEFLATE spec 101 E9). DuckDB-free.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -35,7 +35,7 @@ namespace duckdb {
 namespace mssql {
 namespace backup {
 
-enum class CompressionAlgorithm : uint8_t { None, MsXpress, Zstd };
+enum class CompressionAlgorithm : uint8_t { None, MsXpress, Zstd, QatDeflate };
 
 const char *CompressionAlgorithmName(CompressionAlgorithm algorithm);
 

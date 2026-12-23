@@ -204,7 +204,7 @@
 # encrypted_blocksize.sql, encrypted and TDE containers at 4 / 16 / 64 KB blocks under the committed sample
 # certificates (not run by default; a subset committed under test/data/backup/encryption/blocksize);
 # encryption_samples.sql, the committed ones (spec 087 task 9: enc_sample, tde_sample, tde_sample_xpress,
-# tde_sample_enc, by test-only certificates committed with their keys and password; not run by default;
+# tde_sample_enc, tde_sample_enc_zstd, by test-only certificates committed with their keys and password; not run by default;
 # committed under test/data/backup/encryption, made by its generate.sh);
 # backup_options.sql, the options of BACKUP that may change the file's layout, one at a time (BLOCKSIZE of every
 # size the server takes, MAXTRANSFERSIZE, BUFFERCOUNT, names, NO_CHECKSUM, a stripe, MIRROR TO, a differential and a
@@ -2052,7 +2052,7 @@ for fixture in ${FIXTURES}; do
 		;;
 	encryption_samples)
 		sets+=("enc_sample|enc_sample.bak" "tde_sample|tde_sample.bak" "tde_sample_xpress|tde_sample_xpress.bak"
-			"tde_sample_enc|tde_sample_enc.bak")
+			"tde_sample_enc|tde_sample_enc.bak" "tde_sample_enc_zstd|tde_sample_enc_zstd.bak")
 		extras+=("sample_enc_cert.cer" "sample_enc_cert.pvk" "sample_tde_cert.cer" "sample_tde_cert.pvk")
 		# The test-only keys' password, public by design (encryption_samples.sql), for compare_info.py --keys.
 		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"

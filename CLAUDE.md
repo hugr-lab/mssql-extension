@@ -17,7 +17,7 @@ src/
   azure/                # Azure AD authentication infrastructure
   backup/               # Spec 085: SQL Server backup files (.bak/.trn) read with no server.
                         # backup_source (DuckDB FileSystem, ranges), backup_mtf, backup_container
-                        # (MSSQLBAK) + backup_xpress / backup_zstd, backup_set (TAPE/SSET/SCIN/SFIN),
+                        # (MSSQLBAK) + backup_xpress / backup_zstd / backup_deflate (QAT_DEFLATE: gzip, libdeflate; spec 101 E9), backup_set (TAPE/SSET/SCIN/SFIN),
                         # backup_opened (OpenedHeaders; OpenedBackup, the opened-file cache's entry,
                         # PR 4a) + backup_files (StatementFiles / BoundFile: a statement's files under the
                         # shared state), backup_page_index / _pass_search /
@@ -175,7 +175,7 @@ test/
   data/backup/          # Synthetic backup samples + golden RESTORE HEADERONLY/LABELONLY/FILELISTONLY,
                         # made by generate.sh on a throwaway container. Never commit a backup of
                         # any other instance (spec 085 T4); .gitignore admits only this directory's .bak and its switch_in/, lob_changes/,
-                        # open_tail/, history_break/, lake_identity/, lake_ddl/, lake_partitions/, lake_modes/, lake_history/, bulk_logged/, init_over/, torn_page/, torn_page_tde/, tde_regenerate/, clr/, clr_types/, sparse/, tail_window/, in_memory/, in_memory_tde/, in_memory_alter/, in_memory_cci/, ddl_window/, undo_window/, columnstore_window/, variant/, datetime2/, vector/, json/, xml/, filestream/, columnstore/, undo_keys/, row_window/, page_window/, xml_window/, chain/, chain_bulk/, chain_open_ddl/, bulk_rows/, sets/, keys/, stripe_tail/, stripe_trunc/, boot_change/, tde_tail/, moves/, chain_fulls/, chain_shapes/, chain_damaged/, versioned_chain/, iam_moves/, vardecimal/, xml_compression/, table_kinds/, adr/, adr_on/, adr_columnstore/ and encryption/ (databases of their own;
+                        # open_tail/, history_break/, lake_identity/, lake_ddl/, lake_partitions/, lake_modes/, lake_history/, bulk_logged/, init_over/, torn_page/, torn_page_tde/, tde_regenerate/, clr/, clr_types/, sparse/, tail_window/, in_memory/, in_memory_tde/, in_memory_alter/, in_memory_cci/, ddl_window/, undo_window/, columnstore_window/, variant/, datetime2/, vector/, json/, xml/, filestream/, qat/, columnstore/, undo_keys/, row_window/, page_window/, xml_window/, chain/, chain_bulk/, chain_open_ddl/, bulk_rows/, sets/, keys/, stripe_tail/, stripe_trunc/, boot_change/, tde_tail/, moves/, chain_fulls/, chain_shapes/, chain_damaged/, versioned_chain/, iam_moves/, vardecimal/, xml_compression/, table_kinds/, adr/, adr_on/, adr_columnstore/ and encryption/ (databases of their own;
                         # encryption/ holds spec 087's test-only certificates, their PVKs and their public password)
 docs/                   # Architecture documentation (see docs/architecture.md)
 docker/                 # SQL Server container and Linux CI build

@@ -1692,7 +1692,7 @@ layer 5 (spec 091) are its only shared state. It is a stack of its own, planned 
 flowchart BT
   fs["DuckDB FileSystem<br/>(CachingFileSystem: local, s3://, https://)"] --> src["ByteSource / SourceAccess<br/>every family of one media set;<br/>ranges coalesced (backup_ranges),<br/>fetched sync or on the ASYNC pool"]
   src --> plain["plain family:<br/>MTF walk (WalkMtf)"]
-  src --> cont["MSSQLBAK container:<br/>header, chain located from the tail,<br/>seek index → ContainerStream<br/>(decrypt (spec 087), then XPRESS / ZSTD per block)"]
+  src --> cont["MSSQLBAK container:<br/>header, chain located from the tail,<br/>seek index → ContainerStream<br/>(decrypt (spec 087), then XPRESS / ZSTD / QAT_DEFLATE per block)"]
   secret["mssql_backup_key secret (spec 087)<br/>D3: longest scope, then thumbprint;<br/>unwrap → ContainerKeys / the DEK"] -.-> cont
   cont --> ds["WalkMtfDataSet<br/>(the container's MTF data set)"]
   plain --> set["BackupSetHeader<br/>TAPE / RAID, SSET, VOLB,<br/>trailer MQCI: SCIN, SFGI, SFIN"]

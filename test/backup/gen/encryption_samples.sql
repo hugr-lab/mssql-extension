@@ -58,6 +58,10 @@ BACKUP DATABASE bak_tde_sample TO DISK = '$(DIR)/tde_sample.bak' WITH FORMAT, IN
 BACKUP DATABASE bak_tde_sample TO DISK = '$(DIR)/tde_sample_xpress.bak' WITH FORMAT, INIT, CHECKSUM, COMPRESSION, NAME = 'tde_sample_xpress';
 BACKUP DATABASE bak_tde_sample TO DISK = '$(DIR)/tde_sample_enc.bak'
 	WITH FORMAT, INIT, CHECKSUM, COMPRESSION, NAME = 'tde_sample_enc', ENCRYPTION (ALGORITHM = AES_256, SERVER CERTIFICATE = sample_enc_cert);
+-- The same under ZSTD (2025; container flags 0xAF, spec 101 E9). The committed one was made on 2026-12-23 of the
+-- committed tde_sample restored under the committed certificates.
+BACKUP DATABASE bak_tde_sample TO DISK = '$(DIR)/tde_sample_enc_zstd.bak'
+	WITH FORMAT, INIT, CHECKSUM, COMPRESSION (ALGORITHM = ZSTD), NAME = 'tde_sample_enc_zstd', ENCRYPTION (ALGORITHM = AES_256, SERVER CERTIFICATE = sample_enc_cert);
 GO
 SELECT name, CONVERT(varchar(64), thumbprint, 2) AS thumbprint FROM sys.certificates WHERE name LIKE 'sample%' ORDER BY name;
 GO

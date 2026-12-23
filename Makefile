@@ -771,6 +771,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/backup/test_backup_xpress_diff.cpp \
     test/cpp/backup/test_backup_zero_copy.cpp \
     test/cpp/backup/test_backup_zstd.cpp \
+    test/cpp/backup/test_backup_deflate.cpp \
     test/cpp/test_catalog_filter.cpp \
     test/cpp/test_filter_encoder.cpp \
     test/cpp/test_statistics_provider.cpp \
@@ -890,7 +891,7 @@ test-cpp-run:
 	@libs="build/release/extension/mssql/libmssql_extension.a build/release/src/libduckdb_static.a \
 	      $$(find build/release/third_party -name '*.a' 2>/dev/null | tr '\n' ' ') \
 	      build/release/src/libduckdb_static.a \
-	      $(STANDALONE_TEST_VCPKG_LIB)/libssl.a $(STANDALONE_TEST_VCPKG_LIB)/libcrypto.a $(STANDALONE_TEST_VCPKG_LIB)/libsimdutf.a $(STANDALONE_TEST_VCPKG_LIB)/libzstd.a"; \
+	      $(STANDALONE_TEST_VCPKG_LIB)/libssl.a $(STANDALONE_TEST_VCPKG_LIB)/libcrypto.a $(STANDALONE_TEST_VCPKG_LIB)/libsimdutf.a $(STANDALONE_TEST_VCPKG_LIB)/libzstd.a $(STANDALONE_TEST_VCPKG_LIB)/libdeflate.a"; \
 	export libs; \
 	for f in $(STANDALONE_TEST_SOURCES); do rm -f build/test/$$(basename $$f .cpp).status; done; \
 	printf '%s\n' $(STANDALONE_TEST_SOURCES) | xargs -P $(STANDALONE_TEST_JOBS) -n 1 sh -c ' \
@@ -1113,7 +1114,7 @@ bench-spatial-write:
 	    test/cpp/bench_spatial_write.cpp \
 	    build/release/extension/mssql/libmssql_extension.a \
 	    $(BENCH_VW_VCPKG_LIB)/libssl.a $(BENCH_VW_VCPKG_LIB)/libcrypto.a $(BENCH_VW_VCPKG_LIB)/libsimdutf.a \
-	    $(BENCH_VW_VCPKG_LIB)/libzstd.a \
+	    $(BENCH_VW_VCPKG_LIB)/libzstd.a $(BENCH_VW_VCPKG_LIB)/libdeflate.a \
 	    -L build/release/src -lduckdb -ldl $(BENCH_VW_PLATFORM) \
 	    -o build/test/bench_spatial_write
 
@@ -1127,7 +1128,7 @@ bench-variant-write:
 	    test/cpp/bench_variant_write.cpp $(VARIANT_WRITE_SRC) \
 	    build/release/extension/mssql/libmssql_extension.a \
 	    $(BENCH_VW_VCPKG_LIB)/libssl.a $(BENCH_VW_VCPKG_LIB)/libcrypto.a $(BENCH_VW_VCPKG_LIB)/libsimdutf.a \
-	    $(BENCH_VW_VCPKG_LIB)/libzstd.a \
+	    $(BENCH_VW_VCPKG_LIB)/libzstd.a $(BENCH_VW_VCPKG_LIB)/libdeflate.a \
 	    -L build/release/src -lduckdb -ldl $(BENCH_VW_PLATFORM) \
 	    -o $(BENCH_VW_OUT)
 
@@ -1381,7 +1382,7 @@ else
 PIN_TEST_VCPKG_LIB = $(PIN_TEST_VCPKG)/$(PIN_TEST_TRIPLET)/lib
 endif
 PIN_TEST_LIBS = build/$(PIN_TEST_BUILD)/extension/mssql/libmssql_extension.a \
-    $(PIN_TEST_VCPKG_LIB)/libssl.a $(PIN_TEST_VCPKG_LIB)/libcrypto.a $(PIN_TEST_VCPKG_LIB)/libsimdutf.a $(PIN_TEST_VCPKG_LIB)/libzstd.a \
+    $(PIN_TEST_VCPKG_LIB)/libssl.a $(PIN_TEST_VCPKG_LIB)/libcrypto.a $(PIN_TEST_VCPKG_LIB)/libsimdutf.a $(PIN_TEST_VCPKG_LIB)/libzstd.a $(PIN_TEST_VCPKG_LIB)/libdeflate.a \
     -L build/$(PIN_TEST_BUILD)/src -lduckdb -ldl -pthread
 ifeq ($(shell uname -s),Darwin)
 PIN_TEST_LIBS += -framework GSS -framework Security -framework CoreFoundation \
@@ -1745,6 +1746,7 @@ test-backup-golden:
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/datetime2
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/vector
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 --keys $(PROJ_DIR)test/data/backup/encryption
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 --keys $(PROJ_DIR)test/data/backup/qat
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 --keys $(PROJ_DIR)test/data/backup/encryption/blocksize
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/json
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/xml

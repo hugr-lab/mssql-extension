@@ -154,6 +154,15 @@ BEGIN CATCH
 	PRINT CONCAT('refused: tde256_full_zstd: ', ERROR_MESSAGE());
 END CATCH
 GO
+-- Encrypted, of a TDE database, under ZSTD (container flags 0xAF, spec 101 E9).
+BEGIN TRY
+	EXEC (N'BACKUP DATABASE bak_tde256 TO DISK = ''$(DIR)/tde256_enc_zstd.bak'' WITH FORMAT, INIT, CHECKSUM, COMPRESSION (ALGORITHM = ZSTD), NAME = ''tde256_enc_zstd'', ENCRYPTION (ALGORITHM = AES_256, SERVER CERTIFICATE = enc_cert)');
+	PRINT 'written: tde256_enc_zstd';
+END TRY
+BEGIN CATCH
+	PRINT CONCAT('refused: tde256_enc_zstd: ', ERROR_MESSAGE());
+END CATCH
+GO
 -- The DEK rotated to tde_cert2 (the same key, re-wrapped: E4b), a change, a full and a differential; then a
 -- compressed differential over the full.
 USE bak_tde256;

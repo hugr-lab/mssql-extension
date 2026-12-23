@@ -1,0 +1,5 @@
+qat_full|qat_full.bak
+qat_encrypted|qat_encrypted.bak
+qat_diff|qat_diff.bak
+qat_log|qat_log.bak
+qat_tde_full|qat_tde_full.bak

@@ -1,0 +1,4 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+qat_data|C:\sqldata\qat_db.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|168595A9-BC0E-430B-847E-47C68727199B|0|0|7864320|4096|1|NULL|42000000140800001|F55CC145-366E-4067-A499-8868250C99A3|0|1|NULL|NULL
+qat_log|C:\sqldata\qat_db.ldf|L|NULL|8388608|2199023255552|2|0|0|9BDB2BC4-0BD1-4BB4-9A16-4A2178DE4083|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

@@ -1,0 +1,96 @@
+# name: test/sql/backup/mssql_backup_qat.test
+# description: Spec 101 E9 (#822): backups compressed with QAT_DEFLATE, test/data/backup/qat (SQL Server 2022 on Windows,
+#              test/backup/gen/qat_windows.sql): a full, an encrypted one, a log backup and a differential after
+#              changes, and a TDE database's full. The expected sums and digests are of the server's own rows.
+# group: [sql]
+
+require mssql
+
+query TITI
+SELECT compressed, compression_algorithm, encrypted, tde FROM mssql_backup_info('test/data/backup/qat/qat_full.bak');
+----
+true	QAT_DEFLATE	false	false
+
+query IIII
+SELECT count(*), sum(amount), count(amount), count(DISTINCT name) FROM mssql_backup_scan('test/data/backup/qat/qat_full.bak', 'dbo', 'repetitive');
+----
+20000	45455454.75	18182	50
+
+# Bytes that do not compress, and values off row.
+query IIT
+SELECT count(*), sum(octet_length(b)), md5(string_agg(hex(b), '' ORDER BY id)) FROM mssql_backup_scan('test/data/backup/qat/qat_full.bak', 'dbo', 'random_bytes');
+----
+500	2000000	d2caf25c1b6487a26cadbc456267a904
+
+query IIT
+SELECT count(*), sum(length(t)), md5(string_agg(t, '' ORDER BY id)) FROM mssql_backup_scan('test/data/backup/qat/qat_full.bak', 'dbo', 'long_text');
+----
+10	442000	17be8fe7e16420e7c260363f3a7eaf3b
+
+# The changed state, by the differential and by the log version.
+query III
+SELECT count(*), sum(amount), count(amount) FROM mssql_backup_scan('test/data/backup/qat/qat_full.bak', 'dbo', 'repetitive', diff := 'test/data/backup/qat/qat_diff.bak');
+----
+20200	45032555.75	18409
+
+query IT
+SELECT sum(octet_length(b)), md5(string_agg(hex(b), '' ORDER BY id)) FROM mssql_backup_scan('test/data/backup/qat/qat_full.bak', 'dbo', 'random_bytes', diff := 'test/data/backup/qat/qat_diff.bak');
+----
+1980000	e122bd9ba5eec16b54d07cecc28dd58c
+
+query III
+SELECT count(*), sum(amount), count(amount) FROM mssql_backup_scan('test/data/backup/qat/qat_[fl]*.bak', 'dbo', 'repetitive', version := 2, recovery := true);
+----
+20200	45032555.75	18409
+
+query IT
+SELECT sum(octet_length(b)), md5(string_agg(hex(b), '' ORDER BY id)) FROM mssql_backup_scan('test/data/backup/qat/qat_[fl]*.bak', 'dbo', 'random_bytes', version := 2, recovery := true);
+----
+1980000	e122bd9ba5eec16b54d07cecc28dd58c
+
+query TI
+SELECT change_type, count(*) FROM mssql_backup_table_changes('test/data/backup/qat/qat_full.bak', 'dbo', 'repetitive', diff := 'test/data/backup/qat/qat_diff.bak') GROUP BY 1 ORDER BY 1;
+----
+delete	100
+insert	300
+update_postimage	199
+update_preimage	199
+
+# A TDE database's: the blocks under its key, the gzip members in them.
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/qat/qat_tde_full.bak', 'dbo', 'repetitive');
+----
+mssql_backup_key
+
+statement ok
+CREATE SECRET qat_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/qat/qat_cert.cer',
+    PRIVATE_KEY 'test/data/backup/qat/qat_cert.pvk', PASSWORD 'Test-only-025b7b35ac124185a58bf7ee65ce6753',
+    SCOPE 'test/data/backup/qat/');
+
+query III
+SELECT count(*), sum(amount), count(amount) FROM mssql_backup_scan('test/data/backup/qat/qat_tde_full.bak', 'dbo', 'repetitive');
+----
+5000	2841591.25	4546
+
+query IT
+SELECT sum(octet_length(b)), md5(string_agg(hex(b), '' ORDER BY id)) FROM mssql_backup_scan('test/data/backup/qat/qat_tde_full.bak', 'dbo', 'random_bytes');
+----
+200000	fc2e59569e475c1c73acdbf6ee2a56a5
+
+# WITH ENCRYPTION: the backup's own key.
+query IIT
+SELECT count(*), sum(octet_length(b)), md5(string_agg(hex(b), '' ORDER BY id)) FROM mssql_backup_scan('test/data/backup/qat/qat_encrypted.bak', 'dbo', 'random_bytes');
+----
+500	2000000	d2caf25c1b6487a26cadbc456267a904
+
+# A damaged block is refused, never read as other bytes: its CRC. Byte 1,500,000 lies among random_bytes' blocks.
+statement ok
+COPY (SELECT content[1:1500000] || (CASE WHEN content[1500001:1500001] = '\x00'::BLOB THEN '\x01'::BLOB ELSE '\x00'::BLOB END) || content[1500002:] AS c FROM read_blob('test/data/backup/qat/qat_full.bak')) TO '{TEST_DIR}/qat_damaged.bak' (FORMAT blob);
+
+statement error
+SELECT md5(string_agg(hex(b), '' ORDER BY id)) FROM mssql_backup_scan('{TEST_DIR}/qat_damaged.bak', 'dbo', 'random_bytes');
+----
+QAT_DEFLATE block
+
+statement ok
+DROP SECRET qat_key;

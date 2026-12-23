@@ -3,6 +3,7 @@
 #include "backup/backup_key_secret.hpp"
 
 #include "backup/backup_boot.hpp"
+#include "backup/backup_deflate.hpp"
 #include "backup/backup_function_common.hpp"
 #include "backup/backup_iam.hpp"
 #include "backup/backup_pass_search.hpp"
@@ -56,6 +57,10 @@ static BlockDecoder DecoderFor(CompressionAlgorithm algorithm) {
 		return [](const uint8_t *in, size_t in_size, uint8_t *out, size_t out_size) {
 			ZstdDecode(in, in_size, out, out_size);
 		};
+	case CompressionAlgorithm::QatDeflate:
+		return [](const uint8_t *in, size_t in_size, uint8_t *out, size_t out_size) {
+			GzipDecode(in, in_size, out, out_size);
+		};
 	case CompressionAlgorithm::MsXpress:
 		return [](const uint8_t *in, size_t in_size, uint8_t *out, size_t out_size) {
 			XpressHuffmanDecode(in, in_size, out, out_size);
@@ -67,7 +72,8 @@ static BlockDecoder DecoderFor(CompressionAlgorithm algorithm) {
 
 // Spec 097 D8: a block's first `out_size` bytes only (a search reads a block's extent from its first page's header).
 // MS_XPRESS only: zstd decodes a 64 KB frame's one block whole whatever is asked of it (measured: no gain), so a
-// ZSTD block is decoded whole, its frame checked as ZstdDecode checks it.
+// ZSTD block is decoded whole, its frame checked as ZstdDecode checks it. So is a QAT_DEFLATE one: libdeflate decodes
+// whole members only.
 static BlockDecoder PrefixDecoderFor(CompressionAlgorithm algorithm) {
 	switch (algorithm) {
 	case CompressionAlgorithm::MsXpress:
