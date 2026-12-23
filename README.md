@@ -43,6 +43,7 @@ Quick pointers:
 | [Connections & Auth](https://hugr-lab.github.io/mssql-extension/connection/) | connection strings, secrets, Azure AD, Kerberos |
 | [Writing Data](https://hugr-lab.github.io/mssql-extension/writing/copy/) | COPY (bulk load), CTAS, INSERT/UPDATE/DELETE |
 | [Backup Files](https://hugr-lab.github.io/mssql-extension/reading/backups/) | describe a `.bak` without SQL Server |
+| [Backups into DuckLake](https://hugr-lab.github.io/mssql-extension/reading/ducklake-import/) | keep a DuckLake in step with a database from its backups |
 | [Settings Reference](https://hugr-lab.github.io/mssql-extension/reference/settings/) | every `mssql_*` setting with defaults |
 | [Troubleshooting](https://hugr-lab.github.io/mssql-extension/reference/troubleshooting/) | common errors and limitations |
 | [Articles](https://hugr-lab.github.io/mssql-extension/articles/) | Medium deep dives on design and performance |

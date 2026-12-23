@@ -1027,6 +1027,9 @@ SELECT count(*) FROM mssql_backup_scan('/backups/sales/*.bak', 'dbo', 'orders',
                                        as_of := TIMESTAMP '2026-11-17 15:30');
 ```
 
+To keep a DuckLake in step with such a history, a snapshot per backup, see
+[Backups into DuckLake](ducklake-import.md).
+
 ## Changes between two states
 
 `mssql_backup_schema_changes` gives what changed in the schema from one state of a history to another,
