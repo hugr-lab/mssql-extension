@@ -28,6 +28,14 @@ const char *StepTransitionName(StepTransition transition) {
 	return "step";
 }
 
+TableReading ReadingOf(const std::string &status) {
+	if (status == "unknown") {
+		return TableReading::IN_DOUBT;
+	}
+	return status.empty() || status == "recovered" || status == "consistent" ? TableReading::RECOVERED
+																			 : TableReading::AS_COPIED;
+}
+
 bool LsnAfter(const std::string &a, const std::string &b) {
 	if (a.size() != b.size()) {
 		return a.size() > b.size();

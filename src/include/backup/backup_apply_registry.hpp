@@ -20,6 +20,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace duckdb {
@@ -28,7 +29,7 @@ namespace backup {
 
 constexpr const char *REGISTRY_SCHEMA = "__mssql_backup";
 //! The registry's layout, in `config` (key 'registry_version'): what a later build reads to add what it lacks.
-constexpr int64_t REGISTRY_VERSION = 4;
+constexpr int64_t REGISTRY_VERSION = 5;
 
 //! `lake`.__mssql_backup.`table`, quoted.
 std::string RegistryTable(const std::string &lake, const std::string &table);
@@ -118,11 +119,20 @@ std::vector<SourceVersion> ReadVersions(ApplySession &session, const std::string
 //! `snapshot_time`).
 const std::vector<std::string> &SnapshotColumns();
 
+//! What a step read as the backup copied it (`unrecoverable := 'as_read'`, D2): the tables whose rows at Q are the
+//! copy's, and why; and those that were so at P and that Q put right.
+struct StepReadings {
+	std::vector<std::pair<std::string, std::string>> as_read;
+	std::vector<std::string> healed;
+};
+
 //! INSERTs the versions `rows` (SnapshotColumns()' values) into `imports` with `role`, the step's P and how Q
-//! follows it, the foreign snapshots it accepted and the snapshot it checked through; its columns named.
+//! follows it, the foreign snapshots it accepted and the snapshot it checked through, and what it read as copied; its
+//! columns named.
 std::string InsertImportsSql(const std::string &lake, const std::vector<const std::vector<Value> *> &rows,
 							 const std::string &role, const std::string &applied_from, const std::string &transition,
-							 const std::vector<int64_t> &foreign_snapshots, int64_t checked_through);
+							 const std::vector<int64_t> &foreign_snapshots, int64_t checked_through,
+							 const StepReadings &readings);
 
 //! The head row: INSERTed with the first commit, UPDATEd by every later one (D13). `backup_set` empty: its count only
 //! (a table's load before its step commits, D11), the version it names kept -- a first one names none.

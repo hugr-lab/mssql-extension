@@ -45,6 +45,9 @@ public:
 
 	//! History column, and its value as an expression over `l`.
 	std::vector<std::pair<std::string, std::string>> before;
+	//! The cause of what a comparison (D7) finds, a SQL expression: 'as_read' where Q's rows are the backup's copy
+	//! (D2), 'as_read_healed' where the lake's were; the source's changes of the step are among them.
+	std::string compared = "'reload'";
 
 private:
 	std::string name_;

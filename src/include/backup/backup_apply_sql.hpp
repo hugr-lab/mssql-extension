@@ -26,7 +26,10 @@ std::vector<std::string> LakeColumnNames(const SourceTable &table);
 std::string JoinIds(const std::vector<std::string> &names, const std::string &qualifier = std::string());
 //! The source's columns in their lake form, read from `qualifier`, each named as its lake column.
 std::string LakeSelectList(const SourceTable &table, const std::string &qualifier);
-std::string SourceTableName(const std::string &source, const SourceTable &table);
+//! The source's rows of the table at `version`, to read FROM, as `s`. One read as is (SourceTable::as_read) comes from
+//! mssql_backup_scan: without recovery under the name its copy has when its pages are the copies, a key there once --
+//! two copies of a page split while the backup ran can both hold it.
+std::string SourceRowsAt(const std::string &source, const SourceTable &table, int64_t version);
 //! The key's columns equal in `a` and `b`, each a relation with the lake's column names, or the source's.
 enum class NamesOf { LAKE, SOURCE };
 std::string KeyMatch(const std::vector<KeyColumn> &key, const std::string &a, const std::string &b,

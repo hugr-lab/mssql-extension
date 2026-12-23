@@ -115,8 +115,9 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   copies as they are, and the registry marks its lake state `as_read`. A diff between a recovered state
   and one as read is not a change set, so both crossings compare by key (D7): the first `as_read` step
   compares Q as read with the lake's recovered P, and the first step whose Q is recoverable compares
-  recovered Q with the lake's dirt, which heals it. In between the table moves by the feed without
-  recovery, P and Q as read. Only Q is judged for such a table (review of #802).
+  recovered Q with the lake's dirt, which heals it. In between it is compared with Q as read too, not
+  moved by the feed without recovery as first designed (PR 2d as built, part 3). Only Q is judged for such a
+  table (review of #802).
 
 - **D3 — the applier's step is two statements per changed table, over a change set classified by
   key.** The step's net change set is read once into a temporary table and classified (DQ-49, review
@@ -1257,7 +1258,7 @@ is applied by D7's comparison at each step that lists it: correct, slower)
    fixture has such a version yet: spec 090's PR adds the state.
 
    **PR 2d as built, slice 1: `accumulate` / `retain` (2026-12-22).** D3's archive and DQ-49's schema rules, fixture
-   `lake_modes`, `ducklake_apply_modes.test`. `keep_history`, `as_read` and lagging tables' statement order follow. What
+   `lake_modes`, `ducklake_apply_modes.test`. `keep_history` and `as_read` are parts 2 and 3, below. What
    the text above leaves open or has otherwise:
    - The modes are declarative, by name: `config` keeps a rule a name (`mode:<name>`), a call's over it. **A table
      never keeps less than before unless a call newly says so for the name it already has** (mirror < retain <
@@ -1353,6 +1354,41 @@ is applied by D7's comparison at each step that lists it: correct, slower)
    - The histories are the applier's tables: another writer's rows or columns in one are a foreign write (D13).
    - The registry's version is 4: `tables` gain `history_table` and `history_since`, `history_columns` is new. One of
      an earlier version is refused by name.
+
+   **PR 2d as built, part 3: `as_read`, lagging tables by P (2026-12-23).** `ducklake_apply_as_read.test`. No backup SQL
+   Server wrote among the fixtures leaves a user table unrecoverable (every committed one asked, at every version, but for
+   memory-optimized tables), so the test damages copies of `open_tail` and `chain_fulls`: one log record of a table given
+   an operation there is none of. What D2 and D8 leave open or have otherwise:
+   - **A table read as it is is compared with Q at every step, not moved by the feed in between** (D2 had the feed, P and Q
+     as read). Copies taken while a page split can hold a row twice: the lake has it once, and a change set that takes one
+     of the two away would delete the live row. The price is one read of the table a step while it stays unrecoverable.
+   - **Of a key the copies hold twice, one row is taken, of the lowest `_mssql_rid`**: an arbitrary one of the two, the
+     old values or the new. A table with no key keeps both.
+   - Its columns, key and indexes are the copy's (`recovery := false`), its name the version's.
+   - **A log version is not read as it is**: its pages are those of its full or differential, so the table lags under
+     `as_read` too, until a full or differential. So does a table made in the tail, which has no copy.
+   - **Healing needs no policy**: a table whose registry row says `as_read` is compared at the first version that recovers
+     it under any `unrecoverable`. Under `skip` one still unrecoverable lags, its `as_read` kept.
+   - A table the feed calls unrecoverable for P's sake alone is compared too, under every policy: it lagged before.
+   - `unknown` (aborted transactions not known) is read under recovery, `fuzzy := 'ignore'`, in a log version too. The
+     doubt being the version's, every table of it is compared, at that step and the next. No fixture has such a version, and
+     damaging `adr_on`'s records made none; `ReadingOf` is unit-tested, and a build with every table forced into the state
+     gave the source's rows over every committed history that opens without a secret.
+   - `accumulate` / `retain` archive what healing removes, dirt included (D7), and a history logs it.
+   - **What was read as it is stays marked** (review of #895): `tables.as_read` is the table's state now, cleared when it
+     is put right. The version's `imports` row keeps `tables_as_read` (name, reason) and `tables_healed` (names), past the
+     snapshot's expiry; the commit's `extra_info` has both when not empty, and the call's row returns them. A history's
+     `_mssql_cause` is `as_read` for a comparison with the copy's rows and `as_read_healed` for the one that puts them
+     right; either holds the source's own changes of the step too, not told apart from what the copy had otherwise. An archived row is told by its `_mssql_deleted_at`, the
+     `backup_finish_date` of that `imports` row: whole seconds, so two versions finished in one second are told apart
+     by a history alone. The registry's version is 5.
+   - The tables that lag and move by the feed run after the step's others, by the version each holds; one compared instead
+     has no P to hold.
+   - A table the listing cannot describe because a catalog table was not recovered (a clustered columnstore's
+     `syscsrowgroups`) is unrecoverable too, though its own pages are exact: `as_read` takes its copy, `strict` refuses.
+   - `retain`'s new rule on a column the copy does not have yet (added in the tail) fails no step: every deleted row is kept
+     until the next step has it.
+   - The reason is the change feed's: with no P (a first load, a history break) it is `unrecoverable` alone.
 
 9. DDL planner: events → DDL by mode (D5), the DuckLake profile's types (D6), the layout proposal (D12),
    the registry's columns and views — 6 d

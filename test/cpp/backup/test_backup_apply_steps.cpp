@@ -145,6 +145,15 @@ int main() {
 	Expect("a history break", forked, Head("s2", 30 * MINUTE), each, "s3<-s2:history_break s4<-s3:step s5<-s4:step");
 	Expect("a history break passed over", forked, Head("s1", 15 * MINUTE), latest, "s5<-s1:history_break[s2,s3,s4]");
 
+	// What a table's status under recovery says of its rows: an unknown one is no recovered one (spec 089 D2).
+	for (const char *status : {"", "recovered", "consistent"}) {
+		Check(ReadingOf(status) == TableReading::RECOVERED, std::string("'") + status + "' reads as RESTORE gives it");
+	}
+	for (const char *status : {"unrecoverable", "not_recovered", "dirty", "stale", "stale+dirty", "a status to come"}) {
+		Check(ReadingOf(status) == TableReading::AS_COPIED, std::string("'") + status + "' reads as copied");
+	}
+	Check(ReadingOf("unknown") == TableReading::IN_DOUBT, "'unknown' reads in doubt");
+
 	if (failures) {
 		std::cout << failures << " check(s) FAILED" << std::endl;
 		return 1;

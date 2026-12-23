@@ -299,7 +299,7 @@ void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std
 	if (recovered) {
 		auto u = recovered->Meta().unrecovered.find(unit.auid);
 		if (u != recovered->Meta().unrecovered.end()) {
-			throw FormatError("backup: the catalog table " + table + " could not be recovered (" + u->second +
+			throw FormatError("backup: the catalog table " + table + " " + CATALOG_NOT_RECOVERED + " (" + u->second +
 							  "): the final catalog would hold its rows as copied beside recovered ones");
 		}
 	}
