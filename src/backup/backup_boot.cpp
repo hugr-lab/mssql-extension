@@ -55,18 +55,19 @@ BootPage ReadBootPage(const Page &page) {
 	return boot;
 }
 
-void CheckBootAgainstSet(const BootPage &boot, const BackupSetHeader &set) {
+void CheckBootAgainstSet(const BootPage &boot, const BackupSetHeader &set, const BackupSetHeader *before) {
 	auto refuse = [](const std::string &field, const std::string &boot_value, const std::string &set_value) {
 		throw FormatError("backup: the boot page and the backup set's trailer disagree on the database's " + field +
 						  " (" + boot_value + " against " + set_value + ")");
 	};
-	// Read to a point in time (spec 090 C5) the set still describes its log backup's end: what changes after the
-	// point -- the name, the level, the collation by an ALTER DATABASE, the version by an upgrade -- may differ.
 	const bool point = !set.whole_last_lsn.IsZero();
 	if (!point && !set.database_name.empty() && boot.database_name != set.database_name) {
 		refuse("name", boot.database_name, set.database_name);
 	}
-	if (!point && set.database_version != 0 && boot.version != set.database_version) {
+	// An upgrade raises the version a step at a time.
+	const bool upgraded =
+		point && before && boot.version >= before->database_version && boot.version <= set.database_version;
+	if (set.database_version != 0 && boot.version != set.database_version && !upgraded) {
 		refuse("version", std::to_string(boot.version), std::to_string(set.database_version));
 	}
 	if (!point && set.compatibility_level != 0 && boot.compatibility_level != set.compatibility_level) {

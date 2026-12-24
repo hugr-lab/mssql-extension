@@ -117,20 +117,21 @@ void SetWarmUpErrorSink(WarmUpErrorSink sink) {
 
 void ReportWarmUpErrors(const std::vector<std::exception_ptr> &errors, std::atomic<bool> *said) {
 	const WarmUpErrorSink sink = warm_up_error_sink.load();
-	if (!sink || (said && said->load())) {
+	bool first = false;
+	if (!sink || (said && !said->compare_exchange_strong(first, true))) {
 		return;
 	}
 	for (const auto &error : errors) {
 		try {
 			if (sink(error)) {
-				if (said) {
-					said->store(true);
-				}
 				return;
 			}
 		} catch (...) {
-			return;	 // a log that fails fails no open
+			break;	// a log that fails fails no open
 		}
+	}
+	if (said) {
+		said->store(false);	 // nothing said: the next one's to say
 	}
 }
 

@@ -407,8 +407,8 @@ int main() {
 				  ScalarInt(con, "SELECT count(*) FROM hr.items") == 2500,
 			  "a renamed differential read at its new path after a refresh");
 		// A version is resolved when a query is bound, to its backups and files, and the query keeps them to its
-		// end; a transaction keeps no versions, so its next statement reads a refresh made meanwhile (owner,
-		// 2026-11-19).
+		// end; a transaction keeps the versions its first touch saw (spec 090 C6), so a refresh made meanwhile
+		// reaches the next one.
 		{
 			Connection other(db);
 			// Submitted, so bound and streaming, before the refresh; read after it.
@@ -439,10 +439,11 @@ int main() {
 			std::filesystem::copy_file(DIR + "stripe_2.bak", dir / "a_stripe_2.bak");
 			Check(ScalarInt(other, "SELECT versions FROM mssql_backup_refresh('hr')") == 5,
 				  "another connection refreshes: 5 versions (a striped full)");
-			Check(ScalarInt(con, "SELECT count(*) FROM hr.snapshots()") == 5 &&
-					  ScalarInt(con, "SELECT count(*) FROM mssql_backup_snapshots('hr')") == 5,
-				  "the transaction's next statement reads 5");
+			Check(ScalarInt(con, "SELECT count(*) FROM hr.snapshots()") == 4 &&
+					  ScalarInt(con, "SELECT count(*) FROM mssql_backup_snapshots('hr')") == 4,
+				  "the transaction's next statement still reads 4 (spec 090 C6)");
 			con.Query("COMMIT");
+			Check(ScalarInt(con, "SELECT count(*) FROM hr.snapshots()") == 5, "the next transaction reads 5");
 			// A file read before, touched and refreshed: the next query opens its version anew.
 			Check(ScalarInt(con, "SELECT count(*) FROM hr.items AT (VERSION => 1)") == 2000, "version 1, the full");
 			std::filesystem::last_write_time(

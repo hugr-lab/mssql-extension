@@ -81,7 +81,8 @@ Each of these is refused by name, before any value is returned:
   block lists no filemarks (cut short, or still being written) is read up to its last whole set when it is plain;
   a compressed one only at position 1.
 - **A backup still being written over an older file** (`WITH INIT` or `FORMAT`): its start is the new backup's and
-  its end the old one's until it finishes. A history leaves it out with a WARNING until a refresh.
+  its end the old one's until it finishes. A history leaves it out with a WARNING until a later check, or a
+  refresh, finds it whole.
 - **A compressed format the reader does not know**: refused naming the container's flag word. `MS_XPRESS`, `ZSTD` and
   `QAT_DEFLATE` are read, encrypted or of a TDE database too (both at once under `QAT_DEFLATE`: not checked).
 - **A database file of a type other than data, log or the container of a FILESTREAM or memory-optimized filegroup** in
@@ -304,7 +305,8 @@ its data — `mssql_backup_scan`, `mssql_backup_catalog`, the listings, `ATTACH`
 `version :=` / `as_of :=` over files), an encrypted file whose key no secret holds is left out, as a log
 backup is, and named in a WARNING in `duckdb_logs` once per query; the versions are those of the files that
 remain, so their numbers depend on which secrets exist. When no full backup is left because the fulls need a
-key, the error names the first one and its certificate. A refresh after `CREATE SECRET` takes them in.
+key, the error names the first one and its certificate. The next check after `CREATE SECRET`, or a refresh, takes
+them in.
 
 **A database encryption key changed** (`ALTER DATABASE ENCRYPTION KEY REGENERATE`, or `ENCRYPTION BY` another certificate):
 the backup's pages are read with the current certificate's key. The log, and the files of memory-optimized tables in a
@@ -957,8 +959,8 @@ gives: the log of the path redone over the base's pages, one log across the file
 open at its end undone (see [Reading a table as RESTORE gives it](#reading-a-table-as-restore-gives-it)).
 So it is read under recovery only -- an attached history's `recovery true`, or over files a scan's or a
 listing's `recovery := true` --, and then the default version and `AT (TIMESTAMP => t)` reach it too (when
-the latest cannot be recovered -- a log not read whole --, the default is the latest full or differential, with a
-WARNING); without recovery it is listed and refused by name, and they keep to the full and differential
+the latest cannot be read -- a log not read whole, a damaged backup --, the default is the newest version found that
+can be, with a WARNING); without recovery it is listed and refused by name, and they keep to the full and differential
 versions. A table recovery cannot make exact in it is refused by name, never read as its base's copy. A log backup taken under `BULK_LOGGED` carries
 the pages its minimally logged operations wrote (`SELECT … INTO`, `INSERT … WITH (TABLOCK)`), which its log
 has no record of: they are read from it, as a differential's pages are over its full. `AT (VERSION => n)` reads
@@ -971,8 +973,8 @@ set back in is ambiguous. Two versions can be read in one query. A version this 
 the `search_path`. A version's catalog is built at its first read and kept while the history has the
 version (a refresh that no longer finds its files lets it go, once no transaction reading it is open);
 while the opened-file cache keeps it, the full a day's differentials lie over is indexed once for all of
-them. A name with no schema (`b.orders`) is looked up in the default version's default schema, `dbo`
-unless the filters hid it, whatever `AT` names.
+them. A name with no schema (`b.orders`) is looked up in `dbo`, or, where the filters hid it, in the first schema
+they kept when the backup was attached (`dbo` where they kept none), whatever `AT` names.
 
 The file functions are the catalog's own too, as a DuckLake's: `b.snapshots()`, `b.refresh()`, and
 `b.info()`, `b.schemas()`, `b.tables()`, `b.views()` (the views' T-SQL definitions) and `b.columns()`,
@@ -1011,14 +1013,16 @@ the folder's listing and its read is simply not among the files. The history's d
 full backup's (another name and family GUID is another database), and a refresh keeps it while backups
 of it are among the files; a database recreated under its name is one history, with `history_break`
 where it was. Only when no full backup of it can be read is the whole `ATTACH` refused. A file that changed since
-the `ATTACH` is refused when its version is read, until a refresh reads it again. New backups are
-taken in by `CALL b.refresh()` (`mssql_backup_refresh('b')`): the glob is expanded again and the headers
+the `ATTACH` is refused when its version is read, until the history is read again. New backups are
+taken in on their own ([below](#new-backups-in-the-folder)) and at once by `CALL b.refresh()`
+(`mssql_backup_refresh('b')`): the glob is expanded again and the headers
 of the new or changed files read (a file whose server gives no ETag or modification time is read every
 time), and the default version opened; a version already read keeps its catalog, a file moved or
 rewritten makes its version a new one. A version named by number or time (or the default one, with no
 `AT`) is resolved when a query is bound -- to its backups and their files -- and the query reads those to
-its end, through the catalog or a file function on its name alike: a refresh meanwhile reaches the next
-query, in a transaction or not. `snapshot_version` / `snapshot_time` choose
+its end, through the catalog or a file function on its name alike. A transaction keeps the versions its first
+use of the catalog saw: a check or another connection's refresh meanwhile reaches the next transaction, its own
+refresh its next query. `snapshot_version` / `snapshot_time` choose
 a version by its backups, which it stays across a refresh (if its files are gone, the latest is read,
 with a WARNING). A version's number is its place among the versions of the files listed now, so a
 backup added that finished earlier than others (a full found for a differential left out, say) moves
@@ -1031,6 +1035,46 @@ versions that arrived late, does not. The headers are read 64 files at a time.
 | `history` | Every backup the path names, as the catalog's versions |
 | `snapshot_version` | The version read without `AT` (the latest by default) |
 | `snapshot_time` | The state read without `AT`: the one `AT (TIMESTAMP => t)` reads |
+| `cache_ttl` | Seconds between checks of the folder for new backups; 0 never checks (only with `history`; unset, the setting `mssql_backup_cache_ttl`, 300) |
+
+#### New backups in the folder
+
+Attach the folder once, and it stays up to date while backups are added to it and removed. The first query of a
+transaction (a query outside one is a transaction of its own) lists the files again when the last check is older than
+`cache_ttl` seconds. Nothing runs in the background, and between checks nothing is listed.
+
+```sql
+ATTACH '/backups/sales/*' AS b (TYPE mssql_backup, history true, recovery true, cache_ttl 60);
+SELECT count(*) FROM b.dbo.orders;   -- the latest state, at most a minute behind the folder
+```
+
+- **A backup still being written or copied is not taken.** On a local disk or a mounted share a new or changed file is
+  taken once nothing has modified it for 60 seconds, by its time or by the checks themselves (a file whose time is
+  ahead of this machine's clock). While a backup is appended to a file, the sets that file held stay versions; those of
+  a compressed file are read again once the backup is done, and refused until then. An
+  object store shows an object when it is whole, so one there is taken at once. `ATTACH` and `CALL b.refresh()` take
+  every file at once: call the refresh when the backup job is done and you do not want to wait. A copy that stalls for
+  longer than that, or one that restores the file's old time before it is done, can still be met half-written: a file
+  that does not read as a finished backup is left out with a WARNING and tried again at each check.
+- **A file written over in place** (`WITH INIT`) takes its old backup's version with it: the start of every local file is
+  read again at a check, so this is seen even when the file's size and time have not moved.
+- **A gap in the log chain**, when a file is removed or arrives out of order, leaves the versions after it out with a
+  WARNING. They come back with the missing file.
+- **A backup that lists but does not read** (damaged, or copied with a hole) is a version refused when it is named. The
+  newest version that reads becomes the one read without `AT`, with a WARNING, at the `ATTACH` too; the other new files are taken. The latest is
+  tried again at later checks.
+- **A version's number can change at a check.** It is the version's place among the files there now, so when a retention
+  job deletes the oldest backup, or an older one arrives late, `AT (VERSION => 5)` names another backup in the next
+  transaction. The check says so in a WARNING, with the old and the new numbers. `AT (TIMESTAMP => t)` does not depend on the
+  numbers: it is the same state while the backups it is read from are there, and none finished between it and `t` arrives
+  late. Or find a version's number by its `backup_set_guid` in `b.snapshots()` within the same transaction, or set
+  `cache_ttl 0`.
+- **A file removed** takes its versions away at the next check. A transaction still open keeps them listed, but reading
+  one needs its file.
+- **A folder that cannot be listed** (a share offline) keeps the versions listed before, with a WARNING;
+  `CALL b.refresh()` reports the error.
+- A WARNING, in `duckdb_logs`, is given when the problem is first met, and again only when what it says changes.
+- One query makes the check; others running meanwhile read the versions listed before it.
 
 **A point in time.** Under recovery a history with log backups is read at any moment they cover:
 `AT (TIMESTAMP => t)`, `as_of := t` and `snapshot_time` give the state `RESTORE … WITH STOPAT = 't'` gives,

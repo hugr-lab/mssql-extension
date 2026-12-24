@@ -725,6 +725,27 @@ log backups (R§8 phase 4 stays out).
     - *A change of meaning* (review of #808): a `history true` ATTACH, which today stays as it was until `CALL
       b.refresh()`, takes new backups in on its own and moves its head once the TTL has passed. That is C6's point;
       C6's PR records it in the CHANGELOG, and `cache_ttl 0` keeps today's behaviour.
+    - *As built (C6 PR 1, 2026-12-23): the checks; the eviction and the S3 requests are PR 2.*
+      - A check takes a new or changed local file only when it was last modified 60 s ago or more, or when the checks have
+        found it with the same size and time for 60 s (its time may lie ahead of this clock); an object of a store at
+        once. The sets of a file being appended to stay. ATTACH and a refresh take every file at
+        once. A backup's file grows to near its size at the start and its time may stand still for 12 s (above):
+        60 s is past that, and what is met half-written still fails C1's checks and is left out.
+      - A kept local file's first set is read again at every check and refresh (one read): a backup written over it
+        with its size and time unmoved is seen, which the head/trailer check alone (#900) could not.
+      - A folder that does not list, or a history with no full left, keeps the versions; the check says so once, a
+        refresh fails. A file left out is named once, not at every check.
+      - The latest version does not read (a damaged file whose header and trailer are whole): the default is the newest
+        version found that does -- of the next four, the default before, the fulls and differentials -- with a
+        WARNING, at an ATTACH too (until now its latest full or differential, C2a); the latest is tried again at
+        later checks, fewer and fewer of them (a secret back, a store reached). A log backup after a damaged full has that full as its base, so it is not read either until the file
+        is replaced or gone.
+      - A check that gives versions it kept other numbers says so in a WARNING, run by run (review of #909).
+      - None of the new files' versions reads: the versions before stay, and those files are tried again at fewer and
+        fewer checks too, not opened at each.
+      - The schema of a one-part name is fixed at the ATTACH (DuckDB asks for it with no transaction to ask of).
+      - One query checks (the refresh's lock, tried); the others read the versions before it.
+      - Not seen: a hole left by a copy written out of order and older than 60 s, as before.
     - On S3 a check is one LIST: the listing's size and ETag go into the open in place of a HEAD per file, and a
       file whose size and ETag are unchanged keeps its header.
     - The versions renumber at a check (*Version numbers*, above). A file that a state reads and that changed or

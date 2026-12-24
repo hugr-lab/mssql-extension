@@ -410,6 +410,20 @@ int main() {
 		Check(!p.state.IsPoint() && h.Last(p.state).paths.front() == "f1.bak" &&
 				  p.inexact.find("ends after it") != std::string::npos,
 			  "a full that ends after the time, in its second");
+		// The files end in the time's second: whether they reach it is not known (review of #901).
+		stops = {};
+		p = PointAt(h, At(4), find);
+		Check(p.inexact.empty() && !p.open_ended, "the hole aside, a later version finished: not open-ended");
+		{
+			auto last =
+				BuildHistory({Backup("f1.bak", BackupKind::Full, 10, At(0), 10), Log("l1.trn", 11, At(1), 5, 20)});
+			last.logs_readable = true;
+			p = PointAt(last, At(1), find);
+			Check(h.Last(p.state).set.kind != BackupKind::Differential && p.inexact.empty() && p.open_ended,
+				  "the last log backup finished in the time's second: open-ended, with no reason given");
+			p = PointAt(last, At(2), find);
+			Check(!p.open_ended && !p.inexact.empty(), "one finished before it: inexact");
+		}
 		// Two fulls in one second, the second past the time: the first is the base.
 		{
 			auto same =

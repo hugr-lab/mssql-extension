@@ -1988,6 +1988,10 @@ flowchart BT
   clause reaches `LookupSchema` (DuckDB carries it to the schema lookup), which answers with the
   version's schemas. The versions over one full share its `OpenedBackup` (the cache entry, each
   overlay's base), so the full is indexed once for a day of differentials.
+  The versions follow the folder (spec 090 C6): a transaction's first touch lists it again when the last
+  check is older than `cache_ttl` (`CheckIfDue`; no thread, one query checks, the others read the versions
+  before it), and the transaction keeps the versions that touch saw, and the states it read, to its end
+  (`MSSQLBackupTransaction`); its own refresh replaces them.
 
 ```mermaid
 flowchart LR

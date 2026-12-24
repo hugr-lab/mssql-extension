@@ -721,6 +721,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/backup/test_backup_boot.cpp \
     test/cpp/backup/test_backup_bytes.cpp \
     test/cpp/backup/test_backup_cache.cpp \
+    test/cpp/backup/test_backup_discovery.cpp \
     test/cpp/backup/test_backup_unit_pages.cpp \
     test/cpp/backup/test_backup_catalog_model.cpp \
     test/cpp/backup/test_backup_columnstore.cpp \
@@ -1709,7 +1710,8 @@ test-ducklake:
 # compared with one applied undisturbed (test/backup/apply_kill.py). The build test-ducklake needs; about half a minute.
 .PHONY: test-ducklake-kill
 test-ducklake-kill:
-	python3 -I test/backup/apply_kill.py --duckdb build/release/duckdb --source 'test/data/backup/chain/chain_c*.[bt][ar][kn]'
+	python3 -I test/backup/apply_kill.py --duckdb build/release/duckdb --source 'test/data/backup/chain/chain_c*.[bt][ar][kn]' \
+		--late 'test/data/backup/chain_fulls/cf_*.[bt][ar][kn]' --late-names cf_full1.bak,cf_log1.trn,cf_log2.trn
 
 # Spec 085 acceptance 2 over the committed samples: mssql_backup_info against the golden RESTORE
 # HEADERONLY / LABELONLY / FILELISTONLY beside them, field by field (test/backup/compare_info.py).

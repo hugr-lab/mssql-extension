@@ -374,8 +374,23 @@ static bool SameSet(const RandomAccess &access, const FamilySets &located, const
 	}
 }
 
+//! Whether file `file` still begins with the backup set it was read with (`before`, its first).
+static bool SameFirstSet(ClientContext &context, const OpenedHeaders &opened, size_t file, const HistoryFamily &before,
+						 UnwrapCache &unwrapped) {
+	try {
+		const auto located = LocateFamilySets(context, opened, file, &unwrapped);
+		const auto access = FamilyFile(opened, file);
+		BackupSetHeader media;
+		return MediaOf(*access, located, media) && SameSet(*access, located, media, before.position, before.set);
+	} catch (MissingBackupKey &) {
+		return true;  // its secret dropped since: not told, so kept as it was read
+	} catch (FormatError &) {
+		return false;
+	}
+}
+
 BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::string> &paths,
-								const BackupHistory *previous) {
+								const BackupHistory *previous, bool automatic) {
 	std::map<std::string, std::vector<const HistoryFamily *>> known;  // every set read of a file (spec 101 D4)
 	if (previous) {
 		for (const auto &f : previous->families) {
@@ -389,6 +404,14 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 	std::vector<HistoryFamily> families;
 	std::vector<HistorySkipped> keyless;
 	std::vector<HistorySkipped> unreadable;
+	std::vector<HistorySighting> sighted;
+	std::map<std::string, const HistorySighting *> seen;  // by the check before
+	if (previous) {
+		for (const auto &s : previous->sighted) {
+			seen[s.path] = &s;
+		}
+	}
+	const int64_t now = Timestamp::GetEpochMicroSeconds(Timestamp::GetCurrentTimestamp());
 	UnwrapCache unwrapped;	// one unwrap per (secret, certificate, blob) for the whole history
 	// Spec 090 C1: a file a glob listed whose open fails is gone -- a folder's retention between the listing and the
 	// open -- when a listing made now no longer names it. Asked of the listing, never of FileExists (httpfs answers
@@ -436,14 +459,17 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 				was->second.front()->version_tag == opened.files[i].version && !opened.files[i].version.empty() &&
 				was->second.front()->whole_file) {
 				kept[i] = &was->second;
-			} else {
-				read.push_back(i);	// a set appended since changes the file's size and tag: its sets located again
+			}
+			if (!kept[i] || !source.IsRemote(i)) {
+				// A set appended since changes the file's size and tag: its sets located again. A local file kept has
+				// its head read again.
+				read.push_back(i);
 			}
 		}
 		// The batch's files to read, their heads and tails one round (spec 097 task 5).
 		opened.own_files->FetchEdges(read);
 		for (size_t i = 0; i < opened.files.size(); i++) {
-			if (kept[i]) {
+			if (kept[i] && (source.IsRemote(i) || SameFirstSet(context, opened, i, *kept[i]->front(), unwrapped))) {
 				for (const auto *f : *kept[i]) {
 					families.push_back(*f);
 				}
@@ -460,6 +486,28 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 				for (const auto *f : was->second) {
 					before[f->position] = f;
 				}
+			}
+			// Spec 090 C6: an automatic check waits for a file still being written or copied.
+			bool waits = false;
+			if (automatic && !source.IsRemote(i)) {
+				const int64_t modified = source.LastModified(i);
+				if (modified == 0 || now - modified < SETTLED_SECONDS * Interval::MICROS_PER_SEC) {
+					const auto &file = opened.files[i];
+					auto saw = seen.find(file.path);
+					// The same for as long, whatever its time says (a copy that sets it ahead, a clock apart).
+					const bool same =
+						saw != seen.end() && saw->second->size == file.size && saw->second->version_tag == file.version;
+					const int64_t since = same ? saw->second->since : now;
+					waits = now - since < SETTLED_SECONDS * Interval::MICROS_PER_SEC;
+					sighted.push_back({file.path, file.size, file.version, since});
+				}
+			}
+			if (waits && before.empty()) {
+				DUCKDB_LOG_INFO(context,
+								"mssql backup: \"%s\" is new and was modified a moment ago: taken by a later check, "
+								"once it was not modified for %lld seconds",
+								opened.Path(i), (long long)SETTLED_SECONDS);
+				continue;
 			}
 			bool whole = true;
 			const size_t first = families.size();
@@ -505,13 +553,34 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 					families.push_back(std::move(family));
 					continue;
 				}
+				if (waits) {
+					whole = false;
+					if (read_before != before.end()) {
+						unreadable.push_back({BackupSetName(opened.Path(i), position),
+											  "written over a moment ago: another backup is read there by a later "
+											  "check, once the file was not modified for " +
+												  std::to_string(SETTLED_SECONDS) + " seconds"});
+					}
+					continue;
+				}
 				attempt(BackupSetName(opened.Path(i), position), [&]() {
 					opened.position = position;
 					family.set = OpenFamily(opened, i, located)->set;
 					families.push_back(std::move(family));
 				});
 			}
-			if (!located.known) {
+			if (waits && !located.known && families.size() > first && !before.empty()) {
+				// A set being appended to it. Where the file does not place every set read before until that ends (a
+				// compressed one places its first alone), all of them stay as they were read: a version of theirs is
+				// refused meanwhile, its file changed, rather than an older one read in its place.
+				if (before.rbegin()->first > std::max<uint32_t>(located.count, 1)) {
+					families.resize(first);
+					for (const auto &b : before) {
+						families.push_back(*b.second);
+					}
+				}
+				whole = false;
+			} else if (!located.known) {
 				// Its last block lists no filemarks and its sets past those read cannot be placed: a container's past
 				// its first, a plain file's past its last whole one (the review of #815). Said once a set of it is
 				// read: a file none of whose sets read is named by its sets' errors.
@@ -549,6 +618,7 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 	}
 	history.skipped.insert(history.skipped.end(), keyless.begin(), keyless.end());
 	history.skipped.insert(history.skipped.end(), unreadable.begin(), unreadable.end());
+	history.sighted = std::move(sighted);
 	return history;
 }
 
@@ -603,12 +673,22 @@ static void WarnUnnamedSets(ClientContext &context, const OpenedForStatement &op
 	}
 }
 
-void LogHistorySkipped(ClientContext &context, const std::string &reader, const BackupHistory &history) {
+void LogHistorySkipped(ClientContext &context, const std::string &reader, const BackupHistory &history,
+					   const BackupHistory *previous) {
 	if (history.skipped.empty()) {
 		return;
 	}
+	std::set<std::pair<std::string, std::string>> said;
+	if (previous) {
+		for (const auto &skipped : previous->skipped) {
+			said.emplace(skipped.path, skipped.reason);
+		}
+	}
 	auto &state = *context.registered_state->GetOrCreate<HistoryWarningsGiven>("mssql_backup_history_warnings");
 	for (const auto &skipped : history.skipped) {
+		if (said.count({skipped.path, skipped.reason})) {
+			continue;
+		}
 		const std::string message = reader + ": \"" + skipped.path + "\" is left out of the history: " + skipped.reason;
 		{
 			std::lock_guard<std::mutex> guard(state.lock);
@@ -2774,7 +2854,7 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 				// Spec 090 C4: a log version's boot page as redone, against its own set (EnsureTables leaves it: the
 				// page there is its base's).
 				try {
-					CheckBootAgainstSet(boot, set);
+					CheckBootAgainstSet(boot, set, &Base()->Headers().Set());
 				} catch (FormatError &e) {
 					// The recovery's own catch names the file.
 					auto failed = catalog.unrecoverable.find(BOOT_PAGE_UNIT);
@@ -3431,20 +3511,26 @@ uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext
 
 HistoryVersion ResolveState(ClientContext &context, const BackupHistory &history, const BackupAt &at,
 							const std::string &what, bool strict_layout, bool *inexact) {
-	const HistoryVersion &version = history.versions[ResolveVersion(history, context, at, what) - 1];
-	if (!history.logs_readable || StringUtil::Lower(at.unit) != "timestamp") {
-		return version;
+	if (!history.logs_readable || StringUtil::Lower(at.unit) != "timestamp" || at.value.IsNull()) {
+		return history.versions[ResolveVersion(history, context, at, what) - 1];
 	}
-	const timestamp_t when = at.value.CastAs(context, LogicalType::TIMESTAMP).GetValue<timestamp_t>();
+	timestamp_t when = at.value.CastAs(context, LogicalType::TIMESTAMP).GetValue<timestamp_t>();
 	if (!when.IsFinite()) {
-		return version;	 // infinity: the latest
+		return history.versions[ResolveVersion(history, context, at, what) - 1];  // infinity: the latest
 	}
 	// STOPAT is a datetime: the time at its nearest 1/300 s.
 	// One past the year 9999, its last, is after every record: held there, so that nothing below overflows.
+	const int64_t to_1900 = 25567LL * Interval::MICROS_PER_DAY;
 	const int64_t since_1900 =
-		std::min<int64_t>(Timestamp::GetEpochMicroSeconds(when), 2932897LL * Interval::MICROS_PER_DAY) +
-		25567LL * Interval::MICROS_PER_DAY;
+		std::min<int64_t>(Timestamp::GetEpochMicroSeconds(when), 2932897LL * Interval::MICROS_PER_DAY) + to_1900;
 	const int64_t ticks = (since_1900 * 3 + 5000) / 10000;
+	if (ticks % 300 == 0 && ticks / 300 * Interval::MICROS_PER_SEC > since_1900) {
+		// Rounded into the next second: the versions are chosen by that one too (review of #901).
+		when = Timestamp::FromEpochMicroSeconds(ticks / 300 * Interval::MICROS_PER_SEC - to_1900);
+	}
+	BackupAt rounded = at;
+	rounded.value = Value::TIMESTAMP(when);
+	ResolveVersion(history, context, rounded, what);  // refuses a time no version finished by
 	const auto point = PointAt(history, MtfDateOf(when), [&](const HistoryBackup &log, const Lsn &from, Lsn &stop) {
 		auto opened = OpenBackupFiles(context, log.paths, std::vector<std::string>(), strict_layout, log.position, 1);
 		BindFiles bound(opened.binding);
@@ -3457,6 +3543,8 @@ HistoryVersion ResolveState(ClientContext &context, const BackupHistory &history
 		DUCKDB_LOG_WARNING(context, "%s: the state at %s is read as version %llu: %s", what.c_str(),
 						   Timestamp::ToString(when).c_str(), (unsigned long long)point.state.number,
 						   point.inexact.c_str());
+	} else if (point.open_ended && inexact) {
+		*inexact = true;
 	}
 	return point.state;
 }

@@ -96,6 +96,19 @@ int main() {
 	// Another SQL_ collation: SortId 51 is SQL_Latin1_General_CP1_CS_AS, the boot page's has 52.
 	refused([](BackupSetHeader &s) { s.collation_sort_id = 51; }, "database's collation");
 	{
+		// Spec 090 C5, review of #901: at a point in time the version lies between the two sets around it.
+		BackupSetHeader cut = headers->Set(), before = headers->Set();
+		cut.whole_last_lsn = cut.last_lsn;
+		cut.database_name = "renamed later";
+		cut.database_version = 1000;
+		before.database_version = 957;
+		Check(ErrorOf([&]() { CheckBootAgainstSet(boot, cut, &before); }).empty(),
+			  "a point's boot page of a version between its base's and its log backup's end's is taken");
+		before.database_version = 999;
+		Check(ErrorOf([&]() { CheckBootAgainstSet(boot, cut, &before); }).find("version") != std::string::npos,
+			  "one older than its base's is refused");
+	}
+	{
 		BackupSetHeader blank = headers->Set();
 		blank.database_version = 0;
 		blank.compatibility_level = 0;

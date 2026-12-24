@@ -53,7 +53,10 @@ BootPage ReadBootPage(const Page &page);
 //! FormatError naming the field that disagrees. A field the trailer does not record (0, or an empty name), or a
 //! CollationId the reader's table lacks, is not compared. The boot page follows a rename, a level
 //! change and a RESTORE under a new name (E18); a level changed while a backup runs is not tested.
-void CheckBootAgainstSet(const BootPage &boot, const BackupSetHeader &set);
+//! Of a point in time inside a log backup (spec 090 C5: `set` cut there, whole_last_lsn set) the name, level and
+//! collation are not compared: any number of ALTER DATABASEs lie between the version before it, whose set is `before`,
+//! and the log backup's end, which `set` describes. The version only grows between the two.
+void CheckBootAgainstSet(const BootPage &boot, const BackupSetHeader &set, const BackupSetHeader *before = nullptr);
 
 }  // namespace backup
 }  // namespace mssql

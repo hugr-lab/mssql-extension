@@ -429,7 +429,7 @@ void RequireStripedIfStreamless(const std::string &file_name, const BackupSetHea
 //! the trailer's BackupStartDate in every finished backup measured (1,600 sets of 2017 - 2025: plain, compressed,
 //! encrypted, striped, appended), to the second. A head with no date is not judged.
 static void RequireOneBackup(const RandomAccess &file, const MtfDate &head, const BackupSetHeader &set) {
-	if (head.IsZero() || head.ToString() == set.backup_start_date.ToString()) {
+	if (head.IsZero() || set.backup_start_date.IsZero() || head.ToString() == set.backup_start_date.ToString()) {
 		return;
 	}
 	throw FormatError("backup file \"" + file.Name() + "\": its start is of a backup begun at " + head.ToString() +

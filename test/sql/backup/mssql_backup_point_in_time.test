@@ -106,6 +106,18 @@ SELECT count(*) FROM duckdb_logs WHERE message LIKE '%is read as version%';
 ----
 0
 
+# A time is read at its nearest 1/300 s, as RESTORE reads it: one that rounds into the first backup's second has a
+# version, one before it none (review of #901).
+query I
+SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:27.9995');
+----
+2000
+
+statement error
+SELECT count(*) FROM ch.dbo.h AT (TIMESTAMP => TIMESTAMP '2026-12-20 22:54:27.998');
+----
+no version finished by
+
 # Over files, the same.
 query I
 SELECT count(*) FROM mssql_backup_scan('test/data/backup/chain_shapes/csh_*.[bt][ar][kn]', 'dbo', 'h',

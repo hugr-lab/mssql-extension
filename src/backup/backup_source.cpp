@@ -397,6 +397,10 @@ std::string ByteSource::VersionTag(size_t file) const {
 	return micros == 0 ? std::string() : std::to_string(micros);
 }
 
+int64_t ByteSource::LastModified(size_t file) const {
+	return Timestamp::GetEpochMicroSeconds(files_.at(file).handle->GetLastModifiedTime());
+}
+
 bool ByteSource::IsRemote(size_t file) const {
 	return files_.at(file).handle->IsRemoteFile();
 }

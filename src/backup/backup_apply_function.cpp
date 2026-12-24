@@ -819,7 +819,9 @@ void RequireSourceOfRegistry(const RegistryState &registry, const ApplyState &st
 }
 
 void Initialize(ClientContext &context, const ApplyBindData &bind, ApplyState &state) {
-	state.session = make_uniq<ApplySession>(context);
+	if (!state.session) {
+		state.session = make_uniq<ApplySession>(context);
+	}
 	if (bind.refresh && !bind.plan_only) {
 		state.session->Query("CALL mssql_backup_refresh(" + SQLString::ToString(bind.source) + ")");
 	}
@@ -3397,6 +3399,12 @@ void ApplyExecute(ClientContext &context, TableFunctionInput &input, DataChunk &
 	auto &state = input.global_state->Cast<ApplyState>();
 	if (!state.initialized) {
 		try {
+			if (bind.plan_only) {
+				// One transaction: the source's version numbers stay what they were read as, though its folder be
+				// checked meanwhile (spec 090 C6). Read only, it ends with the session.
+				state.session = make_uniq<ApplySession>(context);
+				state.session->Begin();
+			}
 			Initialize(context, bind, state);
 			if (bind.plan_only) {
 				PlanExecute(state, bind);

@@ -366,12 +366,14 @@ FROM mssql_backup_apply('bk', 'lake');
 ```
 
 `rows_*` count the changes read from the backups; the rows of a first load, and of a table compared as a whole, are not
-in them. `refresh := false` applies the versions the source has listed already, without reading the folder again.
+in them. `refresh := false` applies the versions the source has listed already, without a refresh (the source's own
+check, its `cache_ttl`, still takes new backups in when it is due).
 
 ### mssql_backup_apply_plan()
 
 The statements `mssql_backup_apply` would run, in order. Runs none of them. It takes the same arguments but `refresh` and
-`dry_run`, and, like `dry_run := true`, does not read the folder again: refresh the source first to see new backups.
+`dry_run`, and, like `dry_run := true`, makes no refresh: refresh the source first to see new backups
+that its own check (`cache_ttl`) has not taken in yet.
 
 ```sql
 CALL mssql_backup_refresh('bk');
