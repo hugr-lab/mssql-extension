@@ -183,7 +183,12 @@ log backups (R§8 phase 4 stays out).
     150,000, 2019 and 2025; `IsRowMoveBegin`); each record undone takes its rows back, whether counted or in the count a checkpoint wrote while its
     transaction ran;
   - the listing's `row_count` is the final catalog's rcrows plus both (`RecoveredRowCount`), for a table recovery
-    covers; a clustered columnstore's stays its rowgroups'. Pass 1's bases and logged rows are in the redo stage (C2b),
+    covers; a clustered columnstore's its rowgroups', the rows its OPEN / CLOSED delta stores gained since added and
+    its delete bitmaps' new tuples taken off, one a record (2026-12-24: 800 listed for 1,000, 102,400 for 101,376).
+    Not known (NULL) while a delete bitmap holds tuples of rowgroups a REORGANIZE replaced: they stay in its
+    count until the server drops the tombstones (5,200 for 5,600, 2017 and 2025). Compared with the live rowgroups'
+    `total_rows - deleted_rows`, not sys.partitions, which counts tombstones up to 2022 and, after a RESTORE, on 2025
+    (9,980 for 4,990). Pass 1's bases and logged rows are in the redo stage (C2b),
     and so is a base set by a transaction open at the stage's LastLSN, decided again at each later LastLSN: a later
     version resumed over the stage reads the transaction's end, not its records (review of #827, roborev 3045;
     test_backup_recovery's RowCountBaseStageChecks, the base the same resumed as read whole; test_backup_log_version

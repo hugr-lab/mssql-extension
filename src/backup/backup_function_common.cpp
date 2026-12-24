@@ -4,6 +4,7 @@
 #include "backup/backup_collation.hpp"
 #include "backup/backup_files.hpp"
 #include "backup/backup_key_secret.hpp"
+#include "backup/columnstore/cs_catalog.hpp"
 #include "catalog/mssql_column_info.hpp"
 #include "codec/code_page/code_page.hpp"
 #include "codec/day_ticks.hpp"
@@ -21,6 +22,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <unordered_set>
 
 namespace duckdb {
 namespace mssql {
@@ -322,27 +324,61 @@ std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &ope
 }
 
 bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,
-					   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, int64_t &rows) {
-	if (t.shape == TableShape::Columnstore || !t.row_count_known || !stage->rows || !stage->row_counts) {
+					   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, int64_t &rows,
+					   bool &exact) {
+	if (!t.row_count_known || !stage->rows || !stage->row_counts) {
 		return false;
 	}
 	const auto table = StatementRecoveredTable(context, opened, stage, t, false);
 	if (!table || !CoverageOf(*stage, table.get(), t).Covered()) {
 		return false;
 	}
+	// A clustered columnstore's rows that change one by one are its OPEN / CLOSED delta stores' and, each one a row
+	// less, its delete bitmaps' (ColumnstoreRowCount); a compressed rowgroup's count is in the catalog's row of it.
+	const bool columnstore = t.shape == TableShape::Columnstore;
+	std::unordered_map<uint64_t, int> signs;
+	std::unordered_set<uint64_t> replaced;	// the bitmaps of partitions with replaced rowgroups
+	for (const auto &p : t.partitions) {
+		if (!columnstore) {
+			break;
+		}
+		if (p.delete_bitmap != 0) {
+			signs[p.delete_bitmap] = -1;
+		}
+		for (const auto &g : p.rowgroups) {
+			if (g.Replaced() && p.delete_bitmap != 0) {
+				replaced.insert(p.delete_bitmap);
+			}
+			const auto state = static_cast<columnstore::RowgroupState>(g.state);
+			if (g.delta_store != 0 &&
+				(state == columnstore::RowgroupState::Open || state == columnstore::RowgroupState::Closed)) {
+				signs[g.delta_store] = 1;
+			}
+		}
+	}
+	exact = t.row_count_exact;
 	int64_t sum = t.row_count;
 	for (const auto &u : t.units) {
-		if (u.index_id > 1 || u.unit.type != 1) {
+		if (u.unit.type != 1 || (!columnstore && u.index_id > 1)) {
 			continue;  // a nonclustered index's, a LOB or row-overflow unit: no rows of their own
 		}
+		int sign = 1;
+		if (columnstore) {
+			auto counted = signs.find(u.unit.owner_id);
+			if (counted == signs.end()) {
+				continue;  // the index's own rowset, a tombstone's delta store, a nonclustered index
+			}
+			sign = counted->second;
+		}
 		auto d = table->row_delta.find(u.unit.auid);
-		if (d != table->row_delta.end()) {
-			sum += d->second;
-		}
 		auto logged = stage->rows_logged.find(u.unit.owner_id);
-		if (logged != stage->rows_logged.end()) {
-			sum += logged->second;
+		const int64_t row_delta = d == table->row_delta.end() ? 0 : d->second;
+		const int64_t rows_logged = logged == stage->rows_logged.end() ? 0 : logged->second;
+		if ((row_delta != 0 || rows_logged != 0) && replaced.count(u.unit.owner_id)) {
+			exact = false;	// tuples of the replaced rowgroups, or of live ones: only the bitmap's rows say
+			continue;
 		}
+		sum += sign * (row_delta + rows_logged);
 	}
 	rows = sum;
 	return true;

@@ -421,7 +421,7 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 	row.push_back(Text(ShapeName(t.shape)));
 	row.push_back(OptionalText(compression));
 	row.push_back(Value::INTEGER(static_cast<int32_t>(t.partitions.size())));
-	row.push_back(t.row_count_known ? Value::BIGINT(t.row_count) : Value(LogicalType::BIGINT));
+	row.push_back(t.row_count_known && t.row_count_exact ? Value::BIGINT(t.row_count) : Value(LogicalType::BIGINT));
 	row.push_back(RecordDatetimeValue(t.created));
 	row.push_back(RecordDatetimeValue(t.modified));
 	row.push_back(Value::BOOLEAN(t.decodable && !sealed));
@@ -1126,9 +1126,10 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 				return static_cast<idx_t>(columns.size());
 			}();
 			int64_t rows = 0;
+			bool exact = true;
 			if (ROW_COUNT < row.size() &&
-				RecoveredRowCount(context, state.catalog->opened, state.stage, model.tables[state.next], rows)) {
-				row[ROW_COUNT] = Value::BIGINT(rows);
+				RecoveredRowCount(context, state.catalog->opened, state.stage, model.tables[state.next], rows, exact)) {
+				row[ROW_COUNT] = exact ? Value::BIGINT(rows) : Value(LogicalType::BIGINT);
 			}
 		}
 		EmitRow(output, count, state.column_ids, row);

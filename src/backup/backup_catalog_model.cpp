@@ -1246,7 +1246,7 @@ private:
 	//! Each OPEN / CLOSED rowgroup's delta store layout, by PartitionLayout (CatalogRowgroup::layout).
 	void DeltaStoreLayouts(CatalogTable &t);
 	//! A clustered columnstore's row count from its rowgroups (DescribeColumnstore).
-	void ColumnstoreRowCount(CatalogTable &t, const columnstore::ColumnstoreIndex &index) const;
+	void ColumnstoreRowCount(CatalogTable &t) const;
 	CatalogTable Describe(const SysObject &o, const std::string &schema_name, const std::string &schema_reason);
 	CatalogView DescribeView(const SysObject &o, std::string schema_name, std::string schema_reason) const;
 
@@ -1669,7 +1669,7 @@ void ModelBuilder::DescribeColumnstore(CatalogTable &t) {
 					p.delete_bitmap = ip.delete_bitmap;
 				}
 			}
-			ColumnstoreRowCount(t, index);
+			ColumnstoreRowCount(t);
 			DeltaStoreLayouts(t);
 			return;
 		}
@@ -1690,7 +1690,7 @@ void ModelBuilder::DescribeColumnstore(CatalogTable &t) {
 	t.reason += std::string(t.reason.empty() ? "" : "; ") + "the columnstore metadata: " + columnstore_error_;
 }
 
-void ModelBuilder::ColumnstoreRowCount(CatalogTable &t, const columnstore::ColumnstoreIndex &index) const {
+void ModelBuilder::ColumnstoreRowCount(CatalogTable &t) const {
 	// Its rows (review of #705: the rowsets' counts summed every delta store, a REORGANIZE's tombstones included, and
 	// the rows its delete bitmap deletes -- 6037 for a table of 3006): its COMPRESSED rowgroups' rows less its delete
 	// bitmaps' tuples (their rowsets' rcrows), and its OPEN / CLOSED delta stores' rows. Unknown where one is.
@@ -1707,19 +1707,28 @@ void ModelBuilder::ColumnstoreRowCount(CatalogTable &t, const columnstore::Colum
 			rows += sign * n;
 		}
 	};
-	for (const auto &ip : index.partitions) {
-		for (const auto &g : ip.rowgroups) {
-			const auto state = g.State();
+	for (const auto &p : t.partitions) {
+		bool merged = false;
+		for (const auto &g : p.rowgroups) {
+			const auto state = static_cast<columnstore::RowgroupState>(g.state);
+			merged = merged || g.Replaced();
 			if (state == columnstore::RowgroupState::Compressed ||
 				((state == columnstore::RowgroupState::Open || state == columnstore::RowgroupState::Closed) &&
 				 g.delta_store != 0)) {
-				add(g.row_count, 1);
+				add(g.rows, 1);
 			}
 		}
-		if (ip.delete_bitmap != 0) {
-			auto deleted = rcrows.find(ip.delete_bitmap);
-			add(deleted == rcrows.end() ? -1 : deleted->second, -1);
+		if (p.delete_bitmap == 0) {
+			continue;
 		}
+		auto deleted = rcrows.find(p.delete_bitmap);
+		if (merged && deleted != rcrows.end() && deleted->second != 0) {
+			// Tuples of a rowgroup REORGANIZE replaced are in it until the server drops the tombstone, and only the
+			// bitmap's rows say how many (5200 listed for 5600, 2017 and 2025): an estimate, none taken off.
+			t.row_count_exact = false;
+			continue;
+		}
+		add(deleted == rcrows.end() ? -1 : deleted->second, -1);
 	}
 	t.row_count_known = known && rows >= 0;
 	t.row_count = t.row_count_known ? rows : 0;
