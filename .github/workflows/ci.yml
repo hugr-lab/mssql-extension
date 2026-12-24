@@ -916,6 +916,11 @@ jobs:
       - name: DuckLake SQL tests (make test-ducklake)
         run: make test-ducklake
 
+      # Spec 089 task 13: mssql_backup_apply killed at 24 moments and run again; the lake is the one an apply left alone
+      # makes. No server. The seed it prints repeats a run's delays.
+      - name: mssql_backup_apply killed and run again (make test-ducklake-kill)
+        run: make test-ducklake-kill
+
       - name: Upload Extension Artifact
         uses: actions/upload-artifact@v7
         with:

@@ -240,7 +240,8 @@ FROM mssql_backup_import_status('lake');
 ```
 
 - **Several calls at once are safe.** No version is applied twice: the later call sees the other's commit and goes on
-  from there. A DuckLake conflict is tried again, `conflict_retries := 3` times by default.
+  from there. A step that loses to another writer, or to the lake's own maintenance (files merged, inlined rows
+  flushed), is tried again, `conflict_retries := 3` times by default.
 - **A call cut short loses nothing committed.** The next one goes on from the last version applied.
 - **The applied tables belong to `mssql_backup_apply`.** Rows or columns another writer changed in them stop the next
   call, which names the table. `foreign_writes := 'ignore'` accepts such changes and goes on. Tables of your own in

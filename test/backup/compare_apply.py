@@ -39,6 +39,15 @@ KEPT_SKIPPED = {
     "lake_modes": ("dbo.mark", "dbo.mark_ren", "dbo.named", "dbo.nm", "dbo.nm_new", "dbo.rot_old", "dbo.rr", "dbo.sw"),
 }
 
+# The tables of that lake whose rows cannot be read back as of an earlier version, by chain, at one version or more: one
+# whose name another table has at the end, with a history of its own (a rotation, a rebuild renamed over it), or none of
+# whose columns is the same at the end (each of another type). Any other fails -- a history the applier began anew is seen
+# so --, and one named here that is not such.
+APART = {
+    "lake_ddl": ("dbo.rb", "dbo.small"),
+    "lake_modes": ("dbo.rot", "dbo.rot_old", "dbo.rr", "dbo.sw"),
+}
+
 # The lake types that are not the type TYPE mssql reads, as (server's, lake's): any other difference fails, as a value
 # cast to a narrower lake type would hide what the lake lost.
 LAKE_TYPES = {("JSON", "VARIANT")}
@@ -236,6 +245,8 @@ def apply(args):
         kept_sids = {int(r["version"]): int(r["snapshot_id"]) for r in rows[0]}
         not_kept = expected | set(KEPT_SKIPPED.get(args.name, ()))
         check_skipped(rows[0], not_kept, "KEPT_SKIPPED", failures)
+        # By version, the tables its step skipped: excused there, and compared at every other version.
+        skipped_at = {int(r["version"]): {s.split(": ", 1)[0] for s in r["skipped"] or []} for r in rows[0]}
 
     # The route.
     checks = []
@@ -257,7 +268,8 @@ def apply(args):
     route = len(checks)
 
     # `kept` against `each`, live and as of.
-    as_of = partly = apart = 0
+    as_of = partly = gone = 0
+    apart = {}
     if kept_sids:
         both = attach_lake(args.lake, "each", "e") + attach_lake(args.lake, "kept", "k")
         ok, rows = run(args.duckdb, both, [tables_at("k", kept_sids[k]) for k in versions] + [
@@ -268,18 +280,20 @@ def apply(args):
         in_history = {(int(r["object_id"]), int(r["column_id"]), r["lake_type"]): r["history_name"]
                       for r in rows[len(versions)]}
         kept_last = by_object(kept[versions[-1]])
+        names_last = {name_of(t) for t in kept[versions[-1]]}
         check_held("kept", kept[versions[-1]], rows[len(versions) + 1], failures, others=True)
         first = {}
         by_history = {(t["lake_schema"], t["history_table"]): t for t in kept[versions[-1]]}
         for k in versions:
             theirs = by_object(kept[k])
             differ = {name_of(t) for t in each[k]} ^ {name_of(t) for t in kept[k]}
-            if differ - not_kept:
-                failures.append(f"version {k}: in one of accumulate's lake and mirror's: {sorted(differ - not_kept)}")
+            if differ - skipped_at[k]:
+                failures.append(f"version {k}: in one of accumulate's lake and mirror's: "
+                                f"{sorted(differ - skipped_at[k])}")
             for a in each[k]:
                 b = theirs.get(a["object_id"])
                 if not b:
-                    if name_of(a) not in not_kept:
+                    if name_of(a) not in skipped_at[k]:
                         failures.append(f"version {k} {name_of(a)}: object {a['object_id']} not in accumulate's lake")
                     continue
                 first.setdefault(a["object_id"], k)
@@ -305,8 +319,13 @@ def apply(args):
                 if k == versions[-1]:
                     continue
                 # One that took the name with a history of its own (a rotation) is not the table's end.
+                if not end and name_of(a) not in names_last:
+                    gone += 1
+                    continue
                 if not end or not end["since"] or end["since"] > taken[k - 1]:
-                    apart += 1
+                    apart.setdefault(name_of(a), f"version {k}: " + (
+                        f"the table at the end has a history begun later, at {end['since']}" if end
+                        else "another table has its name at the end"))
                     continue
                 rebuilt = end["object_id"] != a["object_id"]
                 at_end = {c["name"] if rebuilt else c["id"]: c for c in end["columns"]}
@@ -317,7 +336,7 @@ def apply(args):
                     if e and h and (e["type"], e["name"]) == (c["type"], c["name"]):
                         same.append((c, e, dict(c, lake=h)))
                 if not same:
-                    apart += 1
+                    apart.setdefault(name_of(a), f"version {k}: no column as it is at the end")
                     continue
                 partly += len(same) < len(pairs)
                 history = f"k.{ident(end['lake_schema'])}.{ident(end['history_table'])}"
@@ -333,6 +352,11 @@ def apply(args):
                     f"SELECT {', '.join(value(c) for c, _, _ in same)} FROM {lake_table('e', a, sids[k])}")))
                 as_of += 1
 
+        for t in sorted(set(apart) - set(APART.get(args.name, ()))):
+            failures.append(f"{t}: not read back as of {apart[t]}")
+        for t in sorted(set(APART.get(args.name, ())) - set(apart)):
+            failures.append(f"{t}: APART names it, and it was read back as of every version (update the list)")
+
     compared = rows_total = 0
     for preamble in dict.fromkeys(p for p, _ in checks):
         ok, rows = run(args.duckdb, preamble, [q for p, q in checks if p == preamble])
@@ -345,7 +369,7 @@ def apply(args):
         json.dump({"name": args.name, "snapshots": sids, "skipped": sorted(expected)}, f)
     return finish(f"{args.name}: {args.versions} versions applied; {route} tables by both routes, "
                   f"{len(checks) - route - as_of} kept against mirror, {as_of} as of a version ({partly} over some of "
-                  f"their columns, {apart} more gone or with no column left as it was); {compared} equal, "
+                  f"their columns, {gone} more gone by the end, {len(apart)} tables apart); {compared} equal, "
                   f"{rows_total} rows", failures, compared)
 
 

@@ -154,6 +154,18 @@ int main() {
 	}
 	Check(ReadingOf("unknown") == TableReading::IN_DOUBT, "'unknown' reads in doubt");
 
+	// DuckLake's errors a step is tried again after, as it words them, and those it is not.
+	Check(
+		IsLakeConflict("Failed to commit DuckLake transaction: Transaction conflict - attempting to delete from table"),
+		"a transaction conflict is retried");
+	Check(IsLakeConflict(
+			  "Failed to read inlined data from DuckLake: Table with name ducklake_inlined_data_10_23 does not "
+			  "exist!"),
+		  "inlined rows dropped under a step are retried");
+	Check(!IsLakeConflict("Failed to read inlined data from DuckLake. The catalog was migrated by another connection"),
+		  "a catalog to reattach is not retried");
+	Check(!IsLakeConflict("Table with name t does not exist!"), "a missing table is not retried");
+
 	if (failures) {
 		std::cout << failures << " check(s) FAILED" << std::endl;
 		return 1;

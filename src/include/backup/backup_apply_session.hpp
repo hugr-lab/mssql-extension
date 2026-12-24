@@ -65,7 +65,8 @@ public:
 	void Warn(const std::string &message);
 	bool InTransaction();
 
-	//! A DuckLake transaction conflict ("Transaction conflict - ..."): the step is retried (D13).
+	//! A DuckLake transaction conflict ("Transaction conflict - ..."), or rows inlined in the lake's metadata that a
+	//! flush beside the step has just taken from under it: the step is retried (D13).
 	static bool IsConflict(const ErrorData &error);
 
 private:

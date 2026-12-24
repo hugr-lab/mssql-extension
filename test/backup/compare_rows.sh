@@ -518,7 +518,7 @@ RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl bu
 # open across a log backup and a differential, the version cleaner; adr_on, it turned on and off between log backups.
 RECOVERY_CHAIN_ADR="${RECOVERY_CHAIN_ADR-adr_chain adr_on}"
 [ -z "${RECOVERY_CHAIN}" ] || [ "${VERSION}" -lt 2019 ] || RECOVERY_CHAIN="${RECOVERY_CHAIN} ${RECOVERY_CHAIN_ADR}"
-LAKE_CHAIN="${LAKE_CHAIN-load columnstore_rebuild schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history}"
+LAKE_CHAIN="${LAKE_CHAIN-load columnstore_rebuild schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys}"
 RECOVERY_CHAIN="${RECOVERY_CHAIN}${LAKE_CHAIN:+ ${LAKE_CHAIN}}"
 lakes=""
 if [ -n "${RECOVERY_CHAIN}" ] && [ "${APPLY}" != 0 ]; then

@@ -1,0 +1,193 @@
+# name: test/sql/ducklake/ducklake_apply_keys.test
+# description: Spec 089 task 13: mssql_backup_apply over keys that are hard to match by, or change in the step (D3, D4) -- keys swapped and moved along a chain, changed in case alone or by a trailing blank or zero byte, a NULL key and keys DuckDB does not hold one to one, a heap REBUILT, the key's index dropped, a columnstore through the tuple mover -- in every mode, a version at a time and all in one step
+# group: [ducklake]
+
+require mssql
+
+require ducklake
+
+require parquet
+
+require icu
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+ATTACH 'test/data/backup/lake_keys/lk_*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+CREATE TABLE v AS SELECT snapshot_id AS version, backup_set_guid AS guid FROM mssql_backup_snapshots('src');
+
+statement ok
+SET VARIABLE names = ['dbo.cci_free', 'dbo.cci_key', 'dbo.dt2', 'dbo.dto7', 'dbo.folded', 'dbo.heap_pk', 'dbo.nullkey', 'dbo.padded',
+  'dbo.rebuilt', 'dbo.repick', 'dbo.swap', 'dbo.swap_ab', 'dbo.swap_h', 'dbo.tie', 'dbo.time7'];
+
+# Under retain, the tables of a date column keep the rows whose date is long past, the others none
+statement ok
+CREATE TABLE given (mode VARCHAR, modes MAP(VARCHAR, VARCHAR), rules MAP(VARCHAR, STRUCT("column" VARCHAR, older_than INTERVAL)));
+
+statement ok
+INSERT INTO given SELECT m, map_from_entries(list_transform(getvariable('names'), lambda n: {'k': n, 'v': m})), MAP {} FROM (VALUES ('mirror'), ('accumulate')) t(m);
+
+statement ok
+INSERT INTO given SELECT 'retain', MAP {}, map_from_entries(list_transform(['dbo.heap_pk', 'dbo.swap', 'dbo.swap_ab', 'dbo.swap_h'], lambda n: {'k': n, 'v': {'column': 'd', 'older_than': INTERVAL 1 YEAR}}));
+
+statement ok
+CREATE TABLE logged (mode VARCHAR, step VARCHAR, inline INTEGER, name VARCHAR, version BIGINT, op VARCHAR, n BIGINT);
+
+foreach mode mirror accumulate retain
+
+foreach step each latest
+
+foreach inline 0 1000
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/keys_{mode}_{step}_{inline}.ducklake' AS lake (DATA_PATH '{TEST_DIR}/keys_{mode}_{step}_{inline}/', DATA_INLINING_ROW_LIMIT {inline});
+
+statement ok
+SET VARIABLE modes = (SELECT modes FROM given WHERE mode = '{mode}');
+
+statement ok
+SET VARIABLE rules = (SELECT rules FROM given WHERE mode = '{mode}');
+
+statement ok
+SET VARIABLE v1 = (SELECT guid FROM v WHERE version = 1);
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), modes := getvariable('modes'), retain := getvariable('rules'), keep_history := getvariable('names'));
+----
+0
+
+query I
+SELECT sum(len(tables_skipped)) FROM mssql_backup_apply('src', 'lake', step := '{step}');
+----
+0
+
+# The live rows are the source's at every version applied (a mirror's are all it has)
+statement ok
+CREATE OR REPLACE TABLE applied AS SELECT version, table_name AS name, mode, max(s.snapshot_id) AS snapshot
+FROM ducklake_snapshots('lake') s JOIN v ON starts_with(s.commit_extra_info, '{"backup_set_guid":"' || guid || '"'), lake.__mssql_backup.tables
+GROUP BY ALL;
+
+statement ok
+SET VARIABLE cmp = (SELECT string_agg(format('SELECT (SELECT count(*) FROM (FROM ({}) EXCEPT ALL FROM ({}))) + (SELECT count(*) FROM (FROM ({}) EXCEPT ALL FROM ({}))) AS differ', a, b, b, a), ' UNION ALL ')
+  FROM (SELECT format('SELECT COLUMNS(lambda c: NOT starts_with(c, ''_mssql'')) FROM lake.dbo.{} AT (VERSION => {}) {}', name, snapshot,
+        CASE WHEN mode = 'mirror' THEN '' ELSE 'WHERE _mssql_deleted_at IS NULL' END) AS a,
+      format('SELECT * FROM src.dbo.{} AT (VERSION => {})', name, version) AS b FROM applied));
+
+query II
+SELECT count(*) = CASE '{step}' WHEN 'each' THEN 45 ELSE 30 END, sum(differ) FROM query(getvariable('cmp'));
+----
+true	0
+
+# What an archive holds is what its history logs as deleted, a row a key given up: all of it, or what retain's rule keeps
+statement ok
+SET VARIABLE cmp = (SELECT coalesce(string_agg(format('SELECT (SELECT count(*) FROM (FROM ({}) EXCEPT ALL FROM ({}))) + (SELECT count(*) FROM (FROM ({}) EXCEPT ALL FROM ({}))) AS differ', a, b, b, a), ' UNION ALL '), 'SELECT 0 AS differ')
+  FROM (SELECT format('SELECT COLUMNS(lambda c: NOT starts_with(c, ''_mssql'')) FROM lake.dbo.{} WHERE _mssql_deleted_at IS NOT NULL', table_name) AS a,
+      format('SELECT COLUMNS(lambda c: NOT starts_with(c, ''_mssql'')) FROM lake.dbo.{}__history WHERE _mssql_op = ''delete'' {}', table_name,
+        CASE mode WHEN 'retain' THEN 'AND d < DATE ''2010-01-01''' ELSE '' END) AS b FROM lake.__mssql_backup.tables WHERE mode <> 'mirror'));
+
+query II
+SELECT count(*) = CASE '{mode}' WHEN 'mirror' THEN 1 WHEN 'accumulate' THEN 15 ELSE 4 END, sum(differ) FROM query(getvariable('cmp'));
+----
+true	0
+
+statement ok
+SET VARIABLE logged = (SELECT string_agg(format('SELECT ''{0}'' AS t, version, _mssql_op AS op, count(*) AS n FROM lake.dbo.{0}__history h JOIN v ON v.guid = h._mssql_backup_set GROUP BY ALL', table_name), ' UNION ALL ') FROM lake.__mssql_backup.tables);
+
+statement ok
+INSERT INTO logged SELECT '{mode}', '{step}', {inline}, * FROM query(getvariable('logged'));
+
+statement ok
+DETACH lake;
+
+endloop
+
+endloop
+
+endloop
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/keys_mirror_each_0.ducklake' AS lake (DATA_PATH '{TEST_DIR}/keys_mirror_each_0/');
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/keys_accumulate_each_0.ducklake' AS arch (DATA_PATH '{TEST_DIR}/keys_accumulate_each_0/');
+
+# The key each table is matched by at the end; none where it holds a NULL or its type holds two of its values as one
+query TT
+SELECT table_name, key_columns FROM mssql_backup_import_status('lake') ORDER BY table_name;
+----
+cci_free	[]
+cci_key	[id]
+dt2	[]
+dto7	[]
+folded	[k]
+heap_pk	[id]
+nullkey	[]
+padded	[k]
+rebuilt	[id]
+repick	[b]
+swap	[id]
+swap_ab	[a, b]
+swap_h	[id]
+tie	[]
+time7	[]
+
+# What each step logged, the same in every mode, in Parquet files and inlined. rebuilt: its REBUILD (version 2) moved
+# every row and changed none. swap, swap_h, swap_ab: a key both before and after the step is an update; the chain's first
+# key is deleted and its last inserted. folded, padded: another key by its bytes. cci_key: the tuple mover changed no row
+query I
+SELECT count(*) FROM (SELECT step, name, version, op FROM logged GROUP BY ALL HAVING count(*) <> 6 OR min(n) <> max(n));
+----
+0
+
+query TIIII
+SELECT name, version, coalesce(sum(n) FILTER (WHERE op = 'delete'), 0), coalesce(sum(n) FILTER (WHERE op = 'insert'), 0),
+  coalesce(sum(n) FILTER (WHERE op = 'update_postimage'), 0) FROM logged WHERE mode = 'mirror' AND step = 'each' AND inline = 0 GROUP BY ALL ORDER BY ALL;
+----
+cci_free	2	15	5	0
+cci_free	3	10	10	0
+cci_key	2	15	5	0
+cci_key	3	0	0	15
+dt2	2	1	0	1
+dt2	3	1	1	0
+dto7	2	1	0	1
+dto7	3	1	1	0
+folded	2	4	4	0
+folded	3	3	2	0
+heap_pk	2	36	36	0
+heap_pk	3	36	36	0
+nullkey	2	1	1	1
+nullkey	3	1	1	1
+padded	2	3	3	0
+padded	3	2	2	0
+rebuilt	3	0	0	1
+repick	2	4	4	5
+repick	3	0	0	10
+swap	2	1	1	6
+swap	3	1	1	6
+swap_ab	2	1	1	6
+swap_ab	3	0	0	2
+swap_h	2	1	1	6
+swap_h	3	1	1	6
+tie	2	2	0	0
+tie	3	1	0	0
+time7	2	1	0	1
+time7	3	1	1	0
+
+# accumulate keeps the row under each key the source gave up
+query TIT
+SELECT '[' || k || ']', v, _mssql_deleted_at IS NOT NULL FROM arch.dbo.folded ORDER BY v, _mssql_deleted_at NULLS LAST, k;
+----
+[abc]	1	true
+[ABC]	1	true
+[abc]	1	false
+[blank]	2	true
+[blank ]	2	true
+[blank]	2	false
+[both]	3	true
+[gone]	4	true
+[same]	5	false
+[BOTH ]	30	true
+[GONE]	40	false
