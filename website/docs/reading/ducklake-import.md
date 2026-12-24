@@ -237,7 +237,8 @@ remembered, so later calls need not repeat them, and a table made at the source 
 pattern that fits no table is refused, so a typing mistake does not pass unseen. A new setting takes effect with the next
 version applied: a call with nothing to apply refuses it.
 
-With `retain` given by a pattern, a table that has no such date column keeps every row, and a warning names it.
+With `retain` given by a pattern, a table that has no such date column keeps every row, and a warning names it. A pattern
+none of whose tables has it at a version applied is refused.
 
 :::warning
 Setting a table back to `mirror` deletes its kept rows and the columns only they had, and drops the lake table of a table

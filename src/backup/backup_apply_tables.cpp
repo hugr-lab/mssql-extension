@@ -716,16 +716,30 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const L
 	return tables;
 }
 
-std::set<std::string> SourceTableNames(ApplySession &session, const std::string &source, int64_t version,
-									   const TableScope &scope) {
-	std::set<std::string> names;
+bool HoldsDates(const std::string &type) {
+	return type == "DATE" || StringUtil::StartsWith(type, "TIMESTAMP");
+}
+
+std::map<std::string, std::set<std::string>> SourceDateColumns(ApplySession &session, const std::string &source,
+															   int64_t version, const TableScope &scope) {
+	std::map<std::string, std::set<std::string>> tables;
 	for (const auto &row :
-		 session.Query("SELECT schema_name || '.' || table_name FROM mssql_backup_tables(" + Str(source) +
-					   ", version := " + std::to_string(version) +
+		 session.Query("SELECT schema_name || '.' || table_name, list_transform(list_filter(columns, lambda c: "
+					   "c.decodable), lambda c: [c.duckdb_name, c.duckdb_type]) FROM mssql_backup_tables(" +
+					   Str(source) + ", version := " + std::to_string(version) +
 					   ", recovery := true) WHERE type = 'U' AND NOT is_ms_shipped AND " + ScopeFilter(scope))) {
-		names.insert(StringUtil::Lower(Text(row[0])));
+		auto &dates = tables[StringUtil::Lower(Text(row[0]))];
+		if (row[1].IsNull()) {
+			continue;
+		}
+		for (const auto &c : ListValue::GetChildren(row[1])) {
+			const auto &column = ListValue::GetChildren(c);
+			if (HoldsDates(Text(column[1]))) {
+				dates.insert(StringUtil::Lower(Text(column[0])));
+			}
+		}
 	}
-	return names;
+	return tables;
 }
 
 std::map<int32_t, ChangedTable> ReadChangedTables(ApplySession &session, const std::string &source, int64_t from,

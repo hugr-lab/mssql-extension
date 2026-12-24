@@ -170,6 +170,16 @@ SELECT * FROM mssql_backup_apply('src', 'ret', until := getvariable('v1'), retai
 ----
 retain judges table dbo.trunc by column at, which it has not
 
+# ... and so is a pattern none of whose tables has the column as a date
+foreach col atd v
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'ret', until := getvariable('v1'), retain := MAP {'dbo.*': {'column': '{col}', 'older_than': INTERVAL 1 YEAR}});
+----
+and none of them has a date or a time stamp of that name
+
+endloop
+
 statement ok
 CALL enable_logging(level = 'warning', storage = 'memory');
 
@@ -232,7 +242,7 @@ statement ok
 ATTACH 'ducklake:{TEST_DIR}/pt_drop.ducklake' AS dropped (DATA_PATH '{TEST_DIR}/pt_drop/');
 
 statement ok
-SELECT * FROM mssql_backup_apply('src', 'dropped', tables := ['dbo.acc'], until := getvariable('v1'), modes := MAP {'dbo.*': 'accumulate'});
+SELECT * FROM mssql_backup_apply('src', 'dropped', tables := ['dbo.acc', 'dbo.ages'], until := getvariable('v1'), modes := MAP {'dbo.*': 'accumulate'});
 
 query I
 SELECT count(*) FROM mssql_backup_apply('src', 'dropped', until := getvariable('v2'));
@@ -245,12 +255,44 @@ SELECT count(*) > 0 FROM mssql_backup_apply('src', 'dropped', retain := MAP {'db
 true
 
 query III
-SELECT t.mode, t.retain_column, count(*) FILTER (c.kept) > 0 FROM dropped.__mssql_backup.tables t JOIN dropped.__mssql_backup.columns c USING (object_id) GROUP BY ALL;
+SELECT t.mode, t.retain_column, count(*) FILTER (c.kept) > 0 FROM dropped.__mssql_backup.tables t JOIN dropped.__mssql_backup.columns c USING (object_id) WHERE t.table_name = 'acc' GROUP BY ALL;
 ----
 retain	NULL	true
 
 query I
 SELECT count(*) FROM mssql_backup_apply('src', 'dropped', retain := MAP {'dbo.*': {'column': 'at', 'older_than': INTERVAL 1 YEAR}});
+----
+0
+
+# A column the source has dropped by the version applied is no table's: refused, though the lake has it still, or a
+# version passed over had it
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_gone.ducklake' AS gone (DATA_PATH '{TEST_DIR}/pt_gone/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'gone', tables := ['dbo.lay_drop'], until := getvariable('v1'), modes := MAP {'dbo.*': 'accumulate'});
+
+query I
+SELECT count(*) FROM gone.__mssql_backup.columns WHERE duckdb_name = 'd' AND regexp_matches(lake_type, '^(DATE|TIMESTAMP)');
+----
+1
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'gone', step := 'latest', until := getvariable('v4'), retain := MAP {'dbo.lay_d*': {'column': 'd', 'older_than': INTERVAL 1 YEAR}});
+----
+none of them has a date or a time stamp of that name at a version applied
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'gone', until := getvariable('v4'));
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'gone', retain := MAP {'dbo.lay_d*': {'column': 'd', 'older_than': INTERVAL 1 YEAR}});
+----
+none of them has a date or a time stamp of that name at a version applied
+
+# The column in another case is the rule recorded
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'dropped', retain := MAP {'dbo.*': {'column': 'AT', 'older_than': INTERVAL 1 YEAR}});
 ----
 0
 
@@ -303,6 +345,17 @@ no user table of the source in the registry's scope
 
 endloop
 
+# With nothing to apply a name that changes no table now is refused too: it would go before a pattern given later, and
+# is not recorded. A name of no table as well
+foreach arg modes:=MAP{'dbo.acc':'mirror'} modes:=MAP{'dbo.nope':'mirror'} keep_history:=['dbo.*','dbo.acc'] keep_history:=['dbo.*','dbo.nope']
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'closer', {arg});
+----
+in modes / retain / keep_history is recorded with a version applied, and the lake holds the newest
+
+endloop
+
 # With nothing to apply a new 'mirror' pattern is refused as any other
 statement error
 SELECT * FROM mssql_backup_apply('src', 'closer', modes := MAP {'dbo.ages': 'mirror'});
@@ -350,6 +403,18 @@ endloop
 
 statement ok
 SELECT * FROM mssql_backup_apply('src', 'so', schema_only := true, modes := MAP {'dbo.acc*': 'accumulate'});
+
+# ... and a name the list's pattern covers, given and taken off
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'so', schema_only := true, keep_history := ['dbo.sl*', 'dbo.slots']);
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'so', keep_history := ['dbo.sl*']);
+----
+dbo.slots is taken off keep_history with a version applied
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'so', schema_only := true, keep_history := ['dbo.sl*']);
 
 query I
 SELECT string_agg(key, ' ' ORDER BY key) FROM so.__mssql_backup.config WHERE key LIKE 'mode:%' OR key LIKE 'keep_history:%';

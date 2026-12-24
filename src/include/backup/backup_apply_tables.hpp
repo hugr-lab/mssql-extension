@@ -262,9 +262,13 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 //! `layouts` false: without the sort, partitions and options the lake has, which are queries of its metadata.
 std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const LakeTarget &lake, bool layouts = true);
 
-//! The names (`schema.table`, lower case) of the source's user tables at `version` in `scope`.
-std::set<std::string> SourceTableNames(ApplySession &session, const std::string &source, int64_t version,
-									   const TableScope &scope);
+//! Whether a column of this type has dates `retain` can judge rows by.
+bool HoldsDates(const std::string &type);
+
+//! The source's user tables at `version` in `scope`: their names (`schema.table`) and those of their columns that hold
+//! dates, in lower case.
+std::map<std::string, std::set<std::string>> SourceDateColumns(ApplySession &session, const std::string &source,
+															   int64_t version, const TableScope &scope);
 
 //! The key's lake names, and the proposed sort's, once the columns' are settled.
 void SettleNames(SourceTable &table);

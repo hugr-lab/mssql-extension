@@ -1802,10 +1802,6 @@ TableMode ModeAfter(const RuleOfTable &rule, const std::string &name, const Tabl
 	return mode;
 }
 
-bool HoldsDates(const std::string &lake_type) {
-	return lake_type == "DATE" || StringUtil::StartsWith(lake_type, "TIMESTAMP");
-}
-
 //! retain's column among `columns`, the table's at Q. A rule of the row's own: the column with the id the row recorded
 //! (a rename), else the one of its name (dropped and added again). A call's new rule: the one it names, at Q or before
 //! a rename in this step. Null: the table has none.
@@ -1928,24 +1924,48 @@ std::string ModeWarning(const std::string &name, const TableMode &mode, bool eac
 }
 
 //! A name in `modes` / `retain` that is no table's, or a pattern no table's name matches, is refused: mistyped, its
-//! table would mirror the deletes. The tables
-//! are the registry's, those given a mode before among them, and those of the versions the call goes over: the first
-//! and the last, then, for a name at neither, the ones between. `held`: with no step, the version whose tables
-//! `schema_only` makes, for it records the keys all the same.
+//! table would mirror the deletes. So is a pattern's new `retain` rule by a column no table it matches has as a date:
+//! every one would keep all its rows. The tables are the registry's and those of the versions the call goes over: the
+//! first and the last, then, for a key none of them fits, the ones between. `held`: with no step, the version whose
+//! tables `schema_only` makes, for it records the keys all the same.
 void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplyState &state,
 					   const std::vector<PlannedStep> &steps, const TableScope &scope,
 					   const std::vector<RegisteredTable> &registered, const SourceVersion *held = nullptr) {
 	if (state.modes_checked || (bind.modes.empty() && bind.histories.empty()) || (steps.empty() && !held)) {
 		return;
 	}
-	std::set<std::string> names;
+	// Each table's name, and its columns that hold dates at a version the call applies: one the source has dropped, or
+	// a version passed over had, judges nothing.
+	std::map<std::string, std::set<std::string>> tables;
 	for (const auto &r : registered) {
-		names.insert(StringUtil::Lower(QualifiedName(r.schema_name, r.table_name)));
+		tables[StringUtil::Lower(QualifiedName(r.schema_name, r.table_name))];
 	}
+	using NamedTable = std::pair<const std::string, std::set<std::string>>;
 	auto known = [&](const std::string &key) {
 		// A key recorded was some table's when it was given; it is no name a pattern may match.
-		return names.count(key) > 0 || state.registry.rules.count(key) > 0 || state.registry.histories.count(key) > 0 ||
-			   std::any_of(names.begin(), names.end(), [&](const std::string &name) { return MatchesName(key, name); });
+		return tables.count(key) > 0 || state.registry.rules.count(key) > 0 ||
+			   state.registry.histories.count(key) > 0 ||
+			   std::any_of(tables.begin(), tables.end(),
+						   [&](const NamedTable &table) { return MatchesName(key, table.first); });
+	};
+	const auto rules = RulesOf(bind, state.registry);
+	auto undated = [&]() -> const std::string * {
+		for (const auto &m : bind.modes) {
+			const auto &rule = rules.at(m.first);
+			auto recorded = state.registry.rules.find(m.first);
+			if (!IsNamePattern(m.first) || rule.mode != "retain" ||
+				(recorded != state.registry.rules.end() &&
+				 StringUtil::CIEquals(recorded->second.Text(), rule.Text()))) {
+				continue;
+			}
+			const auto column = StringUtil::Lower(rule.column);
+			if (std::none_of(tables.begin(), tables.end(), [&](const NamedTable &table) {
+					return MatchesName(m.first, table.first) && table.second.count(column) > 0;
+				})) {
+				return &m.first;
+			}
+		}
+		return nullptr;
 	};
 	auto check = [&]() -> const std::string * {
 		for (const auto &m : bind.modes) {
@@ -1960,23 +1980,28 @@ void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplySt
 		}
 		return nullptr;
 	};
-	std::vector<int64_t> versions;
+	// The versions, and whether the call applies each.
+	std::vector<std::pair<int64_t, bool>> versions;
 	if (steps.empty()) {
-		versions.push_back(held->number);
+		versions.emplace_back(held->number, true);
 	} else {
-		versions = {state.versions[steps.front().q].number, state.versions[steps.back().q].number};
+		versions = {{state.versions[steps.front().q].number, true}, {state.versions[steps.back().q].number, true}};
 	}
 	for (const auto &step : steps) {
 		for (const auto v : step.skipped) {
-			versions.push_back(state.versions[v].number);
+			versions.emplace_back(state.versions[v].number, false);
 		}
-		versions.push_back(state.versions[step.q].number);
+		versions.emplace_back(state.versions[step.q].number, true);
 	}
 	std::set<int64_t> read;
-	for (const auto v : versions) {
-		if (check() && read.insert(v).second) {
-			const auto there = SourceTableNames(session, bind.source, v, scope);
-			names.insert(there.begin(), there.end());
+	for (const auto &v : versions) {
+		if ((check() || (v.second && undated())) && read.insert(v.first).second) {
+			for (const auto &there : SourceDateColumns(session, bind.source, v.first, scope)) {
+				auto &dates = tables[there.first];
+				if (v.second) {
+					dates.insert(there.second.begin(), there.second.end());
+				}
+			}
 		}
 	}
 	const auto *unknown = check();
@@ -1985,6 +2010,13 @@ void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplySt
 			"%s: modes / retain / keep_history name %s, no user table of the source in the registry's scope "
 			"(schema.table, or a pattern of such names)",
 			APPLY, *unknown);
+	}
+	const auto *no_dates = undated();
+	if (no_dates) {
+		throw InvalidInputException(
+			"%s: retain judges the tables of the pattern %s by column %s, and none of them has a date or a time stamp "
+			"of that name at a version applied: every row deleted would be kept",
+			APPLY, *no_dates, rules.at(*no_dates).column);
 	}
 	state.modes_checked = true;
 }
@@ -2058,25 +2090,32 @@ void RequireModesApplied(ApplySession &session, const ApplyBindData &bind, Apply
 	if (bind.schema_only) {
 		return;	 // it records what the call gives
 	}
-	// A pattern that changes no table yet is for those made later: not recorded here, it would be lost without a word.
+	// A key that changes no table now is for later: a pattern for the tables made then, a name to go before a pattern
+	// given then. Not recorded here, it would be lost without a word.
 	auto refuse = [&](const std::string &key) {
 		throw InvalidInputException(
-			"%s: the pattern %s in modes / retain / keep_history is recorded with a version applied, and %s: give it "
+			"%s: the %s %s in modes / retain / keep_history is recorded with a version applied, and %s: give it "
 			"with the next version",
-			APPLY, key, why);
+			APPLY, IsNamePattern(key) ? "pattern" : "name", key, why);
 	};
 	for (const auto &m : bind.modes) {
 		auto recorded = state.registry.rules.find(m.first);
-		const bool as_recorded =
-			recorded != state.registry.rules.end() && recorded->second.Text() == state.rules[m.first].Text();
-		if (IsNamePattern(m.first) && !as_recorded) {
+		if (recorded == state.registry.rules.end() ||
+			!StringUtil::CIEquals(recorded->second.Text(), state.rules[m.first].Text())) {
 			refuse(m.first);
 		}
 	}
 	if (bind.histories_given) {
 		for (const auto *keys : {&state.histories, &state.registry.histories}) {
 			for (const auto &key : *keys) {
-				if (IsNamePattern(key) && state.histories.count(key) != state.registry.histories.count(key)) {
+				if (state.histories.count(key) != state.registry.histories.count(key) &&
+					!state.registry.histories_left_on.count(key)) {
+					if (!state.histories.count(key)) {
+						throw InvalidInputException(
+							"%s: %s is taken off keep_history with a version applied, and %s: give the list with the "
+							"next version",
+							APPLY, key, why);
+					}
 					refuse(key);
 				}
 			}
@@ -3534,9 +3573,9 @@ SchemaWork PlanSchema(ApplySession &session, const ApplyBindData &bind, ApplySta
 			kept_on.erase(key);	 // the call's list alone says which patterns stay
 		}
 	}
-	for (const auto &name : registry.histories_left_on) {
+	for (const auto &name : registry.histories) {
 		if (bind.histories_given && IsListed(bind.histories, name)) {
-			kept_on.erase(name);  // listed again, by a pattern too
+			kept_on.erase(name);  // the call's list covers it, by a pattern too: recorded as the call gives it
 		}
 	}
 	for (const auto &t : tables) {

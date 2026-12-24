@@ -982,13 +982,14 @@ beforehand, and its deleted rows are lost without a word. A computed column that
   the pattern with the most characters that are no wildcard, of two alike by the one that keeps more (`RuleFor`).
 - `config` records a pattern as it records a name (`mode:dbo.*`), so a later call that gives no modes follows it for tables
   made since. `keep_history`'s list is still the whole of it: a pattern left out of a new list ends its histories.
-- A pattern no table's name matches is refused, as a name is. With nothing to apply, a pattern the registry does not have
-  is refused, as it would not be recorded.
+- A pattern no table's name matches is refused, as a name is. With nothing to apply, a key the
+  registry does not have as given is refused, a name as well as a pattern: it would not be recorded, and a name decides
+  what a pattern given later does to its table.
 - A pattern newly given that keeps less is followed, for a table renamed in the step too when it covers both names. A table
   that lags does not wait for it: the pattern is recorded for the others, and the skipped row says to give the mode by name.
 - `retain` by a pattern: a table with no such date column keeps every row, with a WARNING; one given by name is refused.
-  Its registry row then names no column, the one of a rule before it included. A pattern given `retain` with no rule is
-  refused at once.
+  Its registry row then names no column, the one of a rule before it included. A pattern none of whose tables has the
+  column as a date or a time stamp at a version the call applies is refused as mistyped, and one given `retain` with no rule at once.
 - An entry recorded before that is closer to a table's name goes before a wider pattern given now. When it keeps less, a
   WARNING names both. A class (`[abc]`) counts as no character.
 - `sorting` and `partitioning` take names alone: a layout names a table's columns.
