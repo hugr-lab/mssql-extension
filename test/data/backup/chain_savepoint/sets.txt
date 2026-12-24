@@ -1,0 +1,4 @@
+csp_full|csp_full.bak
+csp_log1|csp_log1.trn
+csp_log2|csp_log2.trn
+csp_log3|csp_log3.trn

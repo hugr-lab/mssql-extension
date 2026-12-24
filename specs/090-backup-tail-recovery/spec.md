@@ -1207,6 +1207,14 @@ log backups (R§8 phase 4 stays out).
     `bulk_logged`'s 4 equal to RESTORE, the warm reads to the cold, 3 + 4 + 1 versions built over a stage
     (`chain_open_ddl`'s 1 of 1 after the rebase over #827). A version whose own log backup carries pages (SET_BITS in
     LCX_ML_MAP) is not expected over a stage: the carried pages may refuse the stage below it (097's c12).
+  - **Times in the lane** (C5, 2026-12-24): compare_rows.sh's STOPAT_CHAIN takes, for `chain`, `chain_fulls`,
+    `chain_shapes`, `bulk_rows`, `versioned_chain`, `bulk_logged` and `chain_savepoint`, times from the log backups
+    themselves (`compare_chain.py times`: commits of the users' transactions, at the commit's own 1/300 s, one before
+    and one after), restores the path of the version that holds each WITH STOPAT and compares every table's rows
+    with `as_of := t`, and its `row_count` as for a version. What RESTORE refuses (4341) must be refused for the same:
+    all of `bulk_logged`'s times are such. `chain_savepoint` is
+    the fixture for a `sysrowsets` count written by a checkpoint after a TRUNCATE that is rolled back to a savepoint, or
+    whose transaction is open at the time.
   - **C4, the chain oracle lane** (4 d): it grows with C2.
     - One fixture generator, `chain`, in FULL recovery: a BACKUP LOG at every case point, a differential at some.
       Log versions then also sit several log backups past their base (C2b's paths).

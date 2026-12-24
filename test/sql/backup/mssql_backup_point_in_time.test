@@ -228,3 +228,52 @@ FROM mssql_backup_tables('test/data/backup/chain_open_ddl/cod_*.[bt][ar][kn]', a
 	recovery := true) WHERE table_name = 'tr';
 ----
 820	820
+
+# The same for TRUNCATEs rolled back, whole (back, back2) and to a savepoint of a transaction (save_ck, save, twice) open
+# at the first time and committed at the second: every table's row_count is its rows (chain_savepoint; each number below
+# is the fixture's own arithmetic, and compare_rows.sh's STOPAT_CHAIN compares such times with RESTORE on every version).
+statement ok
+ATTACH 'test/data/backup/chain_savepoint/csp_*.[bt][ar][kn]' AS csp (TYPE mssql_backup, history true, recovery true);
+
+query TII rowsort
+SELECT t.table_name, t.row_count, n.n
+FROM csp.tables(as_of := TIMESTAMP '2026-12-24 15:07:16.550') t JOIN (
+	SELECT 'back' AS table_name, count(*) AS n FROM csp.dbo."back" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:16.550')
+	UNION ALL SELECT 'back2' AS table_name, count(*) AS n FROM csp.dbo."back2" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:16.550')
+	UNION ALL SELECT 'save_ck' AS table_name, count(*) AS n FROM csp.dbo."save_ck" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:16.550')
+	UNION ALL SELECT 'save' AS table_name, count(*) AS n FROM csp.dbo."save" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:16.550')
+	UNION ALL SELECT 'kept' AS table_name, count(*) AS n FROM csp.dbo."kept" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:16.550')
+	UNION ALL SELECT 'twice' AS table_name, count(*) AS n FROM csp.dbo."twice" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:16.550')
+	UNION ALL SELECT 'marks' AS table_name, count(*) AS n FROM csp.dbo."marks" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:16.550')
+) n USING (table_name);
+----
+back	103	103
+back2	104	104
+kept	100	100
+marks	2	2
+save	100	100
+save_ck	100	100
+twice	100	100
+
+query TII rowsort
+SELECT t.table_name, t.row_count, n.n
+FROM csp.tables(as_of := TIMESTAMP '2026-12-24 15:07:17.283') t JOIN (
+	SELECT 'back' AS table_name, count(*) AS n FROM csp.dbo."back" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:17.283')
+	UNION ALL SELECT 'back2' AS table_name, count(*) AS n FROM csp.dbo."back2" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:17.283')
+	UNION ALL SELECT 'save_ck' AS table_name, count(*) AS n FROM csp.dbo."save_ck" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:17.283')
+	UNION ALL SELECT 'save' AS table_name, count(*) AS n FROM csp.dbo."save" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:17.283')
+	UNION ALL SELECT 'kept' AS table_name, count(*) AS n FROM csp.dbo."kept" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:17.283')
+	UNION ALL SELECT 'twice' AS table_name, count(*) AS n FROM csp.dbo."twice" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:17.283')
+	UNION ALL SELECT 'marks' AS table_name, count(*) AS n FROM csp.dbo."marks" AT (TIMESTAMP => TIMESTAMP '2026-12-24 15:07:17.283')
+) n USING (table_name);
+----
+back	103	103
+back2	104	104
+kept	7	7
+marks	5	5
+save	111	111
+save_ck	113	113
+twice	6	6
+
+statement ok
+DETACH csp;
