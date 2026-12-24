@@ -272,3 +272,30 @@ SELECT (SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', 'm_rows', version :=
 
 statement ok
 DETACH ch
+
+# SQL Server 2014's boot page names no In-Memory OLTP root (measured on 12.0.6024; no backup of it is committed): here the
+# same full with the root zeroed in both of its boot pages. The listing says what the scan does, before one is tried, and
+# the disk-based tables are read.
+statement ok
+COPY (SELECT content[1:91764] || '\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00'::BLOB || content[91781:4290164] || '\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00'::BLOB || content[4290181:]
+FROM read_blob('test/data/backup/in_memory/in_memory_full.bak')) TO '__TEST_DIR__/in_memory_no_root.bak' (FORMAT blob);
+
+query TTT
+SELECT table_name, decodable, reason LIKE 'its rows are not read: the boot page names no In-Memory OLTP root, %'
+FROM mssql_backup_tables('__TEST_DIR__/in_memory_no_root.bak') WHERE NOT is_ms_shipped ORDER BY table_name
+----
+d_heap	true	NULL
+d_keyed	true	NULL
+m_hash	false	true
+m_rows	false	true
+m_schema_only	false	true
+
+query I
+SELECT count(*) FROM mssql_backup_scan('__TEST_DIR__/in_memory_no_root.bak', 'dbo', 'd_keyed')
+----
+500
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('__TEST_DIR__/in_memory_no_root.bak', 'dbo', 'm_hash')
+----
+its memory-optimized tables: the boot page names no In-Memory OLTP root

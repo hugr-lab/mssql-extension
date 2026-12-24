@@ -599,6 +599,12 @@ void ParseTableDescription(const std::string &text, CheckpointTable &table) {
 CheckpointRoot ReadCheckpointRoot(const ContainerFiles &files, const std::string &guid) {
 	const auto *file = FindCheckpointFile(files, guid);
 	if (!file) {
+		// Measured on 12.0.6024: SQL Server 2014's boot page has zeros where the root is named.
+		if (guid.find_first_not_of("0-") == std::string::npos) {
+			throw FormatError(
+				"the boot page names no In-Memory OLTP root, as SQL Server 2014's does not: such a database's "
+				"memory-optimized rows are not read yet");
+		}
 		throw FormatError("the boot page names the In-Memory OLTP root " + guid + ", which the backup does not carry");
 	}
 	CheckpointRoot root;

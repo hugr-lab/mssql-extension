@@ -2028,8 +2028,9 @@ std::shared_ptr<const OpenedBackup::CheckpointDeks> OpenedBackup::ReadCheckpoint
 	std::string guid;
 	const ContainerFiles files = CheckpointFilesOf(*headers_, *pages_->store, guid);
 	const auto *file = FindCheckpointFile(files, guid);
-	// The root is in clear (measured). It names a DEK where its database had one; else no file is encrypted.
-	if (file && (headers_->Tde() || !ReadCheckpointSeal(*file).wrapped.empty())) {
+	// The root is in clear (measured). It names a DEK where its database had one; else no file is encrypted. One the
+	// backup does not carry is ReadCheckpointRoot's error, for the listing (InMemoryUnread) as for the scan.
+	if (!file || headers_->Tde() || !ReadCheckpointSeal(*file).wrapped.empty()) {
 		const CheckpointRoot checkpoint = ReadCheckpointRoot(files, guid);
 		for (const auto &entry : checkpoint.files) {
 			file = entry.to == CHECKPOINT_NONE ? FindCheckpointFile(files, entry.guid) : nullptr;

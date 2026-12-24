@@ -459,7 +459,8 @@ public:
 	void RequireLogKey(ClientContext &context) const;
 	//! Spec 101 part 2 step B-2: the DEKs its live checkpoint files are encrypted under, each file's header naming its
 	//! own (an older DEK's or certificate's files stay under it), selected or asked again as RequireLogKey's are.
-	//! Nothing for a backup carrying them in clear. InMemory asks it, every statement.
+	//! Nothing for a backup carrying them in clear; a FormatError where the backup lacks the checkpoint's root.
+	//! InMemory asks it, every statement.
 	void RequireCheckpointKeys(ClientContext &context) const;
 	//! Why table `object_id`'s rows are not read though every key asked for is held: a live checkpoint file its scan
 	//! opens is encrypted and names no DEK. Empty: they are, a SCHEMA_ONLY table's always.
@@ -756,8 +757,9 @@ std::shared_ptr<const columnstore::ColumnstoreMetadata> StatementColumnstore(Cli
 std::shared_ptr<const InMemoryTables> StatementInMemory(ClientContext &context, const OpenedForStatement &opened);
 //! Why `opened`'s memory-optimized tables are not read, empty when they are: a key they need, their log's or a live
 //! checkpoint file's (a TDE backup taken WITH neither COMPRESSION nor CHECKSUM; an earlier certificate's among them),
-//! that no secret gives, or a damaged root. A SCHEMA_ONLY table is as the others: one stage reads them all.
-//! The checkpoint's root and, where TDE was ever on, its live files' headers are read; never the log's records.
+//! that no secret gives, a root the backup does not carry or name (SQL Server 2014's), or a damaged one. A SCHEMA_ONLY
+//! table is as the others: one stage reads them all. The checkpoint's root and, where TDE was ever on, its live files'
+//! headers are read; never the log's records.
 std::string InMemoryUnread(ClientContext &context, const OpenedForStatement &opened);
 
 //! A backup attached as a catalog (ATTACH … (TYPE mssql_backup), task 23): what its ATTACH opened, held

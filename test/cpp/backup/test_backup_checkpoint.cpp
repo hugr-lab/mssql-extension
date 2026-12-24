@@ -233,6 +233,12 @@ int main() {
 			error = e.what();
 		}
 		Check(Has(error, "which the backup does not carry"), "a root the backup lacks is named");
+		try {
+			ReadCheckpointRoot({}, "00000000-0000-0000-0000-000000000000");
+		} catch (FormatError &e) {
+			error = e.what();
+		}
+		Check(Has(error, "names no In-Memory OLTP root"), "a boot page with no root (SQL Server 2014) is said");
 	}
 	Sealed();
 	std::cout << (failures ? "FAILED" : "passed") << std::endl;
