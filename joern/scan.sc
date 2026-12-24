@@ -134,6 +134,7 @@ import io.shiftleft.codepropertygraph.generated.nodes.{AstNode, Expression, Meth
 			"PrefetchExtent", "PrefetchPlaced", "PlacedReads", "PlaceByStride", "XpressHuffmanDecode", "XpressHuffmanDecodePrefix"),
 		"fuzz_backup_enc_chain" -> List("SetPageKey", "ReadContainerHeader", "OpenChainFromTail", "WalkChain", "BuildPageIndex"),
 		"fuzz_backup_xpress" -> List("XpressHuffmanDecode", "XpressHuffmanDecodePrefix"),
+		"fuzz_backup_deflate" -> List("GzipDecode"),
 		"fuzz_backup_page" -> List("BuildPageIndex", "BuildPassMap", "BuildRankedPassMap"),
 		"fuzz_backup_catalog" -> List("ReadBootPage", "ReadIamPage", "ReadLobValue", "ReadPageHeader", "ForEachPageRow",
 			"BuildIndexes", "CheckBootstrapLayouts", "AddBootstrapRow", "RowsetsOf"),

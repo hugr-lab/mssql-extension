@@ -49,6 +49,7 @@ Three modes:
 | `fuzz_backup_mtf` | `backup::WalkMtf` + `ReadBackupSet`, `WalkMtfTape` + `ReadMediaFields`, `WalkMtfDataSet`; spec 101: `WalkMtfSet` at positions 1-3 + `ReadBackupSet`, `LocateMtfSets` (the last block's filemark list, whatever it says) | `src/backup/` (spec 085, 101) | ✅ |
 | `fuzz_backup_container` | the MSSQLBAK container: header, `WalkChain` / `OpenChainFromTail` (spec 101: of the first set and of a second, `LocateFilemarks` by position), `ReadSeekIndex`, `ReadContainerTape`, `ContainerStream`, and its page index both ways (`BuildPageIndex`: the gallop through the walked chain and trust_layout's resync search), `ReadPage`, `AllocationMap` | `src/backup/` | ✅ (ZSTD blocks to a copying decoder: zstd is fuzzed upstream) |
 | `fuzz_backup_xpress` | `backup::XpressHuffmanDecode` (output size from the first two bytes) | `src/backup/backup_xpress.cpp` | ✅ |
+| `fuzz_backup_deflate` | `backup::GzipDecode` (output size from the first two bytes): gzip members end to end, over libdeflate itself | `src/backup/backup_deflate.cpp` (spec 101) | ✅ |
 | `fuzz_backup_page` | `BuildPassMap`, `BuildRankedPassMap`, `BuildPageIndex` (`Locate` / `ReadPage`, searches and their fallback), `AllocationMap`, a galloping `PassSearch`, over a pass expanded from 64-byte chunks tiled into units | `src/backup/` | ✅ |
 | `fuzz_backup_catalog` | the catalog reader over up to 16 pages: `ReadBootPage`, `ReadIamPage`, FixedVar records through the bootstrap tables' literal layouts and the layouts their rows describe (`ForEachPageRow`, `DecodeRecord`), `AddBootstrapRow`, `BuildIndexes`, `BaseLayout`, `CheckBootstrapLayouts`, every value's accessor, `ParseSqlVariant`, `ModuleText`, and `ReadLobValue` over the same pages | `src/backup/` (spec 085 PR 2b) | ✅ |
 | `fuzz_backup_lob` | values stored off row: `ParseOffRowPointer`, `WalkLob` assembled and map-only over up to 16 pages (the bytes handed over are the data nodes' records' bytes, covering the value in order; the nodes tile it as a tree; where the assembled walk succeeds the map-only walk agrees node for node and hands over no bytes), the value's `_mssql_lob` entry through `AppendLobMap` / `ParseLobMap`, and any map `ParseLobMap` takes written back byte for byte. Not fuzzed: the scan's UTF-16 block decode (`DecodeUtf16Block`, carrying a cut surrogate pair), which links DuckDB | `src/backup/` (spec 085 PR 3) | ✅ |
@@ -106,7 +107,7 @@ Both pick up the family codecs with a **non-recursive** glob, `src/codec/*.cpp`,
 in `build.sh`, plus `src/codec/code_page/*.cpp`, which `string_codec.cpp` and the
 stager call (spec 092).
 
-The seven backup harnesses (spec 085 tasks 10, 18, 18b and PR 3) are **not in the default `TARGETS`**, so the
+The backup harnesses (`backup_*`) are **not in the default `TARGETS`**, so the
 per-PR ClusterFuzzLite budget stays the TDS layer's. Their corpora are written by `fuzz/gen_backup_seeds.cc`:
 from the unit tests' builders, for `backup_record` the record forms E20 measured, and for
 `backup_catalog` and `backup_record` pages of the committed sample

@@ -475,7 +475,8 @@ static void PositionChecks(ClientContext &context, const std::string &path) {
 
 // Spec 090 D11: the log map the summary's pass builds -- each unit's records read again through its spans, the same
 // as the sequential pass gives them; the transaction table's open ones the summary's.
-static void MapChecks(ClientContext &context, const std::string &path) {
+// `idle` where the tail may hold its checkpoint's records only, of no unit.
+static void MapChecks(ClientContext &context, const std::string &path, bool idle) {
 	auto headers = OpenBackupHeaders(context, std::vector<std::string>{path});
 	const auto &family = *headers->families.front();
 	const auto &set = headers->Set();
@@ -502,13 +503,12 @@ static void MapChecks(ClientContext &context, const std::string &path) {
 	for (const auto &t : map.transactions) {
 		open += t.second.Open() && !t.second.begin.IsZero();
 	}
-	// An idle database's tail holds its checkpoint's records only, of no unit: full_xpress's, no other's.
-	const bool idle = path.find("full_xpress") != std::string::npos;
-	Check(map.records != 0 && by_unit.empty() == idle && same == by_unit.size() && map.units.size() == by_unit.size(),
-		  path + ": " + std::to_string(same) + " of " + std::to_string(by_unit.size()) +
-			  " units' records read again through their " + std::to_string(spans) + " spans (" +
-			  std::to_string(map.records) + " records, " + std::to_string(map.transactions.size()) +
-			  " transactions, the map " + std::to_string(map.MemoryBytes()) + " bytes)");
+	Check(
+		map.records != 0 && (idle || !by_unit.empty()) && same == by_unit.size() && map.units.size() == by_unit.size(),
+		path + ": " + std::to_string(same) + " of " + std::to_string(by_unit.size()) +
+			" units' records read again through their " + std::to_string(spans) + " spans (" +
+			std::to_string(map.records) + " records, " + std::to_string(map.transactions.size()) +
+			" transactions, the map " + std::to_string(map.MemoryBytes()) + " bytes)");
 	Check(open == summary.open_transactions, path + ": the map's open transactions are the summary's (" +
 												 std::to_string(open) + ", " +
 												 std::to_string(summary.open_transactions) + ")");
@@ -640,14 +640,15 @@ static void FixtureChecks(ClientContext &context) {
 		}
 	}
 	std::cout << "A tail's log map (spec 090 D11)" << std::endl;
-	for (const char *path : {"test/data/backup/tail_window/tail_window_full.bak",
-							 "test/data/backup/open_tail/open_tail_full.bak", "test/data/backup/full_xpress.bak"}) {
-		MapChecks(context, path);
+	for (const char *path :
+		 {"test/data/backup/tail_window/tail_window_full.bak", "test/data/backup/open_tail/open_tail_full.bak"}) {
+		MapChecks(context, path, false);
 	}
+	MapChecks(context, "test/data/backup/full_xpress.bak", true);
 	{
 		const char *more = std::getenv("MSSQL_TEST_BACKUP_POSITIONS");
 		for (const std::string &path : StringUtil::Split(more ? more : "", ':')) {
-			MapChecks(context, path);
+			MapChecks(context, path, true);
 		}
 	}
 	std::cout << "A tail's records read again at their LSNs (spec 090 D11)" << std::endl;

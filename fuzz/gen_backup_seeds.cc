@@ -996,6 +996,44 @@ static void RecoverySeeds() {
 			   TailLog(BEGIN, 0, 0, 3, 0, {}), TailLog(DELETE, HEAP, 1, 3, 0, {IntRow(2), Bytes(14, 0)}, 0, 0x0400)}));
 }
 
+//! A QAT_DEFLATE block's payload after its output size - 1 (fuzz_backup_deflate): one gzip member of each size, a stored
+//! deflate block framed as QATzip frames it (spec 101 E9).
+static Bytes Gzip(const std::vector<size_t> &sizes) {
+	std::string members;
+	size_t total = 0;
+	const auto put = [&](uint32_t v, int bytes) {
+		for (int i = 0; i < bytes; i++) {
+			members.push_back(static_cast<char>(v >> (8 * i)));
+		}
+	};
+	for (size_t n : sizes) {
+		std::string data;
+		uint32_t crc = 0xFFFFFFFFu;
+		for (size_t i = 0; i < n; i++) {
+			data.push_back(static_cast<char>('a' + i % 23));
+			crc ^= static_cast<uint8_t>(data.back());
+			for (int bit = 0; bit < 8; bit++) {
+				crc = (crc >> 1) ^ ((crc & 1) ? 0xEDB88320u : 0);
+			}
+		}
+		members.append("\x1f\x8b\x08\x04\0\0\0\0\0\xff\x0c\0QZ\x08\0", 16);
+		put(static_cast<uint32_t>(n), 4);
+		put(static_cast<uint32_t>(n + 5), 4);
+		put(1, 1);
+		put(static_cast<uint32_t>(n), 2);
+		put(~static_cast<uint32_t>(n) & 0xFFFF, 2);
+		members += data;
+		put(~crc, 4);
+		put(static_cast<uint32_t>(n), 4);
+		total += n;
+	}
+	std::string seed;
+	seed.push_back(static_cast<char>((total - 1) & 0xFF));
+	seed.push_back(static_cast<char>((total - 1) >> 8));
+	seed += members;
+	return Bytes(seed.begin(), seed.end());
+}
+
 int main(int argc, char **argv) {
 	out_dir = argc > 1 ? argv[1] : "fuzz/corpus";
 	RecoverySeeds();
@@ -1031,6 +1069,8 @@ int main(int argc, char **argv) {
 
 	Write("backup_xpress", "literals_300", Xpress(300));
 	Write("backup_xpress", "literals_4096", Xpress(4096));
+	Write("backup_deflate", "member", Gzip({300}));
+	Write("backup_deflate", "two_members", Gzip({4096, 100}));
 
 	Write("backup_page", "ordered", PassSeed(1, {0, 1, 2, 4, 5}));
 	Write("backup_page", "striped", PassSeed(3, {0, 1, 2, 3, 6, 7}));

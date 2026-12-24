@@ -1292,7 +1292,8 @@ QATzip cuts an input past its buffer into several members, so a block of several
 
 **0xAF**, a ZSTD backup of a TDE database WITH ENCRYPTION, was refused as not seen. SQL Server 2025 on Linux writes it
 (17.0.5035.5, `tde_sample_enc_zstd`): the layers are 0x2F's, the codec 0xAB's. **0x6F**, the same under QAT_DEFLATE, was
-not made; it is read as the two would have it, each block checked by its own CRC.
+not made: that it is laid out as the two would have it is an assumption, not a measurement. It is read so, each block
+checked by its own CRC.
 
 **Built.** `GzipDecode` (`backup_deflate`) over libdeflate from vcpkg, decompression only: DuckDB's miniz is not exported by
 every host, the reason zstd is linked statically too (vcpkg.json). A search that wants a block's first page decodes the

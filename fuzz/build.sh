@@ -142,6 +142,33 @@ ensure_openssl() {
 	OPENSSL_READY=1
 }
 
+# --- libdeflate (the QAT_DEFLATE blocks' decoder, spec 101 E9) ----------------
+# Not instrumented (it is fuzzed upstream): the one of OPENSSL_PREFIX's install when it holds one (vcpkg's has both),
+# else its decompressor compiled from the sources of the version vcpkg pins, checked by the SHA512 vcpkg has for it.
+LIBDEFLATE_VER=1.25
+LIBDEFLATE_SHA512=fa02fa0a6d241d3f71cf4238a3ac58968cbea0b66613c1647d6eea575379d60e93f4647f8b3921e8c31322e20521aa9953213d5465f7d10a27c57bdd7186d318
+ensure_libdeflate() {
+	if [[ -n "${OPENSSL_PREFIX:-}" && -f "${OPENSSL_PREFIX}/lib/libdeflate.a" ]]; then
+		LIBDEFLATE_INC="-I${OPENSSL_PREFIX}/include"
+		LIBDEFLATE_LIB="${OPENSSL_PREFIX}/lib/libdeflate.a"
+		return 0
+	fi
+	local dir="${WORK}/libdeflate-${LIBDEFLATE_VER}" archive="${WORK}/libdeflate.tar.gz" sum s
+	if [[ ! -f "${dir}/libdeflate.h" ]]; then
+		echo ">> fetching libdeflate v${LIBDEFLATE_VER}"
+		curl -fsSL "https://github.com/ebiggers/libdeflate/archive/refs/tags/v${LIBDEFLATE_VER}.tar.gz" -o "${archive}"
+		sum="$( (sha512sum "${archive}" 2>/dev/null || shasum -a 512 "${archive}") | cut -d' ' -f1)"
+		[[ "${sum}" == "${LIBDEFLATE_SHA512}" ]] || { echo "ERROR: libdeflate's archive has SHA512 ${sum}" >&2; exit 1; }
+		tar -xzf "${archive}" -C "${WORK}"
+	fi
+	LIBDEFLATE_LIB=""
+	for s in deflate_decompress gzip_decompress crc32 utils arm/cpu_features x86/cpu_features; do
+		"${CC}" -O2 -I"${dir}" -c "${dir}/lib/${s}.c" -o "${WORK}/libdeflate_${s//\//_}.o"
+		LIBDEFLATE_LIB="${LIBDEFLATE_LIB} ${WORK}/libdeflate_${s//\//_}.o"
+	done
+	LIBDEFLATE_INC="-I${dir}"
+}
+
 # TARGETS selects which harnesses to build (default: all). Lets CI / run.sh /
 # verification build a subset; e.g. TARGETS=browser_response builds offline.
 # Every default target is built for the per-PR ClusterFuzzLite job, whose ONE
@@ -157,7 +184,7 @@ TARGETS="${TARGETS:-browser_response tds_tokens utf16 envchange_txn login_respon
 # whole space-separated words, so a stray separator or a typo would otherwise build fewer harnesses
 # than asked, green.
 TARGETS="$(printf '%s %s' "${TARGETS}" "${TARGETS_EXTRA:-}" | tr ',\n\r\t' '    ')"
-KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_versions backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container backup_in_memory variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml "
+KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_deflate backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_versions backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container backup_in_memory variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml "
 for t in ${TARGETS}; do
 	if [[ "${KNOWN_TARGETS}" != *" ${t} "* ]]; then
 		echo "ERROR: unknown fuzz target '${t}' in TARGETS / TARGETS_EXTRA (known:${KNOWN_TARGETS})" >&2
@@ -347,6 +374,15 @@ fi
 want backup_mtf && build_harness fuzz_backup_mtf fuzz_backup_mtf.cc ${BACKUP_OBJS}
 want backup_container && build_harness fuzz_backup_container fuzz_backup_container.cc ${BACKUP_OBJS}
 want backup_xpress && build_harness fuzz_backup_xpress fuzz_backup_xpress.cc ${BACKUP_OBJS}
+# Spec 101 E9: a QAT_DEFLATE block's gzip members, over libdeflate itself.
+if want backup_deflate; then
+	ensure_libdeflate
+	(
+		INC="${INC} ${LIBDEFLATE_INC}"
+		DEFLATE_OBJS="$(compile_objs backup_deflate "${BACKUP}/backup_deflate.cpp" "${BACKUP}/backup_bytes.cpp")"
+		build_harness fuzz_backup_deflate fuzz_backup_deflate.cc ${DEFLATE_OBJS} ${LIBDEFLATE_LIB}
+	)
+fi
 want backup_page && build_harness fuzz_backup_page fuzz_backup_page.cc ${BACKUP_OBJS}
 # Spec 087 (task 8): a PVK private key, a PLAINTEXTKEYBLOB, an encrypted container (backup encryption, a TDE
 # database's compressed backup).
@@ -518,7 +554,7 @@ fi
 
 # --- seed corpora + dictionary (OSS-Fuzz packages these next to the binary) ---
 for t in browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode \
-	backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_versions \
+	backup_mtf backup_container backup_xpress backup_deflate backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_versions \
 	backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container backup_in_memory variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml; do
 	# Only the corpora of the targets this build makes: OSS-Fuzz pairs a zip with its binary.
 	want "${t}" || continue
