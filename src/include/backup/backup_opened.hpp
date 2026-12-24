@@ -1068,6 +1068,16 @@ void WarnUnnamedBackupSet(ClientContext &context, const OpenedHeaders &headers, 
 void LogHistorySkipped(ClientContext &context, const std::string &reader, const BackupHistory &history,
 					   const BackupHistory *previous = nullptr);
 
+//! Spec 089 PR 3: every backup set of one file, as the file is now (nothing of it from a cache unasked).
+struct FileSets {
+	std::string path;
+	std::vector<BackupSetHeader> sets;
+	//! Why not every set of it was read: no backup, no key, cut short; empty when all were.
+	std::string unread;
+};
+//! The sets of each of `paths`, a batch of files at a time. A file that is gone is left out.
+std::vector<FileSets> ReadFileSets(ClientContext &context, const std::vector<std::string> &paths);
+
 //! A backup opened for one call (the tests, and nothing cached): ReadBackupHeaders over files opened
 //! from `paths`, which the headers keep (own_files) and read through on any thread.
 std::unique_ptr<OpenedHeaders> OpenBackupHeaders(ClientContext &context, const std::vector<std::string> &paths,

@@ -130,6 +130,26 @@ std::set<std::pair<std::string, std::string>> ApplySession::LakeNames(const Lake
 	return names;
 }
 
+std::vector<std::string> ApplySession::ImportParents(const std::string &catalog, const std::string &registry_schema) {
+	std::vector<std::string> parents;
+	auto &context = *connection_.context;
+	context.RunFunctionInTransaction([&]() {
+		for (auto &entry : Catalog::GetCatalog(context, Identifier(catalog)).GetSchemas(context)) {
+			auto &schema = entry.get();
+			if (schema.name != Identifier(registry_schema)) {
+				continue;
+			}
+			auto parent = schema.GetParentSchema();
+			if (!parent) {
+				parents.push_back(std::string());
+			} else if (!parent->GetParentSchema()) {
+				parents.push_back(parent->name.GetIdentifierName());
+			}
+		}
+	});
+	return parents;
+}
+
 ApplyRows ApplySession::Run(Connection &connection, const std::string &sql) {
 	if (caller_.IsInterrupted()) {
 		throw InterruptException();

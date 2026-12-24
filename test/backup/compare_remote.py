@@ -12,7 +12,9 @@ DuckDB build (httpfs linked in: the oracle lane's), and the answers must be equa
 as LOCAL's. The statements: mssql_backup_info of each set; the listings of each full, and of the full
 with its differential; each table's rows (a count and a hash over every column and the virtual ones);
 mssql_backup_table_changes and _schema_changes of the overlays; and over s3:// (a glob needs a listing:
-http has none) a history attached from a glob, its snapshots and each version's rows.
+http has none) a history attached from a glob, its snapshots and each version's rows. Last, the backup files a
+DuckLake import is done with are deleted from the bucket (cleanup_check: a build with DuckLake linked in, or its
+extension installed).
 
 Credentials come from the environment, reach DuckDB on its stdin and are never printed:
 MSSQL_S3_KEY_ID, MSSQL_S3_SECRET, MSSQL_S3_ENDPOINT (host:port) for s3://; MSSQL_CA_CERT_FILE, when set,
@@ -27,6 +29,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 
 def sql_string(s):
@@ -231,6 +234,32 @@ def statements(local):
     return out, problems
 
 
+def cleanup_check(db, remote):
+    """Spec 089 PR 3: mssql_backup_cleanup_old_files deletes the remote files an import is done with: chain_fulls (a
+    chain across two fulls) applied from a glob, then the backups before the second full listed, deleted and gone. Run
+    last: it takes them out of the bucket. The problems found."""
+    files = "{P}/chain_fulls/cf_*.[bt][ar][kn]"
+    done = ["cf_full1.bak", "cf_log1.trn", "cf_log2.trn"]
+    left = ["cf_diff2.bak", "cf_full2.bak", "cf_log3.trn", "cf_log4.trn"]
+    names = "SELECT parse_filename({}) AS name FROM {} ORDER BY 1"
+    call = "mssql_backup_cleanup_old_files('lake', cleanup_all := true{})"
+    problems = []
+    with tempfile.TemporaryDirectory() as lake:
+        attach = f"ATTACH {sql_string('ducklake:' + lake + '/c.ducklake')} AS lake (DATA_PATH {sql_string(lake)});"
+        apply = (attach + at(f" ATTACH '{files}' AS src (TYPE mssql_backup, history true, recovery true);", remote) +
+                 " SELECT * FROM mssql_backup_apply('src', 'lake');")
+        for label, statement, setup, expected in [
+                ("listed", names.format("path", call.format(", dry_run := true")), apply, done),
+                ("deleted", names.format("path", call.format("")), attach, done),
+                ("left", at(names.format("file", f"glob('{files}')"), remote), "", left),
+                ("asked again", names.format("path", call.format("")), attach, [])]:
+            got = db.query(statement, setup)
+            if not isinstance(got, list) or [r["name"] for r in got] != expected:
+                problems.append(f"cleanup {label}: {remote}: {got} where {expected} is expected")
+                break
+    return problems
+
+
 def validation_checks():
     """Spec 090 C3's speed-ups, PR 3b: validate_external_file_cache -- the call's and the ATTACH's -- reaches DuckDB's
     file cache. (label, setup, s3 only, check, heads only): `setup` reads once with the cache filled, turns DuckDB's
@@ -334,6 +363,11 @@ def main():
             n = got[0]["n"] if isinstance(got, list) and got else None
             if n is None or not check(n):
                 differences.append(f"validate {label}: {remote}: {got} requests where {expected} are expected")
+    for remote in ARGS.remote:
+        if remote.startswith("s3://"):
+            kinds["cleanup"] = kinds.get("cleanup", 0) + 1
+            compared += 1
+            differences += cleanup_check(db, remote.rstrip("/"))
     for d in differences:
         print("DIFFERENCE " + d)
     print("compare_remote: statements by kind: " + ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())))

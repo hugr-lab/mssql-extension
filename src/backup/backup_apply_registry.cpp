@@ -96,9 +96,7 @@ const std::vector<RegistryColumns> &RegistryLayout() {
 		  // D2: the tables whose rows this version took as the backup copied them, and those it put right (as read
 		  // until then), kept when `tables.as_read` is cleared and the snapshot has expired
 		  {"tables_as_read", "STRUCT(table_name VARCHAR, reason VARCHAR)[]"},
-		  {"tables_healed", "VARCHAR[]"},
-		  // a snapshot pruning dropped (PR 3)
-		  {"expired", "BOOLEAN"}}},
+		  {"tables_healed", "VARCHAR[]"}}},
 		{"config", {{"key", "VARCHAR"}, {"value", "VARCHAR"}, {"commits", "BIGINT"}}},
 		{"tables",
 		 {{"object_id", "INTEGER"},
@@ -423,7 +421,7 @@ std::string InsertImportsSql(const LakeTarget &lake, const std::vector<const std
 		sql += SQLIdentifier::ToString(column == "snapshot_time" ? std::string("backup_finish_date") : column) + ", ";
 	}
 	sql +=
-		"role, applied_from, transition, foreign_snapshots, checked_through, tables_as_read, tables_healed, expired) "
+		"role, applied_from, transition, foreign_snapshots, checked_through, tables_as_read, tables_healed) "
 		"VALUES ";
 	std::string foreign = "[";
 	for (size_t i = 0; i < foreign_snapshots.size(); i++) {
@@ -450,7 +448,7 @@ std::string InsertImportsSql(const LakeTarget &lake, const std::vector<const std
 		sql += transition.empty() ? "NULL, " : SQLString::ToString(transition) + ", ";
 		sql += foreign + ", ";
 		sql += checked_through < 0 ? "NULL, " : std::to_string(checked_through) + ", ";
-		sql += as_read + ", " + healed + ", false)";
+		sql += as_read + ", " + healed + ")";
 	}
 	return sql;
 }

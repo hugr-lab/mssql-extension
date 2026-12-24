@@ -663,6 +663,82 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 	return history;
 }
 
+static std::vector<FileSets> ReadBatchSets(ClientContext &context, const vector<std::string> &batch,
+										   UnwrapCache &unwrapped) {
+	auto &fs = FileSystem::GetFileSystem(context);
+	std::vector<FileSets> files;
+	OpenedHeaders opened;
+	vector<std::string> gone;
+	opened.own_files.reset(new StatementFiles(
+		context, ByteSource::Open(
+					 context, batch, [&](const std::string &path) { return !fs.FileExists(path); }, gone)));
+	opened.own_binding.reset(new FileBinding());
+	const auto &source = opened.own_files->Source();
+	opened.id = NextBackupId();
+	std::vector<size_t> all;
+	for (size_t i = 0; i < source.FileCount(); i++) {
+		BackupFileKey key;
+		key.path = source.Path(i);
+		key.size = source.FileSize(i);
+		key.version = source.VersionTag(i);
+		opened.files.push_back(std::move(key));
+		all.push_back(i);
+	}
+	*opened.own_binding = IdentityBinding(opened, *opened.own_files);
+	opened.own_files->FetchEdges(all);
+	for (const auto i : all) {
+		FileSets file;
+		file.path = opened.Path(i);
+		try {
+			const auto located = LocateFamilySets(context, opened, i, &unwrapped);
+			for (uint32_t position = 1; position <= std::max<uint32_t>(located.count, 1); position++) {
+				opened.position = position;
+				file.sets.push_back(OpenFamily(opened, i, located)->set);
+			}
+			if (!located.known) {
+				file.unread = "its last block lists no filemarks, so it may hold more backup sets";
+			}
+		} catch (MissingBackupKey &e) {
+			file.unread = ErrorData(e).RawMessage();
+		} catch (FormatError &e) {
+			file.unread = e.what();
+		}
+		opened.position = 1;
+		files.push_back(std::move(file));
+	}
+	return files;
+}
+
+std::vector<FileSets> ReadFileSets(ClientContext &context, const std::vector<std::string> &paths) {
+	constexpr size_t BATCH = 64;
+	const FileValidationScope validated(1);
+	std::vector<FileSets> files;
+	UnwrapCache unwrapped;
+	auto read = [&](const vector<std::string> &batch) {
+		auto got = ReadBatchSets(context, batch, unwrapped);
+		files.insert(files.end(), std::make_move_iterator(got.begin()), std::make_move_iterator(got.end()));
+	};
+	for (size_t from = 0; from < paths.size(); from += BATCH) {
+		const vector<std::string> batch(paths.begin() + from, paths.begin() + std::min(paths.size(), from + BATCH));
+		try {
+			read(batch);
+			continue;
+		} catch (IOException &) {  // an HTTP error is one too: a file by itself says which
+		} catch (PermissionException &) {
+		}
+		for (const auto &path : batch) {
+			try {
+				read({path});
+			} catch (IOException &e) {
+				files.push_back({path, {}, ErrorData(e).RawMessage()});
+			} catch (PermissionException &e) {
+				files.push_back({path, {}, ErrorData(e).RawMessage()});
+			}
+		}
+	}
+	return files;
+}
+
 //! The WARNINGs LogHistorySkipped gave in the query running: a statement that reads one history twice -- a
 //! bind and its init (mssql_backup_info), the records and then their catalog (mssql_backup_transactions) --
 //! says each once.

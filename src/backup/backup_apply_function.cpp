@@ -11,6 +11,7 @@
 
 #include "backup/backup_apply.hpp"
 
+#include "backup/backup_apply_cleanup.hpp"
 #include "backup/backup_apply_evolve.hpp"
 #include "backup/backup_apply_history.hpp"
 #include "backup/backup_apply_layout.hpp"
@@ -23,6 +24,7 @@
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/interval.hpp"
@@ -53,6 +55,7 @@ constexpr const char *APPLY = "mssql_backup_apply";
 constexpr const char *APPLY_PLAN = "mssql_backup_apply_plan";
 constexpr const char *LAKE_SNAPSHOT = "mssql_backup_lake_snapshot";
 constexpr const char *IMPORT_STATUS = "mssql_backup_import_status";
+constexpr const char *CLEANUP = "mssql_backup_cleanup_old_files";
 //! The `transition` of schema_only's row, which applies no version.
 constexpr const char *SCHEMA_ONLY = "schema_only";
 
@@ -4473,7 +4476,7 @@ void LakeSnapshotExecute(ClientContext &context, TableFunctionInput &input, Data
 }
 
 // mssql_backup_import_status(lake): a row per table the registry follows -- its lake table, mode, key, the version it
-// holds and why it lags (PR 2b; the oldest file still needed comes with PR 3's retention).
+// holds, why it lags (PR 2b) and the oldest backup file still needed to go on from it (PR 3).
 struct ImportStatusBindData : public TableFunctionData {
 	LakeTarget lake;
 
@@ -4513,7 +4516,8 @@ unique_ptr<FunctionData> ImportStatusBind(ClientContext &context, TableFunctionB
 		{"retain_column", LogicalType::VARCHAR},
 		{"retain_older_than", LogicalType::VARCHAR},
 		{"history_table", LogicalType::VARCHAR},
-		{"history_since", LogicalType::TIMESTAMP}};
+		{"history_since", LogicalType::TIMESTAMP},
+		{"oldest_file_needed", LogicalType::VARCHAR}};
 	for (const auto &c : columns) {
 		names.emplace_back(c.first);
 		return_types.push_back(c.second);
@@ -4544,7 +4548,7 @@ void ImportStatusExecute(ClientContext &context, TableFunctionInput &input, Data
 				"coalesce(t.applied_backup_set, TRY_CAST(h.value AS UUID)) END, t.applied_backup_set IS NOT NULL AND "
 				"t.status = 'live', t.as_read, "
 				"t.reason, t.sorting, t.partitioning, t.retain_column, t.retain_older_than, t.history_table, "
-				"t.history_since FROM " +
+				"t.history_since, NULL::VARCHAR FROM " +
 				RegistryTable(bind.lake, "tables") + " t LEFT JOIN " + RegistryTable(bind.lake, "config") +
 				" h ON h.key = 'head' ORDER BY t.schema_name, t.table_name, t.object_id");
 			// The sort and the partitions the lake has, whoever set them.
@@ -4552,11 +4556,15 @@ void ImportStatusExecute(ClientContext &context, TableFunctionInput &input, Data
 			for (const auto &t : ReadRegisteredTables(session, bind.lake)) {
 				layouts[t.object_id] = {t.sorting, t.partitioning};
 			}
+			const ImportedBackups backups(session, bind.lake, IMPORT_STATUS);
 			auto text = [](const std::string &layout) { return layout.empty() ? Value() : Value(layout); };
 			for (auto &row : state.rows.rows) {
 				const auto &layout = layouts[row[0].GetValue<int32_t>()];
 				row[13] = text(layout.first);
 				row[14] = text(layout.second);
+				if (row[5].ToString() == "live" && !row[9].IsNull()) {
+					row[19] = text(backups.OldestFileNeeded(row[9].ToString()));
+				}
 				row[3] = Value(bind.lake.SchemaPath(row[3].ToString()));  // as DuckLake's functions take it
 			}
 		} else if (!bind.lake.parent.empty()) {
@@ -4570,6 +4578,95 @@ void ImportStatusExecute(ClientContext &context, TableFunctionInput &input, Data
 		for (idx_t c = 0; c < row.size(); c++) {
 			output.data[c].SetValue(count, row[c]);
 		}
+		count++;
+	}
+	output.SetChildCardinality(count);
+}
+
+// mssql_backup_cleanup_old_files(lake, older_than := | cleanup_all := true [, dry_run :=, parent_schema :=]): the
+// backup files the import is done with, deleted and listed (PR 3; DuckLake's ducklake_cleanup_old_files is the model).
+struct CleanupBindData : public TableFunctionData {
+	LakeTarget lake;
+	bool dry_run = false;
+	bool cleanup_all = false;
+	int64_t older_than = 0;	 // microseconds, the server's clock
+
+	bool SupportStatementCache() const override {
+		return false;
+	}
+};
+
+struct CleanupState : public GlobalTableFunctionState {
+	bool ran = false;
+	std::vector<DoneFile> files;
+	idx_t next = 0;
+};
+
+unique_ptr<FunctionData> CleanupBind(ClientContext &context, TableFunctionBindInput &input,
+									 vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto data = make_uniq<CleanupBindData>();
+	data->lake.parent = ParentSchemaOf(input, CLEANUP);
+	data->lake.catalog = RequireLake(context, CLEANUP, StringArgument(input.inputs[0], CLEANUP, "lake"), false);
+	bool older_than = false;
+	for (const auto &p : input.named_parameters) {
+		if (p.second.IsNull()) {
+			// A flag's NULL is not its default, false: dry_run := NULL would delete.
+			if (p.first == "dry_run" || p.first == "cleanup_all") {
+				throw InvalidInputException("%s: %s is NULL", CLEANUP, p.first.GetIdentifierName());
+			}
+			continue;
+		}
+		if (p.first == "dry_run") {
+			data->dry_run = p.second.GetValue<bool>();
+		} else if (p.first == "cleanup_all") {
+			data->cleanup_all = p.second.GetValue<bool>();
+		} else if (p.first == "older_than") {
+			// In the session's time zone: what a backup records is its server's clock.
+			const auto t = p.second.CastAs(context, LogicalType::TIMESTAMP).GetValue<timestamp_t>();
+			if (t == timestamp_t::infinity() || t == timestamp_t::ninfinity()) {
+				throw InvalidInputException("%s: older_than := %s is no point in time", CLEANUP, p.second.ToString());
+			}
+			data->older_than = Timestamp::GetEpochMicroSeconds(t);
+			older_than = true;
+		}
+	}
+	if (data->cleanup_all == older_than) {
+		throw InvalidInputException(
+			"%s: either older_than := a TIMESTAMP (files whose backups finished before it) or cleanup_all := true "
+			"must be given%s",
+			CLEANUP, older_than ? ", not both" : "");
+	}
+	names.emplace_back("path");
+	return_types.push_back(LogicalType::VARCHAR);
+	names.emplace_back("backup_finish_date");
+	return_types.push_back(LogicalType::TIMESTAMP);
+	return std::move(data);
+}
+
+unique_ptr<GlobalTableFunctionState> CleanupInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<CleanupState>();
+}
+
+void CleanupExecute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<CleanupState>();
+	const auto &bind = input.bind_data->Cast<CleanupBindData>();
+	if (!state.ran) {
+		state.ran = true;
+		ApplySession session(context);
+		state.files = FilesDone(context, session, bind.lake, bind.cleanup_all ? nullptr : &bind.older_than, CLEANUP);
+		if (!bind.dry_run && !state.files.empty()) {
+			vector<string> paths;
+			for (const auto &file : state.files) {
+				paths.push_back(file.path);
+			}
+			FileSystem::GetFileSystem(context).RemoveFiles(paths);
+		}
+	}
+	idx_t count = 0;
+	while (state.next < state.files.size() && count < STANDARD_VECTOR_SIZE) {
+		const auto &file = state.files[state.next++];
+		output.data[0].SetValue(count, Value(file.path));
+		output.data[1].SetValue(count, Value::TIMESTAMP(timestamp_t(file.finish_micros)));
 		count++;
 	}
 	output.SetChildCardinality(count);
@@ -4667,9 +4764,31 @@ void RegisterBackupApplyFunctions(ExtensionLoader &loader) {
 			 "A row per source table the registry of mssql_backup_apply follows in a DuckLake: its lake table, status "
 			 "(live / dropped / inactive), mode, key, the backup set it holds (the head's, or its own when it lags "
 			 "behind an "
-			 "unrecoverable step), whether its rows are as read (unrecoverable := 'as_read') and why (spec 089 D2, "
-			 "D8).",
+			 "unrecoverable step), whether its rows are as read (unrecoverable := 'as_read') and why, and the oldest "
+			 "backup file still needed to go on from there (spec 089 D2, D8).",
 			 {"SELECT * FROM mssql_backup_import_status('lake')"},
+			 {"backup"}});
+	}
+	{
+		TableFunctionSet set(CLEANUP);
+		TableFunction f(CLEANUP, {LogicalType::VARCHAR}, CleanupExecute, CleanupBind, CleanupInit);
+		AddParentSchema(f);
+		f.GetSignature().AddKeywordOnly("older_than", LogicalType::TIMESTAMP_TZ, Value(LogicalType::TIMESTAMP_TZ));
+		f.GetSignature().AddKeywordOnly("cleanup_all", LogicalType::BOOLEAN, Value::BOOLEAN(false));
+		f.GetSignature().AddKeywordOnly("dry_run", LogicalType::BOOLEAN, Value::BOOLEAN(false));
+		set.AddFunction(std::move(f));
+		mssql::RegisterDocumentedFunction(
+			loader, std::move(set),
+			{{},
+			 "Deletes the backup files mssql_backup_apply is done with, and lists them (dry_run := true lists them "
+			 "only): those it applied or passed over that no import of the lake needs to go on -- an import needs the "
+			 "last full backup, not copy-only, before the version it holds, and everything after it. older_than := a "
+			 "TIMESTAMP (by the backup's finish, the server's clock, compared in the session's time zone) or "
+			 "cleanup_all := true, one of them. Whether "
+			 "another lake or a RESTORE needs a file is the caller's to know.",
+			 {"SELECT * FROM mssql_backup_cleanup_old_files('lake', older_than := now() - INTERVAL 30 DAY, dry_run := "
+			  "true)",
+			  "CALL mssql_backup_cleanup_old_files('lake', cleanup_all := true)"},
 			 {"backup"}});
 	}
 	{

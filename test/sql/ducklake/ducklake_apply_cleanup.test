@@ -1,0 +1,397 @@
+# name: test/sql/ducklake/ducklake_apply_cleanup.test
+# description: Spec 089 PR 3: mssql_backup_cleanup_old_files deletes the backup files no import of the lake needs -- those before the last full backup, not copy-only, that the version it holds has passed --, the versions after it applied without them; a file another import of the lake needs, one written over, one of several backup sets with one still needed and a striped backup's are kept
+# group: [ducklake]
+#
+# test/data/backup/chain_fulls (a chain across two fulls), sets (files of several backup sets, a striped one) and
+# stripe_tail (copy-only fulls): copies in the test's directory, which the function deletes.
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+foreach f cf_full1.bak cf_log1.trn cf_log2.trn cf_full2.bak
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/chain_fulls/{f}')) TO '{TEST_DIR}/cl_{f}' (FORMAT blob);
+
+endloop
+
+statement ok
+ATTACH '{TEST_DIR}/cl_cf_*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cl_lake.ducklake' AS lake (DATA_PATH '{TEST_DIR}/cl_lake/');
+
+# No import yet: nothing is known of any file
+statement error
+SELECT * FROM mssql_backup_cleanup_old_files('lake', cleanup_all := true);
+----
+is not there, or lacks a table
+
+statement error
+SELECT * FROM mssql_backup_cleanup_old_files('lake', dry_run := true);
+----
+either older_than := a TIMESTAMP
+
+statement error
+SELECT * FROM mssql_backup_cleanup_old_files('lake', older_than := TIMESTAMP '2026-01-01', cleanup_all := true);
+----
+not both
+
+statement error
+SELECT * FROM mssql_backup_cleanup_old_files('lake', cleanup_all := true, dry_run := NULL);
+----
+dry_run is NULL
+
+statement error
+SELECT * FROM mssql_backup_cleanup_old_files('lake', older_than := 'infinity'::TIMESTAMP);
+----
+is no point in time
+
+statement ok
+SET VARIABLE v3 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 3);
+
+# At version 3, a log version over the first full: every file is needed, the second full not applied yet too
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'lake', until := getvariable('v3'));
+
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('lake', cleanup_all := true);
+----
+0
+
+query I
+SELECT DISTINCT parse_filename(oldest_file_needed) FROM mssql_backup_import_status('lake');
+----
+cl_cf_full1.bak
+
+# The lake passes the second full: the files before it are done with
+query I
+SELECT version FROM mssql_backup_apply('src', 'lake');
+----
+4
+
+query I
+SELECT DISTINCT parse_filename(oldest_file_needed) FROM mssql_backup_import_status('lake');
+----
+cl_cf_full2.bak
+
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('lake', older_than := TIMESTAMP '2026-12-20', dry_run := true);
+----
+0
+
+query II
+SELECT parse_filename(path), backup_finish_date FROM mssql_backup_cleanup_old_files('lake', older_than := now() + INTERVAL 1000 YEAR, dry_run := true) ORDER BY 1;
+----
+cl_cf_full1.bak	2026-12-20 10:12:31
+cl_cf_log1.trn	2026-12-20 10:12:31
+cl_cf_log2.trn	2026-12-20 10:12:31
+
+# older_than is the session's time zone's: the finish itself is not before it, a second later is
+query II
+SELECT (SELECT count(*) FROM mssql_backup_cleanup_old_files('lake', older_than := TIMESTAMP '2026-12-20 10:12:31', dry_run := true)), (SELECT count(*) FROM mssql_backup_cleanup_old_files('lake', older_than := TIMESTAMP '2026-12-20 10:12:32', dry_run := true));
+----
+0	3
+
+# dry_run deleted nothing
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/cl_cf_*');
+----
+4
+
+# A second import in the lake, under a parent, that holds version 3: it needs them all, whichever import is asked for
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'lake', until := getvariable('v3'), parent_schema := 'crm');
+
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('lake', cleanup_all := true, dry_run := true);
+----
+0
+
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('lake', cleanup_all := true, dry_run := true, parent_schema := 'crm');
+----
+0
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'lake', parent_schema := 'crm');
+
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('lake', cleanup_all := true, dry_run := true, parent_schema := 'crm');
+----
+3
+
+# Another backup written over a file since, and one that reads as no backup: kept, and said
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/stripe_trunc/stripe_trunc_diff.bak')) TO '{TEST_DIR}/cl_cf_log1.trn' (FORMAT blob);
+
+statement ok
+COPY (SELECT 'no backup'::BLOB) TO '{TEST_DIR}/cl_cf_log2.trn' (FORMAT blob);
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('lake', cleanup_all := true, dry_run := true);
+----
+cl_cf_full1.bak
+
+query II
+SELECT count(*) FILTER (message LIKE '%cl_cf_log1.trn": it holds a backup the registry of no import%'), count(*) FILTER (message LIKE '%cl_cf_log2.trn" (%not read, so%') FROM duckdb_logs WHERE message LIKE 'mssql_backup_cleanup_old_files%';
+----
+1	1
+
+# The second full written over the first's file: that backup is needed
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/chain_fulls/cf_full2.bak')) TO '{TEST_DIR}/cl_cf_log1.trn' (FORMAT blob);
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('lake', cleanup_all := true, dry_run := true);
+----
+cl_cf_full1.bak
+
+foreach f cf_log1.trn cf_log2.trn
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/chain_fulls/{f}')) TO '{TEST_DIR}/cl_{f}' (FORMAT blob);
+
+endloop
+
+# Deleted, and listed; asked again, nothing is left
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('lake', cleanup_all := true) ORDER BY 1;
+----
+cl_cf_full1.bak
+cl_cf_log1.trn
+cl_cf_log2.trn
+
+query I
+SELECT parse_filename(file) FROM glob('{TEST_DIR}/cl_cf_*');
+----
+cl_cf_full2.bak
+
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('lake', cleanup_all := true);
+----
+0
+
+# The versions after, without them: the lake as one that applied every file
+foreach f cf_log3.trn cf_diff2.bak cf_log4.trn
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/chain_fulls/{f}')) TO '{TEST_DIR}/cl_{f}' (FORMAT blob);
+
+endloop
+
+query I
+SELECT DISTINCT transition FROM mssql_backup_apply('src', 'lake', refresh := true);
+----
+step
+
+statement ok
+ATTACH 'test/data/backup/chain_fulls/cf_*.[bt][ar][kn]' AS whole (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cl_whole.ducklake' AS whole_lake (DATA_PATH '{TEST_DIR}/cl_whole/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('whole', 'whole_lake');
+
+query I
+SELECT count(*) FROM mssql_backup_import_status('lake') a JOIN mssql_backup_import_status('whole_lake') b USING (schema_name, table_name) WHERE a.applied_backup_set = b.applied_backup_set AND a.status = 'live';
+----
+6
+
+foreach t control h k lob r tr
+
+query II
+SELECT (SELECT count(*) FROM (FROM lake.dbo.{t} EXCEPT ALL FROM whole_lake.dbo.{t})), (SELECT count(*) FROM (FROM whole_lake.dbo.{t} EXCEPT ALL FROM lake.dbo.{t}));
+----
+0	0
+
+endloop
+
+# Every backup after the second full is needed still
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('lake', cleanup_all := true);
+----
+0
+
+statement ok
+DETACH src;
+
+# Files of several backup sets, and a striped backup: sets_comp (a full, a differential, a log), then sets_stripe over
+# two files (a full, a differential)
+foreach f sets_comp.bak sets_stripe_1.bak sets_stripe_2.bak
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/sets/{f}')) TO '{TEST_DIR}/cl_{f}' (FORMAT blob);
+
+endloop
+
+statement ok
+ATTACH '{TEST_DIR}/cl_sets_*.bak' AS sets (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cl_sets.ducklake' AS sets_lake (DATA_PATH '{TEST_DIR}/cl_sets/');
+
+statement ok
+SET VARIABLE s3 = (SELECT backup_set_guid FROM mssql_backup_snapshots('sets') WHERE snapshot_id = 3);
+
+statement ok
+SELECT * FROM mssql_backup_apply('sets', 'sets_lake', until := getvariable('s3'));
+
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('sets_lake', cleanup_all := true, dry_run := true);
+----
+0
+
+statement ok
+SELECT * FROM mssql_backup_apply('sets', 'sets_lake');
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('sets_lake', cleanup_all := true, dry_run := true);
+----
+cl_sets_comp.bak
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/sets/sets_zstd.bak')) TO '{TEST_DIR}/cl_sets_zstd.bak' (FORMAT blob);
+
+query I
+SELECT max(version) FROM mssql_backup_apply('sets', 'sets_lake', refresh := true);
+----
+7
+
+# One file of the striped backup does not read: the other stays with it
+statement ok
+COPY (SELECT 'no backup'::BLOB) TO '{TEST_DIR}/cl_sets_stripe_2.bak' (FORMAT blob);
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('sets_lake', cleanup_all := true, dry_run := true);
+----
+cl_sets_comp.bak
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/sets/sets_stripe_2.bak')) TO '{TEST_DIR}/cl_sets_stripe_2.bak' (FORMAT blob);
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('sets_lake', cleanup_all := true) ORDER BY 1;
+----
+cl_sets_comp.bak
+cl_sets_stripe_1.bak
+cl_sets_stripe_2.bak
+
+query I
+SELECT parse_filename(file) FROM glob('{TEST_DIR}/cl_sets_*.bak');
+----
+cl_sets_zstd.bak
+
+# A copy-only full is no base of a differential to come: the full before it, and the log after that, are needed
+foreach f stripe_tail_base.bak stripe_tail_1.bak stripe_tail_2.bak stripe_tail_x_1.bak stripe_tail_x_2.bak stripe_tail_x_3.bak stripe_tail_log_1.trn stripe_tail_log_2.trn
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/stripe_tail/{f}')) TO '{TEST_DIR}/cl_{f}' (FORMAT blob);
+
+endloop
+
+statement ok
+ATTACH '{TEST_DIR}/cl_stripe_tail*.[bt][ar][kn]' AS tail (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cl_tail.ducklake' AS tail_lake (DATA_PATH '{TEST_DIR}/cl_tail/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('tail', 'tail_lake');
+
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('tail_lake', cleanup_all := true);
+----
+0
+
+query I
+SELECT DISTINCT parse_filename(oldest_file_needed) FROM mssql_backup_import_status('tail_lake');
+----
+cl_stripe_tail_base.bak
+
+# Copy-only fulls alone: no differential can be based on one before them, so the last counts
+foreach f stripe_tail_1.bak stripe_tail_2.bak stripe_tail_x_1.bak stripe_tail_x_2.bak stripe_tail_x_3.bak
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/stripe_tail/{f}')) TO '{TEST_DIR}/co_{f}' (FORMAT blob);
+
+endloop
+
+statement ok
+ATTACH '{TEST_DIR}/co_*.bak' AS copies (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cl_copies.ducklake' AS copies_lake (DATA_PATH '{TEST_DIR}/cl_copies/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('copies', 'copies_lake');
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('copies_lake', cleanup_all := true) ORDER BY 1;
+----
+co_stripe_tail_1.bak
+co_stripe_tail_2.bak
+
+# A restore (chain_shapes): the logs of the fork left behind have higher LSNs than the new one's full, and are done with
+statement ok
+ATTACH 'test/data/backup/chain_shapes/csh_*.[bt][ar][kn]' AS shapes (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cl_shapes.ducklake' AS shapes_lake (DATA_PATH '{TEST_DIR}/cl_shapes/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('shapes', 'shapes_lake');
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('shapes_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
+----
+csh_copy.trn
+csh_diff2.bak
+csh_full1.bak
+csh_full2.bak
+csh_log1.trn
+csh_log2.trn
+csh_log3.trn
+csh_log4.trn
+csh_log5.trn
+csh_log6.trn
+
+query I
+SELECT DISTINCT parse_filename(oldest_file_needed) FROM mssql_backup_import_status('shapes_lake') WHERE status = 'live';
+----
+csh_full3.bak
+
+# A differential over a full older than the last one (a RESTORE of it makes it the base again) keeps its base: said here
+# by a change of the registry
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('whole_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
+----
+cf_full1.bak
+cf_log1.trn
+cf_log2.trn
+
+statement ok
+UPDATE whole_lake.__mssql_backup.imports SET differential_base_guid = (SELECT backup_set_guid FROM mssql_backup_snapshots('whole') WHERE snapshot_id = 1) WHERE backup_type = 'differential';
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('whole_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
+----
+cf_log1.trn
+cf_log2.trn

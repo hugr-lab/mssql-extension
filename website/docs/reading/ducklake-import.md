@@ -158,7 +158,7 @@ SELECT count(*) FROM lake.crm.dbo.orders;
 
 The source's `dbo.orders` is `lake.crm.dbo.orders`. Each parent is an import of its own, with its own progress, modes and
 histories, and follows one database. Give the same `parent_schema` to every call about that import,
-`mssql_backup_import_status` and `mssql_backup_lake_snapshot` among them. A call that leaves it out means the import at the
+`mssql_backup_import_status`, `mssql_backup_lake_snapshot` and `mssql_backup_cleanup_old_files` among them. A call that leaves it out means the import at the
 lake's root; if there is none yet it starts one, with a warning that the lake holds others.
 
 DuckLake's own functions take the schema as a path: `CALL lake.set_option('parquet_compression', 'zstd', schema =>
@@ -351,6 +351,47 @@ FROM mssql_backup_import_status('lake');
   columns with their SQL Server types, and the views' T-SQL definitions, which the lake cannot run. Do not change it: a
   lake that lost it is refused rather than loaded again.
 - **Old snapshots** are removed with DuckLake's own functions. `mssql_backup_apply` expires none.
+
+### Deleting backup files the lake no longer needs
+
+`mssql_backup_cleanup_old_files` deletes the backup files `mssql_backup_apply` is done with. It works as DuckLake's
+`ducklake_cleanup_old_files` does for the lake's own files. Look first, then delete:
+
+```sql
+FROM mssql_backup_cleanup_old_files('lake', older_than := now() - INTERVAL 30 DAY, dry_run := true);
+CALL mssql_backup_cleanup_old_files('lake', older_than := now() - INTERVAL 30 DAY);
+```
+
+`older_than` goes by the time the backup finished, on its server's clock, compared in your session's time zone.
+`cleanup_all := true` takes files of any age. Give one of the two.
+
+A file is deleted only when the lake can go on without it. The lake needs:
+
+- the last full backup, not a copy-only one, before the version it holds, and every backup after that one;
+- a log backup that reaches past that full backup's beginning;
+- the full backup of every differential among these;
+- the files the version it holds is read from.
+
+A database that has only copy-only full backups counts from the last of them. Where one ordinary full backup was
+followed by copy-only ones, everything from the ordinary one on stays until the next ordinary one.
+
+A table that is behind counts with the version it holds, and so does every import of the same lake, whatever its
+`parent_schema`. The files of a striped backup go together, and a file of several backups goes only when none of them is
+needed. `mssql_backup_import_status` names, for each table, the `oldest_file_needed`.
+
+Before a file is deleted it is read again. One that holds a backup the lake has not applied (written over the old one, or
+appended to it), or that cannot be read, is kept, with a warning. A file the lake never applied is not looked at.
+
+The files are looked for under the paths the backups were attached with: relative ones from the same working directory.
+Files read over `https://` can be listed, not deleted.
+
+:::warning
+Apply the backups first, then clean up, above all after a `RESTORE` of the source database: the next differential can need
+an older full backup again, and the lake knows that only once it has applied that differential.
+
+The function knows this lake only. Another lake that reads the same backups, or a `RESTORE` you may need to make, is
+yours to think of: these can need files that this lake does not.
+:::
 
 A computed column that is not `PERSISTED` is not in the lake: a backup holds no value of it.
 
