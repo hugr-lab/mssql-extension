@@ -170,14 +170,14 @@ def statements(local):
             out.append((f"info {sub}{name}", f"SELECT * FROM mssql_backup_info({listed}{at_set})"))
             info = db.query(at(f"SELECT backup_type FROM mssql_backup_info({listed}{at_set})", local))
             kind = info[0]["backup_type"] if isinstance(info, list) and info else None
-            if kind == "full":
+            if kind in ("full", "partial"):
                 fulls.append((name, listed, at_set))
-            elif kind == "differential":
+            elif kind in ("differential", "partial differential"):
                 diffs.append((name, listed, f", diff_position := {position}" if position != 1 else ""))
             elif kind is None:
                 problems.append(f"info {sub}{name}: local: {info}")
-        # A differential over each full of its database it can lie over (its base: the other fulls of the
-        # samples are copies, COPY_ONLY, which a differential's base is never).
+        # A differential over the backup it can lie over: its base, by the backup set's GUID, a full or a
+        # partial backup; any other is refused. File backups and their differentials: mssql_backup_info alone.
         pairs = [(f, None) for f in fulls]
         for d in diffs:
             bases = 0
