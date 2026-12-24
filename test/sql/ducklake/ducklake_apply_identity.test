@@ -269,8 +269,7 @@ SELECT (SELECT list((rid, v) ORDER BY rid) FROM lay.dbo.c_rename) = (SELECT list
 ----
 true
 
-# A given layout naming a column that is gone (the registry's row made so by hand): the proposed sort, no partitions, and
-# the registry says why; the step goes through
+# The lake's layout is the lake's: one the registry's row does not have (made so by hand) is kept, and recorded
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/identity_gone.ducklake' AS gone (DATA_PATH '{TEST_DIR}/identity_gone/');
 
@@ -290,7 +289,7 @@ SELECT count(*) FROM mssql_backup_apply('ks', 'gone', tables := ['dbo.c_rename']
 query III
 SELECT sorting, partitioning, layout_reason FROM gone.__mssql_backup.tables;
 ----
-rid ASC	NULL	sorted by the clustered key (spec 089 D12); the sort given before (was_here DESC) names a column no longer there, or of another type; the partitions given before (year(was_here)) name a column no longer there, or of another type
+v DESC NULLS LAST	v	sorting given; partitioning given
 
 # One this call gives is not guessed at: a column that is not there is refused
 statement ok

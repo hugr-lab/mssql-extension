@@ -14,7 +14,9 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/connection.hpp"
 
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace duckdb {
@@ -57,6 +59,18 @@ public:
 	//! is told by IsConflict); an interrupted caller starts no statement.
 	ApplyRows Query(const std::string &sql);
 
+	//! As Query, in a transaction of its own that ends with it: a read of the lake's metadata kept open would hold a
+	//! SQLite one locked against the commit DuckLake makes on a connection of its own.
+	ApplyRows QueryApart(const std::string &sql);
+	//! The schemas, quoted with their database, that may hold the `ducklake_*` tables of `lake`: of the database
+	//! DuckLake attached for its metadata, which no listing shows (unless METADATA_CATALOG named it: then the lake's
+	//! path tells it).
+	std::vector<std::string> LakeMetadataSchemas(const std::string &lake);
+
+	//! The tables of `lake`, and its views when asked for, by schema and name, as the open transaction sees them. Those
+	//! of its root schemas only: a listing gives a nested schema's last name, `crm.dbo.t` as `dbo.t`.
+	std::set<std::pair<std::string, std::string>> LakeNames(const std::string &lake, bool views);
+
 	void Begin();
 	void Commit();
 	//! Rolls back an open transaction; nothing when none is open (a failed COMMIT ended it).
@@ -71,7 +85,10 @@ public:
 
 private:
 	ClientContext &caller_;
+	ApplyRows Run(Connection &connection, const std::string &sql);
+
 	Connection connection_;
+	Connection apart_;
 };
 
 }  // namespace backup

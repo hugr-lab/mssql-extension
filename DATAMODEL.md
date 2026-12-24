@@ -2351,6 +2351,12 @@ the caller's transaction. The steps come from `PlanSteps` (`backup_apply_steps`,
 - **A lake table's layout is proposed when it is made** (D12): the clustered key's sort, and the partitions of the
   source's partition function where their files would be large enough. Later versions change it only when the column it
   names goes.
+- **From then on the layout is the lake's** (PR 4, `backup_apply_layout`): each plan reads a table's sort, partitions and
+  options from the lake's metadata, not from the registry, so what an administrator set is kept, and reset only when its
+  column goes. That read runs in a transaction of its own: one left open in the step would lock a SQLite metadata file
+  against DuckLake's commit, made on another connection.
+- **An `empty` table has no version** (`schema_only`): it is in the registry and the lake, holds no row, and the next step
+  loads it as one the lake lacks, after bringing its columns to Q's. It has neither P nor changes to read.
 - **An archive table's live rows are the source's** (PR 2d, `accumulate` / `retain`): a delete it keeps marks the row in
   `_mssql_deleted_at`, and every match and comparison of the applier is over the rows where that is NULL. Its columns
   only grow, so a source column and the lake column that holds it can have two names: `SourceColumn::duckdb_name` names

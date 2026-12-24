@@ -357,7 +357,7 @@ SELECT _mssql_page, _mssql_rid, order_id FROM mssql_backup_scan('/backups/sales_
 Apply a history of backups to an attached DuckLake, a lake snapshot per backup; one row per version applied. See
 [Backups into DuckLake](../reading/ducklake-import.md).
 
-**Signature:** `mssql_backup_apply(source VARCHAR, target VARCHAR [, step := VARCHAR | INTERVAL, until := VARCHAR | TIMESTAMP, tables := VARCHAR | VARCHAR[], schemas := VARCHAR | VARCHAR[], initial_load := VARCHAR, unrecoverable := VARCHAR, json_type := VARCHAR, sorting := MAP, partitioning := MAP, modes := MAP, retain := MAP, keep_history := VARCHAR | VARCHAR[], refresh := BOOLEAN, conflict_retries := BIGINT, foreign_writes := VARCHAR, dry_run := BOOLEAN]) -> TABLE(version BIGINT, backup_set_guid UUID, backup_type VARCHAR, backup_finish_date TIMESTAMP, transition VARCHAR, applied_from UUID, versions_skipped BIGINT, snapshot_id BIGINT, tables_changed BIGINT, rows_inserted BIGINT, rows_updated BIGINT, rows_deleted BIGINT, tables_skipped STRUCT(table_name VARCHAR, reason VARCHAR)[], tables_as_read STRUCT(table_name VARCHAR, reason VARCHAR)[], tables_healed VARCHAR[], foreign_snapshots BIGINT[], retries INTEGER, duration INTERVAL)`
+**Signature:** `mssql_backup_apply(source VARCHAR, target VARCHAR [, step := VARCHAR | INTERVAL, until := VARCHAR | TIMESTAMP, tables := VARCHAR | VARCHAR[], schemas := VARCHAR | VARCHAR[], initial_load := VARCHAR, schema_only := BOOLEAN, unrecoverable := VARCHAR, json_type := VARCHAR, sorting := MAP, partitioning := MAP, modes := MAP, retain := MAP, keep_history := VARCHAR | VARCHAR[], refresh := BOOLEAN, conflict_retries := BIGINT, foreign_writes := VARCHAR, dry_run := BOOLEAN]) -> TABLE(version BIGINT, backup_set_guid UUID, backup_type VARCHAR, backup_finish_date TIMESTAMP, transition VARCHAR, applied_from UUID, versions_skipped BIGINT, snapshot_id BIGINT, tables_changed BIGINT, rows_inserted BIGINT, rows_updated BIGINT, rows_deleted BIGINT, tables_skipped STRUCT(table_name VARCHAR, reason VARCHAR)[], tables_as_read STRUCT(table_name VARCHAR, reason VARCHAR)[], tables_healed VARCHAR[], foreign_snapshots BIGINT[], retries INTEGER, duration INTERVAL)`
 
 ```sql
 ATTACH '/backups/sales/*' AS bk (TYPE mssql_backup, history true, recovery true);
@@ -366,8 +366,10 @@ FROM mssql_backup_apply('bk', 'lake');
 ```
 
 `rows_*` count the changes read from the backups; the rows of a first load, and of a table compared as a whole, are not
-in them. `refresh := false` applies the versions the source has listed already, without a refresh (the source's own
-check, its `cache_ttl`, still takes new backups in when it is due).
+in them. `schema_only := true` makes the lake's tables and loads none: one row, its `transition` `schema_only`, or no row
+when the lake has them all ([more](../reading/ducklake-import.md#setting-up-the-tables-before-the-first-load)).
+`refresh := false` applies the versions the source has listed already, without a refresh (the source's own check, its
+`cache_ttl`, still takes new backups in when it is due).
 
 ### mssql_backup_apply_plan()
 
@@ -382,8 +384,9 @@ SELECT version, statement FROM mssql_backup_apply_plan('bk', 'lake');
 
 ### mssql_backup_import_status()
 
-The source tables a DuckLake follows, one row each: `status` (`live`; `dropped`; `inactive`: gone at the source, its lake
-table kept), `mode`, `key_columns`, `applied_backup_set`, `lagging` and `reason`, `as_read`, the layout, and
+The source tables a DuckLake follows, one row each: `status` (`live`; `empty`: made by `schema_only`, no version loaded
+yet; `dropped`; `inactive`: gone at the source, its lake table kept), `mode`, `key_columns`, `applied_backup_set`,
+`lagging` and `reason`, `as_read`, `sorting` and `partitioning` as the lake has them now, whoever set them, and
 `history_table` with `history_since`.
 
 ```sql

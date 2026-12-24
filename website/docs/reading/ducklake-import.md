@@ -64,6 +64,7 @@ and only the differences are written.
 | `until` | | Stop at this backup set (its GUID) or at the last version finished by this `TIMESTAMP` |
 | `schemas`, `tables` | all user tables | Patterns: `schemas := 'sales'`, `tables := ['dbo.*', 'sales.orders']`. Fixed at the first call |
 | `initial_load` | `'per_table'` | A new table is loaded in a commit of its own before its version's; `'atomic'` loads it in the version's commit |
+| `schema_only` | `false` | Make the lake's tables and load nothing: see [below](#setting-up-the-tables-before-the-first-load) |
 | `dry_run` | `false` | Return the statements instead of running them, as `mssql_backup_apply_plan('bk', 'lake')` does |
 
 Memory-optimized tables are not applied yet: `tables_skipped` names them at every version.
@@ -84,6 +85,56 @@ place of the row in the source file, and is followed by that.
 The lake table is sorted by the clustered key and partitioned after the source's partition function where that fits.
 `sorting := MAP {'dbo.orders': 'customer_id'}` and `partitioning := MAP {'dbo.orders': 'month(created)'}` set another
 layout, in DuckLake's own syntax.
+
+### Setting up the tables before the first load
+
+`schema_only := true` makes the lake's tables from the backup and loads nothing. Set them up with DuckLake's own
+statements, then apply:
+
+```sql
+FROM mssql_backup_apply('bk', 'lake', schema_only := true);
+
+ALTER TABLE lake.dbo.orders SET PARTITIONED BY (year(created), month(created));
+ALTER TABLE lake.dbo.orders SET SORTED BY (customer_id);
+CALL lake.set_option('parquet_compression', 'zstd', schema => 'dbo', table_name => 'orders');
+
+FROM mssql_backup_apply('bk', 'lake');
+```
+
+Until a version is applied, `mssql_backup_import_status` shows such a table with the status `empty`. Called again,
+`schema_only` makes the tables that are still missing, and gives those still empty the `modes`, `retain`, `keep_history`,
+`sorting` and `partitioning` of the new call. A layout you set in the lake wins over the call's: a warning says so. A mode
+or a history for a table already loaded is refused there: give it to a call that applies a version. The first load may be of a later version than the one the tables
+were made for: they are brought to its columns first.
+
+Names in `modes`, `retain`, `keep_history`, `sorting` and `partitioning` are those of the version a call applies. A table
+given a history by `schema_only` and renamed at the source afterwards keeps it under the new name. With no `schema_only`,
+a first call that starts at the later version (`step := 'latest'`) must be given the new name.
+
+A table or view you made yourself under a name the import needs is refused before anything is loaded: only the import
+knows which columns it must have. Rename or drop it, let `schema_only` make the table, and set that one up.
+
+### What you can change in the lake
+
+You can change these before the first load or at any time after it:
+
+| Change in the lake | What the next call does |
+|---|---|
+| Partitions, sort, table options (compression, file and row group size, inlining) | Keeps them |
+| Comments, column defaults, encryption | Keeps them |
+| Tables and views of your own, in any schema, under names the source does not use | Leaves them alone |
+| Compaction, flushing inlined data, expiring snapshots | Goes on as before |
+| Rows inserted, updated or deleted in an applied table | Stops and names the table |
+| A column of an applied table added, dropped, renamed, given another type or `NOT NULL` | Stops and names the table |
+| An applied table renamed or dropped | Stops and names the table |
+
+New partitions apply to rows written from then on, as in any DuckLake. Changes at the source affect your settings so:
+
+- **A column is renamed:** partitions and sort follow it.
+- **The column a table is partitioned or sorted by is dropped,** or gets a type DuckLake cannot change it to: that setting
+  is reset, a warning names the table, and the import goes on.
+- **A table moves to another schema:** it is made again there with its partitions, sort and table options. Its comments and
+  the option `skip_stats_columns` are not carried over.
 
 **Schema changes are made in place.** A column renamed, added, dropped or changed at the source is changed so in the lake
 table, and a renamed table is renamed. Earlier snapshots keep the schema they had. An added column comes last, so
@@ -231,8 +282,8 @@ apart.
 
 ## Checking and running it
 
-`mssql_backup_import_status('lake')` lists the tables the lake follows: whether each is live, its mode and key, the
-version it holds, and why it is behind if it is.
+`mssql_backup_import_status('lake')` lists the tables the lake follows: whether each is live, its mode and key, its
+partitions and sort, the version it holds, and why it is behind if it is.
 
 ```sql
 SELECT table_name, status, mode, key_columns, lagging, reason, history_since
@@ -250,6 +301,8 @@ FROM mssql_backup_import_status('lake');
   columns with their SQL Server types, and the views' T-SQL definitions, which the lake cannot run. Do not change it: a
   lake that lost it is refused rather than loaded again.
 - **Old snapshots** are removed with DuckLake's own functions. `mssql_backup_apply` expires none.
+
+A computed column that is not `PERSISTED` is not in the lake: a backup holds no value of it.
 
 Graph tables' `$node_id`, `$from_id` and `$to_id` are applied as text. Renaming or moving a node table changes that text at
 the source but no row, so the lake keeps the old text until the table is loaded again.

@@ -901,11 +901,13 @@ holds. A `mirror` table moved to another schema at the source is made anew and l
 
 **`schema_only := true`** makes the lake's tables and loads nothing: the schemas, every table of the scope as the next
 step would make it (types, `_mssql_rid`, `_mssql_deleted_at`, its history, the proposed layout) and its registry rows,
-in one commit. No row is read and no version is applied. An administrator sets partitions, sort and options; the next
+in one commit. No row is written and no version is applied (rows are read only where a table's making asks: a json
+column's documents, D12's sample). An administrator sets partitions, sort and options; the next
 call loads into the tables that are there and keeps them so.
 - The schema is that of the version the next step applies (`step`, `until` count). A source changed since then changes
   the empty tables as any others before they are loaded.
-- Called again it makes the tables that are missing, and leaves the others.
+- Called again it makes the tables that are missing. An empty one the call gives another mode, history or layout is made
+  again, with the lake's own layout and options; the others stay.
 - A table under a name the applier needs that it did not make is refused by name, with this option as the way (today:
   DuckLake's `Table with name "t" already exists`). Tables made by hand are not taken over: what the columns must be is
   the applier's to know.
@@ -914,6 +916,33 @@ call loads into the tables that are there and keeps them so.
 registry, and `mssql_backup_import_status` shows those. A layout on a column that goes, or is made anew under another
 type, is reset for that table with a WARNING, and the step goes on. A `mirror` table that moves to another schema keeps
 its partitions, sort and table options.
+
+**As built (PR 4, 2026-12-24)**, beyond the above:
+- The registry's layout does not change: an empty table is a `tables` row of `status` 'empty' with no
+  `applied_backup_set`; a `schema_only` commit has no `imports` row and its `extra_info` begins with `{"schema_only":`.
+- An empty table is loaded in a commit of its own (`per_table`) or in its step (`atomic`). Rows another writer put there
+  are a foreign write; under `foreign_writes := 'ignore'` the table is compared, not loaded over them.
+- An empty table in `accumulate` / `retain`, or with a history, whose source changed before its first load is made again,
+  with its layout and options: evolved, it would keep columns no row ever had.
+- The layout is read from the lake's metadata database, on a connection and in a transaction apart: a read left open in
+  the step's would lock a SQLite metadata file against DuckLake's commit. The database is found by the lake's name or
+  its METADATA_CATALOG / METADATA_SCHEMA; where it is not found, the registry's layout stands.
+- The WARNING names any given layout lost, one a call's `sorting` / `partitioning` gave too, not a proposed one.
+- A name the applier needs is checked before anything is loaded; until then the tables before it had been loaded.
+- Not carried to another schema: comments, and `skip_stats_columns` (it holds column ids).
+- An empty table's layout given in the lake (or by the call that made it) wins over a later call's `sorting` /
+  `partitioning`, with a WARNING; the proposed one gives way to them.
+- A mode, a history or a `json_type` a `schema_only` call gives is recorded for the calls after it. One for a table that
+  is loaded is refused: no version is applied. An empty table whose object is not at the source at the first version
+  loaded gives up its mode and history with the table: they are its name's, which another object has there.
+- A table dropped at the source leaves the lake's layout in its registry row, for the table back again.
+- The lake's names are listed from its root schemas: `duckdb_tables()` gives `crm.dbo.t` as `dbo.t`.
+- Names of `modes` / `keep_history` are the applied version's: a table followed since `schema_only` and renamed before its
+  first load keeps its history, which an import starting at that later version gives only under the new name.
+
+Checked: `schema_only` then every version, and then the last one alone, against an ordinary import in `mirror`,
+`accumulate`, with histories and `atomic`, over the 58 changes above: the tables both lakes have are equal. The committed
+test is `ducklake_apply_schema_only.test`, over `lake_ddl`.
 
 **`parent_schema := 'crm'`** puts everything one import writes under a schema of the lake: the source's `dbo.orders` is
 `lake.crm.dbo.orders`, the registry `lake.crm.__mssql_backup`. So one lake holds several backups' databases, and tables
