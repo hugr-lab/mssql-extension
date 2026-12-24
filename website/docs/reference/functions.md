@@ -395,7 +395,8 @@ yet; `dropped`; `inactive`: gone at the source, its lake table kept), `mode`, `k
 FROM mssql_backup_import_status('lake');
 ```
 
-`parent_schema := 'crm'` shows the import made under that schema; `lake_schema` is then the path, `crm.dbo`.
+`parent_schema := 'crm'` shows the import made under that schema; `lake_schema` is then the path, `crm.dbo`. A schema's name
+is quoted there where SQL needs it (`"My schema"`), so it can be given to DuckLake's functions as it is.
 
 ### mssql_backup_lake_snapshot()
 

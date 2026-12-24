@@ -95,9 +95,8 @@ std::string RequireLake(ClientContext &context, const char *function, const std:
 	// The format's first version with schemas within schemas.
 	if (!db->GetCatalog().SupportsNestedSchemas()) {
 		throw InvalidInputException(
-			"%s: the DuckLake %s is of format 1.0; the import needs 1.1 or later: attach it with AUTOMATIC_MIGRATION "
-			"true, "
-			"which upgrades it for good, or import into a new one",
+			"%s: the DuckLake %s is of a format before 1.1, which the import needs: attach it with AUTOMATIC_MIGRATION "
+			"true, which upgrades it for good, or import into a new one",
 			function, name);
 	}
 	return db->GetName().GetIdentifierName();
@@ -744,6 +743,8 @@ struct ApplyState : public GlobalTableFunctionState {
 	//! commit's extra_info are made from them, not from the function bound again (every version's row each bind).
 	std::vector<std::vector<Value>> version_rows;
 	RegistryState registry;
+	//! The other imports of the lake were named, before the first step.
+	bool warned_of_imports = false;
 	//! The call's modes were checked against the tables there are.
 	bool modes_checked = false;
 	//! The mode of each table name, the call's over the registry's (RulesOf).
@@ -774,7 +775,8 @@ std::vector<PlannedStep> Plan(const ApplyState &state, const StepOptions &option
 
 //! A registry with a table gone, or none in a lake the applier wrote (dropped, renamed): refused, not made again --
 //! every version would be applied from the first.
-void RequireUsableRegistry(ApplySession &session, const ApplyBindData &bind, const RegistryState &registry) {
+void RequireUsableRegistry(ApplySession &session, const ApplyBindData &bind, const RegistryState &registry,
+						   bool &warned) {
 	if (registry.complete && registry.version >= REGISTRY_VERSION) {
 		return;
 	}
@@ -799,18 +801,27 @@ void RequireUsableRegistry(ApplySession &session, const ApplyBindData &bind, con
 			"the first); put it back, or apply into another lake",
 			APPLY, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
 	}
-	if (bind.lake.parent.empty()) {
-		// A call that forgets its import's parent would make a second import, unseen.
-		const auto parents = session.Query("SELECT string_agg(DISTINCT p, ', ' ORDER BY p) FROM (SELECT " +
-										   LakeTarget::ParentOfCommit("commit_extra_info") +
-										   " AS p FROM ducklake_snapshots(" + bind.lake.Literal() +
-										   ") WHERE author = " + SQLString::ToString(APPLY_AUTHOR) + ") WHERE p <> ''");
-		if (!parents[0][0].IsNull()) {
-			session.Warn(StringUtil::Format(
-				"%s: the lake holds imports under a parent_schema (%s); this call, which gives none, starts another "
-				"at the lake's root",
-				APPLY, parents[0][0].ToString()));
-		}
+	if (warned) {
+		return;	 // a step tried again
+	}
+	warned = true;
+	// A call that forgets its import's parent, or gives one the import was not made with, makes a second import,
+	// unseen.
+	const auto imports = session.Query(
+		"SELECT string_agg(DISTINCT p, ', ' ORDER BY p) FILTER (p <> ''), count(*) FILTER (p = '') FROM (SELECT " +
+		LakeTarget::ParentOfCommit("coalesce(commit_extra_info, '')") + " AS p FROM ducklake_snapshots(" +
+		bind.lake.Literal() + ") WHERE author = " + SQLString::ToString(APPLY_AUTHOR) + ")");
+	if (bind.lake.parent.empty() && !imports[0][0].IsNull()) {
+		session.Warn(StringUtil::Format(
+			"%s: the lake holds imports under a parent_schema (%s); this call, which gives none, starts another "
+			"at the lake's root",
+			APPLY, imports[0][0].ToString()));
+	}
+	if (!bind.lake.parent.empty() && imports[0][1].GetValue<int64_t>() > 0) {
+		session.Warn(StringUtil::Format(
+			"%s: the lake holds an import at its root; this call, which gives parent_schema := '%s', starts another "
+			"under that schema",
+			APPLY, bind.lake.parent));
 	}
 }
 
@@ -3656,7 +3667,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 	auto &session = *state.session;
 	if (bind.schema_only) {
 		state.registry = ReadRegistry(session, bind.lake);
-		RequireUsableRegistry(session, bind, state.registry);
+		RequireUsableRegistry(session, bind, state.registry, state.warned_of_imports);
 		const auto work = PlanSchema(session, bind, state);
 		int32_t index = 0;
 		for (const auto &sql : work.statements) {
@@ -3667,7 +3678,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 		return;
 	}
 	state.registry = ReadRegistry(session, bind.lake);
-	RequireUsableRegistry(session, bind, state.registry);
+	RequireUsableRegistry(session, bind, state.registry, state.warned_of_imports);
 	const auto scope = ScopeOf(bind, state.registry);
 	auto steps = Plan(state, bind.options);
 	if (steps.empty()) {
@@ -3816,7 +3827,7 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 			session.Begin();
 			state.registry = ReadRegistry(session, bind.lake);
 			head = state.registry.commits;
-			RequireUsableRegistry(session, bind, state.registry);
+			RequireUsableRegistry(session, bind, state.registry, state.warned_of_imports);
 			state.rules = RulesOf(bind, state.registry);
 			state.histories = HistoriesOf(bind, state.registry);
 			state.histories_off = bind.histories_given && bind.histories.empty();
@@ -3850,6 +3861,9 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 				const auto &into = work.loads[next_load].into_empty;
 				if (!into.empty() && HoldsRows(session, into)) {
 					// Written since the step was planned: refused, or the step planned again over those rows.
+					// One that commits between this load's Begin and its Commit is not seen here, nor by DuckLake, to
+					// which two appends to a table are no conflict: its rows stay beside the load's, and the next
+					// check_foreign says so.
 					check_foreign();
 					session.Rollback();
 					planned = false;
@@ -4002,7 +4016,7 @@ bool ApplySchema(const ApplyBindData &bind, ApplyState &state, vector<Value> &ro
 		try {
 			session.Begin();
 			state.registry = ReadRegistry(session, bind.lake);
-			RequireUsableRegistry(session, bind, state.registry);
+			RequireUsableRegistry(session, bind, state.registry, state.warned_of_imports);
 			work = PlanSchema(session, bind, state);
 			for (const auto &sql : work.statements) {
 				session.Query(sql);
@@ -4262,7 +4276,8 @@ void ImportStatusExecute(ClientContext &context, TableFunctionInput &input, Data
 		if (registry.complete) {
 			ApplyBindData target;
 			target.lake = bind.lake;
-			RequireUsableRegistry(session, target, registry);
+			bool named = true;	// it starts no import
+			RequireUsableRegistry(session, target, registry, named);
 			// A table that moves with every step holds the head's version; one that lags (D8), its own.
 			state.rows = session.Query(
 				"SELECT t.object_id, t.schema_name, t.table_name, t.lake_schema, t.lake_table, t.status, t.mode, "
@@ -4283,9 +4298,7 @@ void ImportStatusExecute(ClientContext &context, TableFunctionInput &input, Data
 				const auto &layout = layouts[row[0].GetValue<int32_t>()];
 				row[13] = text(layout.first);
 				row[14] = text(layout.second);
-				if (!bind.lake.parent.empty()) {
-					row[3] = Value(bind.lake.SchemaPath(row[3].ToString()));  // as DuckLake's functions take it
-				}
+				row[3] = Value(bind.lake.SchemaPath(row[3].ToString()));  // as DuckLake's functions take it
 			}
 		} else if (!bind.lake.parent.empty()) {
 			throw InvalidInputException("%s: %s holds no registry of mssql_backup_apply (schema %s)", IMPORT_STATUS,

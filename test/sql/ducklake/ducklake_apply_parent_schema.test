@@ -134,9 +134,9 @@ SELECT * FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'));
 dbo.ev
 
 query I
-SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE '%holds imports under a parent_schema (crm, my %this call, which gives none, starts another at the lake''s root%';
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%holds imports under a parent_schema (crm, my %this call, which gives none, starts another at the lake''s root%';
 ----
-true
+1
 
 statement ok
 CALL disable_logging();
@@ -245,7 +245,7 @@ foreach call mssql_backup_apply('li','old') mssql_backup_apply_plan('li','old',p
 statement error
 SELECT * FROM {call};
 ----
-the DuckLake old is of format 1.0; the import needs 1.1 or later
+the DuckLake old is of a format before 1.1
 
 endloop
 
@@ -280,3 +280,20 @@ query II
 SELECT count(*), sum(len(foreign_snapshots)) FROM mssql_backup_apply('li', 'fo', parent_schema := 'Ä');
 ----
 2	0
+
+# The reverse is said too: the lake has an import at its root
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake', parent_schema := 'third', schema_only := true);
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%holds an import at its root; this call, which gives parent_schema := ''third'', starts another%';
+----
+1
+
+statement ok
+CALL disable_logging();
