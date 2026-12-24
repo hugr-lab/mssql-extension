@@ -13,8 +13,8 @@ namespace backup {
 static constexpr size_t MAX_HEADER_STREAM = 1 << 20;
 // The RAID stream of TAPE: 32 bytes seen.
 static constexpr size_t MAX_RAID_STREAM = 4096;
-// The SCIN fields read below end at +270.
-static constexpr size_t SCIN_MIN = 270;
+// The SCIN fields read below end at +288.
+static constexpr size_t SCIN_MIN = 288;
 // CompressedBackupSize, a u64 past the fixed part (444-byte SCIN records in 2025; a shorter one has none).
 static constexpr size_t SCIN_COMPRESSED_SIZE_AT = 344;
 // The backup's type as msdb.backupset.type's letter (spec 085 § Rules, SCIN +87; E25: D full, I differential, L log;
@@ -345,10 +345,10 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 								 : (model & 0x04) ? RecoveryModel::BulkLogged
 												  : RecoveryModel::Full;
 			if (set.kind == BackupKind::Differential) {
-				// +200 is the database's base (the last full's), which a file or partial differential (G, Q) is not
-				// over: theirs is at +272, beside its LSN (spec 101 E11; HEADERONLY's DifferentialBaseGUID).
-				const bool own = set.type_letter == 'G' || set.type_letter == 'Q';
-				set.differential_base_guid = ReadGuid(record, own ? 272 : 200);
+				// Its own base, HEADERONLY's DifferentialBaseGUID. +200 is the database's last full, another set where
+				// the files were backed up by themselves since (FILEGROUP, READ_WRITE_FILEGROUPS; not COPY_ONLY):
+				// RESTORE refuses the differential over that full (3136, measured on 2017 and 2022).
+				set.differential_base_guid = ReadGuid(record, 272);
 				set.differential_base_lsn = ReadLsn(record, 260);
 			}
 			scin = true;

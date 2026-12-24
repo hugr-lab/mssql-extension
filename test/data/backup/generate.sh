@@ -100,5 +100,7 @@ OUT="${HERE}/moves" VERSION="${VERSION}" FIXTURES=moves "${HERE}/../../backup/ge
 OUT="${HERE}/in_memory" VERSION="${VERSION}" FIXTURES=in_memory "${HERE}/../../backup/gen/generate.sh"
 # A memory-optimized table with a clustered columnstore index, a compressed full the oracle lane does not restore.
 OUT="${HERE}/in_memory_cci" VERSION="${VERSION}" FIXTURES=in_memory_cci "${HERE}/../../backup/gen/generate.sh"
+# A differential whose base is the files' own backup, not the last full (diff_base.sql).
+OUT="${HERE}/diff_base" VERSION="${VERSION}" FIXTURES=diff_base "${HERE}/../../backup/gen/generate.sh"
 # Values stored off row changed every way, then a shrink (spec 085 PR 4c-3, the LOB tail).
 OUT="${HERE}/lob_changes" VERSION="${VERSION}" FIXTURES=lob_changes exec "${HERE}/../../backup/gen/generate.sh"

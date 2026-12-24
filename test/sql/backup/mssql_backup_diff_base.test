@@ -1,0 +1,62 @@
+# name: test/sql/backup/mssql_backup_diff_base.test
+# description: a differential whose base is the files' own backup (READ_WRITE_FILEGROUPS), not the database's last full
+# group: [mssql]
+#
+# The committed diff_base fixture (test/backup/gen/diff_base.sql; 2025): a full (v = 1), rows 1-500 set to 2, the files backed
+# up by themselves, rows 951-1000 set to 3, a differential, a log backup. RESTORE refuses the differential over the full
+# (3136): read over it, rows 1-500 would be the full's. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB'
+
+query I
+SELECT (SELECT differential_base_guid FROM mssql_backup_info('test/data/backup/diff_base/diff_base_diff.bak')) =
+	(SELECT backup_set_guid FROM mssql_backup_info('test/data/backup/diff_base/diff_base_files.bak'))
+----
+true
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/diff_base/diff_base_full.bak', 'dbo', 't', diff := 'test/data/backup/diff_base/diff_base_diff.bak')
+----
+give it its own full backup
+
+query II
+SELECT v, count(*) FROM mssql_backup_scan('test/data/backup/diff_base/diff_base_files.bak', 'dbo', 't', diff := 'test/data/backup/diff_base/diff_base_diff.bak') GROUP BY v ORDER BY v
+----
+1	450
+2	500
+3	50
+
+# A history takes it over its own base, and the log backup after it.
+statement ok
+ATTACH 'test/data/backup/diff_base/*.[bt][ar][kn]' AS h (TYPE mssql_backup, history true, recovery true)
+
+query ITTT
+SELECT snapshot_id, backup_type, parse_filename(full_files[1]), parse_filename(diff_files[1]) FROM h.snapshots() ORDER BY 1
+----
+1	full	diff_base_full.bak	NULL
+2	full	diff_base_files.bak	NULL
+3	differential	diff_base_files.bak	diff_base_diff.bak
+4	log	diff_base_files.bak	diff_base_diff.bak
+
+foreach version 3 4
+
+query II
+SELECT v, count(*) FROM h.dbo.t AT (VERSION => {version}) GROUP BY v ORDER BY v
+----
+1	450
+2	500
+3	50
+
+endloop
+
+statement ok
+DETACH h
+
+# Without the backup it is based on, it is left out: never read over the full.
+query IT
+SELECT snapshot_id, backup_type FROM mssql_backup_snapshots(['test/data/backup/diff_base/diff_base_full.bak', 'test/data/backup/diff_base/diff_base_diff.bak'])
+----
+1	full

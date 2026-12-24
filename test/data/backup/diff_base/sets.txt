@@ -1,0 +1,4 @@
+diff_base_full|diff_base_full.bak
+diff_base_files|diff_base_files.bak
+diff_base_diff|diff_base_diff.bak
+diff_base_log|diff_base_log.trn
