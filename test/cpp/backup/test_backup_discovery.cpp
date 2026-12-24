@@ -13,6 +13,9 @@
 
 #include "backup/backup_opened.hpp"
 #include "duckdb.hpp"
+#include "duckdb/common/local_file_system.hpp"
+#include "duckdb/common/open_file_info.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "mssql_extension.hpp"
 
 using namespace duckdb;
@@ -110,6 +113,99 @@ struct Folder {
 		return InLiteral((path / "*.[bt][ar][kn]").string());
 	}
 	fs::path path;
+};
+
+//! DuckDB's external file cache emptied: SetEnabled(false) drops every block.
+void ClearFileCache(Connection &con) {
+	con.Query("SET enable_external_file_cache = false");
+	con.Query("SET enable_external_file_cache = true");
+}
+
+const std::string STORE = "s3://discovery-store";
+
+//! An object store over a local folder: STORE + a local path. Its listing gives each object's ETag, size and time, and
+//! an open's version tag is another thing than that ETag, as a GCS object's generation is.
+struct StoreState {
+	std::atomic<int> lists{0};
+	std::atomic<int> opens{0};
+	std::atomic<int> asked{0};	// FileExists
+	std::atomic<bool> etags{true};
+};
+
+class StoreHandle : public FileHandle {
+public:
+	StoreHandle(FileSystem &fs, const string &path, FileOpenFlags flags, unique_ptr<FileHandle> local_p)
+		: FileHandle(fs, path, flags), local(std::move(local_p)) {}
+	void Close() override {
+		local->Close();
+	}
+	unique_ptr<FileHandle> local;
+};
+
+class StoreFS : public FileSystem {
+public:
+	explicit StoreFS(StoreState &state) : state_(state) {}
+
+	bool CanHandleFile(const string &path) override {
+		return path.compare(0, STORE.size(), STORE) == 0;
+	}
+	std::string GetName() const override {
+		return "StoreFS";
+	}
+	unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags,
+									optional_ptr<FileOpener> opener = nullptr) override {
+		state_.opens++;
+		auto local = local_.OpenFile(Local(path), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_PARALLEL_ACCESS);
+		return make_uniq<StoreHandle>(*this, path, flags, std::move(local));
+	}
+	vector<OpenFileInfo> Glob(const string &path, FileOpener *opener = nullptr) override {
+		state_.lists++;
+		vector<OpenFileInfo> found;
+		for (const auto &file : local_.Glob(Local(path))) {
+			OpenFileInfo object(STORE + file.path);
+			auto info = make_shared_ptr<ExtendedOpenFileInfo>();
+			auto handle = local_.OpenFile(file.path, FileFlags::FILE_FLAGS_READ);
+			const auto time = local_.GetLastModifiedTime(*handle);
+			if (state_.etags) {
+				info->options["etag"] = Value("\"" + std::to_string(time.value) + "\"");
+			}
+			info->options["file_size"] = Value::UBIGINT(static_cast<uint64_t>(local_.GetFileSize(*handle)));
+			info->options["last_modified"] = Value::TIMESTAMP(time);
+			object.extended_info = std::move(info);
+			found.push_back(std::move(object));
+		}
+		return found;
+	}
+	void Read(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override {
+		handle.Cast<StoreHandle>().local->Read(buffer, static_cast<idx_t>(nr_bytes), location);
+	}
+	int64_t GetFileSize(FileHandle &handle) override {
+		return static_cast<int64_t>(handle.Cast<StoreHandle>().local->GetFileSize());
+	}
+	timestamp_t GetLastModifiedTime(FileHandle &handle) override {
+		return local_.GetLastModifiedTime(*handle.Cast<StoreHandle>().local);
+	}
+	string GetVersionTag(FileHandle &handle) override {
+		return "generation:" + std::to_string(GetLastModifiedTime(handle).value);
+	}
+	bool FileExists(const string &path, optional_ptr<FileOpener> opener = nullptr) override {
+		state_.asked++;
+		return local_.FileExists(Local(path));
+	}
+	bool OnDiskFile(FileHandle &handle) override {
+		return false;
+	}
+	bool CanSeek() override {
+		return true;
+	}
+
+private:
+	static string Local(const string &path) {
+		return path.substr(STORE.size());
+	}
+
+	StoreState &state_;
+	LocalFileSystem local_;
 };
 
 }  // namespace
@@ -592,6 +688,112 @@ int main() {
 		Check(logged("WARNING", "%could not be checked for new backups%") == 3, "away anew: warned of anew");
 		fs::rename(away, folder.path);
 		con.Query("DETACH huge");
+		con.Query("DETACH b");
+	}
+
+	std::cout << "an object store" << std::endl;
+	{
+		StoreState store;
+		FileSystem::GetFileSystem(*db.instance).RegisterSubSystem(make_uniq<StoreFS>(store));
+		Folder folder(db, "store_");
+		const std::string fulls = DIR + "chain_fulls/";
+		for (const char *f : {"cf_full1.bak", "cf_log1.trn", "cf_log2.trn"}) {
+			CopyOld(fulls + f, folder.path / f);
+		}
+		auto attached = con.Query("ATTACH '" + STORE + folder.Glob() +
+								  "' AS s (TYPE mssql_backup, history true, recovery true, cache_ttl 1)");
+		Check(!attached->HasError(), "attached" + (attached->HasError() ? ": " + attached->GetError() : ""));
+		// What one check asks the store: a query of the versions alone, which opens nothing of its own.
+		auto check = [&](int count, int opens, const std::string &what) {
+			store.lists = store.opens = store.asked = 0;
+			PassTtl();
+			const auto now = versions(con, "s");
+			Check(now == count && store.lists == 1 && store.opens == opens && store.asked == 0,
+				  what + ": " + std::to_string(now) + " versions, " + std::to_string(store.lists) + " listings, " +
+					  std::to_string(store.opens) + " opens, " + std::to_string(store.asked) + " files asked for");
+		};
+		check(3, 0, "nothing changed: one listing");
+		check(3, 0, "and again");
+		const auto rows = ScalarInt(con, "SELECT count(*) FROM s.dbo.h");
+		Check(rows > 0, "read, its objects' version tags not the listing's ETags");
+		// A log backup of another chain, listed after the others: opened alone, left out by the history.
+		CopyOld(SHAPES + "csh_log1.trn", folder.path / "stray.trn");
+		store.lists = store.opens = 0;
+		PassTtl();
+		Check(versions(con, "s") == 3 && store.opens == 1, "a new object: opened alone");
+		fs::remove(folder.path / "stray.trn");
+		check(3, 0, "gone: nothing opened");
+		// The same bytes put again: another time and ETag, so read again, and the others not.
+		Aged(folder.path / "cf_log2.trn", 1800);
+		store.opens = 0;
+		PassTtl();
+		Check(versions(con, "s") == 3 && store.opens > 0 && store.opens <= 4,
+			  "an object put again: opened, and the state over it");
+		Check(ScalarInt(con, "SELECT count(*) FROM s.dbo.h") == rows, "the same rows");
+		check(3, 0, "then nothing again");
+		store.opens = 0;
+		Check(ScalarInt(con, "SELECT versions FROM mssql_backup_refresh('s')") == 3 && store.asked == 1,
+			  "a refresh asks whether the pattern is a file's name");
+		// With the cache not validated an open may answer for an object replaced since: the listing is not trusted
+		// then.
+		con.Query(
+			"ATTACH '" + STORE + folder.Glob() +
+			"' AS u (TYPE mssql_backup, history true, recovery true, cache_ttl 1, validate_external_file_cache false)");
+		store.opens = 0;
+		PassTtl();
+		Check(versions(con, "u") == 3 && store.opens == 0, "not validated: its files are the cache's");
+		ClearFileCache(con);
+		PassTtl();
+		Check(versions(con, "u") == 3 && store.opens == 3, "and asked again once the cache is empty");
+		con.Query("DETACH u");
+		// A listing with no ETag tells nothing: every object is opened, as before.
+		store.etags = false;
+		check(3, 3, "no ETag listed: each opened");
+		check(3, 3, "at every check");
+		con.Query("DETACH s");
+	}
+
+	std::cout << "versions not read for a while" << std::endl;
+	{
+		Folder folder(db, "idle_");
+		CopyOld(DIR + "full.bak", folder.path / "a_full.bak");
+		CopyOld(DIR + "diff.bak", folder.path / "b_diff.bak");
+		attach(folder, "b", ", cache_ttl 1");
+		auto first = [&](Connection &c) { return ScalarInt(c, "SELECT count(*) FROM b.items AT (VERSION => 1)"); };
+		auto last = [&](Connection &c) { return ScalarInt(c, "SELECT count(*) FROM b.items"); };
+		auto let_go = [&](int n) {
+			return logged("INFO", "b: the catalogs of " + std::to_string(n) + " versions%let go");
+		};
+		// Each count from an emptied log: a slow machine may make a check between two reads.
+		auto pass = [&]() {
+			con.Query("CALL truncate_duckdb_logs()");
+			PassTtl();
+			return versions(con, "b");
+		};
+		Check(first(con) == 2000 && last(con) == 2500, "both versions read");
+		con.Query("PREPARE p AS SELECT count(*) FROM b.items AT (VERSION => 1)");
+		Check(pass() == 2 && let_go(1) == 1, "past the TTL the first's catalog goes, the default's stays");
+		Check(first(con) == 2000 && last(con) == 2500 && ScalarInt(con, "EXECUTE p") == 2000,
+			  "built again when read, by a prepared statement too");
+		// One a transaction holds stays while it is open.
+		other.Query("BEGIN");
+		Check(first(other) == 2000, "a transaction reads the first");
+		Check(pass() == 2 && logged("INFO", "%let go") == 0, "it stays, past the TTL");
+		Check(first(other) == 2000, "the transaction reads on");
+		other.Query("COMMIT");
+		// Not while the folder is away: nothing could be built again.
+		const auto away = folder.path.string() + "_away";
+		fs::rename(folder.path, away);
+		Check(pass() == 2 && logged("INFO", "%let go") == 0, "none while the folder is away");
+		fs::rename(away, folder.path);
+		Check(pass() == 2 && let_go(1) == 1, "it goes once the transaction has ended");
+		con.Query("DEALLOCATE p");
+		con.Query("DETACH b");
+		attach(folder, "b", ", cache_ttl 0");
+		con.Query("CALL truncate_duckdb_logs()");
+		Check(first(con) == 2000, "cache_ttl 0");
+		PassTtl();
+		Check(last(con) == 2500 && logged("INFO", "%let go") == 0, "nothing goes");
 		con.Query("DETACH b");
 	}
 

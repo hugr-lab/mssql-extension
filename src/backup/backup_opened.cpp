@@ -400,8 +400,29 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 	// The files a batch at a time (review of #579): a history of thousands of files must not hold a
 	// descriptor for each at once.
 	constexpr size_t BATCH = 64;
-	const auto expanded = ByteSource::Expand(context, vector<std::string>(paths.begin(), paths.end()));
+	std::set<std::string> globs;
+	if (previous && automatic) {
+		globs = previous->globs;
+	}
+	const auto listed = ByteSource::List(context, vector<std::string>(paths.begin(), paths.end()), &globs);
 	std::vector<HistoryFamily> families;
+	vector<std::string> expanded;		  // the files to open
+	std::map<std::string, size_t> order;  // every file's place in the listing
+	std::map<std::string, std::string> listing;
+	for (const auto &file : listed) {
+		order.emplace(file.path, order.size());
+		listing[file.path] = file.listed;
+		auto was = known.find(file.path);
+		// As a store lists it just as it did when it was read whole: not opened, no request made for it.
+		if (!file.listed.empty() && was != known.end() && was->second.front()->whole_file &&
+			was->second.front()->listed == file.listed) {
+			for (const auto *f : was->second) {
+				families.push_back(*f);
+			}
+			continue;
+		}
+		expanded.push_back(file.path);
+	}
 	std::vector<HistorySkipped> keyless;
 	std::vector<HistorySkipped> unreadable;
 	std::vector<HistorySighting> sighted;
@@ -464,6 +485,13 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 				// A set appended since changes the file's size and tag: its sets located again. A local file kept has
 				// its head read again.
 				read.push_back(i);
+			}
+		}
+		for (size_t i = 0; i < opened.files.size(); i++) {
+			if (!source.Validates(i)) {
+				// Its identity may be the cache's, of an object replaced since: the listing says nothing of it, and the
+				// next read opens it again.
+				listing[opened.Path(i)].clear();
 			}
 		}
 		// The batch's files to read, their heads and tails one round (spec 097 task 5).
@@ -599,6 +627,12 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 			}
 		}
 	}
+	for (auto &f : families) {
+		f.listed = listing[f.path];
+	}
+	// In the listing's order whichever were opened: two histories of the same files compare equal.
+	std::stable_sort(families.begin(), families.end(),
+					 [&](const HistoryFamily &a, const HistoryFamily &b) { return order[a.path] < order[b.path]; });
 	BackupHistory history;
 	try {
 		history = BuildHistory(std::move(families), previous);
@@ -619,6 +653,7 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 	history.skipped.insert(history.skipped.end(), keyless.begin(), keyless.end());
 	history.skipped.insert(history.skipped.end(), unreadable.begin(), unreadable.end());
 	history.sighted = std::move(sighted);
+	history.globs = std::move(globs);
 	return history;
 }
 

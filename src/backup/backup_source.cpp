@@ -79,34 +79,65 @@ size_t FetchBatch::RequestOf(size_t member) const {
 	return request_of_[member];
 }
 
+//! What a glob's listing says of `file` (ListedFile::listed).
+static std::string ListedAs(const OpenFileInfo &file) {
+	if (!file.extended_info || !FileSystem::IsRemoteFile(file.path)) {
+		return std::string();
+	}
+	const auto &options = file.extended_info->options;
+	std::string listed;
+	for (const char *option : {"etag", "file_size", "last_modified"}) {
+		auto it = options.find(option);
+		const bool found = it != options.end() && !it->second.IsNull();
+		if (!found && std::string(option) != "last_modified") {
+			return std::string();
+		}
+		listed += (found ? it->second.ToString() : std::string()) + '\x1e';
+	}
+	return listed;
+}
+
 vector<std::string> ByteSource::Expand(ClientContext &context, const vector<std::string> &paths) {
+	vector<std::string> expanded;
+	for (auto &file : List(context, paths)) {
+		expanded.push_back(std::move(file.path));
+	}
+	return expanded;
+}
+
+vector<ByteSource::ListedFile> ByteSource::List(ClientContext &context, const vector<std::string> &paths,
+												std::set<std::string> *globs) {
 	if (paths.empty()) {
 		throw InvalidInputException("mssql backup: no file given");
 	}
 	auto &fs = FileSystem::GetFileSystem(context);
-	vector<std::string> expanded;
+	vector<ListedFile> expanded;
 	for (const auto &path : paths) {
 		// A path with glob characters that names a file is that file (a name the history found, such as
 		// `sales[1].bak`, opened again), else a glob.
-		if (FileSystem::HasGlob(path) && !fs.FileExists(path)) {
+		if (FileSystem::HasGlob(path) && ((globs && globs->count(path)) || !fs.FileExists(path))) {
 			auto matches = fs.GlobFiles(path, FileGlobOptions::ALLOW_EMPTY);
 			if (matches.empty()) {
 				throw IOException("mssql backup: no file matches \"%s\"", path);
 			}
-			vector<std::string> names;
+			vector<ListedFile> files;
 			for (auto &match : matches) {
-				names.push_back(match.path);
+				files.push_back({match.path, ListedAs(match)});
 			}
-			std::sort(names.begin(), names.end());
-			expanded.insert(expanded.end(), names.begin(), names.end());
+			std::sort(files.begin(), files.end(),
+					  [](const ListedFile &a, const ListedFile &b) { return a.path < b.path; });
+			expanded.insert(expanded.end(), files.begin(), files.end());
+			if (globs) {
+				globs->insert(path);
+			}
 		} else {
-			expanded.push_back(path);
+			expanded.push_back({path, std::string()});
 		}
 	}
 	std::set<std::string> seen;
-	for (const auto &path : expanded) {
-		if (!seen.insert(path).second) {
-			throw InvalidInputException("mssql backup: \"%s\" is given twice", path);
+	for (const auto &file : expanded) {
+		if (!seen.insert(file.path).second) {
+			throw InvalidInputException("mssql backup: \"%s\" is given twice", file.path);
 		}
 	}
 	return expanded;
@@ -403,6 +434,10 @@ int64_t ByteSource::LastModified(size_t file) const {
 
 bool ByteSource::IsRemote(size_t file) const {
 	return files_.at(file).handle->IsRemoteFile();
+}
+
+bool ByteSource::Validates(size_t file) const {
+	return files_.at(file).handle->Validate();
 }
 
 bool ByteSource::KeepsReads(ClientContext &context, size_t file) const {

@@ -1991,7 +1991,9 @@ flowchart BT
   The versions follow the folder (spec 090 C6): a transaction's first touch lists it again when the last
   check is older than `cache_ttl` (`CheckIfDue`; no thread, one query checks, the others read the versions
   before it), and the transaction keeps the versions that touch saw, and the states it read, to its end
-  (`MSSQLBackupTransaction`); its own refresh replaces them.
+  (`MSSQLBackupTransaction`); its own refresh replaces them. A check lets go of the versions'
+  entries (not the default's) nobody read for the TTL and nobody holds (`DropIdle`); their opened files stay
+  in the ObjectCache, evicted under memory.
 
 ```mermaid
 flowchart LR

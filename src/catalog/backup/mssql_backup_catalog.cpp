@@ -313,9 +313,26 @@ std::string MSSQLBackupCatalog::Pin(ClientContext &context, const mssql::backup:
 	return StateKey(*versions->history, chosen);
 }
 
-std::shared_ptr<MSSQLBackupCatalog::State> MSSQLBackupCatalog::DefaultState() const {
-	std::lock_guard<std::mutex> guard(lock_);
-	return states_.at(StateKey(*versions_->history, versions_->default_state));
+void MSSQLBackupCatalog::DropIdle(ClientContext &context, int64_t ttl) {
+	std::vector<std::shared_ptr<State>> dropped;  // let go outside the lock
+	{
+		std::lock_guard<std::mutex> guard(lock_);
+		const auto now = std::chrono::steady_clock::now();
+		const std::string kept = StateKey(*versions_->history, versions_->default_state);
+		for (auto it = states_.begin(); it != states_.end();) {
+			// One held by a query or a transaction stays: another would only build it again beside it.
+			const auto unread = std::chrono::duration_cast<std::chrono::seconds>(now - it->second->touched).count();
+			const bool idle = it->first != kept && it->second.use_count() == 1 && unread >= ttl;
+			if (idle) {
+				dropped.push_back(std::move(it->second));
+			}
+			it = idle ? states_.erase(it) : std::next(it);
+		}
+	}
+	if (!dropped.empty()) {
+		DUCKDB_LOG_INFO(context, "%s: the catalogs of %llu versions not read for %lld seconds let go", name_,
+						(unsigned long long)dropped.size(), (long long)ttl);
+	}
 }
 
 unique_ptr<MSSQLBackupCatalog::State> MSSQLBackupCatalog::MakeState(std::shared_ptr<const AttachedBackup> backup) {
@@ -409,6 +426,10 @@ std::shared_ptr<MSSQLBackupCatalog::State> MSSQLBackupCatalog::StateOf(optional_
 		} else {
 			found = std::move(state);
 		}
+	}
+	{
+		std::lock_guard<std::mutex> guard(lock_);
+		found->touched = std::chrono::steady_clock::now();
 	}
 	// The query keeps what it read, once (by key), to its end, and its transaction to its own: a refresh meanwhile
 	// drops the state from the catalog only.
@@ -530,6 +551,7 @@ std::shared_ptr<const AttachedBackup> MSSQLBackupCatalog::BackupAt(optional_ptr<
 		std::lock_guard<std::mutex> guard(lock_);
 		auto it = states_.find(at.key);
 		if (it != states_.end()) {
+			it->second->touched = std::chrono::steady_clock::now();
 			return it->second->backup;
 		}
 	}
@@ -641,6 +663,7 @@ void MSSQLBackupCatalog::CheckIfDue(ClientContext &context) {
 	}
 	try {
 		ReadAgain(context, true);
+		DropIdle(context, ttl);	 // not while the files are out of reach: nothing could be built again
 	} catch (std::exception &e) {
 		const ErrorData error(e);
 		if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::INTERNAL ||
@@ -940,8 +963,8 @@ DatabaseSize MSSQLBackupCatalog::GetDatabaseSize(ClientContext &context) {
 }
 
 string MSSQLBackupCatalog::GetDBPath() {
-	const auto state = DefaultState();
-	return state->backup->backup->Headers().files.front().path;
+	const auto versions = CurrentVersions();
+	return versions->history->Last(versions->default_state).paths.front();
 }
 
 //===----------------------------------------------------------------------===//

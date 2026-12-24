@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,9 @@ struct HistoryFamily {
 	//! Spec 101: every set of its file was read (a refresh keeps such a file while it is unchanged; one read in part --
 	//! a set that did not read, a container whose later sets are not known -- is read again).
 	bool whole_file = true;
+	//! Spec 090 C6: what the store's listing said of the file just before it was read (ByteSource::ListedFile); while
+	//! it says the same, the file is not opened again. Empty: not listed by a store.
+	std::string listed;
 
 	std::string Name() const {
 		return BackupSetName(path, position);
@@ -123,6 +127,8 @@ struct BackupHistory {
 	std::vector<HistoryVersion> versions;
 	std::vector<HistorySkipped> skipped;
 	std::vector<HistorySighting> sighted;
+	//! The paths read that are patterns: an automatic check does not ask whether one is a file.
+	std::set<std::string> globs;
 	//! Spec 090 C2a (owner, 2026-12-18): log versions are read under recovery only -- their state is their path's
 	//! recovered -- so a history read for a reader under recovery (an ATTACH's recovery, a call's recovery := true)
 	//! reads them, and one read without lists them and refuses them by name, the default and AT (TIMESTAMP) choosing
