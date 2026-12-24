@@ -90,11 +90,44 @@ static std::vector<uint8_t> ReadExact(const RandomAccess &file, uint64_t offset,
 	return bytes;
 }
 
-static MtfStream ReadStreamHeader(const RandomAccess &file, uint64_t offset, const std::string &block) {
+static bool IsStreamHeader(const std::vector<uint8_t> &bytes) {
+	return IsTypeChar(bytes[0]) && IsTypeChar(bytes[1]) && IsTypeChar(bytes[2]) && IsTypeChar(bytes[3]) &&
+		   MtfChecksum(bytes.data(), 20) == static_cast<uint16_t>(bytes[20] | (bytes[21] << 8));
+}
+
+//! Spec 101 E14: SQL Server 2016's compressed backup of a TDE database gives its log stream the length of the buffer
+//! it read the log into (131074) and stores the log alone (12288 bytes and the 2-byte lead-in). The length by the
+//! range of its MSTL block (u64 @60 and @68, the VLF's number @92: ReadLogRange) into `length`, where a stream header
+//! follows it; false where none does.
+static bool LogStreamByRange(const RandomAccess &file, const MtfBlock &block, const MtfStream &stream,
+							 uint64_t &length) {
+	if (block.type != "MSTL" || stream.id != "MQTL" || block.header.size() < MSTL_HEADER_BYTES) {
+		return false;
+	}
+	ByteReader r(block.header.data(), block.header.size(), "the MSTL block", block.offset);
+	const uint64_t start = r.U64(60);
+	const uint64_t end = r.U64(68);
+	const uint64_t size = file.Size();
+	// Shorter than what the stream claims: a stream already of its range's length is not taken again (its caller would
+	// read the same header for ever), and nothing below wraps.
+	if (r.U32(92) == 0 || end <= start || stream.length <= 2 || end - start >= stream.length - 2 ||
+		end - start + 2 > size - stream.data_offset) {
+		return false;
+	}
+	const uint64_t next = (stream.data_offset + 2 + end - start + 3) & ~static_cast<uint64_t>(3);
+	if (next > size || size - next < STREAM_HEADER ||
+		!IsStreamHeader(ReadExact(file, next, STREAM_HEADER, "a stream header"))) {
+		return false;
+	}
+	length = 2 + end - start;
+	return true;
+}
+
+static MtfStream ReadStreamHeader(const RandomAccess &file, uint64_t offset, const MtfBlock &of) {
+	const std::string &block = of.type;
 	auto bytes = ReadExact(file, offset, STREAM_HEADER, "a stream header");
 	ByteReader r(bytes.data(), bytes.size(), "an MTF stream header", offset);
-	if (!IsTypeChar(bytes[0]) || !IsTypeChar(bytes[1]) || !IsTypeChar(bytes[2]) || !IsTypeChar(bytes[3]) ||
-		MtfChecksum(bytes.data(), 20) != r.U16(20)) {
+	if (!IsStreamHeader(bytes)) {
 		throw FormatError(Where(file, offset) + ": no valid stream header in the " + block +
 						  " block (its checksum or its id does not match)");
 	}
@@ -107,7 +140,7 @@ static MtfStream ReadStreamHeader(const RandomAccess &file, uint64_t offset, con
 	stream.compression = r.U16(18);
 	stream.header_offset = offset;
 	stream.data_offset = offset + STREAM_HEADER;
-	if (stream.length > file.Size() - stream.data_offset) {
+	if (stream.length > file.Size() - stream.data_offset && !LogStreamByRange(file, of, stream, stream.length)) {
 		throw FormatError(Where(file, offset) + ": the " + stream.id + " stream of the " + block + " block claims " +
 						  std::to_string(stream.length) + " bytes, past the end of the file");
 	}
@@ -182,7 +215,19 @@ static uint64_t ReadBlockStreams(const RandomAccess &file, MtfBlock &block) {
 	}
 	uint64_t at = block.offset + block.first_event;
 	while (true) {
-		auto stream = ReadStreamHeader(file, at, block.type);
+		MtfStream stream;
+		try {
+			stream = ReadStreamHeader(file, at, block);
+		} catch (FormatError &) {
+			// A log stream whose claim ends inside the file, but where no stream does (spec 101 E14).
+			uint64_t length = 0;
+			if (block.streams.empty() || !LogStreamByRange(file, block, block.streams.back(), length)) {
+				throw;
+			}
+			block.streams.back().length = length;
+			at = (block.streams.back().data_offset + length + 3) & ~static_cast<uint64_t>(3);
+			continue;
+		}
 		// Stream data is padded to 4 bytes; the next stream, or block, follows.
 		uint64_t next = stream.data_offset + stream.length;
 		next = (next + 3) & ~static_cast<uint64_t>(3);
@@ -478,18 +523,17 @@ static bool ReadFilemarkList(const RandomAccess &file, uint64_t at, uint32_t blo
 	return true;
 }
 
-std::vector<MtfSetBounds> LocateMtfSets(const RandomAccess &file, uint32_t block_bytes,
-										const std::vector<uint64_t> &heads) {
-	std::vector<MtfSetBounds> sets;
+std::vector<uint64_t> LocateFilemarkList(const RandomAccess &file, uint32_t block_bytes,
+										 const std::vector<uint64_t> &heads) {
 	const uint64_t size = file.Size();
 	if (block_bytes < SFMB_ENTRIES_AT + 4 || size % block_bytes != 0 || size < 4 * static_cast<uint64_t>(block_bytes)) {
-		return sets;
+		return {};
 	}
 	const uint64_t last = size - block_bytes;
 	std::vector<uint64_t> marks;
 	bool full = false;
 	if (!ReadFilemarkList(file, last, block_bytes, marks, full)) {
-		return sets;
+		return {};
 	}
 	// A full list that does not reach the head: the oldest SFMB it keeps lists the ones before it, back to the head (a
 	// block read per ~250 sets). Each hop must go back by a full list's worth; a list ending short of the head and not
@@ -501,7 +545,7 @@ std::vector<MtfSetBounds> LocateMtfSets(const RandomAccess &file, uint32_t block
 		const uint64_t oldest = lists.back().front();
 		if (!full || oldest % block_bytes != 0 || oldest >= last ||
 			!ReadFilemarkList(file, oldest, block_bytes, earlier, full) || earlier.back() >= oldest) {
-			return sets;
+			return {};
 		}
 		lists.push_back(std::move(earlier));
 	}
@@ -509,21 +553,35 @@ std::vector<MtfSetBounds> LocateMtfSets(const RandomAccess &file, uint32_t block
 	for (auto list = lists.rbegin(); list != lists.rend(); ++list) {
 		marks.insert(marks.end(), list->begin(), list->end());
 	}
-	// Two filemarks a set, ascending, at block boundaries below the last block.
-	if (marks.size() % 2 != 0) {
-		return sets;
-	}
+	// Ascending, at block boundaries below the last block.
 	for (size_t i = 0; i < marks.size(); i++) {
 		if (marks[i] % block_bytes != 0 || marks[i] >= last || (i > 0 && marks[i] <= marks[i - 1])) {
-			return sets;
+			return {};
 		}
 	}
-	for (size_t k = 0; 2 * k + 1 < marks.size(); k++) {
+	return marks;
+}
+
+bool PairFilemarks(const std::vector<uint64_t> &marks, size_t from, uint64_t last, std::vector<MtfSetBounds> &sets) {
+	if (from > marks.size() || (marks.size() - from) % 2 != 0) {
+		return false;
+	}
+	for (size_t k = from; k + 1 < marks.size(); k += 2) {
 		MtfSetBounds set;
-		set.before = marks[2 * k];
-		set.tail = marks[2 * k + 1];
-		set.close = 2 * k + 2 < marks.size() ? marks[2 * k + 2] : last;
-		sets.push_back(set);
+		set.before = marks[k];
+		set.tail = marks[k + 1];
+		set.close = k + 2 < marks.size() ? marks[k + 2] : last;
+		sets.push_back(std::move(set));
+	}
+	return true;
+}
+
+std::vector<MtfSetBounds> LocateMtfSets(const RandomAccess &file, uint32_t block_bytes,
+										const std::vector<uint64_t> &heads) {
+	std::vector<MtfSetBounds> sets;
+	const auto marks = LocateFilemarkList(file, block_bytes, heads);
+	if (!marks.empty()) {
+		PairFilemarks(marks, 0, file.Size() - block_bytes, sets);
 	}
 	return sets;
 }

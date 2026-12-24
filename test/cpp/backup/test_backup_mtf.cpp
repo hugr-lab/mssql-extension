@@ -57,6 +57,55 @@ int main() {
 	std::cout << "WalkMtf / ReadBackupSet (spec 085 task 3)" << std::endl;
 
 	{
+		// Spec 101 E14: SQL Server 2016 gives a TDE database's compressed backup's log stream the length of the buffer
+		// it read the log into and stores the log alone: its MSTL's range says how much. A claim past the end of the
+		// file, and one inside it where no stream starts.
+		Options o;
+		auto image = BuildImage(o);
+		MemoryAccess file("image", image.data(), image.size());
+		const auto good = WalkMtf(file);
+		const uint64_t mstl = good.Find("MSTL")->offset;
+		const auto stream = good.Find("MSTL")->streams.front();
+		for (const uint64_t claim : {uint64_t(131074 + image.size()), uint64_t(stream.length + 8)}) {
+			auto wrong = image;
+			for (int i = 0; i < 8; i++) {
+				wrong[stream.header_offset + 8 + i] = static_cast<uint8_t>(claim >> (8 * i));
+			}
+			Put16(wrong, stream.header_offset + 20, Xor16(wrong, stream.header_offset, 20));
+			MemoryAccess wf("image", wrong.data(), wrong.size());
+			Check(!ErrorOf([&]() { WalkMtf(wf); }).empty(), "a log stream's wrong length, no range to know it by");
+			Put32(wrong, mstl + 68, static_cast<uint32_t>(stream.length - 2));
+			Put32(wrong, mstl + 92, 35);
+			MemoryAccess rf("image", wrong.data(), wrong.size());
+			const auto read = WalkMtf(rf);
+			Check(read.Find("MSTL")->Stream("MQTL")->length == stream.length &&
+					  read.Find("MSTL")->end == good.Find("MSTL")->end && read.blocks.size() == good.blocks.size(),
+				  "a log stream claiming " + std::to_string(claim) + " bytes: its length by its MSTL's range");
+			Put32(wrong, mstl + 68, static_cast<uint32_t>(stream.length + 510));
+			MemoryAccess of("image", wrong.data(), wrong.size());
+			Check(!ErrorOf([&]() { WalkMtf(of); }).empty(), "a range no stream follows is not taken");
+		}
+		// A stream already of its range's length, the one after it claiming past the file's end: refused, not read
+		// again for ever; a range and a length at a u64's end do not wrap.
+		auto cut = image;
+		Put32(cut, mstl + 68, static_cast<uint32_t>(stream.length - 2));
+		Put32(cut, mstl + 92, 35);
+		const uint64_t spad = good.Find("MSTL")->streams[1].header_offset;
+		Put32(cut, spad + 8, 0x7FFFFFFF);
+		Put16(cut, spad + 20, Xor16(cut, spad, 20));
+		MemoryAccess cf("image", cut.data(), cut.size());
+		Check(ErrorOf([&]() { WalkMtf(cf); }).find("the SPAD stream of the MSTL block claims") != std::string::npos,
+			  "a log stream of its range's length before a stream cut short is refused");
+		for (int i = 0; i < 8; i++) {
+			cut[mstl + 68 + i] = i == 0 ? 0xFE : 0xFF;
+			cut[stream.header_offset + 8 + i] = 0xFF;
+		}
+		Put16(cut, stream.header_offset + 20, Xor16(cut, stream.header_offset, 20));
+		MemoryAccess uf("image", cut.data(), cut.size());
+		Check(ErrorOf([&]() { WalkMtf(uf); }).find("the MQTL stream of the MSTL block claims") != std::string::npos,
+			  "a range and a length at a u64's end are refused");
+	}
+	{
 		Options o;
 		auto image = BuildImage(o);
 		MemoryAccess file("synthetic.bak", image.data(), image.size());

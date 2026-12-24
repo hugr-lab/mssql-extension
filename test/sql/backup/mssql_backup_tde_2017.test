@@ -1,0 +1,132 @@
+# name: test/sql/backup/mssql_backup_tde_2017.test
+# description: compressed backups of a TDE database that SQL Server 2017 wrote WITH MAXTRANSFERSIZE above 64 KB
+# group: [mssql]
+#
+# Spec 101 E14: the container's flags are 0x1B (0x1F WITH ENCRYPTION too) and the end of the first set's data is in
+# pieces, each after a filemark. test/data/backup/tde_2017 (test/backup/gen/tde_2017.sql), SQL Server 2017, under the
+# committed test-only certificates. k.v is 'row <id>', h.v SHA2_256 of the id's text, l.v 'x' id * 40 times.
+# No SQL Server is needed.
+
+require mssql
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/tde_2017/t17_full.bak', 'dbo', 'k');
+----
+mssql_backup_key
+
+# What the header says without the key is the first set's: 2017 appends other databases' to it.
+query III
+SELECT position, compressed, tde FROM mssql_backup_info('test/data/backup/tde_2017/t17_sets.bak');
+----
+1	true	true
+
+query III
+SELECT position, compressed, tde FROM mssql_backup_info('test/data/backup/tde_2017/t17_sets.bak', position := 4);
+----
+4	true	NULL
+
+statement ok
+CREATE SECRET t17_tde (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/tde_2017/');
+
+statement ok
+CREATE SECRET t17_enc (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_enc_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_enc_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/tde_2017/t17_enc');
+
+# --- a full, one WITH ENCRYPTION too, one of 16 KB blocks, a striped one: each the same rows ---
+
+foreach full t17_full t17_enc t17_block t17_str_*
+
+query III
+SELECT count(*), count(DISTINCT id), count(*) FILTER (WHERE v <> 'row ' || id)
+FROM mssql_backup_scan('test/data/backup/tde_2017/{full}.bak', 'dbo', 'k');
+----
+1000	1000	0
+
+query II
+SELECT count(*), count(*) FILTER (WHERE v <> unhex(sha256(id::VARCHAR)))
+FROM mssql_backup_scan('test/data/backup/tde_2017/{full}.bak', 'dbo', 'h');
+----
+1000	0
+
+query II
+SELECT count(*), count(*) FILTER (WHERE v <> repeat('x', id * 40))
+FROM mssql_backup_scan('test/data/backup/tde_2017/{full}.bak', 'dbo', 'l', strict_layout := true);
+----
+20	0
+
+endloop
+
+# --- the differential over the full, its changes; the log over the full ---
+
+query II
+SELECT count(*) FILTER (WHERE v = 'changed ' || id), count(*) FILTER (WHERE v = 'row ' || id)
+FROM mssql_backup_scan('test/data/backup/tde_2017/t17_full.bak', 'dbo', 'k', diff := 'test/data/backup/tde_2017/t17_diff.bak');
+----
+100	900
+
+query II
+SELECT change_type, count(*) FROM mssql_backup_table_changes('test/data/backup/tde_2017/t17_full.bak', 'dbo', 'h',
+    diff := 'test/data/backup/tde_2017/t17_diff.bak') GROUP BY ALL ORDER BY ALL;
+----
+delete	142
+
+statement ok
+ATTACH 'test/data/backup/tde_2017/t17_[fl][uo][lg]*.[bt][ar][kn]' AS t17 (TYPE mssql_backup, history true, recovery true);
+
+query II
+SELECT count(*) FILTER (WHERE v = 'changed ' || id), count(*) FILTER (WHERE v = 'row ' || id) FROM t17.dbo.k;
+----
+100	900
+
+query I
+SELECT count(*) FROM t17.dbo.h;
+----
+858
+
+statement ok
+DETACH t17;
+
+# --- sets appended to such a file: written as any compressed backup, a TDE database's pages in them encrypted ---
+
+query II
+SELECT count(*) FILTER (WHERE v = 'later ' || id), count(*) FILTER (WHERE v = 'changed ' || id)
+FROM mssql_backup_scan('test/data/backup/tde_2017/t17_sets.bak', 'dbo', 'k', position := 1);
+----
+0	100
+
+query II
+SELECT count(*) FILTER (WHERE v = 'later ' || id), count(*) FILTER (WHERE v = 'changed ' || id)
+FROM mssql_backup_scan('test/data/backup/tde_2017/t17_sets.bak', 'dbo', 'k', position := 3);
+----
+100	100
+
+query II
+SELECT count(*), count(*) FILTER (WHERE v = 'clear') FROM mssql_backup_scan('test/data/backup/tde_2017/t17_sets.bak', 'dbo', 'c', position := 4);
+----
+100	100
+
+query IIII
+SELECT * FROM (
+    SELECT 1 AS n, database_name, backup_type, tde FROM mssql_backup_info('test/data/backup/tde_2017/t17_sets.bak', position := 1)
+    UNION ALL SELECT 2, database_name, backup_type, tde FROM mssql_backup_info('test/data/backup/tde_2017/t17_sets.bak', position := 2)
+    UNION ALL SELECT 3, database_name, backup_type, tde FROM mssql_backup_info('test/data/backup/tde_2017/t17_sets.bak', position := 3)
+    UNION ALL SELECT 4, database_name, backup_type, tde FROM mssql_backup_info('test/data/backup/tde_2017/t17_sets.bak', position := 4)
+) ORDER BY n;
+----
+1	bak_t17	full	true
+2	bak_t17	log	true
+3	bak_t17	full	true
+4	bak_t17_clear	full	false
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_transactions('test/data/backup/tde_2017/t17_sets.bak', position := 2);
+----
+true
+
+statement error
+SELECT * FROM mssql_backup_info('test/data/backup/tde_2017/t17_sets.bak', position := 5);
+----
+holds 4 backup sets

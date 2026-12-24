@@ -1,0 +1,10 @@
+t17_full|t17_full.bak
+t17_enc|t17_enc.bak
+t17_block|t17_block.bak
+t17_str|t17_str_1.bak,t17_str_2.bak
+t17_diff|t17_diff.bak
+t17_log|t17_log.trn
+t17_sets_1|t17_sets.bak
+t17_sets_2|t17_sets.bak
+t17_sets_3|t17_sets.bak
+t17_sets_4|t17_sets.bak

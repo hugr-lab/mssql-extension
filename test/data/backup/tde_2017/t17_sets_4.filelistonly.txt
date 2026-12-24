@@ -1,0 +1,4 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+bak_t17_clear|/var/opt/mssql/data/bak_t17_clear.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|2C52459E-1CE0-40CB-8BAF-CAD4BCA725AD|0|0|2555904|4096|1|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+bak_t17_clear_log|/var/opt/mssql/data/bak_t17_clear_log.ldf|L|NULL|8388608|2199023255552|2|0|0|BBC1BDC0-A1CF-4FEB-91A5-E8E4792AF0BD|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

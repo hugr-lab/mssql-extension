@@ -1451,6 +1451,52 @@ cleared), a SPLIT of a partition left out, a PRIMARY filegroup of several files
 of which some are left out (refused by name if a catalog page is there). The oracle lane compares the whole fulls and
 every set's header and log; the comparison above was made by hand, and `mssql_backup_partial.test` repeats it on 2025's.
 
+## E14 -- a TDE database's compressed backup of SQL Server 2017 and 2016, as built (2026-12-24)
+
+With MAXTRANSFERSIZE above 64 KB these versions compress a TDE database's pages in clear and encrypt the blocks, as 2019
+does at any size (087 E4c), in a container that was refused by its flags word: **0x1B**, **0x1F** WITH ENCRYPTION (bit
+0x10 where 2019 has 0x20). Up to 64 KB 2017 writes 0x3: the encrypted pages, compressed. (E12 and E13 are kept for the
+partial and file backups.)
+
+**Measured** on 2017 (14.0), a throwaway container, beside the same script on 2019: a full, one WITH ENCRYPTION, one of
+64 KB blocks, one striped over two files, CHECKSUM and MAXTRANSFERSIZE 4 MB, a differential, a log backup, files of up
+to four sets; and one full of 2016 (13.0.5026).
+
+- **The header** keeps the wrapped DEK (0x214) and the media label (0x438) where 0x2B does; the blocks are kind 0x61, and
+  0x71 WITH ENCRYPTION.
+- **The end of the data is in pieces.** The data set is one chain of blocks up to the first descriptor block after the
+  log's (or up to the end of the log's own); each later one (an MSTL per VLF, the MSLS: 4 to 9 pieces) is a block of its
+  own on the backup's block boundary, after a filemark (SFMB) of its own, with a seek index and a tail record of its own.
+  Put after one another the blocks give the data set 2019 writes in one chain.
+- **Which filemark is which** is in the common header's attributes: bit 0x40000 is set in the one after a set's data in
+  every container looked at (2017 to 2025), and here in each before a piece; the one that ends the data, and the closing one, are
+  without it.
+- **Only a file's first set is written so.** 2017 writes the sets appended to it with 0x21 blocks, a TDE database's pages
+  still encrypted in them, the filemarks as anywhere; it appends other databases' too (2019 refuses, 3098). Appended to
+  a container of flags 0x3, a set of that MAXTRANSFERSIZE is 0x21 as well.
+- **2017's HEADERONLY WITH FILE = n** lists the first set beside the n-th in such a file; `compare_info.py` takes the row
+  of the position asked for.
+- **2016 differs twice.** Its seek index names an offset inside a block that is a multiple of 512 (0x332000 and 0x336000,
+  both the block at 0x86CC0). Its log stream gives the length of the buffer the log was read into (131074) and stores the
+  log alone (12288 bytes and the lead-in): its MSTL's range says how much.
+
+**Built.** `LocateContainerSets` tells the first set's pieces by the filemarks' attributes (`MtfSetBounds::pieces`), only
+where the flags say 0x1B / 0x1F, and only of the first set: a read of 52 bytes for each. `BlockChain::parts` holds the chain's
+parts, each piece starting with a checkpoint, so no walk crosses from one part into the next. The pass search's bound is
+the first part's end. `OpenFamily` clears a set's `tde` where its first block is not under the DEK, so its pages'
+encryption is its boot page's to say, as in a 0x3 container. A seek index entry that names the block of the one before
+it is marked `inside`: no checkpoint, and no pass's end. `WalkMtf` takes a log stream's length from the MSTL's range where the
+claimed one ends past the file or where no stream starts, the range's being shorter. A file cut short after its first set (no
+filemark list) has that set's pieces found one after another, so it reads, as in any container.
+
+**Compared:** each of those backups' tables (a clustered one, a heap, `varchar(max)`) equal to an uncompressed backup of
+the same state, the full with its differential and the history with the log too, on 2017 and 2019; 2016's two tables
+equal to its uncompressed full; every header field of the fixture's ten sets equal to RESTORE's. Fixture `tde_2017`, not
+run by default (the lane holds no key).
+
+**Not measured:** FILESTREAM and memory-optimized filegroups in this form; 2016's other backups of it (a seek index whose
+first entry for a block lies inside it would be taken for the block's start, and the read refused).
+
 ## Plan: what is left to read (2026-12-23)
 
 Asked by the owner: every format and kind of backup read to the maximum. Sizes: S up to a day, M a few days, L more.

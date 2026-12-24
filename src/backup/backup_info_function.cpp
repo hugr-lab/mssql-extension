@@ -317,14 +317,14 @@ std::vector<Value> InfoRow(const OpenedHeaders &opened) {
 //! Spec 087 D10 (owner, 2026-11-27): the row of a backup whose key no secret holds -- what its first file's
 //! container header says in clear (compressed, the algorithm, encrypted, the encryptor's thumbprint, TDE and
 //! the DEK's certificate), every column the decrypted stream holds NULL. `position` is the set asked for.
-std::vector<Value> ClearRow(const ClearFileHeader &file) {
+std::vector<Value> ClearRow(const ClearFileHeader &file, uint32_t position) {
 	const auto columns = Columns();
 	std::vector<Value> row;
 	for (const auto &c : columns) {
 		row.push_back(Value(c.type));
 	}
 	const auto &h = file.header;
-	row[ColumnIndex("position")] = Value::INTEGER(1);
+	row[ColumnIndex("position")] = Value::INTEGER(static_cast<int32_t>(position));
 	// HEADERONLY's Compressed is the container's (1 for an encrypted backup stored in one, as with the key:
 	// OpenedBackup::Compressed), the algorithm its blocks'.
 	row[ColumnIndex("compressed")] = Value::BOOLEAN(file.container);
@@ -337,9 +337,12 @@ std::vector<Value> ClearRow(const ClearFileHeader &file) {
 	// An encrypted container stored uncompressed keeps no DEK in its header even for a TDE database (flags 0x5,
 	// measured): whether the database is TDE is in its encrypted data files, so unknown here -- NULL, never false
 	// (review of #670). A compressed one carries the DEK in clear when there is one (E4c), so its false is known.
-	const bool tde_unknown = h.encrypted && !h.tde && h.algorithm == CompressionAlgorithm::None;
+	// Spec 101 E14: SQL Server 2017 appends sets of other databases to a container of a TDE one's (flags 0x1B, 0x1F),
+	// whose header is the first set's.
+	const bool appended = h.tde && (h.flags & 0x10) != 0 && position > 1;
+	const bool tde_unknown = appended || (h.encrypted && !h.tde && h.algorithm == CompressionAlgorithm::None);
 	row[ColumnIndex("tde")] = tde_unknown ? Value(LogicalType::BOOLEAN) : Value::BOOLEAN(h.tde);
-	if (h.tde) {
+	if (h.tde && !appended) {
 		row[ColumnIndex("tde_thumbprint")] = Value::BLOB(h.tde_thumbprint.data(), h.tde_thumbprint.size());
 	}
 	return row;
@@ -457,7 +460,7 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 							   "other one NULL; CREATE SECRET (TYPE mssql_backup_key, CERTIFICATE ..., PRIVATE_KEY "
 							   "..., PASSWORD ..., SCOPE ...) with it reads the rest",
 							   clear.front().path, list);
-			data->row = ClearRow(clear.front());
+			data->row = ClearRow(clear.front(), std::max<uint32_t>(1, data->at.position));
 			data->keyed = true;
 			return std::move(data);
 		}

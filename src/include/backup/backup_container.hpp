@@ -50,7 +50,8 @@ struct ContainerHeader {
 	//! Spec 087: an encrypted backup's wrapped key (u32 length after the thumbprint, then the blob: the
 	//! certificate's modulus size, 384 for RSA-3072, E4); empty otherwise.
 	std::vector<uint8_t> wrapped_key;
-	//! Spec 087 E4c: a TDE database's compressed backup (flag bits 0x8 | 0x20): its blocks are encrypted under the
+	//! Spec 087 E4c: a TDE database's compressed backup (flag bits 0x8 | 0x20, SQL Server 2019 on; 0x8 | 0x10, 2016 and
+	//! 2017: spec 101 E14): its blocks are encrypted under the
 	//! database's DEK, which the header keeps wrapped at 0x214 (u32 20, the TDE certificate's thumbprint, u32 the
 	//! wrapped length, the blob); the pages in its data set are in clear.
 	bool tde = false;
@@ -111,6 +112,19 @@ struct BlockChain {
 	//! for an encrypted, stored container).
 	uint64_t start = 0;
 	uint64_t end = 0;
+	//! Spec 101 E14: the parts of a chain a filemark's block interrupts (ContainerFilemarks::pieces), in order, the
+	//! first from `start` and the last to `end`, each starting with a checkpoint; empty for a chain of one part.
+	struct Part {
+		uint64_t start = 0;
+		uint64_t end = 0;
+	};
+	std::vector<Part> parts;
+	//! Where the first part ends: every page of a data set is before it, as is its seek index's end.
+	uint64_t FirstEnd() const {
+		return parts.empty() ? end : parts.front().end;
+	}
+	//! Where the blocks from checkpoint `i` stop: at the next checkpoint, or its part's end.
+	uint64_t StopAfter(size_t i) const;
 };
 
 //! The backup's block size, the container's layout unit (BLOCKSIZE: 4 KB on a disk of 4 KB sectors, 64 KB for
@@ -136,10 +150,18 @@ struct ContainerFilemarks {
 	uint32_t sets = 1;
 	//! Whether `sets` is the last block's list's (else the file had none: only its first set is known).
 	bool listed = false;
+	//! Spec 101 E14: the filemarks inside the set's data, between `head` and `tail` (MtfSetBounds::pieces).
+	std::vector<uint64_t> pieces;
+	//! Such a set of a file whose last block lists no filemarks (cut short): WalkChain finds its pieces.
+	bool unlisted_pieces = false;
 };
 ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size, uint32_t position = 1);
 //! The sets of a container's file (LocateMtfSets, its head filemark one or two blocks in): empty when its last block
 //! lists none.
+//! Spec 101 E14: a TDE database's compressed backup of SQL Server 2016 or 2017 (flag bit 0x10) writes the end of its
+//! file's first set in pieces, a block each, each after a filemark of the kind that ends a set's data everywhere else
+//! (attribute bit 0x40000); the filemark after the last piece, the data's end, and the closing one are without the
+//! bit. The first set is told by those kinds; the sets appended to it are written as any container's.
 std::vector<MtfSetBounds> LocateContainerSets(const RandomAccess &file, uint32_t block_size);
 //! LocateFilemarks from `sets`, the file's LocateContainerSets, located once for every set read of it (oluies's review
 //! of #815, (4)).
@@ -151,10 +173,12 @@ ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size
 //! output). Every length is checked against the file and the 64 KB block limit.
 BlockChain WalkChain(const RandomAccess &file, const ContainerFilemarks &marks);
 
-//! One entry of the seek index after the chain: a block that starts at `logical`.
+//! One entry of the seek index after the chain: a block that starts at `logical`, or, `inside` set, the block that
+//! holds it (spec 087 E4c; spec 101 E14).
 struct SeekEntry {
 	uint64_t logical = 0;
 	uint64_t physical = 0;
+	bool inside = false;
 };
 
 //! The chain located from the file's tail, no block walked but the trailer's (E13, DQ-41): the seek

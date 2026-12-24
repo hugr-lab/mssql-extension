@@ -50,6 +50,11 @@ static constexpr uint64_t TAIL_RECORD_BYTES = 16;
 // before it, the latest first (measured on 133 containers of every kind, at 4 to 64 KB, 2022 / 2025, 2026-11-29); read
 // by LocateMtfSets.
 static constexpr size_t MTF_HEADER_CHECKSUM_AT = 50;
+// Its common header's u32 attributes: bit 0x40000 of the filemark after a set's data (and of those between the pieces
+// of one, spec 101 E14), not of the head's or a set's closing one -- every container of 2017 to 2025 looked at,
+// 2026-12-24.
+static constexpr size_t SFMB_ATTRIBUTES_AT = 4;
+static constexpr uint8_t SFMB_AFTER_DATA = 0x04;  // in the third byte
 // The blocks after the last seek entry (the trailer) that OpenChainFromTail walks to the chain's
 // end: the trailer is a few blocks (2 to 6 seen); a crafted tail must not make it a full walk.
 static constexpr uint32_t MAX_TRAILER_BLOCKS = 4096;
@@ -108,12 +113,14 @@ ContainerHeader ReadContainerHeader(const RandomAccess &file) {
 	// Seen: 3 MS_XPRESS, 0x83 ZSTD, 5 encrypted, 7 encrypted and MS_XPRESS (E4), 0x87 encrypted and ZSTD
 	// (E4b); read as bits 0x2 compressed, 0x4 encrypted, 0x80 ZSTD. A TDE database's compressed backup adds
 	// bits 0x8 and 0x20 (E4c): 0x2B MS_XPRESS, 0xAB ZSTD, 0x2F / 0xAF encrypted too. Bit 0x40 is QAT_DEFLATE (spec 101
-	// E9): 0x43, 0x47 encrypted, 0x6B of a TDE database; 0x6F, both, is not seen and read as those. Any other word
-	// is refused naming it.
+	// E9): 0x43, 0x47 encrypted, 0x6B of a TDE database; 0x6F, both, is not seen and read as those. SQL Server 2016
+	// and 2017 write a TDE database's with bit 0x10 in place of 0x20 (spec 101 E14): 0x1B, 0x1F encrypted too, and
+	// MS_XPRESS only (neither has another algorithm). Any other word is refused naming it.
 	const uint32_t f = header.flags;
 	const uint32_t codec = f & 0xC0;
 	const uint32_t layers = f & ~0xC0u;
-	if (f != 0x5 && (codec == 0xC0 || (layers != 0x3 && layers != 0x7 && layers != 0x2B && layers != 0x2F))) {
+	if (f != 0x5 && f != 0x1B && f != 0x1F &&
+		(codec == 0xC0 || (layers != 0x3 && layers != 0x7 && layers != 0x2B && layers != 0x2F))) {
 		char word[16];
 		snprintf(word, sizeof(word), "0x%X", header.flags);
 		r.Fail(0x0C, std::string("container flags ") + word + ": a combination the reader does not know");
@@ -141,7 +148,7 @@ ContainerHeader ReadContainerHeader(const RandomAccess &file) {
 		const uint8_t *blob = r.Bytes(0x30, wrapped);
 		header.wrapped_key.assign(blob, blob + wrapped);
 	}
-	header.tde = (f & 0x28) == 0x28;
+	header.tde = (f & 0x8) != 0;
 	if (header.tde) {
 		if (r.U32(TDE_DEK_AT) != 20) {
 			r.Fail(TDE_DEK_AT,
@@ -289,10 +296,57 @@ static bool IsSfmb(const RandomAccess &file, uint64_t at) {
 	return IsSfmbHeader(h);
 }
 
+//! Whether the SFMB at `at` is of the kind that stands after a set's data (spec 101 E14; LocateContainerSets).
+static bool IsDataFilemark(const RandomAccess &file, uint64_t at) {
+	uint8_t h[MTF_HEADER_CHECKSUM_AT + 2];
+	if (at > file.Size() || file.Size() - at < sizeof(h)) {
+		return false;
+	}
+	file.ReadAt(at, h, sizeof(h));
+	return IsSfmbHeader(h) && (h[SFMB_ATTRIBUTES_AT + 2] & SFMB_AFTER_DATA) != 0;
+}
+
+//! Whether the header's flags say its first set's end is written in pieces (spec 101 E14): 0x1B and 0x1F.
+static bool EndsInPieces(const RandomAccess &file) {
+	uint8_t flags[4];
+	if (file.Size() < 0x0C + sizeof(flags)) {
+		return false;
+	}
+	file.ReadAt(0x0C, flags, sizeof(flags));
+	return (flags[0] & 0x18) == 0x18;
+}
+
 std::vector<MtfSetBounds> LocateContainerSets(const RandomAccess &file, uint32_t block_size) {
 	// The last block is the last SFMB, whose entries are every filemark before it: the head's, then two a set (spec
 	// 101 D2) -- the head one block in, or two (an encrypted, stored container's media label is a block long).
-	return LocateMtfSets(file, block_size, {block_size, 2 * static_cast<uint64_t>(block_size)});
+	const auto marks = LocateFilemarkList(file, block_size, {block_size, 2 * static_cast<uint64_t>(block_size)});
+	std::vector<MtfSetBounds> sets;
+	if (marks.empty()) {
+		return sets;
+	}
+	const uint64_t last = file.Size() - block_size;
+	size_t from = 0;
+	if (EndsInPieces(file)) {
+		// The first set's: its filemarks of the data's kind, then two without it -- its data's end and its close. One
+		// of the data's kind and one without it is a set written as any container's.
+		size_t k = 1;
+		while (k < marks.size() && IsDataFilemark(file, marks[k])) {
+			k++;
+		}
+		if (k > 1 && k < marks.size() && !IsDataFilemark(file, k + 1 < marks.size() ? marks[k + 1] : last)) {
+			MtfSetBounds set;
+			set.before = marks[0];
+			set.pieces.assign(marks.begin() + 1, marks.begin() + static_cast<std::ptrdiff_t>(k));
+			set.tail = marks[k];
+			set.close = k + 1 < marks.size() ? marks[k + 1] : last;
+			sets.push_back(std::move(set));
+			from = k + 1;
+		}
+	}
+	if (!PairFilemarks(marks, from, last, sets)) {
+		sets.clear();
+	}
+	return sets;
 }
 
 ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size, uint32_t position) {
@@ -320,6 +374,7 @@ ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size
 		if (IsSfmb(file, set.before) && IsSfmb(file, set.tail)) {
 			marks.head = set.before;
 			marks.tail = set.tail;
+			marks.pieces = set.pieces;
 			marks.listed = true;
 			return marks;
 		}
@@ -339,11 +394,78 @@ ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size
 	for (uint64_t at = block_size; at <= 2 * static_cast<uint64_t>(block_size); at += block_size) {
 		if (IsSfmb(file, at)) {
 			marks.head = at;
+			marks.unlisted_pieces = EndsInPieces(file);
 			return marks;
 		}
 	}
 	throw FormatError(Where(file, block_size) + ": a container with no SFMB one or two blocks in (its block size " +
 					  std::to_string(block_size) + ")");
+}
+
+uint64_t BlockChain::StopAfter(size_t i) const {
+	const uint64_t next = i + 1 < checkpoints.size() ? checkpoints[i + 1].physical : end;
+	if (parts.empty()) {
+		return next;
+	}
+	const uint64_t at = checkpoints[i].physical;
+	auto part = std::upper_bound(parts.begin(), parts.end(), at, [](uint64_t p, const Part &x) { return p < x.start; });
+	return part == parts.begin() ? next : std::min(next, (part - 1)->end);
+}
+
+//! The piece of a data set's end one block after the filemark at `mark`, its blocks walked header by header (a block or
+//! three) up to `stop` onto `chain`.
+static void WalkPiece(const RandomAccess &file, uint64_t mark, uint32_t block_size, uint64_t stop, BlockChain &chain) {
+	const uint64_t start = mark + block_size;
+	if (chain.end > mark || !IsSfmb(file, mark)) {
+		throw FormatError(Where(file, mark) + ": no filemark between two pieces of a data set");
+	}
+	if (chain.parts.empty()) {
+		chain.parts.push_back({chain.start, chain.end});
+	}
+	HeaderWindow headers(file, stop);
+	ChainBlock block;
+	uint64_t at = start;
+	while (at < stop && headers.Read(at, chain.logical_size, block)) {
+		if (at == start) {
+			chain.checkpoints.push_back(block);
+		}
+		chain.block_count += chain.block_count > 0 ? 1 : 0;
+		chain.logical_size += block.output;
+		at += BLOCK_HEADER + block.payload;
+	}
+	if (at == start || at > stop) {
+		throw FormatError(Where(file, start) + ": a piece of a data set's end that is not blocks up to its filemark");
+	}
+	chain.parts.push_back({start, at});
+	chain.end = at;
+}
+
+//! Spec 101 E14: the parts of `chain` after its first -- the pieces of its data's end, each one block after the
+//! filemark before it. A file cut short, its last block listing no filemarks, has them found one after another: the
+//! filemark a chain's end is followed by, its seek index and tail record between (a block or two on), while it is of
+//! the data's kind.
+static void WalkPieces(const RandomAccess &file, const ContainerFilemarks &marks, BlockChain &chain) {
+	const uint32_t bs = marks.block_size;
+	for (size_t i = 0; i < marks.pieces.size(); i++) {
+		const uint64_t stop = i + 1 < marks.pieces.size() ? marks.pieces[i + 1] : marks.tail;
+		WalkPiece(file, marks.pieces[i], bs, stop, chain);
+	}
+	if (!marks.unlisted_pieces) {
+		return;
+	}
+	for (bool found = true; found;) {
+		found = false;
+		uint64_t mark = (chain.end + bs - 1) / bs * bs;
+		for (int k = 0; k < 3 && !found; k++, mark += bs) {
+			if (IsSfmb(file, mark)) {
+				if (!IsDataFilemark(file, mark) || file.Size() - mark <= bs) {
+					return;
+				}
+				WalkPiece(file, mark, bs, file.Size(), chain);
+				found = true;
+			}
+		}
+	}
 }
 
 BlockChain WalkChain(const RandomAccess &file, const ContainerFilemarks &marks) {
@@ -374,6 +496,7 @@ BlockChain WalkChain(const RandomAccess &file, const ContainerFilemarks &marks) 
 	}
 	chain.logical_size = logical;
 	chain.end = at;
+	WalkPieces(file, marks, chain);
 	return chain;
 }
 
@@ -399,7 +522,7 @@ ChainBlock FindBlock(const RandomAccess &file, const BlockChain &chain, uint64_t
 	}
 	ChainBlock block = chain.checkpoints[lo];
 	// The walk ends at the next checkpoint (or the chain's end): within a checkpoint's span.
-	const uint64_t stop = lo + 1 < chain.checkpoints.size() ? chain.checkpoints[lo + 1].physical : chain.end;
+	const uint64_t stop = chain.StopAfter(lo);
 	HeaderWindow headers(file, stop);
 	while (block.physical < stop) {
 		if (logical < block.logical + block.output) {
@@ -461,19 +584,26 @@ static bool OffsetInsideBlock(uint64_t logical) {
 	return logical % 512 != 0;
 }
 
+//! Spec 101 E14: whether entry `i` names the block the entry before it does. SQL Server 2016 names an offset that is a
+//! multiple of 512 inside a block so (0x332000 and 0x336000, both the block at 0x86CC0, of 20480 bytes).
+static bool SameBlockAsBefore(const std::vector<SeekEntry> &entries, size_t i) {
+	return i > 0 && entries[i].physical == entries[i - 1].physical;
+}
+
 std::vector<SeekEntry> ReadSeekIndex(const RandomAccess &file, const BlockChain &chain) {
-	auto entries = ParseSeekIndex(file, chain.end, chain.start);
+	auto entries = ParseSeekIndex(file, chain.FirstEnd(), chain.start);
 	for (size_t i = 0; i < entries.size(); i++) {
-		const auto &entry = entries[i];
+		auto &entry = entries[i];
 		if (entry.logical >= chain.logical_size) {
-			throw FormatError(Where(file, chain.end) + ": a seek index entry past the data set");
+			throw FormatError(Where(file, chain.FirstEnd()) + ": a seek index entry past the data set");
 		}
 		// It must name a chain block whose output starts at its logical offset -- or, for an offset inside a block
 		// (E4c), the block that holds it.
 		auto block = FindBlock(file, chain, entry.logical);
-		const bool inside = OffsetInsideBlock(entry.logical);
-		if ((block.logical != entry.logical && !inside) || block.physical != entry.physical) {
-			throw FormatError(Where(file, chain.end) + ": a seek index entry (logical " +
+		entry.inside = block.logical != entry.logical;
+		if (block.physical != entry.physical ||
+			(entry.inside && !OffsetInsideBlock(entry.logical) && !SameBlockAsBefore(entries, i))) {
+			throw FormatError(Where(file, chain.FirstEnd()) + ": a seek index entry (logical " +
 							  std::to_string(entry.logical) + ", physical " + std::to_string(entry.physical) +
 							  ") that names no block of the chain");
 		}
@@ -559,10 +689,13 @@ std::vector<uint8_t> ReadChainHead(const RandomAccess &file, const ContainerFile
 bool OpenChainFromTail(const RandomAccess &file, const ContainerFilemarks &marks, BlockChain &chain,
 					   std::vector<SeekEntry> &seek) {
 	const uint64_t start = marks.head + marks.block_size;
-	if (marks.tail == 0 || marks.tail < start + TAIL_RECORD_BYTES) {
+	// A data set whose end is in pieces (spec 101 E14): each part has a tail as a whole chain's, the first part's
+	// located here.
+	const uint64_t tail = marks.pieces.empty() ? marks.tail : marks.pieces.front();
+	if (tail == 0 || tail < start + TAIL_RECORD_BYTES) {
 		return false;
 	}
-	const uint64_t record_at = marks.tail - TAIL_RECORD_BYTES;
+	const uint64_t record_at = tail - TAIL_RECORD_BYTES;
 	auto record = Read(file, record_at, 16, "the container's tail record");
 	ByteReader r(record.data(), record.size(), "the container's tail record", record_at);
 	if (r.U16(0) != 1 || r.U16(2) != 1) {
@@ -589,8 +722,10 @@ bool OpenChainFromTail(const RandomAccess &file, const ContainerFilemarks &marks
 	// A block takes at least a header and a byte of payload and outputs at most 64 KB (a pad block none), so the data
 	// set's offset at a physical offset is bounded: a crafted entry cannot claim more, or wrap.
 	auto max_logical = [start](uint64_t physical) { return (physical - start) / (BLOCK_HEADER + 1) * MAX_BLOCK; };
-	for (const auto &entry : entries) {
-		if (OffsetInsideBlock(entry.logical) && located.checkpoints.size() > 1) {
+	for (size_t i = 0; i < entries.size(); i++) {
+		auto &entry = entries[i];
+		if ((OffsetInsideBlock(entry.logical) && located.checkpoints.size() > 1) || SameBlockAsBefore(entries, i)) {
+			entry.inside = true;
 			// An offset inside a block (E4c): that block is the last checkpoint's, or one the headers after it reach
 			// (the trailer's: a few blocks), whose data-set offset the walk gives; its checkpoint the block's start.
 			uint32_t n = 0;
@@ -645,6 +780,7 @@ bool OpenChainFromTail(const RandomAccess &file, const ContainerFilemarks &marks
 	}
 	located.logical_size = logical;
 	located.end = end;
+	WalkPieces(file, marks, located);
 	chain = std::move(located);
 	seek = std::move(entries);
 	return true;
@@ -825,7 +961,7 @@ std::unique_ptr<InOrderReads> ContainerStream::ReadInOrderAmong(uint64_t from, u
 }
 
 uint64_t ContainerStream::SpanStop(size_t i) const {
-	return i + 1 == chain_.checkpoints.size() ? chain_.end : chain_.checkpoints[i + 1].physical;
+	return chain_.StopAfter(i);
 }
 
 ChainBlock ContainerStream::HeaderAt(uint64_t at, uint64_t logical, uint64_t stop) const {

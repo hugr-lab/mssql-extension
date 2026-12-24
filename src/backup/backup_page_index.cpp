@@ -2633,7 +2633,7 @@ static std::unique_ptr<PassSearch> SearchFor(const FamilyStream &family, const M
 	const uint64_t end_logical = data.data_offset + data.length;
 	uint64_t end_physical = 0;
 	for (const auto &entry : *c.seek) {
-		if (entry.logical == end_logical) {
+		if (entry.logical == end_logical && !entry.inside) {
 			end_physical = entry.physical;
 		}
 	}

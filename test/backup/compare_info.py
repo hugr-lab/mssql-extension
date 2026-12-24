@@ -427,6 +427,10 @@ def main():
             if text is None:
                 sys.exit(f"compare_info: {name}.{kind}.txt missing in {base}")
             golden[kind] = parse_golden(text)
+        if name in positions:
+            # 2017's HEADERONLY WITH FILE = n lists the first set too where the file's first set ends in pieces (spec 101
+            # E14): the row of the position asked for.
+            golden["headeronly"] = [r for r in golden["headeronly"] if int(r["Position"]) == positions[name]]
         if len(info) != 1 or len(golden["headeronly"]) != 1 or not golden["labelonly"]:
             sys.exit(f"compare_info: {name}: {len(info)} info rows, {len(golden['headeronly'])} HEADERONLY rows")
         returned_columns |= set(info[0])
