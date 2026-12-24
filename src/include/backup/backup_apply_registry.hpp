@@ -32,10 +32,10 @@ constexpr const char *REGISTRY_SCHEMA = "__mssql_backup";
 constexpr int64_t REGISTRY_VERSION = 5;
 
 //! `lake`.__mssql_backup.`table`, quoted.
-std::string RegistryTable(const std::string &lake, const std::string &table);
+std::string RegistryTable(const LakeTarget &lake, const std::string &table);
 
 //! The registry's tables, made in the step that first writes it (in its transaction: one snapshot).
-std::vector<std::string> RegistryDdl(const std::string &lake);
+std::vector<std::string> RegistryDdl(const LakeTarget &lake);
 
 //! The registry's tables and their columns as the applier made them (D13: an ALTER that changes them is a foreign
 //! write).
@@ -61,14 +61,14 @@ struct ModeRequest {
 constexpr const char *MODE_KEY = "mode:";
 
 //! The statements that record `rules` in `config` where the registry's (`recorded`) are others.
-std::vector<std::string> ModeRulesSql(const std::string &lake, const std::map<std::string, ModeRequest> &recorded,
+std::vector<std::string> ModeRulesSql(const LakeTarget &lake, const std::map<std::string, ModeRequest> &recorded,
 									  const std::map<std::string, ModeRequest> &rules);
 
 //! The `config` key of a table name (`schema.table`, lower case) in keep_history.
 constexpr const char *HISTORY_KEY = "keep_history:";
 
 //! The statements that make keep_history's names in `config` `names` where the registry's (`recorded`) are others.
-std::vector<std::string> HistoryNamesSql(const std::string &lake, const std::set<std::string> &recorded,
+std::vector<std::string> HistoryNamesSql(const LakeTarget &lake, const std::set<std::string> &recorded,
 										 const std::set<std::string> &names);
 
 //! What the registry says, read in the step's transaction.
@@ -101,14 +101,14 @@ struct RegistryState {
 	std::set<std::string> histories;
 };
 
-RegistryState ReadRegistry(ApplySession &session, const std::string &lake);
+RegistryState ReadRegistry(ApplySession &session, const LakeTarget &lake);
 
 //! The lake's newest snapshot, as the session's transaction sees it.
-int64_t LatestSnapshot(ApplySession &session, const std::string &lake);
+int64_t LatestSnapshot(ApplySession &session, const LakeTarget &lake);
 
 //! Whether the lake holds snapshots the applier committed (a registry gone from such a lake is refused, not made
 //! again: the lake's tables would be applied from the first version again).
-bool HasApplierSnapshots(ApplySession &session, const std::string &lake);
+bool HasApplierSnapshots(ApplySession &session, const LakeTarget &lake);
 
 //! The source's versions, as mssql_backup_snapshots lists them, in their order; `rows` gets each one's values of
 //! the columns `imports` and a commit's extra_info take from it (SnapshotColumns()), read once for every step.
@@ -129,21 +129,21 @@ struct StepReadings {
 //! INSERTs the versions `rows` (SnapshotColumns()' values) into `imports` with `role`, the step's P and how Q
 //! follows it, the foreign snapshots it accepted and the snapshot it checked through, and what it read as copied; its
 //! columns named.
-std::string InsertImportsSql(const std::string &lake, const std::vector<const std::vector<Value> *> &rows,
+std::string InsertImportsSql(const LakeTarget &lake, const std::vector<const std::vector<Value> *> &rows,
 							 const std::string &role, const std::string &applied_from, const std::string &transition,
 							 const std::vector<int64_t> &foreign_snapshots, int64_t checked_through,
 							 const StepReadings &readings);
 
 //! The head row: INSERTed with the first commit, UPDATEd by every later one (D13). `backup_set` empty: its count only
 //! (a table's load before its step commits, D11), the version it names kept -- a first one names none.
-std::string HeadSql(const std::string &lake, const std::string &backup_set, bool first);
+std::string HeadSql(const LakeTarget &lake, const std::string &backup_set, bool first);
 
 //! The `config` rows the registry starts with: its layout version, the database it follows and the scope.
-std::string ConfigStartSql(const std::string &lake, const SourceVersion &first, const TableScope &scope,
+std::string ConfigStartSql(const LakeTarget &lake, const SourceVersion &first, const TableScope &scope,
 						   const std::string &json_type);
 
 //! Q's `imports` row with role `loading` goes when its step commits (D11).
-std::string DropLoadingSql(const std::string &lake, const std::string &backup_set);
+std::string DropLoadingSql(const LakeTarget &lake, const std::string &backup_set);
 
 }  // namespace backup
 }  // namespace mssql

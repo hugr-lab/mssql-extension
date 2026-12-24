@@ -2329,6 +2329,11 @@ the caller's transaction. The steps come from `PlanSteps` (`backup_apply_steps`,
   backup set: how `mssql_backup_lake_snapshot` finds a version's snapshot (DuckLake numbers it at commit) and how the
   foreign-write check tells the applier's snapshots from other writers'. A table's load before its step (below) begins
   with `{"loading":`, never a version's.
+- **An import has one place in a lake** (`LakeTarget`, PR 5): the root, or one schema at it (`parent_schema`). Its tables,
+  its registry with the head, and its commits (their extra_info begins with `{"parent_schema":"<lower case>",`) are told
+  from another import's by it everywhere: a commit of another import is another writer's. Statements take
+  `Schema` (`lake.crm.dbo`), DuckLake's functions and snapshot log `SchemaPath` (`crm.dbo`). Tables are listed through the
+  catalog, by their schema's parent.
 
 **The tables (PR 2b, `mirror`; `backup_apply_tables`).** A step plans each table from the source's listings at Q
 (`mssql_backup_tables`, `mssql_backup_indexes` under recovery) and the registry's `tables` / `columns`:

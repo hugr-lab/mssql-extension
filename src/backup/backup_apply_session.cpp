@@ -71,17 +71,17 @@ ApplyRows ApplySession::QueryApart(const std::string &sql) {
 	return Run(apart_, sql);
 }
 
-std::vector<std::string> ApplySession::LakeMetadataSchemas(const std::string &lake) {
+std::vector<std::string> ApplySession::LakeMetadataSchemas(const LakeTarget &lake) {
 	std::vector<std::string> found;
 	auto &context = *apart_.context;
 	context.RunFunctionInTransaction([&]() {
 		auto &manager = DatabaseManager::Get(context);
-		auto own = manager.GetDatabase(context, Identifier(lake));
+		auto own = manager.GetDatabase(context, Identifier(lake.catalog));
 		if (!own) {
 			return;
 		}
 		const auto path = own->GetCatalog().InMemory() ? std::string() : own->GetCatalog().GetDBPath();
-		const Identifier hidden("__ducklake_metadata_" + lake);
+		const Identifier hidden("__ducklake_metadata_" + lake.catalog);
 		for (auto &database : manager.GetDatabases(context)) {
 			auto &catalog = database->GetCatalog();
 			if (database.get() == own.get() || database->IsSystem() || database->IsTemporary() ||
@@ -102,13 +102,18 @@ std::vector<std::string> ApplySession::LakeMetadataSchemas(const std::string &la
 	return found;
 }
 
-std::set<std::pair<std::string, std::string>> ApplySession::LakeNames(const std::string &lake, bool views) {
+std::set<std::pair<std::string, std::string>> ApplySession::LakeNames(const LakeTarget &lake, bool views,
+																	  const std::string &only) {
 	std::set<std::pair<std::string, std::string>> names;
 	auto &context = *connection_.context;
 	context.RunFunctionInTransaction([&]() {
-		for (auto &entry : Catalog::GetCatalog(context, Identifier(lake)).GetSchemas(context)) {
+		for (auto &entry : Catalog::GetCatalog(context, Identifier(lake.catalog)).GetSchemas(context)) {
 			auto &schema = entry.get();
-			if (schema.GetParentSchema()) {
+			auto parent = schema.GetParentSchema();
+			const bool under_it = lake.parent.empty()
+									  ? !parent
+									  : parent && !parent->GetParentSchema() && parent->name == Identifier(lake.parent);
+			if (!under_it || (!only.empty() && schema.name != Identifier(only))) {
 				continue;
 			}
 			for (const auto type : {CatalogType::TABLE_ENTRY, CatalogType::VIEW_ENTRY}) {

@@ -956,7 +956,22 @@ that come from no backup (a medallion's layers).
   INSERT, MERGE, UPDATE, DELETE, ALTER of every kind the applier uses, partitions, sort, table options,
   `ducklake_table_changes`, a flush, a compaction, `DROP SCHEMA … CASCADE`. The snapshot log and DuckLake's functions
   name such a schema `crm.dbo`; `duckdb_tables()` and `information_schema.tables` give its last name alone, so two
-  parents' `dbo.orders` look alike there: the applier goes by the schema's oid and its `parent_schema`.
+  parents' `dbo.orders` look alike there: the applier goes by the schema's parent in the catalog, a user by
+  `duckdb_tables().schema_oid` = `duckdb_schemas().oid` and its `parent_schema`.
+
+**As built (PR 5, 2026-12-24):**
+- `LakeTarget` (`backup_apply_target`) is where an import is: the lake and the parent. A commit under a parent begins its
+  `extra_info` with `{"parent_schema":"<lower case>",`; one at the root is unchanged, so a lake made before keeps working.
+- The parent is one name at the lake's root, matched whatever its case; it is made if it is missing.
+- The applier needs DuckLake's format 1.1 or later, with a parent or not (owner, 2026-12-24): `RequireLake` refuses 1.0,
+  naming AUTOMATIC_MIGRATION.
+- `mssql_backup_import_status` shows `lake_schema` as the path (`crm.dbo`). It refuses a given parent with no registry.
+- A call without the parameter on a lake that holds imports under parents, and none at the root, starts one there, with a
+  WARNING.
+- Checked: `lake_ddl`, `lake_modes`, `lake_identity`, `lake_keys`, `lake_history` imported at a lake's root and under a
+  parent of a lake that holds another import: every version's tables, histories and registry rows equal.
+- From PR 4's review: a layout alone in a second `schema_only` is set in place; an empty table is looked at again in the
+  transaction that loads it; the check for foreign writes no longer reads the layouts.
 
 **Modes by pattern.** `modes`, `retain` and `keep_history` take patterns as `tables` does (`'dbo.*': 'accumulate'`), a
 full name before a pattern, and a table made later takes the pattern's: today it is `mirror` unless its name was given

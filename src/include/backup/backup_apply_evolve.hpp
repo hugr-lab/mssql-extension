@@ -86,7 +86,7 @@ std::vector<std::string> EvolutionSql(const std::string &name, const TableEvolut
 std::set<std::string> LayoutColumns(const std::string &text, bool sorting);
 
 //! After a step's change set: the values of `evolution.filled` in the rows it did not list, read from `version`.
-std::vector<std::string> FillSql(const std::string &lake, const std::string &source, int64_t version,
+std::vector<std::string> FillSql(const LakeTarget &lake, const std::string &source, int64_t version,
 								 const SourceTable &table, const RegisteredTable &registered,
 								 const TableEvolution &evolution);
 
@@ -97,7 +97,7 @@ std::vector<std::string> FillSql(const std::string &lake, const std::string &sou
 //! found is only a proposal -- its values are compared and set. `log`: the table's history, given the changes first,
 //! cause HistoryLog::compared; a value of a column added in the step is none, one of a column of another type is told
 //! by the older value, compared in both types.
-std::vector<std::string> CompareSql(const std::string &lake, const std::string &source, int64_t version,
+std::vector<std::string> CompareSql(const LakeTarget &lake, const std::string &source, int64_t version,
 									const SourceTable &table, const RegisteredTable &registered,
 									const TableEvolution &evolution, bool kept_key, const HistoryLog *log = nullptr);
 

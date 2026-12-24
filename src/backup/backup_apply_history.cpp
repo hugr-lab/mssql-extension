@@ -268,7 +268,7 @@ std::vector<std::string> LogRowChangesSql(const std::string &name, const SourceT
 						  removed + " AND " + key + ")")};
 }
 
-std::vector<std::string> RegisterHistorySql(const std::string &lake, int32_t object_id, const TableHistory &history) {
+std::vector<std::string> RegisterHistorySql(const LakeTarget &lake, int32_t object_id, const TableHistory &history) {
 	const auto id = std::to_string(object_id);
 	std::vector<std::string> sql = {"DELETE FROM " + RegistryTable(lake, "history_columns") +
 									" WHERE object_id = " + id};
@@ -287,7 +287,7 @@ std::vector<std::string> RegisterHistorySql(const std::string &lake, int32_t obj
 	return sql;
 }
 
-std::vector<std::string> ForgetHistorySql(const std::string &lake, int32_t object_id) {
+std::vector<std::string> ForgetHistorySql(const LakeTarget &lake, int32_t object_id) {
 	const auto where = " WHERE object_id = " + std::to_string(object_id);
 	return {"UPDATE " + RegistryTable(lake, "tables") + " SET history_table = NULL, history_since = NULL" + where,
 			"DELETE FROM " + RegistryTable(lake, "history_columns") + where};

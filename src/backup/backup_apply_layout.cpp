@@ -24,7 +24,7 @@ namespace backup {
 namespace {
 
 //! The schema that holds the lake's `ducklake_*` tables; empty when it is not found.
-std::string MetadataSchema(ApplySession &session, const std::string &lake) {
+std::string MetadataSchema(ApplySession &session, const LakeTarget &lake) {
 	const auto candidates = session.LakeMetadataSchemas(lake);
 	if (candidates.size() == 1) {
 		return candidates[0];
@@ -32,8 +32,8 @@ std::string MetadataSchema(ApplySession &session, const std::string &lake) {
 	// Several lakes in one database (METADATA_SCHEMA): the one that has this lake's tables.
 	for (const auto &schema : candidates) {
 		const auto held =
-			session.QueryApart("SELECT count(*) FROM ducklake_table_info(" + SQLString::ToString(lake) + ") i JOIN " +
-							   schema + ".ducklake_table t ON t.table_uuid::VARCHAR = i.table_uuid::VARCHAR");
+			session.QueryApart("SELECT count(*) FROM ducklake_table_info(" + lake.Literal() + ") i JOIN " + schema +
+							   ".ducklake_table t ON t.table_uuid::VARCHAR = i.table_uuid::VARCHAR");
 		if (held[0][0].GetValue<int64_t>() > 0) {
 			return schema;
 		}
@@ -79,7 +79,7 @@ bool SameLayout(const std::string &registered, const std::string &lake, bool sor
 	return same;
 }
 
-void ReadLakeLayouts(ApplySession &session, const std::string &lake, std::vector<RegisteredTable> &tables) {
+void ReadLakeLayouts(ApplySession &session, const LakeTarget &lake, std::vector<RegisteredTable> &tables) {
 	if (tables.empty()) {
 		return;
 	}
@@ -87,15 +87,15 @@ void ReadLakeLayouts(ApplySession &session, const std::string &lake, std::vector
 	if (meta.empty()) {
 		return;
 	}
-	// A lake of DuckLake 1.0's format has no nested schemas, and no column for their parent.
-	bool nested = false;
-	for (const auto &column : session.QueryApart("SELECT column_name FROM (DESCRIBE " + meta + ".ducklake_schema)")) {
-		nested = nested || column[0].ToString() == "parent_schema_id";
-	}
-	const auto table = " JOIN " + meta +
-					   ".ducklake_table t ON t.table_id = i.table_id AND t.end_snapshot IS NULL JOIN " + meta +
-					   ".ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL" +
-					   (nested ? " AND s.parent_schema_id IS NULL" : "");
+	// The import's schemas: under its parent, or the root's.
+	const auto table =
+		" JOIN " + meta + ".ducklake_table t ON t.table_id = i.table_id AND t.end_snapshot IS NULL JOIN " + meta +
+		".ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL" +
+		(lake.parent.empty()
+			 ? std::string(" AND s.parent_schema_id IS NULL")
+			 : " AND s.parent_schema_id = (SELECT schema_id FROM " + meta + ".ducklake_schema WHERE " +
+				   LakeTarget::Folded("schema_name") + " = " + LakeTarget::Folded(SQLString::ToString(lake.parent)) +
+				   " AND parent_schema_id IS NULL AND end_snapshot IS NULL)");
 	const auto partitions = Layouts(session.QueryApart(
 		"SELECT s.schema_name, t.table_name, string_agg(CASE WHEN p.transform = 'identity' THEN c.name WHEN "
 		"contains(p.transform, '(') THEN replace(p.transform, ')', ', ' || c.name || ')') ELSE p.transform || '(' || "
@@ -159,7 +159,9 @@ void ReadLakeLayouts(ApplySession &session, const std::string &lake, std::vector
 		std::string sorted;
 		std::string partitioned;
 		for (const auto &part : StringUtil::Split(t.layout_reason, "; ")) {
-			auto &of_part = StringUtil::StartsWith(part, "partition") || StringUtil::StartsWith(part, "not partitioned")
+			auto &of_part = StringUtil::StartsWith(part, "partition") ||
+									StringUtil::StartsWith(part, "not partitioned") ||
+									StringUtil::StartsWith(part, "the partitions")
 								? partitioned
 								: sorted;
 			of_part += (of_part.empty() ? "" : "; ") + part;

@@ -73,9 +73,9 @@ std::vector<std::pair<std::string, std::string>> HistoryLayout(const TableHistor
 std::vector<std::string> LogRowChangesSql(const std::string &name, const SourceTable &table, const HistoryLog &log);
 
 //! The registry's rows of a history, its `tables` columns aside (RegisterTableSql writes them).
-std::vector<std::string> RegisterHistorySql(const std::string &lake, int32_t object_id, const TableHistory &history);
+std::vector<std::string> RegisterHistorySql(const LakeTarget &lake, int32_t object_id, const TableHistory &history);
 //! The registry forgets the history of `object_id`: another table took it over, or its lake table went with its load.
-std::vector<std::string> ForgetHistorySql(const std::string &lake, int32_t object_id);
+std::vector<std::string> ForgetHistorySql(const LakeTarget &lake, int32_t object_id);
 
 }  // namespace backup
 }  // namespace mssql
