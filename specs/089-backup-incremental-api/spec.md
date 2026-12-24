@@ -887,6 +887,52 @@ those of a lake applied with every file.
    an old part of a `__history` (today each is a foreign write, or a table the applier misses);
 4. compare the lake with the backup: the tables that differ, and by how many rows.
 
+## The lake's own settings and place (PR 4 - 6; owner, 2026-12-24)
+
+**Measured on 2026-12-24** (58 schema changes, a table each, rows changed beside them; a full, three log backups, a
+differential; SQL Server 2022): `mirror` equals RESTORE at every version but for a computed column that is not
+persisted, which a backup holds no value of and the lake no column, said nowhere. No table skipped in `mirror`,
+`accumulate`, `retain` or with `keep_history`. What an administrator changed between two versions: encryption, Parquet
+options, inlining, comments, defaults, tables and views of their own are kept; a column added, dropped, renamed, of
+another type or NOT NULL, and a table renamed or dropped, are foreign writes (D13), as before. **A partition or sort
+on a column the source later drops, or changes to a type DuckLake does not change into, stops the import**
+(`Cannot drop column "a" - the table is partitioned by this column`): the applier resets only a layout the registry
+holds. A `mirror` table moved to another schema at the source is made anew and loses the lake's settings.
+
+**`schema_only := true`** makes the lake's tables and loads nothing: the schemas, every table of the scope as the next
+step would make it (types, `_mssql_rid`, `_mssql_deleted_at`, its history, the proposed layout) and its registry rows,
+in one commit. No row is read and no version is applied. An administrator sets partitions, sort and options; the next
+call loads into the tables that are there and keeps them so.
+- The schema is that of the version the next step applies (`step`, `until` count). A source changed since then changes
+  the empty tables as any others before they are loaded.
+- Called again it makes the tables that are missing, and leaves the others.
+- A table under a name the applier needs that it did not make is refused by name, with this option as the way (today:
+  DuckLake's `Table with name "t" already exists`). Tables made by hand are not taken over: what the columns must be is
+  the applier's to know.
+
+**The lake's layout is the lake's.** Each step reads the partitions and sort a table has from the lake, not from the
+registry, and `mssql_backup_import_status` shows those. A layout on a column that goes, or is made anew under another
+type, is reset for that table with a WARNING, and the step goes on. A `mirror` table that moves to another schema keeps
+its partitions, sort and table options.
+
+**`parent_schema := 'crm'`** puts everything one import writes under a schema of the lake: the source's `dbo.orders` is
+`lake.crm.dbo.orders`, the registry `lake.crm.__mssql_backup`. So one lake holds several backups' databases, and tables
+that come from no backup (a medallion's layers).
+- The option is given on every call that means that import, `mssql_backup_import_status` and
+  `mssql_backup_lake_snapshot` among them; without it, the lake's root, as now. Each parent has a registry, a head and
+  a history of its own, and follows one database; two imports share nothing but the lake.
+- A commit's `extra_info` names its parent, so one backup imported under two is found for each. What the applier looks
+  for in the lake's snapshots (its own commits, foreign writes) it looks for under its parent.
+- DuckLake has nested schemas (its 1.0 format does not: such a lake is refused by name). Checked at the pin: CREATE,
+  INSERT, MERGE, UPDATE, DELETE, ALTER of every kind the applier uses, partitions, sort, table options,
+  `ducklake_table_changes`, a flush, a compaction, `DROP SCHEMA … CASCADE`. The snapshot log and DuckLake's functions
+  name such a schema `crm.dbo`; `duckdb_tables()` and `information_schema.tables` give its last name alone, so two
+  parents' `dbo.orders` look alike there: the applier goes by the schema's oid and its `parent_schema`.
+
+**Modes by pattern.** `modes`, `retain` and `keep_history` take patterns as `tables` does (`'dbo.*': 'accumulate'`), a
+full name before a pattern, and a table made later takes the pattern's: today it is `mirror` unless its name was given
+beforehand, and its deleted rows are lost without a word. A computed column that is not persisted is named in a WARNING.
+
 ## From the 2026-11-05 draft
 
 | draft part | fate |
@@ -1461,6 +1507,12 @@ is applied by D7's comparison at each step that lists it: correct, slower)
 
 14. `mssql_backup_cleanup_old_files`, the oldest file needed in `mssql_backup_import_status`; the registry's unused
     `imports.expired` goes
+
+**PR 4 - 6 (owner, 2026-12-24), in this order, before PR 3:**
+
+- PR 4: `schema_only`, and the lake's layout kept (§ The lake's own settings and place);
+- PR 5: `parent_schema`;
+- PR 6: modes by pattern, the computed column's WARNING, the 58 schema changes as a fixture of the lane.
 
 **Across PRs**
 
