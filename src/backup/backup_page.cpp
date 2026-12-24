@@ -174,8 +174,17 @@ void PageStore::ThrowUncopied(const PagePointer &want, const std::string &messag
 	throw FormatError(message);
 }
 
+void PageStore::CheckLeftOut(uint16_t file, uint32_t page) const {
+	if (const auto *left_out = allocation_.LeftOut(file)) {
+		throw LeftOutPageError("backup: page " + std::to_string(file) + ":" + std::to_string(page) + " is of " +
+								   left_out->name + ", which the backup leaves out",
+							   this);
+	}
+}
+
 PageState PageStore::Fetch(uint16_t file, uint32_t page, Page &out) const {
 	if (!IsLive(file, page)) {
+		CheckLeftOut(file, page);
 		return PageState::NotLive;
 	}
 	return FetchAsCopied(file, page, out);
@@ -218,6 +227,7 @@ bool PageStore::LoadExtent(uint16_t file, uint32_t page, ExtentCopy &out) const 
 	if (!IsLive(file, page)) {
 		// Read only for a live page, as Fetch reads a page: another object's live pages in the extent (a mixed
 		// extent) never make a reader of this one read it, nor search for it.
+		CheckLeftOut(file, page);
 		return false;
 	}
 	if (recovered_ && AllRecovered(file, page - page % PAGES_PER_EXTENT)) {

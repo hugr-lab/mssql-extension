@@ -53,8 +53,8 @@ enum class BackupKind : uint8_t { Full, Differential, Log };
 enum class RecoveryModel : uint8_t { Full, BulkLogged, Simple };
 
 const char *BackupKindName(BackupKind kind);
-//! HEADERONLY's backup type, by name: BackupKindName's, or "file" / "file differential" for a backup
-//! that leaves data files out (types 4 / 6; a partial backup, 7 / 8, is not told apart from them yet).
+//! HEADERONLY's backup type, by name: BackupKindName's, "file" / "file differential" (types 4 / 6) or "partial" /
+//! "partial differential" (7 / 8), by the letter the backup records (BackupSetHeader::type_letter).
 std::string BackupTypeName(const struct BackupSetHeader &set);
 const char *RecoveryModelName(RecoveryModel model);
 
@@ -82,6 +82,9 @@ struct DatabaseFile {
 	//! (READ_WRITE_FILEGROUPS), lack it on the files they leave out (diff_layouts fixture, 2022:
 	//! BackupType 6 with its other filegroups' files at 0x0).
 	bool present = true;
+	//! Spec 101 E11: a file of a read-only filegroup (SFIN flag 0x40 at +8, FILELISTONLY's IsReadOnly), and since when
+	//! (its ReadOnlyLSN, +274): no page of it was written after that LSN. Zero for a read-write file.
+	Lsn read_only_lsn;
 	//! Spec 087 D10: FILELISTONLY's TDEThumbprint -- an SFIN of a TDE database's data file carries its DEK as the
 	//! boot page does (E4c, 2025): u32 20 at +452, the certificate's thumbprint at +456, u32 the wrapped length
 	//! at +476, the wrapped DEK from +480. Read in clear in an uncompressed backup (a compressed one's SFIN is
@@ -106,6 +109,9 @@ struct BackupSetHeader {
 	BackupKind kind = BackupKind::Full;
 	//! The trailer's SCIN gave a type letter ReadTrailer knows (it then set `kind`).
 	bool kind_recorded = false;
+	//! The backup's type as it records it, msdb.backupset.type's letter: D, I, L; F / G a file or filegroup backup and
+	//! its differential, P / Q a partial one (READ_WRITE_FILEGROUPS) and its (spec 101 E11). 0 when not read.
+	char type_letter = 0;
 	//! This file holds neither a data stream (MSDA) nor a log stream (MQTL): a family of a striped log backup too short
 	//! to give it a unit of its log (E2), its kind the trailer's L (RequireStripedIfStreamless).
 	bool streamless = false;
@@ -190,6 +196,9 @@ struct BackupSetHeader {
 	//! Why the backup is no state of the whole database, or empty: a file, filegroup or partial
 	//! backup (it leaves data files out), named with what it carries and what it does not.
 	std::string NotWholeDatabase() const;
+	//! Spec 101 E11: why the backup's pages cannot be read by themselves, or empty: it leaves out data file 1, the
+	//! primary, where the database's catalog is (a file or filegroup backup of the others).
+	std::string NoCatalog() const;
 	//! HEADERONLY's FirstRecoveryForkID: the parent fork for a log backup that spans the fork point,
 	//! else the current fork.
 	const Guid &FirstRecoveryForkId() const;

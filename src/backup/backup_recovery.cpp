@@ -4308,6 +4308,10 @@ void AddUnits(const CatalogTable &t, RecoveryPlan &plan) {
 		// PAGE-compressed clustered rowstore keyed by (rowgroup, tuple), redone and undone as any PAGE unit (PR 4c).
 		// One its catalog does not describe (its rowgroups not read: pass 1 could not recover syscsrowgroups) is
 		// guarded whole, read as copied.
+		if (t.rows_left_out && !t.decodable) {
+			guarded[auid] = name + ": " + t.reason;	 // spec 101 E11: none of its pages here to recover
+			continue;
+		}
 		if (t.shape == TableShape::Columnstore && !t.decodable) {
 			guarded[auid] = name + ": a clustered columnstore its catalog does not describe (" + t.reason + ")";
 			continue;

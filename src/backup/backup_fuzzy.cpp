@@ -1092,7 +1092,7 @@ size_t FuzzinessMemo::MemoryBytes() const {
 	return units_.size() * (sizeof(UnitShows) + 64) + transactions_ * sizeof(uint64_t);
 }
 
-std::vector<uint64_t> BaseUnitsOf(const CatalogTable &table) {
+std::vector<uint64_t> BaseUnitsOf(const CatalogTable &table, bool with_left_out) {
 	// A clustered columnstore's rowsets the scan reads (spec 089 PR 1d): its columnstore rowsets, delta stores and
 	// delete bitmaps -- not the mapping index it keeps beside B-tree indexes (ownertype 5), which holds none of its
 	// rows. One its catalog does not describe (no rowgroups read) has every unit counted, as restore mode guards each.
@@ -1111,8 +1111,17 @@ std::vector<uint64_t> BaseUnitsOf(const CatalogTable &table) {
 			}
 		}
 	}
+	std::set<int32_t> left_out;
+	for (const auto &p : table.partitions) {
+		if (!p.left_out.empty() && table.decodable && !with_left_out) {
+			left_out.insert(p.partition_number);
+		}
+	}
 	std::vector<uint64_t> units;
 	for (const auto &u : table.units) {
+		if (left_out.count(u.partition_number)) {
+			continue;
+		}
 		if (u.index_id <= 1 && (!by_role || read.count(u.unit.owner_id))) {
 			units.push_back(u.unit.auid);
 		}

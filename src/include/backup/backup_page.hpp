@@ -167,13 +167,20 @@ public:
 	explicit UnreadableFileError(const std::string &message) : UnreadablePageError(message, nullptr) {}
 };
 
+//! A page of a data file the backup leaves out (spec 101 E11: a partial, file or filegroup backup). No page the backup
+//! holds is in doubt: a value stored off row there is alone not read, as an UnreadableFileError's.
+class LeftOutPageError : public UnreadablePageError {
+public:
+	LeftOutPageError(const std::string &message, const PageStore *store_) : UnreadablePageError(message, store_) {}
+};
+
 //! A value stored off row met on a Pending page by a stager that does not read it as NULL (fuzzy :=
 //! 'error'): told apart from a Pending page met elsewhere (an IAM page), whose refusal is worded otherwise.
 class PendingValueError : public PendingPageError {
 public:
 	PendingValueError(const std::string &message, const PageStore *store_, bool file_ = false)
 		: PendingPageError(message, store_), file(file_) {}
-	bool file;	// an UnreadableFileError's: no page is in doubt
+	bool file;	// an UnreadableFileError's or a LeftOutPageError's: no page is in doubt
 };
 
 //! A live page with no copy of its own in a backup of one data pass: SQL Server 2017 under writes copies
@@ -292,6 +299,18 @@ public:
 	//! Pages located by `index`, alive as `allocation` says; both are kept by reference. With `recovered` (kept by
 	//! reference too), a page it rebuilt is read from it and a page whose PFS byte it changed is live as it says.
 	PageStore(const PageIndex &index, const AllocationMap &allocation, const RecoveredPages *recovered = nullptr);
+	//! A file of filegroup `filegroup_id` the backup leaves out, else null.
+	const AllocationMap::LeftOutFile *LeftOutOfFilegroup(uint32_t filegroup_id) const {
+		return allocation_.LeftOutOfFilegroup(filegroup_id);
+	}
+	//! The FILESTREAM containers the backup leaves out.
+	const std::vector<AllocationMap::LeftOutFile> &ContainersLeftOut() const {
+		return allocation_.ContainersLeftOut();
+	}
+	//! Data file `file` when the backup leaves it out, else null (AllocationMap::LeftOut).
+	const AllocationMap::LeftOutFile *LeftOut(uint16_t file) const {
+		return allocation_.LeftOut(file);
+	}
 	//! Where its pages are located (spec 097 task 6: a reader of many tables asks whether to sweep it).
 	const PageIndex &Index() const {
 		return index_;
@@ -384,6 +403,9 @@ private:
 	[[noreturn]] void ThrowPending(const PagePointer &p) const;
 
 	const PageIndex &index_;
+	//! A LeftOutPageError when `file` is a data file the backup leaves out (AllocationMap::LeaveOut).
+	void CheckLeftOut(uint16_t file, uint32_t page) const;
+
 	const AllocationMap &allocation_;
 	const RecoveredPages *recovered_;
 	bool log_version_copy_ = false;

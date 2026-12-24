@@ -576,7 +576,7 @@ bool RecordStager::UnlessPending(WALK &&walk) {
 		walk();
 		return true;
 	} catch (PendingPageError &e) {
-		const bool file = dynamic_cast<UnreadableFileError *>(&e) != nullptr;
+		const bool file = dynamic_cast<UnreadableFileError *>(&e) || dynamic_cast<LeftOutPageError *>(&e);
 		if (!pending_as_null_ && !(file && files_as_null_)) {
 			throw PendingValueError(e.what(), e.store, file);
 		}

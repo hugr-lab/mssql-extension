@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -96,7 +96,9 @@
 # (table_kinds_diff, paired as table_kinds_over; 2025's committed under test/data/backup/table_kinds); torn_page.sql, a
 # database under PAGE_VERIFY TORN_PAGE_DETECTION, some pages written before it was set (torn_plain, uncompressed, and torn_full), then
 # torn_page_changes.sql's log backups and differential (torn_log1, torn_diff, paired as torn_over, torn_log2; 2025's
-# committed under test/data/backup/torn_page); torn_page_tde.sql, such a database under TDE, under the same sample
+# committed under test/data/backup/torn_page); partial.sql, backups that leave data files
+# out -- partial, filegroup and file ones, their differentials, two under an open transaction -- with whole ones at the same
+# points (spec 101 E11: pa_*; 2025's committed under test/data/backup/partial); torn_page_tde.sql, such a database under TDE, under the same sample
 # certificate (not run by default; committed under test/data/backup/torn_page_tde); tde_regenerate.sql, a TDE database
 # whose key change trace flag 5004 stopped half way, its pages under two DEKs (tde_regenerate_full, tde_regenerate_diff;
 # not run by default; committed under test/data/backup/tde_regenerate); versioned_chain.sql,
@@ -234,7 +236,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -403,7 +405,8 @@ scalar() {	# $1 = a query answering one value
 # golden for a database under accelerated database recovery. A rollback leaves the row counts it changed as they were at
 # its end, and a background task of the server, once a minute, puts them right: run between the backup and the golden, it
 # made the two differ (measured on 2022: 1445 rows, then 1500, in the backup-oracle run of #905). $3 keeps the counts it
-# saw just before its backup in tempdb.dbo.row_counts (heaps and clustered indexes: a columnstore's are not compared);
+# saw just before its backup in tempdb.dbo.row_counts, one table for every such fixture -- they run one after another --
+# (heaps and clustered indexes: a columnstore's are not compared);
 # where they have changed since, $3 is run again.
 steady_golden() {	# $1 = database, $2 = set, $3 = the script that made it
 	local try changed
@@ -428,7 +431,10 @@ chains=()	# name|set,set,...: every set of one history, chains.txt (spec 090 C4)
 # Spec 101 parts 4 and 5: $2's transaction held open in the background ($1_open.sql: 400 rows inserted into dbo.wide and
 # 40 updated, then waiting), $1_backup.sql run while it waits, then the transaction let roll back; its program's output
 # to a log in /tmp, shown when it did not run.
-hold_open() {	# $1 = fixture, $2 = database
+# With $3, a query of the transaction's own table, and $4, what it answers once every change is made.
+hold_open() {	# $1 = fixture, $2 = database[, $3 = query, $4 = its answer]
+	local ready="${3:-SELECT COUNT(*) FROM $2.dbo.wide WITH (READUNCOMMITTED) WHERE id > 1000 OR pad = 'open update'}"
+	local want="${4:-440}"
 	docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/'"$1"'.log 2>&1' sh \
 		"${SQLCMD[@]}" -S localhost -U sa -b -i "/tmp/gen/$1_open.sql"
 	held_failed() {	# $1 = fixture, $2 = what went wrong
@@ -439,11 +445,11 @@ hold_open() {	# $1 = fixture, $2 = database
 	# Its 40 updates come after its 400 inserts: both made, the backups may start.
 	local opened=""
 	for _ in $(seq 1 60); do
-		opened="$(scalar "SELECT COUNT(*) FROM $2.dbo.wide WITH (READUNCOMMITTED) WHERE id > 1000 OR pad = 'open update'" || true)"
-		[ "${opened}" = 440 ] && break
+		opened="$(scalar "${ready}" || true)"
+		[ "${opened}" = "${want}" ] && break
 		sleep 1
 	done
-	[ "${opened}" = 440 ] || held_failed "$1" "transaction did not make its changes in 60 s"
+	[ "${opened}" = "${want}" ] || held_failed "$1" "transaction did not make its changes in 60 s"
 	run_sql "$1_backup.sql"
 	local left=""
 	for _ in $(seq 1 60); do
@@ -1012,6 +1018,18 @@ for fixture in ${FIXTURES}; do
 		sets+=("torn_plain|torn_plain.bak" "torn_full|torn_full.bak" "torn_log1|torn_log1.trn" "torn_diff|torn_diff.bak" "torn_log2|torn_log2.trn")
 		overlays+=("torn_over|torn_full|torn_diff")
 		chains+=("torn_page|torn_full,torn_log1,torn_diff,torn_log2")
+		;;
+	partial)
+		# Spec 101 E11: backups that leave data files out, whole ones at the same points beside them; partial_changes.sql's;
+		# then two under partial_open.sql's transaction.
+		golden bak_partial pa_full
+		run_sql partial_changes.sql
+		hold_open partial bak_partial "SELECT COUNT(*) FROM bak_partial.dbo.opened WITH (READUNCOMMITTED)" 1
+		sets+=("pa_full|pa_full.bak" "pa_fg_ro|pa_fg_ro.bak" "pa_partial_ro|pa_partial_ro.bak" "pa_partial|pa_partial.bak"
+			"pa_primary|pa_primary.bak" "pa_files|pa_files.bak" "pa_partial_diff|pa_partial_diff.bak" "pa_full_2|pa_full_2.bak" "pa_fg_rw|pa_fg_rw.bak"
+			"pa_fg_rw_diff|pa_fg_rw_diff.bak" "pa_file_rw2|pa_file_rw2.bak" "pa_log|pa_log.trn" "pa_full_3|pa_full_3.bak"
+			"pa_open_primary|pa_open_primary.bak" "pa_open_partial|pa_open_partial.bak" "pa_moved_1|pa_moved_1.bak"
+			"pa_moved_2|pa_moved_2.bak" "pa_cross_1|pa_cross_1.bak" "pa_cross_2|pa_cross_2.bak" "pa_cross_3|pa_cross_3.bak")
 		;;
 	adr_columnstore_drop)
 		# An aborted DROP COLUMN of a clustered columnstore, which a restored database cannot read (see the script).

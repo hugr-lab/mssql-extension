@@ -91,11 +91,10 @@ Each of these is refused by name, before any value is returned:
   with `recovery := true` or without. `mssql_backup_tables` marks it `is_memory_optimized`, its `row_count` NULL (the
   database's catalog holds none). Between two versions `mssql_backup_changed_tables` lists it as changed with its
   pages not listed (its changes are not in pages), never as unchanged.
-- **A file, filegroup or partial backup**, and its differential (`BACKUP DATABASE … FILEGROUP = …`,
-  `READ_WRITE_FILEGROUPS`), for reading: it leaves data files out, and those files' pages in its full
-  are of another time (a read/write filegroup is consistent with the rest of the database only
-  through the log). The error names what it carries and what it does not. `mssql_backup_info` reads
-  it, with `is_present` false on the files it leaves out.
+- **A file or filegroup backup without the primary data file** (`BACKUP DATABASE … FILEGROUP = 'fg_archive'`), for
+  reading: the catalog of the database's tables is in the primary file. `mssql_backup_info` reads it. One with the
+  primary file, and a partial backup, are read for the tables they carry
+  ([below](#backups-that-leave-data-files-out)).
 - **A file that is not a well-formed backup.** The headers the reader uses are checked (their
   checksums, lengths and offsets), and one that does not fit is an error naming the file, not a
   guess.
@@ -166,7 +165,7 @@ and any set to an encrypted media set.
 |---|---|---|
 | `position` | `INTEGER` | the backup set's position on the media (RESTORE's `FILE = n`) |
 | `backup_sets` | `INTEGER` | how many backup sets the files hold (`BACKUP … WITH NOINIT` appends them; RESTORE HEADERONLY lists each); NULL when not known: the file's last block lists no filemarks and a set may follow those read |
-| `backup_type` | `VARCHAR` | `full`, `differential` or `log`; `file` / `file differential` for a file, filegroup or partial backup (one that leaves data files out: HEADERONLY's types 4 / 6, and 7 / 8 not told apart from them) |
+| `backup_type` | `VARCHAR` | `full`, `differential` or `log`; `file` / `file differential` for a file or filegroup backup (HEADERONLY's types 4 / 6), `partial` / `partial differential` for one of `READ_WRITE_FILEGROUPS` (7 / 8) |
 | `is_copy_only` | `BOOLEAN` | `BACKUP … WITH COPY_ONLY` |
 | `backup_set_guid` | `UUID` | the backup set's GUID |
 | `first_lsn`, `last_lsn`, `checkpoint_lsn`, `database_backup_lsn` | `DECIMAL(25,0)` | as `RESTORE HEADERONLY` prints them |
@@ -865,6 +864,38 @@ and a copy-only full never is (with a full F, a copy-only C after it and a diffe
 another database, a full or a log given as `diff :=`, and a differential given as the path are refused,
 each naming the files.
 
+## Backups that leave data files out
+
+A partial backup (`BACKUP DATABASE … READ_WRITE_FILEGROUPS`), a filegroup backup (`FILEGROUP = …`) and a file
+backup (`FILE = …`) carry some of the database's data files. One that carries the primary data file, where the
+catalog of the tables is, reads as a full does, for what it carries:
+
+- a table whose rows are all in files left out is listed by `mssql_backup_tables` with `decodable` false and a
+  `reason` naming the file and its filegroup, and reading it is an error with the same words;
+- a partitioned table some of whose partitions are in such files gives the rows of the others, with a WARNING
+  naming the partitions that are not here;
+- of a filegroup of several files only some of which the backup has, the pages in those are read, with a WARNING
+  for the pages in the others; `reason` says beforehand that it may be so;
+- a value stored off row in a file left out (`TEXTIMAGE_ON` another filegroup) is NULL, its row read, with a
+  WARNING; so is a FILESTREAM value whose container is left out;
+- `rows_left_out` in `mssql_backup_tables` marks every such table; `fuzzy := 'error'` refuses it, and
+  `fuzzy := 'ignore'` reads what the backup has without a WARNING;
+- a nonclustered index there makes no difference: no scan reads one.
+
+A partial differential reads over its partial backup (`diff :=`), and a partial backup, its differential and the log
+backups after them are a history like any other. After a full backup of the whole database, partial ones are left out of
+the history with a WARNING. Between two states of such a history
+the change functions compare what both carry: a table in a read-only filegroup left out by both is not listed as
+changed, and a changed row's value stored there is NULL in its images. A table that is in part in files left out is
+compared for the partitions both carry, with a WARNING; one of a filegroup carried in part may be refused by name.
+A row that an UPDATE of its partitioning column moved between a partition one of the backups leaves out and one both carry
+cannot be told from a deleted or an inserted one, and is listed so: the WARNING says it, under `fuzzy := 'ignore'` too, and
+`mssql_backup_changed_tables` gives such a table the `status` `unknown` (under `recovery := true`) and the `reason`.
+`mssql_backup_apply` skips a table with `rows_left_out`, naming it, and keeps the rows the lake has.
+
+A differential of a filegroup without the primary file, and a database put together from the backups of its
+filegroups, are not read yet.
+
 ## Attaching a backup
 
 A full backup can be attached as a read-only catalog, its schemas and every table DuckDB entries -- the
@@ -1004,8 +1035,9 @@ else until a version is read. Left out with a WARNING in `duckdb_logs`: a log ba
 after the gap and before it; one across a restore's recovery fork point, and those after it until a full
 or differential taken after the restore is among the files), a differential whose full is
 not among the files, a striped backup missing a file, a copy of a file beside it (the same backup, read
-once), a file, filegroup or partial backup (it is no state of the whole database; the WARNING names its
-files), a file that is not a backup the reader reads (one still being written or copied in, appended
+once), a file, filegroup or partial backup after a full of the whole database (it is no
+state of the whole database; the WARNING names its files; [before such a full](#backups-that-leave-data-files-out)
+it is a version), a file that is not a backup the reader reads (one still being written or copied in, appended
 sets), and a backup of another database than the history's. A backup left out because files of it are
 missing joins the history at the refresh that finds them, and so does an encrypted backup left out for
 want of its key once a secret holds it, and a file read again once it is whole; a file removed between
@@ -1172,7 +1204,8 @@ was written between the two states, or allocated or freed), `schema_events` (its
 `est_pages` (about how many pages it differs by: a reload's both states'; NULL, with why in `reason`, when its pages
 could not be listed) and, under `recovery := true`, `status` and
 `reason`: whether recovery makes it exact in each state it is read in (`recovered`, `unrecoverable`,
-`not_recovered`, or `unknown` when rows of aborted transactions may be read), and why. A table with neither row changes nor events is not listed. No row is decoded: the pages
+`not_recovered`, or `unknown` when rows of aborted transactions may be read, or when changes may be in a data file
+one of the backups leaves out), and why. The `reason` of a file left out is given without `recovery` too. A table with neither row changes nor events is not listed. No row is decoded: the pages
 both states list are read for their headers only -- a differential's own when it lies over the older state's full --
 and a page that one state lists and the other does not counts too; under recovery so does a table the newer state's
 log tail holds records of, and one the older state's does when its recovery may have rewritten pages a later copy

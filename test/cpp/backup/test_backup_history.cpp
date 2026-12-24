@@ -227,6 +227,36 @@ int main() {
 			  "a file differential left out of the history, its files named");
 		Check(BackupTypeName(fg2.set) == "file differential" && BackupTypeName(whole.set) == "differential",
 			  "a file differential named as HEADERONLY's type 6");
+		// Spec 101 E11: with no whole full among the files, a backup that carries the primary file is a state; one that
+		// does not has no catalog, and is none.
+		auto partial = Backup("partial.bak", BackupKind::Full, 40, At(50), 9);
+		partial.set.type_letter = 'P';
+		partial.set.files = {file(1, "db", "PRIMARY", true), file(3, "db_fg2", "fg2", false)};
+		auto only = Backup("fg2.bak", BackupKind::Full, 41, At(51), 10);
+		only.set.type_letter = 'F';
+		only.set.files = {file(1, "db", "PRIMARY", false), file(3, "db_fg2", "fg2", true)};
+		auto parts = BuildHistory({partial, only});
+		Check(parts.versions.size() == 1 && parts.Last(parts.versions[0]).paths.front() == "partial.bak" &&
+				  Reason(parts, "fg2.bak").find("without the primary data file it holds no catalog of its tables") !=
+					  std::string::npos,
+			  "a partial backup is a state where no whole full is, a filegroup's without the primary file is not");
+		Check(BackupTypeName(partial.set) == "partial" && BackupTypeName(only.set) == "file",
+			  "HEADERONLY's types 7 and 4 named");
+		auto beside = BuildHistory({Backup("full1.bak", BackupKind::Full, 10, At(0), 1), partial});
+		Check(beside.versions.size() == 1 && beside.Last(beside.versions[0]).paths.front() == "full1.bak" &&
+				  !Reason(beside, "partial.bak").empty(),
+			  "after a whole full a partial backup is left out");
+		auto before = BuildHistory({partial, Backup("full2.bak", BackupKind::Full, 50, At(59), 11)});
+		Check(before.versions.size() == 2 && before.skipped.empty(),
+			  "a full that comes later takes no partial version away");
+		auto elsewhere = BuildHistory({partial, Backup("b.bak", BackupKind::Full, 5, At(1), 2, 0, 1, 8)});
+		Check(elsewhere.versions.size() == 1 && elsewhere.Last(elsewhere.versions[0]).paths.front() == "partial.bak",
+			  "another database's full is none of this one's");
+		auto every = Backup("every.bak", BackupKind::Full, 30, At(45), 12);
+		every.set.type_letter = 'P';
+		every.set.files = {file(1, "db", "PRIMARY", true), file(3, "db_fg2", "fg2", true)};
+		Check(BuildHistory({every, partial}).versions.size() == 2,
+			  "a partial backup of every file leaves no later one out");
 	}
 	{
 		// Two databases among the files: the newest full's is the history's; a refresh keeps it when a full of

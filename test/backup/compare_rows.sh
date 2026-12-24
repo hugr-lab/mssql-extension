@@ -58,8 +58,8 @@ OVERLAYS_2025="${OVERLAYS_2025-vector_over json_over sets_zstd_over}"
 # a later full, another database's, and every pair of one file.
 QUIET_SETS="${QUIET_SETS-sets_plain_1 sets_plain_4 sets_comp_1 sets_stripe_1}"
 # Kinds of table no other fixture holds (table_kinds) on every version, its tables compared whole (WHOLE, WHOLE_2022), and
-# pages under TORN_PAGE_DETECTION (torn_page).
-QUIET_KINDS="${QUIET_KINDS-table_kinds_full torn_plain torn_full}"
+# pages under TORN_PAGE_DETECTION (torn_page), the whole backups beside the partial ones (partial).
+QUIET_KINDS="${QUIET_KINDS-table_kinds_full torn_plain torn_full pa_full pa_full_2 pa_full_3}"
 OVERLAYS_SETS="${OVERLAYS_SETS-sets_plain_over sets_comp_over sets_stripe_over}"
 # Tables a quiet set must compare whole (set=schema.table,...): listed, not skipped, no column left out -- the
 # version-gated cells a fixture exists for fail if they become unreadable, not pass with the rest (the review of #793).

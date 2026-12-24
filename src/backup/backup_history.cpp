@@ -106,7 +106,7 @@ static std::vector<HistoryFamily> WithoutCopies(std::vector<HistoryFamily> &all,
 }
 
 //! Why a backup set's families (`group`, by sequence number) are no backup of the history, or "": a
-//! stripe not all here, a backup that leaves data files out.
+//! stripe not all here, a backup without the primary data file.
 static std::string WhyNoState(const std::vector<HistoryFamily> &group) {
 	const auto &first = group.front();
 	bool whole = first.set.family_count == group.size();
@@ -118,7 +118,7 @@ static std::string WhyNoState(const std::vector<HistoryFamily> &group) {
 		return "a backup striped over " + std::to_string(first.set.family_count) + " files, " +
 			   std::to_string(group.size()) + " of them among the files";
 	}
-	return first.set.NotWholeDatabase();
+	return first.set.NoCatalog();
 }
 
 //! One backup per backup set GUID, its families by sequence number, into `history.backups`; what is no
@@ -189,6 +189,34 @@ static void KeepOneDatabase(BackupHistory &history, const BackupHistory *previou
 		}
 		history.skipped.push_back({b.Name(), "a backup of another database (" + b.set.database_name +
 												 "): the history is " + history.database_name + "'s"});
+	}
+	history.backups = std::move(kept);
+}
+
+//! Spec 101 E11: a backup that leaves data files out is a state only before the first full backup of the database: past
+//! it the history's states are whole ones. (A partial backup that carries every file is no such full: a filegroup may
+//! be made read-only and left out of the next.) By the states' order, so a full that comes later takes no version away.
+static void LeavePartialsOut(BackupHistory &history) {
+	const HistoryBackup *first = nullptr;
+	for (const auto &b : history.backups) {
+		const bool parts = b.set.type_letter == 'P' || b.set.type_letter == 'F';
+		if (b.set.kind == BackupKind::Full && !parts && b.set.NotWholeDatabase().empty() &&
+			(!first || StateBefore(b.set, first->set))) {
+			first = &b;
+		}
+	}
+	if (!first) {
+		return;
+	}
+	const BackupSetHeader whole = first->set;
+	std::vector<HistoryBackup> kept;
+	for (auto &b : history.backups) {
+		const std::string why = b.set.kind == BackupKind::Log ? "" : b.set.NotWholeDatabase();
+		if (why.empty() || StateBefore(b.set, whole)) {
+			kept.push_back(std::move(b));
+		} else {
+			history.skipped.push_back({b.Name(), why});
+		}
 	}
 	history.backups = std::move(kept);
 }
@@ -328,6 +356,7 @@ BackupHistory BuildHistory(std::vector<HistoryFamily> families, const BackupHist
 	const std::string first_path = families.empty() ? std::string() : families.front().path;
 	AddBackups(families, history);
 	KeepOneDatabase(history, previous);
+	LeavePartialsOut(history);
 	AddVersions(history);
 	if (history.versions.empty()) {
 		// The database named when the history has one and backups of another were left out (a refresh).

@@ -319,8 +319,9 @@ private:
 //! A table's base rowsets' allocation units (index 0, a heap, or 1, its clustered index: in-row,
 //! row-overflow and LOB): what its scan reads, what its status is over. A clustered columnstore's: its columnstore
 //! rowsets, delta stores and delete bitmaps, not the mapping index beside its B-tree indexes (spec 089 PR 1d); every
-//! unit of one its catalog does not describe.
-std::vector<uint64_t> BaseUnitsOf(const CatalogTable &table);
+//! unit of one its catalog does not describe. Spec 101 E11: a partition whose rows the backup leaves out is no part of
+//! what is read of a table with others, so of none of it but `with_left_out` -- whether the log changed them.
+std::vector<uint64_t> BaseUnitsOf(const CatalogTable &table, bool with_left_out = false);
 //! FuzzinessOf over `table`'s BaseUnitsOf.
 TableFuzziness FuzzinessOf(const FuzzySummary &summary, const CatalogTable &table, const PageStore &pages,
 						   const UnitRecords &records, uint64_t page_budget = 0,

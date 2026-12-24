@@ -514,7 +514,10 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		// is not there): their records are read without names or effects.
 		const BackupKind kind = state->opened.backup->Headers().Set().kind;
 		// A differential over its full -- diff :=, an attached one, a history's version -- is an overlay.
-		if (kind == BackupKind::Full || (kind == BackupKind::Differential && state->opened.backup->Base())) {
+		// Nor a full with no primary data file (spec 101 E11: a filegroup's): its log is read, with no names.
+		const bool has_catalog = state->opened.backup->Headers().Set().NoCatalog().empty();
+		if (has_catalog &&
+			(kind == BackupKind::Full || (kind == BackupKind::Differential && state->opened.backup->Base()))) {
 			state->catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), diff, data.at);
 			state->headers = state->catalog->headers;
 			state->owners = OwnersOf(state->catalog->Model());

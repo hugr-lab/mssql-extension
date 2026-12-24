@@ -1351,6 +1351,63 @@ under this Mac's emulation); 2017's is committed.
 
 A column encrypted in place (`ALTER COLUMN` with a secure enclave) is not measured.
 
+## E11 -- backups that leave data files out, as built (2026-12-24, SQL Server 2017, 2019, 2022, 2025)
+
+Fixture `partial` (`test/backup/gen/partial.sql`): PRIMARY, `fg_rw` of two files, the read-only `fg_ro`; tables in each,
+over all three (partitioned, rowstore and columnstore), and with their LOBs or an index in another.
+
+**What the backup says of itself.**
+
+- The type letter (SCIN +87): `F` / `G` a file or filegroup backup and its differential, `P` / `Q` a partial one's:
+  HEADERONLY's 4, 6, 7, 8. A partial backup that names the read-only filegroups too carries every file and is still `P`.
+- A file's SFIN flags (+8): 0x4 it is here (IsPresent), **0x40 it is read-only**; the LSN it is read-only since at **+274**
+  (ReadOnlyLSN), 0 for a read-write file. A log backup's SFINs say every file is present.
+- A differential's base: SCIN +200 is the database's (its last full's), **+272** (LSN +260) this backup's own. They are
+  one for `I`; for `G` and `Q` they differ. We gave +200 for all.
+- The server refuses a partial differential whose files have different bases (3006).
+
+**Decisions.**
+
+- A backup is refused for reading only without the primary data file: the catalog is there.
+- Files left out are known to the allocation map (`AllocationMap::LeaveOut`): none of their pages is live, and a read
+  of one is a `LeftOutPageError`, which the scan treats as it does a page it cannot read (passed over, one WARNING; a
+  value there NULL; refused under `fuzzy := 'error'`).
+- A partition's rowsets lie in one filegroup, so the file of a unit's first IAM page says whether its rows are here
+  (`CatalogPartition::left_out`). A table with no partition here is listed with `decodable` false and the reason.
+- A log version takes the files left out from the state it starts from, not from the log backup.
+- The status of a table some of whose partitions are here is over those alone. The log's records of the others need no
+  page: a backup of PRIMARY taken while a transaction was open on `fg_rw` recovers its tables.
+- `mssql_backup_tables` says so for any table with rows or off-row values in such files, or that may have (another file
+  of its filegroup is left out): `rows_left_out`, and the reason. `fuzzy := 'error'` refuses it whatever the query
+  reads, 'ignore' reads what is here and says nothing.
+- `mssql_backup_apply` does not apply such a table: named in `tables_skipped`, the lake's rows kept. Compared with the
+  part a backup has, the rest would be deleted (found by review; `ducklake_apply_partial`).
+- Changes: partitions either state leaves out are compared in neither, with a WARNING. They are told by rowset; with one
+  left out, every rowset only one state has is passed over too, or the rows of a partition rebuilt, or merged into the
+  one left out, would read as deleted (`t_moved`, `t_merged`), those of a SPLIT as inserted. A row an UPDATE of its
+  partitioning column moved across that cut still does (review of #912, `t_cross`): `table_changes` says that rows may be,
+  under every `fuzzy`, and `changed_tables` lists the table with `status` 'unknown' and the partitions in `reason`. Not
+  where both states leave the same partitions out, read-only since one LSN: nothing moved. A value in a file either
+  state leaves out is told by its pointer in both. A value changed off row in a read-write file both leave out, its row
+  untouched, is not seen: said in a WARNING. A table that may have pages in a left-out file of a filegroup carried in
+  part is refused by name when a listing meets one. A file both states leave out,
+  read-only since one LSN, holds the same pages in both, so its tables are not listed as changed; any other file left
+  out makes its tables listed with `est_pages` NULL and why. A value in such a file is compared by its pointer.
+- In a history, such a backup is a version unless a full backup of the database (`D`) is before it. A full that comes
+  later takes no version away, nor does another database's. A partial backup of every file is no such full.
+
+**Compared** on the four versions, every table of the fixture: the partial with all files equal to the full; each
+other backup's carried tables, partitions and rows equal to the whole backup's at the same point, the partial with its
+differential, the log version and the two taken under an open transaction among them; the row changes between the
+three points equal in number to those between the three fulls.
+
+**Not compared with `RESTORE … WITH PARTIAL`**, nor measured: a TDE or striped partial backup, a file of a filegroup
+left out under a log version, a filegroup made read-write again between two states, a read-only FILESTREAM
+filegroup left out (its tables are marked by the container's absent flag, tested on a full's copy with the flag
+cleared), a SPLIT of a partition left out, a PRIMARY filegroup of several files
+of which some are left out (refused by name if a catalog page is there). The oracle lane compares the whole fulls and
+every set's header and log; the comparison above was made by hand, and `mssql_backup_partial.test` repeats it on 2025's.
+
 ## Plan: what is left to read (2026-12-23)
 
 Asked by the owner: every format and kind of backup read to the maximum. Sizes: S up to a day, M a few days, L more.
@@ -1361,9 +1418,9 @@ Asked by the owner: every format and kind of backup read to the maximum. Sizes: 
 |---|---|---|---|---|
 | 1 | a TDE backup during a key change | -- | **done, E7** | S |
 | 2 | ZSTD + TDE + `WITH ENCRYPTION` | refused: flags word `0xAF` not seen (087 E4c) | a sample from 2025, admit it, a fixture | S |
-| 3a | a partial backup alone | refused whole; `mssql_backup_info` only | read the tables of the filegroups it carries, list the others with the reason | M |
-| 3b | a partial backup with the read-only filegroups' and a differential | refused | the database put together from its parts | M |
-| 3c | file / filegroup backups and their differentials in a history | left out with a WARNING | over a full, brought to one point by the logs | L |
+| 3a | a partial backup alone | -- | **done, E11** (its differential and logs too) | M |
+| 3b | a partial backup with the read-only filegroups' | the read-only filegroups' tables not read | the database put together from its parts | M |
+| 3c | file / filegroup backups and their differentials in a history | left out with a WARNING beside a full; without the primary file refused | over a full, brought to one point by the logs | L |
 | 4 | a columnstore's log versions under ADR | not checked | a fixture with logs, compared with `RESTORE` | M |
 
 **Stage 2 -- proposed:**
@@ -1388,8 +1445,8 @@ to 2016 for item 5, and their full-text files. The first samples came the same d
 by its documentation: to be checked, then named in its error.
 
 **Order:** 2; 3a, 3b, 3c; 4 (agreed with spec 090's session); the Windows samples as they come, with item 5; 6 to 8.
-**Open for the owner:** whether item 5 is in the release, and whether a partial backup lists the tables it does not carry
-(proposed: yes to both).
+**Open for the owner:** whether item 5 is in the release (proposed: yes). A partial backup lists the tables it does not
+carry (E11, as proposed).
 
 ## Tasks
 
