@@ -203,3 +203,48 @@ statement error
 SELECT count(*) FROM mssql_backup_scan('{TEST_DIR}/filestream_left_out.bak', 'dbo', 'docs', fuzzy := 'error');
 ----
 which the backup leaves out
+
+# --- the container supplied by another backup (spec 101 E12) ---
+
+# Copies of the full with their trailer changed: `rest` a partial backup (P) without the read-only container, row 7's
+# file by another name in it; `store` the FILESTREAM filegroup's own backup (F), another set, the primary file not in it.
+# No page of a data file is in `store`: the version it completes reads.
+statement ok
+CREATE MACRO put(c, n, b) AS c[1:n] || b || c[(n + octet_length(b) + 1):];
+
+statement ok
+COPY (SELECT put(put(put(put(content, 8487077, 'P'::BLOB), 8490060, '\xC0'::BLOB), 8490326, '\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00'::BLOB),
+    6902004, '\x2D\x00\x30\x00\x39\x00\x39\x00\x39\x00'::BLOB) AS c
+    FROM read_blob('test/data/backup/filestream/filestream_full.bak')) TO '{TEST_DIR}/filestream_rest.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT put(put(put(put(put(content, 8487077, 'F'::BLOB), 8487898, '\x80'::BLOB), 8490060, '\xC4'::BLOB), 8490326,
+    '\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00'::BLOB), 8292, '\x38'::BLOB) AS c
+    FROM read_blob('test/data/backup/filestream/filestream_full.bak')) TO '{TEST_DIR}/filestream_store.bak' (FORMAT blob);
+
+query II
+SELECT id, octet_length(doc) FROM mssql_backup_scan('{TEST_DIR}/filestream_rest.bak', 'dbo', 'docs') WHERE id IN (5, 7) ORDER BY id;
+----
+5	9000
+7	NULL
+
+query II
+SELECT snapshot_id, list_transform(part_files, lambda x: parse_filename(x))
+FROM mssql_backup_snapshots(['{TEST_DIR}/filestream_rest.bak', '{TEST_DIR}/filestream_store.bak']);
+----
+1	[filestream_store.bak]
+
+query IIT
+SELECT id, octet_length(doc), md5(doc) FROM mssql_backup_scan(['{TEST_DIR}/filestream_rest.bak', '{TEST_DIR}/filestream_store.bak'],
+    'dbo', 'docs', version := 1) WHERE id IN (5, 7) ORDER BY id;
+----
+5	9000	8e5a0a1c9030924eab88db968090079c
+7	17	408c124b8f590d983fc1633f5b4074a7
+
+query III
+SELECT table_name, decodable, rows_left_out FROM mssql_backup_tables(['{TEST_DIR}/filestream_rest.bak', '{TEST_DIR}/filestream_store.bak'],
+    version := 1) WHERE type = 'U' ORDER BY 1;
+----
+docs	true	false
+files	true	false
+ordinary	true	false

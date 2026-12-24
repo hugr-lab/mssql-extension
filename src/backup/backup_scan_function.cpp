@@ -1345,7 +1345,7 @@ static uint64_t SweepAfter(ClientContext &context, const ScanBindData &data, con
 		return 0;
 	}
 	const PageIndex &index = data.catalog->pages->index;
-	if (index.Base()) {
+	if (index.Base() || index.HasParts()) {
 		return 0;
 	}
 	uint64_t bytes = 0;

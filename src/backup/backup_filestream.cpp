@@ -105,10 +105,21 @@ void FileStreams::PiecesOf(const FileStreamName &name, size_t &begin, size_t &en
 	}
 }
 
+bool FileStreams::Has(const FileStreamName &name) const {
+	size_t begin, end;
+	PiecesOf(name, begin, end);
+	return begin != end || (base_ && base_->Has(name));
+}
+
 bool FileStreams::Find(const FileStreamName &name, uint64_t &size, std::string &why) const {
 	size_t begin, end;
 	PiecesOf(name, begin, end);
 	if (begin == end) {
+		for (const auto *part : parts_) {
+			if (!(base_ && base_->Has(name)) && part->Has(name)) {
+				return part->Find(name, size, why);
+			}
+		}
 		if (base_) {
 			return base_->Find(name, size, why);
 		}
@@ -143,6 +154,14 @@ bool FileStreams::Find(const FileStreamName &name, uint64_t &size, std::string &
 void FileStreams::Read(const FileStreamName &name, const std::function<void(const uint8_t *, size_t)> &data) const {
 	size_t begin, end;
 	PiecesOf(name, begin, end);
+	if (begin == end) {
+		for (const auto *part : parts_) {
+			if (!(base_ && base_->Has(name)) && part->Has(name)) {
+				part->Read(name, data);
+				return;
+			}
+		}
+	}
 	if (begin == end && base_) {
 		base_->Read(name, data);
 		return;

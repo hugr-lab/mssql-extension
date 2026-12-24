@@ -38,7 +38,9 @@
 #include "duckdb/storage/table_storage_info.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
+#include <functional>
 #include <set>
+#include <unordered_set>
 
 namespace duckdb {
 
@@ -154,12 +156,25 @@ static std::string BackupKey(const std::string &set_guid, const std::vector<std:
 	return key;
 }
 
+static std::string PartFiles(const std::vector<uint32_t> &files) {
+	std::string text = "files=";
+	for (uint32_t file : files) {
+		text += std::to_string(file) + ",";
+	}
+	return text;
+}
+
 std::string MSSQLBackupCatalog::StateKey(const BackupHistory &history, const mssql::backup::HistoryVersion &version) {
-	auto of = [&](size_t i) {
-		const auto &b = history.backups[i];
+	auto key_of = [](const mssql::backup::HistoryBackup &b) {
 		return BackupKey(b.set.backup_set_guid.ToString(), b.paths, b.sizes, b.version_tags);
 	};
+	auto of = [&](size_t i) { return key_of(history.backups[i]); };
 	std::string key = of(version.full) + (version.IsDifferential() ? '\x1d' + of(version.diff) : std::string());
+	for (const auto &part : version.parts) {
+		// Spec 101 E12: the backups that supply its files, and which.
+		key += '\x1c' + key_of(*part.full) + (part.diff ? '\x1d' + key_of(*part.diff) : std::string());
+		key += PartFiles(part.files);
+	}
 	// Spec 090 C1: a log version's path, every step (a log version that ends where its differential base does is
 	// another state's key).
 	for (const auto log : version.logs) {
@@ -194,6 +209,11 @@ std::string MSSQLBackupCatalog::StateKey(const AttachedBackup &backup) {
 		data = data->Base().get();
 	}
 	std::string key = data->Base() ? of(*data->Base()) + '\x1d' + of(*data) : of(*data);
+	for (const auto &part : data->Parts()) {
+		const auto &supplier = *part.backup;
+		key += '\x1c' + (supplier.Base() ? of(*supplier.Base()) + '\x1d' + of(supplier) : of(supplier));
+		key += PartFiles(part.files);
+	}
 	for (auto it = logs.rbegin(); it != logs.rend(); ++it) {
 		key += '\x1e' + of(**it);
 	}
@@ -950,15 +970,26 @@ PhysicalOperator &MSSQLBackupCatalog::PlanUpdate(ClientContext &, PhysicalPlanGe
 }
 
 DatabaseSize MSSQLBackupCatalog::GetDatabaseSize(ClientContext &context) {
-	// The default version's files: its full's, and its differential's.
+	// The default version's files: its full's, and its differential's, and those of the backups that supply files to
+	// it.
 	DatabaseSize size;
 	const auto versions = VersionsOf(context);
 	const auto state = StateOf(&context, *versions, versions->default_state);
-	for (auto backup = state->backup->backup.get(); backup; backup = backup->Base().get()) {
-		for (const auto &file : backup->Headers().files) {
-			size.bytes += file.size;
+	// By path: with the cache off a full that is one part and another's base is opened twice.
+	std::unordered_set<std::string> counted;
+	std::function<void(const mssql::backup::OpenedBackup *)> add = [&](const mssql::backup::OpenedBackup *backup) {
+		for (; backup; backup = backup->Base().get()) {
+			for (const auto &file : backup->Headers().files) {
+				if (counted.insert(file.path).second) {
+					size.bytes += file.size;
+				}
+			}
+			for (const auto &part : backup->Parts()) {
+				add(part.backup.get());
+			}
 		}
-	}
+	};
+	add(state->backup->backup.get());
 	return size;
 }
 
@@ -1468,7 +1499,8 @@ MSSQLBackupCatalog::Opener OpenerOf(const std::string &catalog_name, const Wants
 			auto opened = mssql::backup::OpenAttachedBackup(
 				c, catalog_name, full, wants_schema, wants_object, over, strict_layout, layout_given, recovery, sweep,
 				versions.backups[version.full].position,
-				version.IsDifferential() ? versions.backups[version.diff].position : 1, logs, validate_cache);
+				version.IsDifferential() ? versions.backups[version.diff].position : 1, logs, validate_cache,
+				mssql::backup::PartsOf(version));
 			// The files as the history read them (PR 4b's promise, from the ATTACH or the refresh, not
 			// from the version's open).
 			mssql::backup::CheckVersionFiles(*opened->backup, versions, version, catalog_name, true);

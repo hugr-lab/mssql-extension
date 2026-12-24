@@ -680,7 +680,7 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 				logs.push_back({history->backups[step].paths, history->backups[step].position});
 			}
 			std::shared_ptr<OpenedCatalog> catalog(
-				OpenBackupCatalog(context, full, true, CatalogScope(), diff, sets, logs, fuzzy).release());
+				OpenBackupCatalog(context, full, true, CatalogScope(), diff, sets, logs, fuzzy, PartsOf(v)).release());
 			CheckVersionFiles(*catalog->opened.backup, *history, v, "the backups \"" + paths.front() + "\"", false);
 			return catalog;
 		};
@@ -712,6 +712,10 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 				}
 				for (size_t step : v.logs) {
 					add(step);
+				}
+				for (const auto &part : PartsOf(v)) {
+					files.insert(files.end(), part.paths.begin(), part.paths.end());
+					files.insert(files.end(), part.diff.begin(), part.diff.end());
 				}
 			}
 			ByteSource::OpenSideBySide(context, files);

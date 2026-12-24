@@ -257,6 +257,80 @@ int main() {
 		every.set.files = {file(1, "db", "PRIMARY", true), file(3, "db_fg2", "fg2", true)};
 		Check(BuildHistory({every, partial}).versions.size() == 2,
 			  "a partial backup of every file leaves no later one out");
+		// Spec 101 E12: a file left out, read-only since an LSN, is another backup's that has it since the same one.
+		auto guid = [](uint8_t n) {
+			Guid g;
+			g.bytes[0] = n;
+			return g;
+		};
+		auto old_file = [&](bool present, uint32_t read_only_since) {
+			auto f = file(3, "db_fg2", "fg2", present);
+			f.unique_id = guid(3);
+			f.read_only_lsn.vlf = read_only_since;
+			return f;
+		};
+		auto with = [&](HistoryFamily b, char letter, bool primary, DatabaseFile other) {
+			b.set.type_letter = letter;
+			b.set.files = {file(1, "db", "PRIMARY", primary), other};
+			return b;
+		};
+		auto late = with(Backup("late.bak", BackupKind::Full, 40, At(50), 9), 'P', true, old_file(false, 20));
+		auto fg = with(Backup("fg2.bak", BackupKind::Full, 41, At(51), 10), 'F', false, old_file(true, 20));
+		auto first = with(Backup("full1.bak", BackupKind::Full, 10, At(0), 1), 'D', true, old_file(true, 0));
+		auto diff =
+			with(Backup("diff.bak", BackupKind::Differential, 30, At(40), 7, 10), 'I', true, old_file(true, 20));
+		auto by_fg = BuildHistory({first, late, fg});
+		Check(by_fg.versions.size() == 2 && by_fg.skipped.empty() && by_fg.versions[0].parts.empty() &&
+				  by_fg.versions[1].parts.size() == 1 && by_fg.versions[1].parts[0].full->paths.front() == "fg2.bak" &&
+				  !by_fg.versions[1].parts[0].diff && by_fg.versions[1].parts[0].files == std::vector<uint32_t>{3},
+			  "a filegroup's backup supplies the file a partial one leaves out, which is then a version after a full");
+		diff.set.files[1].differential_base_guid = G(10);
+		auto by_diff = BuildHistory({first, late, diff});
+		Check(by_diff.versions.size() == 3 && by_diff.versions[2].parts.size() == 1 &&
+				  by_diff.versions[2].parts[0].full->paths.front() == "full1.bak" &&
+				  by_diff.versions[2].parts[0].diff && by_diff.versions[2].parts[0].diff->paths.front() == "diff.bak",
+			  "a differential over its full supplies it, the full alone having it read-write");
+		auto other_base = diff;
+		other_base.set.files[1].differential_base_guid = G(41);
+		Check(BuildHistory({first, late, other_base}).versions.size() == 2 &&
+				  !Reason(BuildHistory({first, late, other_base}), "late.bak").empty(),
+			  "nor a differential whose changes to the file are since another backup");
+		auto two_bases = diff;
+		two_bases.set.files[0].differential_base_guid = G(41);
+		Check(BuildHistory({first, late, two_bases}).versions.size() == 2 &&
+				  !Reason(BuildHistory({first, late, two_bases}), "late.bak").empty(),
+			  "nor one with another file's changes since another backup, which is not read");
+		Check(BuildHistory({first, late}).versions.size() == 1, "a full that has it read-write does not");
+		auto again = with(Backup("fg2.bak", BackupKind::Full, 41, At(51), 10), 'F', false, old_file(true, 21));
+		auto other_time = BuildHistory({first, late, again});
+		Check(other_time.versions.size() == 1 && !Reason(other_time, "late.bak").empty() &&
+				  !Reason(other_time, "fg2.bak").empty(),
+			  "nor one that has it read-only since another LSN");
+		auto recreated = old_file(true, 20);
+		recreated.unique_id = guid(4);
+		Check(BuildHistory(
+				  {first, late, with(Backup("fg2.bak", BackupKind::Full, 41, At(51), 10), 'F', false, recreated)})
+					  .versions.size() == 1,
+			  "nor one of another file under its id");
+		auto log = Backup("log.trn", BackupKind::Log, 60, At(55), 14);
+		log.set.first_lsn = L(8);
+		auto over = BuildHistory({late, fg, log});
+		Check(over.versions.size() == 2 && over.versions[1].IsLog() && over.versions[1].parts.size() == 1,
+			  "a log version has its base's");
+	}
+	{
+		// A differential whose files have different bases names none (spec 101 E12): left out, and a log backup after
+		// it has the full for its base, when the log runs from there.
+		const auto full = Backup("full.bak", BackupKind::Full, 10, At(0), 1);
+		const auto bases = Backup("bases.bak", BackupKind::Differential, 30, At(10), 5);
+		auto h = BuildHistory({full, bases, Log("log.trn", 40, At(20), 1, 8)});
+		Check(h.versions.size() == 2 && h.versions[1].IsLog() && h.versions[1].diff == HistoryVersion::NONE &&
+				  PathOf(h, h.versions[1]) == std::vector<std::string>{"log.trn"} &&
+				  Reason(h, "bases.bak").find("files have different bases") != std::string::npos,
+			  "a log backup after a differential with no base of its own is read over the full");
+		h = BuildHistory({full, bases, Log("log.trn", 40, At(20), 4, 8)});
+		Check(h.versions.size() == 1 && !Reason(h, "log.trn").empty(),
+			  "and left out when its log begins after the full's, for that differential is no base");
 	}
 	{
 		// Two databases among the files: the newest full's is the history's; a refresh keeps it when a full of

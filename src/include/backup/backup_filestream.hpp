@@ -35,6 +35,11 @@ public:
 	void SetBase(const FileStreams *base) {
 		base_ = base;
 	}
+	//! Spec 101 E12: the files of a backup that supplies a container this one leaves out: asked for a name neither this
+	//! backup nor one under it has (a name is never given to a second file). Must outlive this.
+	void AddPart(const FileStreams *part) {
+		parts_.push_back(part);
+	}
 	//! The pieces of a PH6S block of `stream`, in its order; Finish once all are added. A file carried more than once
 	//! (a log backup does so) is then one whole copy, a
 	//! stream's last (PutInOrder).
@@ -58,7 +63,10 @@ private:
 	void PiecesOf(const FileStreamName &name, size_t &begin, size_t &end) const;
 
 	std::vector<FileStreamPiece> pieces_;  // by name, then by their place in the file
+	//! Whether this backup, or one under it, has pieces of `name`.
+	bool Has(const FileStreamName &name) const;
 	const FileStreams *base_ = nullptr;
+	std::vector<const FileStreams *> parts_;
 };
 
 }  // namespace backup

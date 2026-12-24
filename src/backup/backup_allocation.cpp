@@ -247,6 +247,9 @@ bool AllocationMap::IsLive(uint16_t file, uint32_t page) const {
 		PageLocation location;
 		// This backup's own copy: under an overlay, the full's allocation pages past a file the
 		// differential's header records as smaller (a shrink) are not the database's any more.
+		if (const PageIndex *part = index_.PartOf(file)) {
+			return part->LocateOwn(file, page, location, true);	 // spec 101 E12: the backup that supplies the file
+		}
 		return index_.LocateOwn(file, page, location, true);
 	}
 	return ExtentAllocated(file, page) && (PfsByte(*f, page) & PFS_ALLOCATED) != 0;

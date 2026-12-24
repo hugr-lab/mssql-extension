@@ -1848,7 +1848,20 @@ void SetPassSweeper(PassSweeper sweeper) {
 
 bool SweepWhenWanted(const PageIndex &index, const std::vector<ExtentId> &wanted) {
 	const PassSweeper sweeper = pass_sweeper.load();
-	return sweeper && sweeper(index, wanted);
+	if (!sweeper) {
+		return false;
+	}
+	if (index.HasParts()) {
+		// Spec 101 E12: the extents of a file another backup supplies are in none of the passes a sweep reads.
+		std::vector<ExtentId> own;
+		for (const auto &extent : wanted) {
+			if (!index.Supplied(extent.file)) {
+				own.push_back(extent);
+			}
+		}
+		return sweeper(index, own);
+	}
+	return sweeper(index, wanted);
 }
 
 void PageIndex::FallBack(size_t i) const {
@@ -1871,6 +1884,9 @@ void PageIndex::FallBack(size_t i) const {
 }
 
 bool PageIndex::Locate(uint16_t file, uint32_t page, PageLocation &location, bool expected) const {
+	if (const PageIndex *part = PartOf(file)) {
+		return part->Locate(file, page, location, expected);
+	}
 	if (base_) {
 		// A differential's passes (its pass 1 ranked from its DCM, the others by their headers): what they lack is
 		// the base's.
@@ -1880,6 +1896,9 @@ bool PageIndex::Locate(uint16_t file, uint32_t page, PageLocation &location, boo
 }
 
 bool PageIndex::LocateOwn(uint16_t file, uint32_t page, PageLocation &location, bool expected) const {
+	if (const Part *part = FindPart(file)) {
+		return part->changed && part->index->Locate(file, page, location, expected);
+	}
 	if (LocateOnce(file, page, location)) {
 		return true;
 	}
@@ -2055,6 +2074,9 @@ uint64_t PageIndex::PageGroupsDecoded() const {
 }
 
 bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out, bool expected) const {
+	if (const PageIndex *part = PartOf(file)) {
+		return part->ReadPage(file, page, out, expected);
+	}
 	PageLocation at;
 	if (base_ && !LocateOnce(file, page, at)) {
 		return base_->ReadPage(file, page, out, expected);
@@ -2314,6 +2336,10 @@ bool PageIndex::PrefetchNextBlock(uint16_t file, uint32_t first, PrefetchCursor 
 }
 
 void PageIndex::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cursor) const {
+	if (const PageIndex *part = PartOf(file)) {
+		part->PrefetchExtent(file, page, cursor);
+		return;
+	}
 	const uint32_t first = page - page % PAGES_PER_EXTENT;
 	if (PrefetchNextBlock(file, first, cursor)) {
 		return;
@@ -2359,6 +2385,9 @@ void PageIndex::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cur
 }
 
 bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool expected) const {
+	if (const PageIndex *part = PartOf(file)) {
+		return part->ReadExtent(file, page, out, expected);
+	}
 	const uint32_t first = page - page % PAGES_PER_EXTENT;
 	out.copied = false;	 // until its units are whole: a throw below leaves no extent taken for read
 	out.by_next_block = false;

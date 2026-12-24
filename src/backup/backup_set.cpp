@@ -347,7 +347,8 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 			if (set.kind == BackupKind::Differential) {
 				// Its own base, HEADERONLY's DifferentialBaseGUID. +200 is the database's last full, another set where
 				// the files were backed up by themselves since (FILEGROUP, READ_WRITE_FILEGROUPS; not COPY_ONLY):
-				// RESTORE refuses the differential over that full (3136, measured on 2017 and 2022).
+				// RESTORE refuses the differential over that full (3136, measured on 2017 and 2022). Both are zero, as
+				// HEADERONLY's are NULL, where its files have different bases (each file's own is in its SFIN; E12).
 				set.differential_base_guid = ReadGuid(record, 272);
 				set.differential_base_lsn = ReadLsn(record, 260);
 			}
@@ -379,6 +380,7 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 			f.max_size_bytes = record.U64(86);
 			f.create_lsn = ReadLsn(record, 138);
 			f.unique_id = ReadGuid(record, 186);
+			f.differential_base_guid = ReadGuid(record, 170);
 			if ((record.U32(8) & SFIN_READ_ONLY) != 0 && length >= SFIN_READ_ONLY_LSN_AT + 10) {
 				f.read_only_lsn = ReadLsn(record, SFIN_READ_ONLY_LSN_AT);
 			}

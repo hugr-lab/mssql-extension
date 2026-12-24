@@ -85,6 +85,9 @@ struct DatabaseFile {
 	//! Spec 101 E11: a file of a read-only filegroup (SFIN flag 0x40 at +8, FILELISTONLY's IsReadOnly), and since when
 	//! (its ReadOnlyLSN, +274): no page of it was written after that LSN. Zero for a read-write file.
 	Lsn read_only_lsn;
+	//! In a differential, the backup set the file's pages are changes since (FILELISTONLY's DifferentialBaseGUID, +170;
+	//! 2017 and 2022): not always the set's own base, as a filegroup backup that is not copy-only becomes its files'.
+	Guid differential_base_guid;
 	//! Spec 087 D10: FILELISTONLY's TDEThumbprint -- an SFIN of a TDE database's data file carries its DEK as the
 	//! boot page does (E4c, 2025): u32 20 at +452, the certificate's thumbprint at +456, u32 the wrapped length
 	//! at +476, the wrapped DEK from +480. Read in clear in an uncompressed backup (a compressed one's SFIN is
@@ -167,7 +170,7 @@ struct BackupSetHeader {
 	//! whose data file is gone, measured on 2025: chain_damaged's cdm_tail). Read like any other: spec 090 C4b-2.
 	bool is_damaged = false;
 	bool has_incomplete_metadata = false;
-	//! A differential's base; zero for any other backup.
+	//! A differential's base; zero for any other backup, and when its files have different ones.
 	Lsn differential_base_lsn;
 	Guid differential_base_guid;
 	//! The trailer's files: what the page reader reads (marked_removed ones included).

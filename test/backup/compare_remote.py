@@ -171,10 +171,13 @@ def statements(local):
             position = positions.get(name, 1)
             at_set = f", position := {position}" if position != 1 else ""
             out.append((f"info {sub}{name}", f"SELECT * FROM mssql_backup_info({listed}{at_set})"))
-            info = db.query(at(f"SELECT backup_type FROM mssql_backup_info({listed}{at_set})", local))
+            info = db.query(at(f"SELECT backup_type, differential_base_guid::VARCHAR AS base "
+                               f"FROM mssql_backup_info({listed}{at_set})", local))
             kind = info[0]["backup_type"] if isinstance(info, list) and info else None
             if kind in ("full", "partial"):
                 fulls.append((name, listed, at_set))
+            elif kind in ("differential", "partial differential") and info[0]["base"] is None:
+                pass  # its files have different bases: not read over any one full (spec 101 E12)
             elif kind in ("differential", "partial differential"):
                 diffs.append((name, listed, f", diff_position := {position}" if position != 1 else ""))
             elif kind is None:

@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -523,6 +524,9 @@ public:
 	//! its base's.
 	uint64_t PageCapacity() const {
 		uint64_t pages = base_ ? base_->PageCapacity() : 0;
+		for (const auto &part : parts_) {
+			pages += part.second.index->PageCapacity();
+		}
 		for (const auto &p : passes_) {
 			pages += p.data_length / 8192;
 		}
@@ -537,6 +541,30 @@ public:
 	}
 	const PageIndex *Base() const {
 		return base_;
+	}
+	//! Spec 101 E12: a data file this backup leaves out, whose pages another backup supplies: every page of it is read
+	//! through that one's index (its own keys and passes), none through this one's or its base's. `changed`: the base
+	//! has the file otherwise (carries it, or leaves it out read-only since another LSN), so its pages are this state's
+	//! own (LocateOwn), candidates of a change; else the file is as the base has it. The part must outlive this index.
+	struct Part {
+		const PageIndex *index = nullptr;
+		bool changed = false;
+	};
+	void SetParts(std::map<uint16_t, Part> parts) {
+		parts_ = std::move(parts);
+	}
+	//! The index that supplies file `file`, or null: this backup's own passes, over its base's.
+	const PageIndex *PartOf(uint16_t file) const {
+		const Part *part = FindPart(file);
+		return part ? part->index : nullptr;
+	}
+	//! Whether this index or one under it reads a file through another backup's.
+	bool HasParts() const {
+		return !parts_.empty() || (base_ && base_->HasParts());
+	}
+	//! PartOf, down the bases a page not carried is read from.
+	bool Supplied(uint16_t file) const {
+		return PartOf(file) || (base_ && base_->Supplied(file));
 	}
 	//! This index's own passes (not its base's). Its `map` is the pass's only while it is not
 	//! Searched(): a search that gives up replaces it.
@@ -660,6 +688,14 @@ private:
 	uint8_t key_flag_ = 0;	// 0: not known, a page's checksum alone tells
 	bool verify_checksums_ = false;
 	const PageIndex *base_ = nullptr;
+	const Part *FindPart(uint16_t file) const {
+		if (parts_.empty()) {
+			return nullptr;
+		}
+		auto part = parts_.find(file);
+		return part == parts_.end() ? nullptr : &part->second;
+	}
+	std::map<uint16_t, Part> parts_;
 };
 
 //! Spec 097 task 6: the DuckDB layer's automatic sweep of `index`'s sweepable passes that SweepWanted(`wanted`), where
