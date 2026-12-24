@@ -55,14 +55,24 @@ public:
 	//! `files`: the containers' (AddContainerFiles, every family's); `root`: the boot page's GUID.
 	InMemoryTables(ContainerFiles files, const std::string &root, const InMemoryLog &log, const InMemoryPoll &poll);
 	//! Spec 101 part 2 step B-3: a log version's -- `below`, the version before it, and what its log backup's log did.
-	//! A log backup carries no checkpoint file, so the checkpoint stays the path's full's or differential's.
+	//! A log backup carries no checkpoint file, so the checkpoint stays the path's full's or differential's. What the
+	//! log does not change is `below`'s own, held once for the whole path.
 	InMemoryTables(const InMemoryTables &below, const InMemoryLog &log, const InMemoryPoll &poll);
 
 	const ContainerFiles &Files() const {
-		return files_;
+		return checkpoint_->files;
 	}
-	const CheckpointRoot &Root() const {
-		return root_;
+	//! The checkpoint's files, as its root lists them.
+	const std::vector<CheckpointFileEntry> &RootFiles() const {
+		return checkpoint_->entries;
+	}
+	//! Every transaction at or below it is in the checkpoint's files.
+	uint64_t UpperTs() const {
+		return checkpoint_->upper_ts;
+	}
+	//! The checkpoint's tables, with the logs' changes.
+	const std::vector<CheckpointTable> &Tables() const {
+		return *tables_;
 	}
 	//! Whether RESTORE applies the records of commit timestamp `ts`: past the checkpoint, its transaction committed.
 	bool Applies(uint64_t ts) const {
@@ -71,34 +81,49 @@ public:
 	}
 	//! Whether the state holds what the transaction of commit timestamp `ts` did: the checkpoint's, or the logs'.
 	bool Holds(uint64_t ts) const {
-		return ts <= root_.upper_ts || Applies(ts);
+		return ts <= UpperTs() || Applies(ts);
 	}
 	//! The logs read: one, or a log version's path's.
 	size_t Logs() const {
-		return changed_.size();
+		return logs_.size();
 	}
 	//! The commit timestamps log `log`'s records carry, the lowest and the highest (the first above the second: none).
 	const std::pair<uint64_t, uint64_t> &LogRange(size_t log) const {
-		return ranges_.at(log);
+		return logs_.at(log)->range;
 	}
 	//! Whether these logs commit a transaction `older` holds open, its records in a log of both.
 	bool CommitsOpenOf(const InMemoryTables &older) const;
 	//! The checkpoint's root, by its GUID: two states of one root hold one set of checkpoint files.
 	const std::string &RootGuid() const {
-		return root_guid_;
+		return checkpoint_->guid;
 	}
 	//! Whether log `log` may change any of `xtp_ids`' rows.
 	bool LogChanges(size_t log, const std::set<uint32_t> &xtp_ids) const;
 	//! Table `object_id`'s versions, the current one first (CheckpointRoot::Versions); empty when it has none -- a
 	//! table dropped in the tail, or a database whose root does not list it.
 	std::vector<const CheckpointTable *> Versions(int32_t object_id) const {
-		return root_.Versions(object_id);
+		return VersionsOf(*tables_, object_id);
 	}
 	//! Whether the tail dropped it: it has no version now, and had one.
 	bool Dropped(int32_t object_id) const;
-	uint64_t MemoryBytes() const;
+	//! What it holds of its own: not what it shares with the version below it, which counts that.
+	uint64_t MemoryBytes() const {
+		return bytes_;
+	}
 
 private:
+	//! The path's full's or differential's checkpoint, one for all its versions.
+	struct Checkpoint {
+		ContainerFiles files;
+		std::string guid;
+		uint64_t upper_ts = 0;
+		std::vector<CheckpointFileEntry> entries;
+	};
+	//! What a log's records name.
+	struct LogSummary {
+		std::set<uint32_t> changed;						// the tables
+		std::pair<uint64_t, uint64_t> range{~0ULL, 0};	// the commit timestamps
+	};
 	//! What one transaction did that matters to the tables.
 	struct Transaction {
 		uint64_t ts = 0;
@@ -113,17 +138,17 @@ private:
 		std::set<uint32_t> inserted;
 	};
 	void ReadLog(const InMemoryLog &log, const InMemoryPoll &poll);
-	void Apply(const Transaction &transaction);
+	//! `tables`: the state's own copy, made at the log's first change of one.
+	void Apply(const Transaction &transaction, std::shared_ptr<std::vector<CheckpointTable>> &tables);
 
-	ContainerFiles files_;
-	CheckpointRoot root_;  // the checkpoint's, its tables with the tail's changes
+	std::shared_ptr<const Checkpoint> checkpoint_;
+	std::shared_ptr<const std::vector<CheckpointTable>> tables_;
 	//! The commit timestamps past the checkpoint whose transactions the logs commit, as runs: first -> last.
 	std::map<uint64_t, uint64_t> applied_;
 	//! By transaction id, those with no commit yet: the next log backup's may hold it.
-	std::map<uint64_t, Transaction> open_;
-	std::vector<std::set<uint32_t>> changed_;			 // by log: the tables its records name
-	std::vector<std::pair<uint64_t, uint64_t>> ranges_;	 // by log
-	std::string root_guid_;
+	std::map<uint64_t, std::shared_ptr<const Transaction>> open_;
+	std::vector<std::shared_ptr<const LogSummary>> logs_;
+	uint64_t bytes_ = 0;
 };
 
 //! Where the values stored off row lie: a block of a checkpoint file, or a LOP_HK record, and the handles in it. The
@@ -216,7 +241,7 @@ private:
 	void IndexFile(const CheckpointFileEntry &entry) const;
 	//! Whether a checkpoint file's row or piece is the checkpoint's: one past it is the tail's to give.
 	bool InCheckpoint(uint64_t begin_ts) const {
-		return begin_ts <= tables_->Root().upper_ts;
+		return begin_ts <= tables_->UpperTs();
 	}
 	bool Ended(const RowVersion &version) const;
 

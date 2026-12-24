@@ -174,15 +174,19 @@ struct CheckpointFileEntry {
 	std::string partner;
 };
 
+//! The versions of table `object_id` whose rows are the table's, the current one first: an ALTER that rewrote nothing
+//! leaves the rows before it under the version before it. Empty when `tables` has no such table.
+std::vector<const CheckpointTable *> VersionsOf(const std::vector<CheckpointTable> &tables, int32_t object_id);
+
 struct CheckpointRoot {
 	//! Every transaction at or below it is in the checkpoint's files; the log's later ones are not.
 	uint64_t upper_ts = 0;
 	std::vector<CheckpointTable> tables;
 	std::vector<CheckpointFileEntry> files;
 
-	//! The versions of table `object_id` whose rows are the table's, the current one first: an ALTER that rewrote
-	//! nothing leaves the rows before it under the version before it. Empty when the root has no such table.
-	std::vector<const CheckpointTable *> Versions(int32_t object_id) const;
+	std::vector<const CheckpointTable *> Versions(int32_t object_id) const {
+		return VersionsOf(tables, object_id);
+	}
 };
 
 //! 16 bytes of a GUID as SQL Server writes it: "C2476820-206A-413B-B6A0-890ED28167CD".

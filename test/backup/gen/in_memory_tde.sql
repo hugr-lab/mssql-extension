@@ -99,3 +99,43 @@ GO
 BACKUP DATABASE bak_in_memory_tde TO DISK = '$(DIR)/in_memory_tde_rotated.bak' WITH FORMAT, INIT, NO_CHECKSUM,
 	NO_COMPRESSION, NAME = 'in_memory_tde_rotated';
 GO
+-- Spec 101 part 2 step B-3: log backups over a full of their own, one as the log lies on disk, encrypted, one compressed:
+-- the versions in_memory_tde_c_log1 and _log2. The log before them is thrown away: _log1 would carry all of it.
+BACKUP LOG bak_in_memory_tde TO DISK = 'NUL';
+BACKUP DATABASE bak_in_memory_tde TO DISK = '$(DIR)/in_memory_tde_c_full.bak' WITH FORMAT, INIT, CHECKSUM, COMPRESSION,
+	NAME = 'in_memory_tde_c_full';
+GO
+USE bak_in_memory_tde;
+GO
+UPDATE dbo.m SET v = v + 1, s = CONCAT(s, N'é') WHERE id BETWEEN 21 AND 30;
+DELETE dbo.m WHERE id BETWEEN 1021 AND 1030;
+INSERT dbo.m VALUES (300, 3000, REPLICATE(CONVERT(nvarchar(max), N'z'), 9000));
+INSERT dbo.d VALUES (300, 3000);
+GO
+BACKUP LOG bak_in_memory_tde TO DISK = '$(DIR)/in_memory_tde_c_log1.trn' WITH FORMAT, INIT, NO_CHECKSUM, NO_COMPRESSION,
+	NAME = 'in_memory_tde_c_log1';
+GO
+UPDATE dbo.m SET s = NULL WHERE id = 300;
+DELETE dbo.m WHERE id = 201;
+INSERT dbo.m VALUES (301, 3010, N'last');
+GO
+BACKUP LOG bak_in_memory_tde TO DISK = '$(DIR)/in_memory_tde_c_log2.trn' WITH FORMAT, INIT, CHECKSUM, COMPRESSION,
+	NAME = 'in_memory_tde_c_log2';
+GO
+USE master;
+GO
+-- What a RESTORE of them gives, the log backups' WITH RECOVERY: said by the server itself.
+RESTORE DATABASE bak_in_memory_tde_r FROM DISK = '$(DIR)/in_memory_tde_c_full.bak' WITH NORECOVERY,
+	MOVE 'bak_in_memory_tde' TO '/var/opt/mssql/data/imtde_r.mdf', MOVE 'bak_in_memory_tde_log' TO '/var/opt/mssql/data/imtde_r.ldf',
+	MOVE 'bak_in_memory_tde_mo' TO '/var/opt/mssql/data/imtde_r_mo';
+RESTORE LOG bak_in_memory_tde_r FROM DISK = '$(DIR)/in_memory_tde_c_log1.trn' WITH NORECOVERY;
+RESTORE LOG bak_in_memory_tde_r FROM DISK = '$(DIR)/in_memory_tde_c_log2.trn' WITH RECOVERY;
+GO
+-- One transaction reads the memory-optimized tables of one database (41317).
+DECLARE @restored int = (SELECT CHECKSUM_AGG(CHECKSUM(id, v, CONVERT(nvarchar(4000), LEFT(s, 4000)), LEN(s))) FROM bak_in_memory_tde_r.dbo.m);
+DECLARE @source int = (SELECT CHECKSUM_AGG(CHECKSUM(id, v, CONVERT(nvarchar(4000), LEFT(s, 4000)), LEN(s))) FROM bak_in_memory_tde.dbo.m);
+IF @restored <> @source THROW 50000, 'in_memory_tde.sql: the restored rows are not the database''s', 1;
+SELECT 'restored' AS what, COUNT_BIG(*) AS n, SUM(CAST(id AS bigint)) AS ids, SUM(CAST(v AS bigint)) AS vs, SUM(LEN(s)) AS ls
+	FROM bak_in_memory_tde_r.dbo.m;
+DROP DATABASE bak_in_memory_tde_r;
+GO

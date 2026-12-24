@@ -33,6 +33,10 @@ struct InMemoryState {
 	std::function<void(uint64_t)> hold;
 };
 
+//! Whether the rows may differ between the states, by their descriptions and what each log's records name: no record or
+//! file is read. False is certain. `every` as InMemoryStep's.
+bool InMemoryRowsMayDiffer(const InMemoryState &now, const InMemoryState &before, bool every);
+
 //! The rows of one unit of one state's scan that changed.
 struct InMemoryJob {
 	bool old_side = false;	// deleted (the older state's), else inserted

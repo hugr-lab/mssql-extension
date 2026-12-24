@@ -131,12 +131,26 @@ void StageInMemoryRows(const InMemoryScan &scan, InMemoryValueReader &reader, co
 	stager.CommitColumns(count);
 }
 
+void MarkReadsForACopy(ClientContext &context) {
+	context.registered_state->GetOrCreate<ClientContextState>(READS_FOR_A_COPY);
+}
+
+static void SayOrRefuse(ClientContext &context, const std::string &what) {
+	if (context.registered_state->Get<ClientContextState>(READS_FOR_A_COPY)) {
+		throw InvalidInputException("%s: not written elsewhere as NULL", what);
+	}
+	DUCKDB_LOG_WARNING(context, "%s: read as NULL, the rows' other columns read", what);
+}
+
+void SayUnconvertedInMemory(ClientContext &context, const std::string &function, const std::string &table,
+							const std::string &column) {
+	SayOrRefuse(context, function + ": " + table + ": column " + column + ": a conversion the reader does not have");
+}
+
 void SayUnreadInMemory(ClientContext &context, const std::string &function, const std::string &table,
 					   const std::string &column) {
-	DUCKDB_LOG_WARNING(context,
-					   "%s: %s: column %s holds values of a type before its ALTER that cannot be given in its type, "
-					   "read as NULL, their rows read",
-					   function, table, column);
+	SayOrRefuse(context, function + ": " + table + ": column " + column +
+							 " holds values that cannot be given in its type (damaged, or of a type before its ALTER)");
 }
 
 std::string InMemoryRowId(const RowVersion &version) {

@@ -86,6 +86,7 @@ SELECT (SELECT count(*) FROM h.dbo.c_alter AT (VERSION => 1)),
 ----
 400	400	390	390	390	390	390	390
 
+# (Across 3 to 4 and 6 to 7 checkpoint files of the older version are merged into others: InMemoryStep's VersionsFor.)
 # What changed between a version and the next, and the last: with the older state's rows it is the newer one's.
 loop a 1 8
 
@@ -285,6 +286,37 @@ SELECT name, row_changes, status, schema_events FROM mssql_backup_changed_tables
 c_alter	false	recovered	[column_dropped, column_added]
 c_reads	true	recovered	[column_type_changed]
 d_rows	true	recovered	NULL
+
+# None that changed is left out, from a version to the next and to the last: over one checkpoint, and across two (4 and 7 have their own),
+# where a table no row of which changed may be listed too.
+foreach t c_hash c_long c_pair c_alter c_reads c_still c_schema_only
+
+loop a 1 8
+
+query I
+SELECT (SELECT count(*) FROM mssql_backup_table_changes('h', 'dbo', '{t}', start_version := {a}, end_version := {a} + 1)) = 0
+	OR (SELECT bool_or(row_changes) FROM mssql_backup_changed_tables('h', start_version := {a}, end_version := {a} + 1) WHERE name = '{t}')
+----
+true
+
+query I
+SELECT (SELECT count(*) FROM mssql_backup_table_changes('h', 'dbo', '{t}', start_version := {a}, end_version := 8)) = 0
+	OR (SELECT bool_or(row_changes) FROM mssql_backup_changed_tables('h', start_version := {a}, end_version := 8) WHERE name = '{t}')
+----
+true
+
+endloop
+
+endloop
+
+# c_still's rows never change: across a checkpoint it is listed, within one it is not; c_schema_only has none.
+query IIII
+SELECT (SELECT count(*) FROM mssql_backup_changed_tables('h', start_version := 2, end_version := 3) WHERE name = 'c_still'),
+	(SELECT count(*) FROM mssql_backup_changed_tables('h', start_version := 3, end_version := 4) WHERE name = 'c_still'),
+	(SELECT count(*) FROM mssql_backup_changed_tables('h', start_version := 6, end_version := 7) WHERE name = 'c_still'),
+	(SELECT count(*) FROM mssql_backup_changed_tables('h', start_version := 6, end_version := 7) WHERE name = 'c_schema_only')
+----
+0	1	1	0
 
 # A point in time inside imc_log2 (spec 090 C5), RESTORE's STOPAT: the transaction open across imc_log1 is committed, the
 # rows imc_log2 deletes later are still there.

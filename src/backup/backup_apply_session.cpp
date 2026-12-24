@@ -9,6 +9,7 @@
 #include "backup/backup_apply_session.hpp"
 
 #include "backup/backup_apply_steps.hpp"
+#include "backup/backup_in_memory_rows.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -60,6 +61,7 @@ ApplySession::ApplySession(ClientContext &caller)
 	for (auto *connection : {&connection_, &apart_}) {
 		Settings::Set<DefaultOrderSetting>(*connection->context, SetScope::SESSION, Value("ASC"));
 		Settings::Set<ErrorsAsJSONSetting>(*connection->context, SetScope::SESSION, Value::BOOLEAN(false));
+		MarkReadsForACopy(*connection->context);
 	}
 }
 

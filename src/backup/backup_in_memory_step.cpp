@@ -46,7 +46,74 @@ bool AnyReadsOtherwise(const std::vector<const CheckpointTable *> &before,
 	return false;
 }
 
+//! What two states' descriptions of the table say, no record read.
+struct Difference {
+	Difference(const InMemoryTables &now, int32_t now_id, const InMemoryTables &before, int32_t before_id)
+		: one_root(now.RootGuid() == before.RootGuid()) {
+		const auto newer = now.Versions(now_id);
+		const auto older = before.Versions(before_id);
+		for (const auto *version : newer) {
+			ids.insert(version->xtp_id);
+		}
+		for (const auto *version : older) {
+			// An ALTER that rewrote the rows ends no version of the table before it: that table is gone with its rows.
+			rewritten = rewritten || ids.count(version->xtp_id) == 0;
+		}
+		reads_otherwise = AnyReadsOtherwise(older, newer);
+	}
+
+	std::set<uint32_t> ids;	 // the newer state's versions
+	bool one_root;
+	bool rewritten = false;
+	bool reads_otherwise = false;
+};
+
+//! Whether a scan of the table has a unit; `past`: a checkpoint file with rows of later timestamps, or a log.
+bool AnyUnit(const InMemoryTables &tables, int32_t object_id, uint64_t past) {
+	const auto versions = tables.Versions(object_id);
+	if (versions.empty() || !versions.front()->durable) {
+		return false;
+	}
+	std::set<uint32_t> ids;
+	for (const auto *version : versions) {
+		ids.insert(version->xtp_id);
+	}
+	for (size_t log = 0; log < tables.Logs(); log++) {
+		if (tables.LogChanges(log, ids)) {
+			return true;
+		}
+	}
+	for (const auto &entry : tables.RootFiles()) {
+		if (entry.to == CHECKPOINT_NONE && entry.kind == CheckpointKind::DATA && entry.upper_ts > past) {
+			return true;
+		}
+	}
+	return false;
+}
+
 }  // namespace
+
+bool InMemoryRowsMayDiffer(const InMemoryState &now, const InMemoryState &before, bool every) {
+	const Difference difference(*now.tables, now.object_id, *before.tables, before.object_id);
+	every = every || difference.reads_otherwise;
+	if (every || difference.rewritten || !difference.one_root) {
+		return AnyUnit(*before.tables, before.object_id, 0) ||
+			   AnyUnit(*now.tables, now.object_id, every ? 0 : before.tables->UpperTs());
+	}
+	// One checkpoint: what changed is in the logs past the older state's.
+	const auto versions = now.tables->Versions(now.object_id);
+	if (versions.empty() || !versions.front()->durable) {
+		return false;
+	}
+	const bool every_log = now.tables->CommitsOpenOf(*before.tables);
+	for (size_t log = 0; log < now.logs.size(); log++) {
+		if ((every_log || !(now.logs[log].last <= before.logs.back().last)) &&
+			now.tables->LogChanges(log, difference.ids)) {
+			return true;
+		}
+	}
+	return false;
+}
 
 InMemoryStep::InMemoryStep(InMemoryState now, const InMemoryState *before, bool every, InMemoryPoll poll)
 	: now_(now.tables), poll_(poll), every_(every) {
@@ -68,16 +135,10 @@ InMemoryStep::InMemoryStep(InMemoryState now, const InMemoryState *before, bool 
 		return;
 	}
 	before_ = before->tables;
-	std::set<uint32_t> ids;
-	for (const auto *version : now_->Versions(now.object_id)) {
-		ids.insert(version->xtp_id);
-	}
-	for (const auto *version : before_->Versions(before->object_id)) {
-		// An ALTER that rewrote the rows ends no version of the table before it: that table is gone with its rows.
-		rewritten_ = rewritten_ || ids.count(version->xtp_id) == 0;
-	}
-	every_ = every_ || AnyReadsOtherwise(before_->Versions(before->object_id), now_->Versions(now.object_id));
-	one_root_ = !every_ && !rewritten_ && now_->RootGuid() == before_->RootGuid();
+	const Difference difference(*now_, now.object_id, *before_, before->object_id);
+	rewritten_ = difference.rewritten;
+	every_ = every_ || difference.reads_otherwise;
+	one_root_ = !every_ && !rewritten_ && difference.one_root;
 	InMemoryReading reading;
 	if (one_root_) {
 		reading.older = before_.get();
@@ -96,7 +157,7 @@ InMemoryStep::InMemoryStep(InMemoryState now, const InMemoryState *before, bool 
 		reading.named = true;
 	}
 	old_ = scan(*before, reading);
-	const uint64_t upper = before_->Root().upper_ts;
+	const uint64_t upper = before_->UpperTs();
 	for (size_t u = 0; u < new_->Units(); u++) {
 		const bool file = u < new_files;
 		if (every_ || !file || (!one_root_ && new_->data_[u].entry->upper_ts > upper)) {
@@ -206,7 +267,7 @@ std::unique_ptr<InMemoryUnitReader> InMemoryStep::Open(size_t job, const std::fu
 			if (now->Ended(v)) {
 				return true;
 			}
-			if (v.first > tables->Root().upper_ts) {
+			if (v.first > tables->UpperTs()) {
 				return !tables->Applies(v.first);
 			}
 			return std::binary_search(versions->sorted.begin(), versions->sorted.end(), v) != versions->live;

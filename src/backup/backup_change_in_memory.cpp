@@ -89,10 +89,7 @@ std::shared_ptr<const InMemoryStep> OpenInMemoryStep(ClientContext &context, con
 		std::make_shared<InMemoryStep>(std::move(now), compared ? &before : nullptr, every, InterruptPoll(context));
 	for (int old_side = 0; old_side < (compared ? 2 : 1); old_side++) {
 		for (const auto &column : step->Scan(old_side == 1).Unconverted()) {
-			DUCKDB_LOG_WARNING(context,
-							   "%s: %s.%s: column %s: a conversion the reader does not have: read as NULL, the rows' "
-							   "other columns read",
-							   data.function, data.schema, data.table, column);
+			SayUnconvertedInMemory(context, data.function, name, column);
 		}
 	}
 	struct Holding {
@@ -111,9 +108,8 @@ bool InMemoryMayHaveChanged(ClientContext &context, const char *function, const 
 							const CatalogTable &new_table, const OpenedCatalog &older, const CatalogTable &old_table) {
 	const std::string name = new_table.schema_name + "." + new_table.name;
 	const InMemoryState before = StateOf(context, function, name, older, old_table, {}, " (the older state)");
-	const InMemoryStep step(StateOf(context, function, name, newer, new_table, {}, " (the newer state)"), &before,
-							AnyTypeChanged(old_table, new_table), InterruptPoll(context));
-	return !step.Jobs().empty();
+	const InMemoryState now = StateOf(context, function, name, newer, new_table, {}, " (the newer state)");
+	return InMemoryRowsMayDiffer(now, before, AnyTypeChanged(old_table, new_table));
 }
 
 }  // namespace backup

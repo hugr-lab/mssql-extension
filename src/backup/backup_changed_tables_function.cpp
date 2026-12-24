@@ -525,7 +525,7 @@ void PrepareLists(ClientContext &context, ChangedTablesState &state, TableWork &
 		} catch (FormatError &e) {
 			t.unlisted = why + ": " + e.what();
 		} catch (OutOfMemoryException &) {
-			t.unlisted = why;  // more versions than memory_limit holds: it may have changed
+			t.unlisted = why;  // its checkpoint and logs do not fit memory_limit: it may have changed
 		}
 		return;
 	}

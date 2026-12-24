@@ -46,7 +46,8 @@
 # from before TDE across its encryption scan (not run by default: the lane holds no key; committed under
 # test/data/backup/tde_tail, made by its generate.sh on 2025);
 # in_memory_tde.sql, a memory-optimized table of a TDE database, a plain and a compressed full under the same sample
-# certificate, then a plain one after the DEK was regenerated and wrapped by the other (not run by default; committed under test/data/backup/in_memory_tde);
+# certificate, then a plain one after the DEK was regenerated and wrapped by the other, then a full and two log backups,
+# in_memory_tde_c_*, checked against their RESTORE (not run by default; committed under test/data/backup/in_memory_tde);
 # open_tail.sql, one transaction held open across a full and a differential (PR 5: open_tail_base, _full,
 # _diff; not run by default; committed under test/data/backup/open_tail, made by its generate.sh); undo_keys.sql, tables
 # of every key form, then one transaction on each held open across a full (spec 090 PR 4a: undo_keys_base, _full; run by
@@ -2039,7 +2040,8 @@ for fixture in ${FIXTURES}; do
 	in_memory_tde)
 		# Spec 101 part 2: a memory-optimized table of a TDE database, plain and compressed (in_memory_tde.sql).
 		sets+=("in_memory_tde_full|in_memory_tde_full.bak" "in_memory_tde_xpress|in_memory_tde_xpress.bak"
-			"in_memory_tde_rotated|in_memory_tde_rotated.bak")
+			"in_memory_tde_rotated|in_memory_tde_rotated.bak" "in_memory_tde_c_full|in_memory_tde_c_full.bak"
+			"in_memory_tde_c_log1|in_memory_tde_c_log1.trn" "in_memory_tde_c_log2|in_memory_tde_c_log2.trn")
 		for k in sample_enc_cert.cer sample_enc_cert.pvk sample_tde_cert.cer sample_tde_cert.pvk; do
 			cp "${HERE}/../../data/backup/encryption/${k}" "${OUT}/"
 		done

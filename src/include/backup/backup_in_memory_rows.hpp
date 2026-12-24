@@ -43,7 +43,15 @@ size_t ReserveInMemoryRows(const InMemoryScan &scan, InMemoryValueReader &values
 //! `unread` is told a column with a value that cannot be given in its type (NULL then, the row's others read).
 void StageInMemoryRows(const InMemoryScan &scan, InMemoryValueReader &values, const InMemoryRow *rows, size_t count,
 					   RecordStager &stager, const std::function<void(const std::string &)> &unread);
-//! The WARNING of such a column of `table`.
+//! What marks a session whose reads of a backup are written elsewhere (mssql_backup_apply's): a value that cannot be
+//! given is an error there, as a damaged page's row is, never a NULL written as the source's.
+constexpr const char *READS_FOR_A_COPY = "mssql_backup_reads_for_a_copy";
+void MarkReadsForACopy(ClientContext &context);
+//! A column of `table` of a type before its ALTER the reader has no conversion from: a WARNING, its values read as
+//! NULL; in a session so marked, an error.
+void SayUnconvertedInMemory(ClientContext &context, const std::string &function, const std::string &table,
+							const std::string &column);
+//! The same of a column with a value that cannot be given in its type.
 void SayUnreadInMemory(ClientContext &context, const std::string &function, const std::string &table,
 					   const std::string &column);
 

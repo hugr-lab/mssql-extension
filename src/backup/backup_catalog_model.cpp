@@ -1392,7 +1392,9 @@ void ModelBuilder::EncryptedColumnsOf(int32_t object_id, std::set<int32_t> &mark
 
 //! The table's columns under Always Encrypted (spec 101, E10): by sysobjvalues, on every version; by sysrscols' mark,
 //! from 2019; and, where neither says it (2017 with sysobjvalues unreadable), a column stored as the varbinary its
-//! ciphertext needs. Described as the varbinary their values are, their declared type kept (CatalogColumn::declared).
+//! ciphertext needs. A memory-optimized table's too: its rowset lists them so (measured on 2017 with no sysobjvalues:
+//! every column but a varbinary(max), which reads alike either way). Described as the varbinary their values are, their
+//! declared type kept (CatalogColumn::declared).
 void ModelBuilder::MarkEncrypted(CatalogTable &t) const {
 	if (!has_encryption_key_) {
 		return;

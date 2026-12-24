@@ -676,7 +676,7 @@ CheckpointRoot ReadCheckpointRoot(const ContainerFiles &files, const std::string
 	return root;
 }
 
-std::vector<const CheckpointTable *> CheckpointRoot::Versions(int32_t object_id) const {
+std::vector<const CheckpointTable *> VersionsOf(const std::vector<CheckpointTable> &tables, int32_t object_id) {
 	std::vector<const CheckpointTable *> versions;
 	for (const auto &table : tables) {
 		if (table.dropped == CHECKPOINT_NONE && table.fixed_schema == 0 && table.object_id == object_id &&

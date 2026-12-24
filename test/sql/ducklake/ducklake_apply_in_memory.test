@@ -104,3 +104,42 @@ query I
 SELECT count(*) FROM (SELECT id FROM src.dbo.c_long AT (VERSION => 8) EXCEPT SELECT id FROM lake.dbo.c_long);
 ----
 0
+
+# A value that cannot be given (a date's four bytes damaged in a copy of in_memory_full, the row of id 1): the scan reads it
+# as NULL with a WARNING; the lake is not given that NULL, whatever the unrecoverable policy: the step is refused by name.
+statement ok
+COPY (SELECT content[1:5460104] || '\xFF\xFF\xFF\x7F'::BLOB || content[5460109:7573846] || '\xFF\xFF\xFF\x7F'::BLOB || content[7573851:] AS c FROM read_blob('test/data/backup/in_memory/in_memory_full.bak')) TO '{TEST_DIR}/im_damaged.bak' (FORMAT blob);
+
+statement ok
+ATTACH '{TEST_DIR}/im_damaged.bak' AS damaged (TYPE mssql_backup, history true, recovery true);
+
+query II
+SELECT count(*), count(*) FILTER (dd IS NULL AND id = 1) FROM damaged.dbo.m_rows;
+----
+401	1
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/im_damaged.ducklake' AS lake_d (DATA_PATH '{TEST_DIR}/im_damaged/');
+
+foreach policy strict skip as_read
+
+statement error
+FROM mssql_backup_apply('damaged', 'lake_d', unrecoverable := '{policy}');
+----
+dbo.m_rows: column dd holds values
+
+endloop
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake_d' AND table_name = 'm_rows';
+----
+0
+
+# Left out by its name, the others are applied.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/im_undamaged.ducklake' AS lake_u (DATA_PATH '{TEST_DIR}/im_undamaged/');
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_apply('damaged', 'lake_u', tables := ['dbo.m_hash']);
+----
+true

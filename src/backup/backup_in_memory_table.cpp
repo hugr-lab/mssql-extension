@@ -42,29 +42,67 @@ static void ForEachRecord(const InMemoryLog &log, const InMemoryPoll &poll,
 	}
 }
 
+//! What tables' descriptions hold.
+static uint64_t TableBytes(const std::vector<CheckpointTable> &tables) {
+	uint64_t bytes = 0;
+	for (const auto &table : tables) {
+		bytes += sizeof(table) + table.name.capacity() + table.schema.capacity();
+		for (const auto &column : table.columns) {
+			bytes += sizeof(column) + column.name.capacity() + column.type.capacity() + column.default_value.capacity();
+		}
+	}
+	return bytes;
+}
+
 InMemoryTables::InMemoryTables(ContainerFiles files, const std::string &root, const InMemoryLog &log,
-							   const InMemoryPoll &poll)
-	: files_(std::move(files)), root_(ReadCheckpointRoot(files_, root)), root_guid_(root) {
+							   const InMemoryPoll &poll) {
+	CheckpointRoot read = ReadCheckpointRoot(files, root);
+	auto checkpoint = std::make_shared<Checkpoint>();
+	checkpoint->files = std::move(files);
+	checkpoint->guid = root;
+	checkpoint->upper_ts = read.upper_ts;
+	checkpoint->entries = std::move(read.files);
+	bytes_ = sizeof(*checkpoint);
+	for (const auto &entry : checkpoint->files) {
+		const auto &file = entry.second;
+		bytes_ += sizeof(file) + file.path.capacity() + file.pieces.capacity() * sizeof(ContainerPiece);
+	}
+	for (const auto &entry : checkpoint->entries) {
+		bytes_ += sizeof(entry) + entry.guid.capacity() + entry.partner.capacity();
+	}
+	checkpoint_ = std::move(checkpoint);
+	tables_ = std::make_shared<const std::vector<CheckpointTable>>(std::move(read.tables));
+	const auto *of_checkpoint = tables_.get();
 	ReadLog(log, poll);
+	if (tables_.get() == of_checkpoint) {
+		bytes_ += TableBytes(*tables_);	 // ReadLog counts those it changed
+	}
 }
 
 InMemoryTables::InMemoryTables(const InMemoryTables &below, const InMemoryLog &log, const InMemoryPoll &poll)
-	: InMemoryTables(below) {
+	: checkpoint_(below.checkpoint_),
+	  tables_(below.tables_),
+	  applied_(below.applied_),
+	  open_(below.open_),
+	  logs_(below.logs_) {
 	ReadLog(log, poll);
 }
 
 void InMemoryTables::ReadLog(const InMemoryLog &log, const InMemoryPoll &poll) {
-	changed_.emplace_back();
-	auto &changed = changed_.back();
-	ranges_.emplace_back(~static_cast<uint64_t>(0), 0);
-	auto &range = ranges_.back();
+	auto summary = std::make_shared<LogSummary>();
+	auto &changed = summary->changed;
+	auto &range = summary->range;
+	// The transactions this log has records of: an open one of the version below is that one's, copied to be added to.
+	std::map<uint64_t, std::shared_ptr<Transaction>> own;
+	std::shared_ptr<std::vector<CheckpointTable>> tables;
 	// A transaction's records come before its commit; one the logs do not commit is not applied.
 	ForEachRecord(log, poll, [&](const LogRecord &record) {
 		if (record.op == log_op::COMMIT_XACT) {
 			auto t = open_.find(record.transaction);
 			if (t != open_.end()) {
-				Apply(t->second);
+				Apply(*t->second, tables);
 				open_.erase(t);
+				own.erase(record.transaction);
 			}
 			return;
 		}
@@ -73,12 +111,18 @@ void InMemoryTables::ReadLog(const InMemoryLog &log, const InMemoryPoll &poll) {
 		}
 		const std::string where = RecordName(record);
 		const uint64_t ts = InMemoryCommitTs(record.bytes, record.length, where);
-		if (ts <= root_.upper_ts) {
+		if (ts <= UpperTs()) {
 			return;
 		}
 		range.first = std::min(range.first, ts);
 		range.second = std::max(range.second, ts);
-		Transaction &t = open_[record.transaction];
+		auto &mine = own[record.transaction];
+		if (!mine) {
+			const auto &before = open_[record.transaction];
+			mine = before ? std::make_shared<Transaction>(*before) : std::make_shared<Transaction>();
+			open_[record.transaction] = mine;
+		}
+		Transaction &t = *mine;
 		t.ts = ts;
 		ForEachInMemoryOp(record.bytes, record.length, where, [&](const InMemoryOp &op) {
 			if (op.kind == InMemoryOp::Kind::Commit) {
@@ -104,9 +148,28 @@ void InMemoryTables::ReadLog(const InMemoryLog &log, const InMemoryPoll &poll) {
 			}
 		});
 	});
+	logs_.push_back(std::move(summary));
+	if (tables) {
+		bytes_ += TableBytes(*tables);
+		tables_ = std::move(tables);
+	}
+	bytes_ += sizeof(*this) + applied_.size() * 64 + open_.size() * 64 + logs_.size() * sizeof(logs_[0]) +
+			  sizeof(LogSummary) + logs_.back()->changed.size() * 48;
+	for (const auto &entry : own) {
+		const Transaction &t = *entry.second;
+		bytes_ += sizeof(t) + (t.ended.size() + t.inserted.size()) * 48;
+		for (const auto &made : t.made) {
+			bytes_ += sizeof(made) + made.text.capacity();
+		}
+		for (const auto &pieces : t.pieces) {
+			for (const auto &piece : pieces.second) {
+				bytes_ += 128 + piece.second.capacity();
+			}
+		}
+	}
 }
 
-void InMemoryTables::Apply(const Transaction &t) {
+void InMemoryTables::Apply(const Transaction &t, std::shared_ptr<std::vector<CheckpointTable>> &own_tables) {
 	// Its timestamp into the runs, grown on either side where it follows one.
 	auto next = applied_.upper_bound(t.ts);
 	auto run = next == applied_.begin() ? applied_.end() : std::prev(next);
@@ -122,15 +185,19 @@ void InMemoryTables::Apply(const Transaction &t) {
 	if (t.made.empty() && t.ended.empty()) {
 		return;
 	}
+	if (!own_tables) {
+		own_tables = std::make_shared<std::vector<CheckpointTable>>(*tables_);
+	}
+	auto &tables = *own_tables;
 	// The current versions it ended: an ALTER ends one and makes another of the same object, a DROP ends one alone.
 	// The off-row tables a version came with end beside it, under the same TS; they are of no object.
 	std::vector<size_t> ended;
-	for (size_t i = 0; i < root_.tables.size(); i++) {
-		const auto &table = root_.tables[i];
+	for (size_t i = 0; i < tables.size(); i++) {
+		const auto &table = tables[i];
 		if (table.fixed_schema == 0 && table.dropped == CHECKPOINT_NONE && table.next == XTP_NO_TABLE &&
 			t.ended.count(table.created_ts)) {
 			ended.push_back(i);
-			root_.tables[i].dropped = t.ts;
+			tables[i].dropped = t.ts;
 		}
 	}
 	for (const auto &made : t.made) {
@@ -151,7 +218,7 @@ void InMemoryTables::Apply(const Transaction &t) {
 		}
 		ParseTableDescription(text, table);
 		for (const size_t i : ended) {
-			auto &old = root_.tables[i];
+			auto &old = tables[i];
 			// One that rewrote the rows inserted them all under the new id: the old version's are gone. One that did
 			// not leaves them, and none inserted is one that did not, or a table with no rows.
 			if (table.fixed_schema == 0 && old.object_id == table.object_id && t.inserted.count(table.xtp_id) == 0) {
@@ -160,18 +227,18 @@ void InMemoryTables::Apply(const Transaction &t) {
 				table.previous = old.xtp_id;
 			}
 		}
-		root_.tables.push_back(std::move(table));
+		tables.push_back(std::move(table));
 	}
 }
 
 bool InMemoryTables::LogChanges(size_t log, const std::set<uint32_t> &xtp_ids) const {
-	const auto &changed = changed_.at(log);
+	const auto &changed = logs_.at(log)->changed;
 	return std::any_of(xtp_ids.begin(), xtp_ids.end(), [&](uint32_t id) { return changed.count(id) != 0; });
 }
 
 bool InMemoryTables::CommitsOpenOf(const InMemoryTables &older) const {
 	for (const auto &t : older.open_) {
-		if (Applies(t.second.ts)) {
+		if (Applies(t.second->ts)) {
 			return true;
 		}
 	}
@@ -179,41 +246,9 @@ bool InMemoryTables::CommitsOpenOf(const InMemoryTables &older) const {
 }
 
 bool InMemoryTables::Dropped(int32_t object_id) const {
-	return Versions(object_id).empty() &&
-		   std::any_of(root_.tables.begin(), root_.tables.end(),
-					   [&](const CheckpointTable &t) { return t.fixed_schema == 0 && t.object_id == object_id; });
-}
-
-uint64_t InMemoryTables::MemoryBytes() const {
-	uint64_t bytes = sizeof(*this) + applied_.size() * 64;
-	for (const auto &changed : changed_) {
-		bytes += sizeof(changed) + changed.size() * 48;
-	}
-	for (const auto &t : open_) {
-		bytes += 64 + sizeof(t.second) + (t.second.ended.size() + t.second.inserted.size()) * 48;
-		for (const auto &made : t.second.made) {
-			bytes += sizeof(made) + made.text.capacity();
-		}
-		for (const auto &pieces : t.second.pieces) {
-			for (const auto &piece : pieces.second) {
-				bytes += 128 + piece.second.capacity();
-			}
-		}
-	}
-	for (const auto &entry : files_) {
-		const auto &file = entry.second;
-		bytes += sizeof(file) + file.path.capacity() + file.pieces.capacity() * sizeof(ContainerPiece);
-	}
-	for (const auto &entry : root_.files) {
-		bytes += sizeof(entry) + entry.guid.capacity() + entry.partner.capacity();
-	}
-	for (const auto &table : root_.tables) {
-		bytes += sizeof(table) + table.name.capacity() + table.schema.capacity();
-		for (const auto &column : table.columns) {
-			bytes += sizeof(column) + column.name.capacity() + column.type.capacity() + column.default_value.capacity();
-		}
-	}
-	return bytes;
+	return Versions(object_id).empty() && std::any_of(tables_->begin(), tables_->end(), [&](const CheckpointTable &t) {
+			   return t.fixed_schema == 0 && t.object_id == object_id;
+		   });
 }
 
 //===----------------------------------------------------------------------===//
@@ -326,7 +361,7 @@ InMemoryScan::InMemoryScan(std::shared_ptr<const InMemoryTables> tables, int32_t
 		}
 		return file;
 	};
-	for (const auto &entry : tables_->Root().files) {
+	for (const auto &entry : tables_->RootFiles()) {
 		if (entry.to == CHECKPOINT_NONE && entry.kind == CheckpointKind::DATA) {
 			DataFile file;
 			file.file = carried(entry.guid);
@@ -344,14 +379,14 @@ const InMemoryValueIndex &InMemoryScan::Values() const {
 	}
 	bool large = false;
 	bool rows = false;
-	for (const auto &table : tables_->Root().tables) {
+	for (const auto &table : tables_->Tables()) {
 		if (value_tables_.count(table.xtp_id)) {
 			large = large || table.fixed_schema == XTP_LARGE_SCHEMA;
 			rows = rows || table.fixed_schema != XTP_LARGE_SCHEMA;
 		}
 	}
 	std::vector<std::function<void()>> jobs;
-	std::vector<std::exception_ptr> errors(unread_.size() + tables_->Root().files.size());
+	std::vector<std::exception_ptr> errors(unread_.size() + tables_->RootFiles().size());
 	auto add = [&jobs, &errors](std::function<void()> read) {
 		const size_t i = jobs.size();
 		jobs.push_back([i, read, &errors]() {
@@ -369,7 +404,7 @@ const InMemoryValueIndex &InMemoryScan::Values() const {
 			values_.Add(std::move(blocks));
 		});
 	}
-	for (const auto &entry : tables_->Root().files) {
+	for (const auto &entry : tables_->RootFiles()) {
 		if (entry.to == CHECKPOINT_NONE &&
 			((entry.kind == CheckpointKind::DATA && rows) || (entry.kind == CheckpointKind::LARGE_DATA && large))) {
 			add([this, &entry]() { IndexFile(entry); });

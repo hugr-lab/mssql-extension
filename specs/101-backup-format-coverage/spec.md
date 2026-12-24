@@ -1182,6 +1182,22 @@ table the older state's rows with the changes equal to the newer's. The lane com
 At a point in time (spec 090 C5) equal to `RESTORE ... WITH STOPAT` at five times of a history of its own, one of them
 inside an open transaction (2022, 2026-12-24).
 
+**After the review of #918 (2026-12-24).**
+- **What a path's versions share is held once:** the checkpoint's files and its root's list; a version has of its own the
+  tables a log changed, the transactions it has records of and what its log names, and reserves that alone.
+- **`mssql_backup_changed_tables` reads no record for it** (`InMemoryRowsMayDiffer`): the states' descriptions of the
+  table and the tables each log names, kept with the version, tell it.
+- **A value that cannot be given** (of a type before an ALTER, or damaged: the server checked every row before it took
+  the ALTER) is NULL with a WARNING in a scan, and an error in `mssql_backup_apply`, under every `unrecoverable`: the
+  step is refused, naming the column, and the lake is not given a NULL the source has not.
+- **Always Encrypted where `sysobjvalues` is not read:** a memory-optimized table has a rowset of its own that says what
+  its columns are stored as, so they are marked as a disk-based table's are. Measured on 2017 and 2025 with
+  `sysobjvalues` taken as unreadable: every encrypted column but 2017's `varbinary(max)`, a label alone, its bytes read
+  alike. No test: no backup has that page unreadable.
+- **A TDE database's log versions** (`in_memory_tde_c_full`, `_log1` as it lies on disk, `_log2` compressed, the DEK
+  regenerated and wrapped by another certificate before): the last one equal to `RESTORE` (2022).
+- A checkpoint file merged away between two data versions: `in_memory_chain` has them, from 3 to 4 and from 6 to 7.
+
 ## E6 -- pages under TORN_PAGE_DETECTION, as built (2026-12-22)
 
 Found through the review of #880; no fixture had such a database, whose backups failed to open. Measured on 2022 and 2025:

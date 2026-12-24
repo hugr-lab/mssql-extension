@@ -1395,10 +1395,7 @@ void OpenInMemory(ClientContext &context, const ScanBindData &data, ScanGlobalSt
 		throw InvalidInputException("%s: %s: %s", data.function.c_str(), name, e.what());
 	}
 	for (const auto &column : global.in_memory->Unconverted()) {
-		DUCKDB_LOG_WARNING(context,
-						   "%s: %s: column %s: a conversion the reader does not have: read as NULL, the rows' "
-						   "other columns read",
-						   data.function.c_str(), name, column);
+		SayUnconvertedInMemory(context, data.function, name, column);
 	}
 }
 
