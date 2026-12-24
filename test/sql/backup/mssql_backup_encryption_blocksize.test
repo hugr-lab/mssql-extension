@@ -9,6 +9,12 @@
 
 require mssql
 
+# No key: a position past the file's sets is refused, its filemarks two blocks in.
+statement error
+SELECT position FROM mssql_backup_info('test/data/backup/encryption/blocksize/eb_enc_stored_16k.bak', position := 2);
+----
+holds 1 backup set: position 2 is not one of them
+
 # Without a key (D10): an encrypted container stored uncompressed keeps no DEK in its header, so whether its database
 # is TDE is unknown -- NULL, not false; a compressed one says it in clear (review of #670).
 query III

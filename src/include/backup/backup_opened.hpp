@@ -179,13 +179,15 @@ private:
 };
 
 //! Spec 087 D10: what a file of a backup says in clear, read without a key -- whether it is a container, and
-//! its header (the flags, the encryptor's and the DEK's thumbprints). Nothing past the header is read.
+//! its header (the flags, the encryptor's and the DEK's thumbprints). Nothing past the header is read for the first
+//! set; for a later `position` the file's filemarks too: one the file has not is a FormatError, as with the key.
 struct ClearFileHeader {
 	std::string path;
 	bool container = false;
 	ContainerHeader header;
 };
-std::vector<ClearFileHeader> ReadClearHeaders(ClientContext &context, const std::vector<std::string> &paths);
+std::vector<ClearFileHeader> ReadClearHeaders(ClientContext &context, const std::vector<std::string> &paths,
+											  uint32_t position = 1);
 
 //! Stages 2 and 3 of an opened backup (spec 085 § Data structures, task 11b): where each page's
 //! latest copy lies (the page index, D4a, DQ-41) and which pages are live (the allocation map), and

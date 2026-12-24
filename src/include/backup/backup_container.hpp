@@ -211,6 +211,10 @@ using BlockDecoder =
 //! (`header.tde`, E4c) keeps its label at 0x438.
 std::vector<uint8_t> ReadContainerTape(const RandomAccess &file, const BlockDecoder &decoder,
 									   const ContainerKeys &keys = ContainerKeys(), bool tde = false);
+//! That the file has a backup set `position`, asked with no key: its block size from the clear header of the media
+//! label's block, its sets from the filemarks. LocateFilemarks' FormatError when it has not, or lists none past the
+//! first.
+void CheckPositionInClear(const RandomAccess &file, bool tde, uint32_t position);
 //! The output of the first block of the chain `marks` place (one block after their head), decrypted with `keys` and
 //! decoded: where the set's data set starts, its SSET first. What a refresh asks of a container's set read before
 //! (oluies's review of #815, (4)), its chain not located.

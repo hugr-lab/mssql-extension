@@ -25,6 +25,27 @@ SELECT position, compressed, tde FROM mssql_backup_info('test/data/backup/tde_20
 ----
 4	true	NULL
 
+# A position past the file's sets is refused as with the key: they are counted in clear.
+statement error
+SELECT position FROM mssql_backup_info('test/data/backup/tde_2017/t17_sets.bak', position := 5);
+----
+holds 4 backup sets: position 5 is not one of them
+
+# The file cut short lists no sets past its first.
+statement ok
+COPY (SELECT content[1:3000000] AS c FROM read_blob('test/data/backup/tde_2017/t17_sets.bak')) TO '{TEST_DIR}/t17_cut.bak' (FORMAT blob);
+
+statement error
+SELECT position FROM mssql_backup_info('{TEST_DIR}/t17_cut.bak', position := 2);
+----
+only its first backup set is read, not position 2
+
+# Another database's set needs the first set's key too: the media label is under it.
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/tde_2017/t17_sets.bak', 'dbo', 'c', position := 4);
+----
+mssql_backup_key
+
 statement ok
 CREATE SECRET t17_tde (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
     PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',

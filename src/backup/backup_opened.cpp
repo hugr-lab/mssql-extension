@@ -174,7 +174,10 @@ static std::unique_ptr<OpenedFamily> OpenFamily(const OpenedHeaders &headers, si
 			f->chain = WalkChain(access, marks);
 			f->seek = ReadSeekIndex(access, f->chain);
 		}
-		if (f->container_header.tde && !f->chain.checkpoints.front().DekLayer()) {
+		// The first checkpoint that has an output: a pad has no layer of its own.
+		const auto &points = f->chain.checkpoints;
+		const auto first = std::find_if(points.begin(), points.end(), [](const ChainBlock &b) { return b.output > 0; });
+		if (f->container_header.tde && first != points.end() && !first->DekLayer()) {
 			// Spec 101 E14: SQL Server 2017 writes a set appended to a TDE database's compressed backup as any
 			// compressed one, a TDE database's pages in it still under their DEK (its boot page names it: ApplyTde) --
 			// of any database. The header's DEK is the first set's and the media label's alone.
@@ -873,7 +876,8 @@ LogTailReader OpenedHeaders::LogTail() const {
 	return LogTailReader(stream, *striped_, header);  // LogStream made it
 }
 
-std::vector<ClearFileHeader> ReadClearHeaders(ClientContext &context, const std::vector<std::string> &paths) {
+std::vector<ClearFileHeader> ReadClearHeaders(ClientContext &context, const std::vector<std::string> &paths,
+											  uint32_t position) {
 	OpenedHeaders opened;
 	opened.own_files.reset(
 		new StatementFiles(context, ByteSource::Open(context, vector<std::string>(paths.begin(), paths.end()))));
@@ -897,6 +901,9 @@ std::vector<ClearFileHeader> ReadClearHeaders(ClientContext &context, const std:
 			if (IsContainer(access)) {
 				h.container = true;
 				h.header = ReadContainerHeader(access);
+				if (position > 1) {
+					CheckPositionInClear(access, h.header.tde, position);
+				}
 			}
 		} catch (FormatError &e) {
 			if (std::string(e.what()).find(h.path) != std::string::npos) {

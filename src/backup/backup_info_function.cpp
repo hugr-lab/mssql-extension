@@ -445,7 +445,7 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 				throw;
 			}
 			FileValidationScope validation(data->at.validate_cache);  // PR 3b (review): as OpenBackup opened them
-			const auto clear = ReadClearHeaders(context, data->paths);
+			const auto clear = ReadClearHeaders(context, data->paths, data->at.position);
 			const auto missing = MissingKeys(context, clear);
 			if (missing.empty()) {
 				throw;
