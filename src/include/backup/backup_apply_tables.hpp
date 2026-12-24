@@ -155,6 +155,8 @@ struct SourceTable {
 	int64_t row_count = -1;
 	//! The clustered key the proposed sort is made of: column ids, descending or not.
 	std::vector<std::pair<int32_t, bool>> sort_key;
+	//! The options the lake holds for the table (`parquet_compression`, ...), kept when it is made again.
+	std::vector<std::pair<std::string, std::string>> lake_options;
 	//! D10's mode at Q, and the finish time of Q's backup (a SQL expression) its archived rows are marked with.
 	TableMode mode;
 	std::string archived_at;
@@ -185,7 +187,8 @@ struct RegisteredTable {
 	//! The version the table holds when it is not the head's (D8): a table that lags, one loaded ahead of its step's
 	//! commit (D11's per_table), empty when it moves with every step.
 	std::string applied_backup_set;
-	//! live / dropped (no lake table) / inactive (gone at the source, its lake table kept: an archive mode)
+	//! live / dropped (no lake table) / inactive (gone at the source, its lake table kept: an archive mode) / empty
+	//! (made by `schema_only`, no version loaded into it yet)
 	std::string status = "live";
 	//! Its rows are a version's read as it is (D2): the next step compares them with Q's.
 	bool as_read = false;
@@ -193,6 +196,11 @@ struct RegisteredTable {
 	bool planned = false;
 	bool InLake() const {
 		return status != "dropped";
+	}
+	//! Its lake table held no row when the step gave it up to make it again: made by `schema_only`.
+	bool was_empty = false;
+	bool IsEmpty() const {
+		return status == "empty";
 	}
 	//! Its lake columns as last made or loaded (`columns` with a lake type), in column order.
 	using Column = RegisteredColumn;
@@ -207,6 +215,8 @@ struct RegisteredTable {
 	std::string sorting;
 	std::string partitioning;
 	std::string layout_reason;
+	//! The options the lake holds for the table itself.
+	std::vector<std::pair<std::string, std::string>> lake_options;
 	TableHistory history;
 };
 
@@ -244,7 +254,7 @@ extern const char *const LAKE_VARIANT;
 std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::string &source, int64_t version,
 										  const TableScope &scope, bool json_variant, bool as_read, bool log_version);
 
-//! The registry's `tables` rows (live and dropped), with their `columns`.
+//! The registry's `tables` rows (live and dropped), with their `columns`; the layout of each is the lake's.
 std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const std::string &lake);
 
 //! The names (`schema.table`, lower case) of the source's user tables at `version` in `scope`.
@@ -296,6 +306,10 @@ std::vector<std::string> ViewsSql(const std::string &lake, const std::vector<Sou
 //! `lake`.`schema`.`table`, quoted.
 std::string LakeTableName(const std::string &lake, const std::string &schema, const std::string &table);
 
+//! The statements that make a table's lake table, empty: its schema, columns, options and layout.
+std::vector<std::string> CreateSql(const std::string &lake, const SourceTable &table);
+//! The source's rows at `version` into the empty lake table `name`.
+std::string LoadSql(const std::string &name, const std::string &source, int64_t version, const SourceTable &table);
 //! A table made in the lake and loaded from the source at `version` (D11): its schema, the table with the profile's
 //! types (and `_mssql_rid` when keyless), D12's sort, the rows.
 std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::string &source, int64_t version,

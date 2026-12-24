@@ -1,0 +1,553 @@
+# name: test/sql/ducklake/ducklake_apply_schema_only.test
+# description: Spec 089 PR 4: schema_only makes the lake's tables from a backup and loads nothing; the partitions, sort and options an administrator gives them are the lake's from then on -- kept by every step, through a rename and a move to another schema, reset with a WARNING where the source drops their column --, and every snapshot equals the source's version. Rows and columns another writer put there, and tables made by hand, are refused by name
+# group: [ducklake]
+#
+# test/data/backup/lake_ddl (test/backup/gen/lake_ddl.sql lists each version's changes).
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+statement ok
+ATTACH 'test/data/backup/lake_ddl/ld_*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+SET VARIABLE v1 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 1);
+
+statement ok
+SET VARIABLE v3 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 3);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_lake.ducklake' AS lake (DATA_PATH '{TEST_DIR}/so_lake/');
+
+# The plan lists the statements, one commit's, and runs none
+query IIII
+SELECT count(DISTINCT commit_index), bool_and(transition = 'schema_only'), count(*) FILTER (statement LIKE 'CREATE TABLE lake.dbo.%'), count(*) FILTER (statement LIKE '%SELECT%') FROM mssql_backup_apply_plan('src', 'lake', schema_only := true, until := getvariable('v1'));
+----
+1	true	14	0
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake';
+----
+0
+
+query IIIIII
+SELECT version, transition, tables_changed, rows_inserted, len(tables_skipped), snapshot_id FROM mssql_backup_apply('src', 'lake', schema_only := true, until := getvariable('v1'));
+----
+1	schema_only	14	0	0	1
+
+# Every table empty, of no version; the lake at none
+query IIII
+SELECT count(*), count(*) FILTER (status = 'empty'), count(applied_backup_set), count(*) FILTER (lagging) FROM mssql_backup_import_status('lake');
+----
+14	14	0	0
+
+query II
+SELECT (SELECT count(*) FROM lake.__mssql_backup.imports), (SELECT value FROM lake.__mssql_backup.config WHERE key = 'head');
+----
+0	NULL
+
+query II
+SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = 'lake' AND table_name = 'hv' ORDER BY column_index;
+----
+a	INTEGER
+b	VARCHAR
+_mssql_rid	BLOB
+
+# Called again it finds nothing to make
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake', schema_only := true, until := getvariable('v1'));
+----
+0
+
+# The administrator's settings
+statement ok
+ALTER TABLE lake.dbo.ev SET PARTITIONED BY (bucket(4, b));
+
+statement ok
+ALTER TABLE lake.dbo.ev SET SORTED BY (d DESC, id);
+
+statement ok
+ALTER TABLE lake.dbo.small SET PARTITIONED BY (year(p));
+
+statement ok
+ALTER TABLE lake.dbo.mv SET PARTITIONED BY (bucket(2, v));
+
+statement ok
+ALTER TABLE lake.dbo.quiet RESET SORTED BY;
+
+statement ok
+CALL lake.set_option('parquet_compression', 'gzip', schema => 'dbo', table_name => 'mv');
+
+statement ok
+CALL lake.set_option('target_file_size', '10MB', schema => 'dbo', table_name => 'mv');
+
+statement ok
+CALL lake.set_option('parquet_row_group_size_bytes', '4MiB', schema => 'dbo', table_name => 'mv');
+
+statement ok
+CALL lake.set_option('parquet_version', 2, schema => 'dbo', table_name => 'mv');
+
+statement ok
+COMMENT ON TABLE lake.dbo.ev IS 'events';
+
+# import_status shows the lake's, not what the registry recorded
+query III
+SELECT table_name, sorting, partitioning FROM mssql_backup_import_status('lake') WHERE table_name IN ('ev', 'small', 'mv', 'quiet') ORDER BY 1;
+----
+ev	d DESC NULLS LAST, id ASC NULLS LAST	bucket(4, b)
+mv	id ASC	bucket(2, v)
+quiet	NULL	NULL
+small	id ASC	"year"(p)
+
+statement ok
+CREATE TABLE made AS SELECT table_name, table_id FROM ducklake_table_info('lake');
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+query IIII
+SELECT version, transition, tables_changed, len(tables_skipped) FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'));
+----
+1	first	14	0
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('src', 'lake') ORDER BY 1;
+----
+2	0
+3	0
+4	0
+5	0
+6	0
+
+query I
+SELECT count(*) FROM mssql_backup_import_status('lake') WHERE status = 'empty';
+----
+0
+
+# Loaded into the tables schema_only made: the same ones, but mv's
+query I
+SELECT list(t.table_name ORDER BY t.table_name) FROM ducklake_table_info('lake') t JOIN made m USING (table_id) JOIN lake.__mssql_backup.tables r ON r.lake_table = t.table_name;
+----
+[ev, hv, kc, kd, kh, kt, pk_wide, quiet, rb, s1, s2, small, so]
+
+# The settings followed their columns, went with mv to its schema; the ones on a column gone were reset, and said so
+query IIIII
+SELECT schema_name, table_name, s.sorting, s.partitioning, t.layout_reason FROM mssql_backup_import_status('lake') s JOIN lake.__mssql_backup.tables t USING (schema_name, table_name) WHERE table_name IN ('ev', 'small', 'mv', 'quiet') ORDER BY 2;
+----
+dbo	ev	d DESC NULLS LAST, id ASC NULLS LAST	bucket(4, a)	sorting given; partitioning given
+s2	mv	id ASC	bucket(2, v)	sorted by the clustered key (spec 089 D12); partitioning given
+dbo	quiet	NULL	NULL	sorting given
+dbo	small	id ASC	NULL	sorted by the clustered key (spec 089 D12); the partitions given before ("year"(p)) name a column no longer there, or of another type
+
+query I
+SELECT comment FROM duckdb_tables() WHERE database_name = 'lake' AND table_name = 'ev';
+----
+events
+
+query II
+SELECT option_name, value FROM ducklake_options('lake') WHERE scope = 'TABLE' AND scope_entry LIKE '%.mv' ORDER BY 1;
+----
+parquet_compression	gzip
+parquet_row_group_size_bytes	4194304
+parquet_version	V2
+target_file_size	10000000
+
+query I
+SELECT message FROM duckdb_logs WHERE message LIKE '%as it was given%' ORDER BY timestamp;
+----
+mssql_backup_apply: the lake table of dbo.small was partitioned by "year"(p), as it was given: version 4 drops a column it names, or makes it another type; it is not partitioned now
+
+statement ok
+CALL disable_logging();
+
+statement ok
+CREATE OR REPLACE TABLE applied AS SELECT v.snapshot_id AS version, s.snapshot_id AS sid FROM lake.__mssql_backup.imports i
+JOIN mssql_backup_snapshots('src') v USING (backup_set_guid)
+JOIN ducklake_snapshots('lake') s ON s.author = 'mssql_backup_apply'
+ AND starts_with(s.commit_extra_info, '{"backup_set_guid":"' || i.backup_set_guid::VARCHAR || '"')
+WHERE i.role = 'snapshot';
+
+# Every version: the same tables, their columns by name, their rows both ways, a keyless table's rids among them
+loop n 1 7
+
+statement ok
+SET VARIABLE sid = (SELECT sid FROM applied WHERE version = {n});
+
+statement ok
+SET VARIABLE cmp = (SELECT string_agg(format('SELECT {} AS t, (SELECT count(*) FROM (SELECT {} FROM lake.{} AT (VERSION => {}) EXCEPT ALL SELECT {} FROM src.{} AT (VERSION => {}))) + (SELECT count(*) FROM (SELECT {} FROM src.{} AT (VERSION => {}) EXCEPT ALL SELECT {} FROM lake.{} AT (VERSION => {}))) AS differ',
+    '''' || n || '''', c, n, getvariable('sid'), c, n, {n}, c, n, {n}, c, n, getvariable('sid')), ' UNION ALL ')
+  FROM (SELECT t.schema_name || '.' || t.table_name AS n,
+          array_to_string(list_transform(t.columns, lambda c: '"' || c.duckdb_name || '"') || CASE WHEN r.key_columns = [] THEN ['_mssql_rid'] ELSE [] END, ', ') AS c
+        FROM mssql_backup_tables('src', version := {n}, recovery := true) t
+        JOIN (FROM lake.__mssql_backup.tables AT (VERSION => getvariable('sid'))) r USING (object_id)
+        WHERE t.type = 'U' AND NOT t.is_ms_shipped AND r.status = 'live'));
+
+query II
+SELECT count(*), sum(differ) FROM query(getvariable('cmp'));
+----
+14	0
+
+endloop
+
+# A layout set between two versions, on a column the next drops: the same
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_between.ducklake' AS between_ (DATA_PATH '{TEST_DIR}/so_between/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'between_', tables := ['dbo.small', 'dbo.so', 'dbo.kt'], until := getvariable('v3'));
+----
+3
+
+statement ok
+ALTER TABLE between_.dbo.small SET SORTED BY (p DESC);
+
+statement ok
+ALTER TABLE between_.dbo.small SET PARTITIONED BY (year(p), id);
+
+query II
+SELECT version, tables_changed FROM mssql_backup_apply('src', 'between_') ORDER BY 1;
+----
+4	2
+5	0
+6	3
+
+query II
+SELECT sorting, partitioning FROM mssql_backup_import_status('between_') WHERE table_name = 'small';
+----
+id ASC	NULL
+
+# Made for one version and loaded at a later, archives and histories among them: as if made at that one
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_late.ducklake' AS late (DATA_PATH '{TEST_DIR}/so_late/');
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_ref.ducklake' AS ref (DATA_PATH '{TEST_DIR}/so_ref/');
+
+statement ok
+SET VARIABLE modes = MAP {'dbo.small': 'accumulate', 'dbo.ev': 'accumulate', 'dbo.kt': 'accumulate'};
+
+query I
+SELECT tables_changed FROM mssql_backup_apply('src', 'late', schema_only := true, until := getvariable('v1'), modes := getvariable('modes'), keep_history := ['dbo.ev', 'dbo.kc']);
+----
+14
+
+statement ok
+ALTER TABLE late.dbo.ev SET PARTITIONED BY (bucket(4, id));
+
+query II
+SELECT version, transition FROM mssql_backup_apply('src', 'late', step := 'latest');
+----
+6	first
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'ref', step := 'latest', modes := getvariable('modes'), keep_history := ['dbo.ev', 'dbo.kc']);
+----
+1
+
+query I
+SELECT partitioning FROM mssql_backup_import_status('late') WHERE table_name = 'ev';
+----
+bucket(4, id)
+
+query IIII
+(SELECT schema_name, table_name, column_name, data_type FROM duckdb_columns() WHERE database_name = 'late' AND schema_name <> '__mssql_backup'
+ EXCEPT SELECT schema_name, table_name, column_name, data_type FROM duckdb_columns() WHERE database_name = 'ref')
+UNION ALL (SELECT schema_name, table_name, column_name, data_type FROM duckdb_columns() WHERE database_name = 'ref' AND schema_name <> '__mssql_backup'
+ EXCEPT SELECT schema_name, table_name, column_name, data_type FROM duckdb_columns() WHERE database_name = 'late');
+----
+
+statement ok
+SET VARIABLE cmp = (SELECT string_agg(format('SELECT count(*) AS d FROM (SELECT {} FROM late.{} EXCEPT ALL SELECT {} FROM ref.{}) UNION ALL SELECT count(*) FROM (SELECT {} FROM ref.{} EXCEPT ALL SELECT {} FROM late.{})', c, n, c, n, c, n, c, n), ' UNION ALL ')
+  FROM (SELECT schema_name || '.' || table_name AS n, string_agg('"' || column_name || '"', ', ') AS c FROM duckdb_columns() WHERE database_name = 'late' AND schema_name <> '__mssql_backup' GROUP BY ALL));
+
+query II
+SELECT count(*), sum(d) FROM query(getvariable('cmp'));
+----
+32	0
+
+# A table the source gains is made by a later schema_only beside the live ones, and loaded by the step
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_foreign.ducklake' AS foreign_ (DATA_PATH '{TEST_DIR}/so_foreign/');
+
+query I
+SELECT tables_changed FROM mssql_backup_apply('src', 'foreign_', schema_only := true, tables := ['dbo.quiet', 'dbo.kc'], until := getvariable('v1'));
+----
+2
+
+# Rows another writer put into an empty table are refused before a table is loaded, and compared away when accepted
+statement ok
+INSERT INTO foreign_.dbo.quiet VALUES (-1, -1);
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'foreign_', until := getvariable('v1'));
+----
+wrote rows of the lake table dbo.quiet: a foreign write
+
+query I
+SELECT count(*) FROM mssql_backup_import_status('foreign_') WHERE status = 'empty';
+----
+2
+
+query I
+SELECT len(foreign_snapshots) FROM mssql_backup_apply('src', 'foreign_', until := getvariable('v1'), foreign_writes := 'ignore');
+----
+1
+
+query I
+SELECT count(*) FROM ((FROM foreign_.dbo.quiet EXCEPT ALL SELECT id, v FROM src.dbo.quiet AT (VERSION => 1)) UNION ALL (SELECT id, v FROM src.dbo.quiet AT (VERSION => 1) EXCEPT ALL FROM foreign_.dbo.quiet));
+----
+0
+
+# So are columns
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_columns.ducklake' AS columns_ (DATA_PATH '{TEST_DIR}/so_columns/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'columns_', schema_only := true, tables := ['dbo.quiet'], until := getvariable('v1'));
+
+statement ok
+ALTER TABLE columns_.dbo.quiet ADD COLUMN mine INTEGER;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'columns_', until := getvariable('v1'));
+----
+the columns of the lake table dbo.quiet are not those the applier made
+
+# A table or a view made by hand under a name the applier needs
+foreach made TABLE VIEW
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_hand_{made}.ducklake' AS hand (DATA_PATH '{TEST_DIR}/so_hand_{made}/');
+
+statement ok
+CREATE SCHEMA hand.dbo;
+
+statement ok
+CREATE {made} hand.dbo.Quiet AS SELECT 1 AS id;
+
+foreach call mssql_backup_apply mssql_backup_apply_plan
+
+statement error
+SELECT * FROM {call}('src', 'hand', tables := ['dbo.quiet']);
+----
+the lake has a table or view dbo.quiet that the applier did not make
+
+statement error
+SELECT * FROM {call}('src', 'hand', tables := ['dbo.quiet'], schema_only := true);
+----
+let schema_only := true make the empty tables
+
+endloop
+
+statement ok
+DETACH hand;
+
+endloop
+
+# A nested schema's table is not the applier's name, whatever its last names
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_nested.ducklake' AS nested (DATA_PATH '{TEST_DIR}/so_nested/');
+
+statement ok
+CREATE SCHEMA nested.crm;
+
+statement ok
+CREATE SCHEMA nested.crm.dbo;
+
+statement ok
+CREATE TABLE nested.crm.dbo.quiet AS SELECT 7 AS x;
+
+statement ok
+CREATE VIEW nested.crm.dbo.kc AS SELECT 7 AS x;
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'nested', tables := ['dbo.quiet', 'dbo.kc']);
+----
+6
+
+query I
+SELECT x FROM nested.crm.dbo.quiet;
+----
+7
+
+# A second schema_only call gives the empty tables what it names: a mode, a history, a sort; a mode is refused for one
+# that is loaded; a sort set in the lake stays, and the call's is said not to be taken
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_again.ducklake' AS again (DATA_PATH '{TEST_DIR}/so_again/');
+
+query I
+SELECT tables_changed FROM mssql_backup_apply('src', 'again', schema_only := true, tables := ['dbo.quiet', 'dbo.ev', 'dbo.kt', 'dbo.kc'], until := getvariable('v1'));
+----
+4
+
+statement ok
+ALTER TABLE again.dbo.quiet SET SORTED BY (v DESC);
+
+statement ok
+ALTER TABLE again.dbo.ev SET PARTITIONED BY (bucket(4, id));
+
+statement ok
+CALL again.set_option('parquet_compression', 'gzip', schema => 'dbo', table_name => 'ev');
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+query II
+SELECT transition, tables_changed FROM mssql_backup_apply('src', 'again', schema_only := true, until := getvariable('v1'), modes := MAP {'dbo.ev': 'accumulate'}, keep_history := ['dbo.kc'], sorting := MAP {'dbo.quiet': 'v', 'dbo.kt': 'v DESC'});
+----
+schema_only	3
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%the empty lake table of dbo.quiet keeps the sort set before (v DESC NULLS LAST), not this call%';
+----
+1
+
+# The mode's own warning, said when the mode is given
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%table dbo.ev in mode %accumulate%is overwritten, not kept%';
+----
+1
+
+statement ok
+CALL disable_logging();
+
+# Repeated, it changes nothing
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'again', schema_only := true, until := getvariable('v1'), modes := MAP {'dbo.ev': 'accumulate'}, keep_history := ['dbo.kc'], sorting := MAP {'dbo.kt': 'v DESC'});
+----
+0
+
+query IIIIII
+SELECT table_name, status, mode, history_table, sorting, partitioning FROM mssql_backup_import_status('again') ORDER BY 1;
+----
+ev	empty	accumulate	NULL	id ASC	bucket(4, id)
+kc	empty	mirror	kc__history	id ASC	NULL
+kt	empty	mirror	NULL	v DESC	NULL
+quiet	empty	mirror	NULL	v DESC NULLS LAST	NULL
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'again', until := getvariable('v3'));
+----
+3
+
+query I
+SELECT value FROM ducklake_options('again') WHERE scope = 'TABLE' AND scope_entry LIKE '%.ev' AND option_name = 'parquet_compression';
+----
+gzip
+
+query III
+SELECT table_name, mode, history_table FROM mssql_backup_import_status('again') WHERE table_name IN ('ev', 'kc') ORDER BY 1;
+----
+ev	accumulate	NULL
+kc	mirror	kc__history
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'again', schema_only := true, modes := MAP {'dbo.quiet': 'accumulate'});
+----
+the mode given to dbo.quiet takes effect at a version applied, and schema_only applies none
+
+# A sort the loading call gives: taken where the table has only the proposed one
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_call.ducklake' AS call_ (DATA_PATH '{TEST_DIR}/so_call/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'call_', schema_only := true, tables := ['dbo.quiet', 'dbo.kt'], until := getvariable('v1'));
+
+statement ok
+ALTER TABLE call_.dbo.kt SET SORTED BY (v DESC);
+
+query I
+SELECT tables_changed FROM mssql_backup_apply('src', 'call_', until := getvariable('v1'), sorting := MAP {'dbo.quiet': 'v', 'dbo.kt': 'id DESC'}, partitioning := MAP {'dbo.quiet': 'bucket(2, v)'});
+----
+2
+
+query III
+SELECT table_name, sorting, partitioning FROM mssql_backup_import_status('call_') ORDER BY 1;
+----
+kt	v DESC NULLS LAST	NULL
+quiet	v	bucket(2, v)
+
+# Another json_type while versions are left: recorded for the call that loads
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'call_', schema_only := true, json_type := 'varchar');
+----
+1
+
+query I
+SELECT value FROM call_.__mssql_backup.config WHERE key = 'json_type';
+----
+varchar
+
+# A plan carries the table's options on: mv, moved by a later step, is made with them
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_plan.ducklake' AS plan_ (DATA_PATH '{TEST_DIR}/so_plan/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'plan_', schema_only := true, tables := ['*.mv'], until := getvariable('v1'));
+
+statement ok
+CALL plan_.set_option('parquet_compression', 'gzip', schema => 'dbo', table_name => 'mv');
+
+query I
+SELECT count(*) FROM mssql_backup_apply_plan('src', 'plan_') WHERE statement LIKE 'CREATE TABLE plan_.s2.mv %WITH (%parquet_compression%gzip%';
+----
+1
+
+# A table dropped at the source and back takes the layout the lake gave it, not the one a call gave before
+statement ok
+ATTACH 'test/data/backup/lake_identity/li_*.[bt][ar][kn]' AS li (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+SET VARIABLE li1 = (SELECT backup_set_guid FROM mssql_backup_snapshots('li') WHERE snapshot_id = 1);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_back.ducklake' AS back (DATA_PATH '{TEST_DIR}/so_back/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('li', 'back', tables := ['dbo.x'], until := getvariable('li1'), sorting := MAP {'dbo.x': 'v DESC'});
+
+statement ok
+ALTER TABLE back.dbo.x SET SORTED BY (id DESC);
+
+statement ok
+ALTER TABLE back.dbo.x SET PARTITIONED BY (bucket(2, id));
+
+statement ok
+SELECT * FROM mssql_backup_apply('li', 'back');
+
+query II
+SELECT sorting, partitioning FROM mssql_backup_import_status('back') WHERE table_name = 'x' AND status = 'live';
+----
+id DESC NULLS LAST	bucket(2, id)
+
+# Made for a later version than the first one loaded, where the name is another object's: one archive, not two; and a
+# history takes the name an empty one gives up
+statement ok
+ATTACH 'test/data/backup/lake_modes/lm_*.[bt][ar][kn]' AS lm (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_ahead.ducklake' AS ahead (DATA_PATH '{TEST_DIR}/so_ahead/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('lm', 'ahead', tables := ['dbo.sw', 'dbo.sw_new'], schema_only := true, step := 'latest', modes := MAP {'dbo.sw': 'accumulate'});
+
+statement ok
+SELECT * FROM mssql_backup_apply('lm', 'ahead');
+
+query III
+SELECT table_name, lake_table, mode FROM mssql_backup_import_status('ahead') WHERE status <> 'dropped' ORDER BY ALL;
+----
+sw	sw	accumulate

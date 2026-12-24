@@ -63,9 +63,9 @@ the specs it affects. **Blocking** means the named PR cannot open until the ques
 | DQ-27 | renames on both sides | apply a SQL Server rename only while the lake name is the importer's | 023 |
 | DQ-28 | encrypted lakes | refuse in v1 | 022 |
 | DQ-29 | an explicit `key_secret` override | none in v1 | 087 |
-| DQ-30 | what `keep_snapshots` counts | the last *n* over all kept generations | 024 |
-| DQ-31 | `dry_run` default of the expiry | `true` | 024 |
-| DQ-32 | `include_other` and other writers' snapshots (users' commits, DuckLake's compaction) | leave them by default | 024 |
+| DQ-30 | what `keep_snapshots` counts | ~~the last *n* over all kept generations~~ moot (owner, 2026-12-24): the importer prunes nothing, 089 § Maintenance | 024 |
+| DQ-31 | `dry_run` default of the expiry | ~~`true`~~ moot (owner, 2026-12-24): the importer prunes nothing, 089 § Maintenance | 024 |
+| DQ-32 | `include_other` and other writers' snapshots (users' commits, DuckLake's compaction) | ~~leave them by default~~ moot (owner, 2026-12-24): the importer prunes nothing, 089 § Maintenance | 024 |
 | DQ-33 | whether the automatic policy also compacts | **decided** (owner, 2026-11-05): no, expiry only; compaction is DuckLake's own | — |
 | DQ-34 | the run id in file names | keep it | 022 |
 | DQ-35 | the helper naming family | keep as drafted | 022–024 |

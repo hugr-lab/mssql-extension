@@ -8,6 +8,7 @@
 
 #include "backup/backup_apply_tables.hpp"
 #include "backup/backup_apply_history.hpp"
+#include "backup/backup_apply_layout.hpp"
 #include "backup/backup_apply_partitions.hpp"
 
 #include "backup/backup_apply_registry.hpp"
@@ -628,11 +629,7 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const s
 		"applied_backup_set::VARCHAR, status, sorting, partitioning, layout_reason, retain_column, "
 		"retain_older_than, keep_history, history_table, history_since::VARCHAR, as_read FROM " +
 		RegistryTable(lake, "tables") + " ORDER BY object_id");
-	std::set<std::pair<std::string, std::string>> present;
-	for (const auto &row :
-		 session.Query("SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = " + Str(lake))) {
-		present.emplace(Text(row[0]), Text(row[1]));
-	}
+	const auto present = session.LakeNames(lake, false);
 	std::map<int32_t, size_t> by_id;
 	for (const auto &row : rows) {
 		RegisteredTable t;
@@ -714,6 +711,7 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const s
 		auto &history = tables[found->second].history;
 		(Bool(row[5]) ? history.kept : history.columns).push_back(std::move(c));
 	}
+	ReadLakeLayouts(session, lake, tables);
 	return tables;
 }
 
@@ -833,8 +831,7 @@ std::string LakeTableName(const std::string &lake, const std::string &schema, co
 	return Id(lake) + "." + Id(schema) + "." + Id(table);
 }
 
-std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::string &source, int64_t version,
-										  const SourceTable &table) {
+std::vector<std::string> CreateSql(const std::string &lake, const SourceTable &table) {
 	std::vector<std::string> sql;
 	const auto name =
 		LakeTableName(lake, table.schema_name, table.lake_table.empty() ? table.table_name : table.lake_table);
@@ -849,19 +846,35 @@ std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::st
 	if (table.mode.Archives()) {
 		create += std::string(", ") + DELETED_AT + " TIMESTAMP";
 	}
-	sql.push_back(create + ")");
+	create += ")";
+	for (size_t i = 0; i < table.lake_options.size(); i++) {
+		create += (i ? ", " : " WITH (") + Str(table.lake_options[i].first) + " = " + Str(table.lake_options[i].second);
+	}
+	sql.push_back(create + (table.lake_options.empty() ? "" : ")"));
 	if (!table.sorting.empty()) {
 		sql.push_back("ALTER TABLE " + name + " SET SORTED BY (" + table.sorting + ")");
 	}
 	if (!table.partitioning.empty()) {
 		sql.push_back("ALTER TABLE " + name + " SET PARTITIONED BY (" + table.partitioning + ")");
 	}
+	return sql;
+}
+
+std::string LoadSql(const std::string &name, const std::string &source, int64_t version, const SourceTable &table) {
 	std::string select = LakeSelectList(table, "s");
 	if (table.key.empty()) {
 		select += std::string(table.columns.empty() ? "" : ", ") + "s._mssql_rid";
 	}
-	sql.push_back("INSERT INTO " + name + " (" + JoinIds(LakeColumnNames(table)) + ") SELECT " + select + " FROM " +
-				  SourceRowsAt(source, table, version));
+	return "INSERT INTO " + name + " (" + JoinIds(LakeColumnNames(table)) + ") SELECT " + select + " FROM " +
+		   SourceRowsAt(source, table, version);
+}
+
+std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::string &source, int64_t version,
+										  const SourceTable &table) {
+	auto sql = CreateSql(lake, table);
+	sql.push_back(
+		LoadSql(LakeTableName(lake, table.schema_name, table.lake_table.empty() ? table.table_name : table.lake_table),
+				source, version, table));
 	return sql;
 }
 

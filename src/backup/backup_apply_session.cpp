@@ -10,11 +10,16 @@
 
 #include "backup/backup_apply_steps.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/logging/logger.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/settings.hpp"
 
@@ -45,20 +50,84 @@ void CopySessionExtensionSettings(ClientContext &from, ClientContext &to) {
 
 }  // namespace
 
-ApplySession::ApplySession(ClientContext &caller) : caller_(caller), connection_(Connection::CreateInternal(caller)) {
+ApplySession::ApplySession(ClientContext &caller)
+	: caller_(caller), connection_(Connection::CreateInternal(caller)), apart_(Connection::CreateInternal(caller)) {
 	CopySessionExtensionSettings(caller_, *connection_.context);
+	CopySessionExtensionSettings(caller_, *apart_.context);
 	// A global SET of these would change what the applier reads: its listings' order, its errors' text. Set in this
 	// connection's session, as DuckLake sets them on its own: a SET statement of default_order (GLOBAL_DEFAULT) would
 	// change every connection's, and lock_configuration refuses one.
-	Settings::Set<DefaultOrderSetting>(*connection_.context, SetScope::SESSION, Value("ASC"));
-	Settings::Set<ErrorsAsJSONSetting>(*connection_.context, SetScope::SESSION, Value::BOOLEAN(false));
+	for (auto *connection : {&connection_, &apart_}) {
+		Settings::Set<DefaultOrderSetting>(*connection->context, SetScope::SESSION, Value("ASC"));
+		Settings::Set<ErrorsAsJSONSetting>(*connection->context, SetScope::SESSION, Value::BOOLEAN(false));
+	}
 }
 
 ApplyRows ApplySession::Query(const std::string &sql) {
+	return Run(connection_, sql);
+}
+
+ApplyRows ApplySession::QueryApart(const std::string &sql) {
+	return Run(apart_, sql);
+}
+
+std::vector<std::string> ApplySession::LakeMetadataSchemas(const std::string &lake) {
+	std::vector<std::string> found;
+	auto &context = *apart_.context;
+	context.RunFunctionInTransaction([&]() {
+		auto &manager = DatabaseManager::Get(context);
+		auto own = manager.GetDatabase(context, Identifier(lake));
+		if (!own) {
+			return;
+		}
+		const auto path = own->GetCatalog().InMemory() ? std::string() : own->GetCatalog().GetDBPath();
+		const Identifier hidden("__ducklake_metadata_" + lake);
+		for (auto &database : manager.GetDatabases(context)) {
+			auto &catalog = database->GetCatalog();
+			if (database.get() == own.get() || database->IsSystem() || database->IsTemporary() ||
+				!(database->GetName() == hidden ||
+				  (!path.empty() && !catalog.InMemory() && catalog.GetDBPath() == path))) {
+				continue;
+			}
+			for (auto &schema : catalog.GetSchemas(context)) {
+				const auto name = schema.get().name;
+				if (catalog.GetEntry(context, CatalogType::TABLE_ENTRY, name, Identifier("ducklake_partition_info"),
+									 OnEntryNotFound::RETURN_NULL)) {
+					found.push_back(SQLIdentifier::ToString(database->GetName().GetIdentifierName()) + "." +
+									SQLIdentifier::ToString(name.GetIdentifierName()));
+				}
+			}
+		}
+	});
+	return found;
+}
+
+std::set<std::pair<std::string, std::string>> ApplySession::LakeNames(const std::string &lake, bool views) {
+	std::set<std::pair<std::string, std::string>> names;
+	auto &context = *connection_.context;
+	context.RunFunctionInTransaction([&]() {
+		for (auto &entry : Catalog::GetCatalog(context, Identifier(lake)).GetSchemas(context)) {
+			auto &schema = entry.get();
+			if (schema.GetParentSchema()) {
+				continue;
+			}
+			for (const auto type : {CatalogType::TABLE_ENTRY, CatalogType::VIEW_ENTRY}) {
+				schema.Scan(context, type, [&](CatalogEntry &found) {
+					if (found.type == CatalogType::TABLE_ENTRY || (views && found.type == CatalogType::VIEW_ENTRY)) {
+						names.emplace(schema.name.GetIdentifierName(), found.name.GetIdentifierName());
+					}
+				});
+			}
+		}
+	});
+	return names;
+}
+
+ApplyRows ApplySession::Run(Connection &connection, const std::string &sql) {
 	if (caller_.IsInterrupted()) {
 		throw InterruptException();
 	}
-	auto result = connection_.Query(sql);
+	auto result = connection.Query(sql);
 	if (result->HasError()) {
 		result->GetErrorObject().Throw();
 	}

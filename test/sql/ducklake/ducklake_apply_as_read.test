@@ -304,24 +304,20 @@ statement ok
 ATTACH 'ducklake:{TEST_DIR}/ar12.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar12/');
 
 statement ok
-CREATE SCHEMA IF NOT EXISTS lake.dbo;
-
-statement ok
-CREATE TABLE lake.dbo.variant_rows (i INTEGER);
-
-statement ok
 SET VARIABLE f2 = (SELECT backup_set_guid::VARCHAR FROM mssql_backup_snapshots('s_full') WHERE snapshot_id = 2);
 
 statement error
-FROM mssql_backup_apply('s_full', 'lake', step := 'latest', until := getvariable('f2'), unrecoverable := 'as_read');
+FROM mssql_backup_apply('s_full', 'lake', step := 'latest', until := getvariable('f2'), unrecoverable := 'as_read', partitioning := MAP {'dbo.variant_rows': 'no_such_transform(id)'});
 ----
-variant_rows
+no_such_transform
 
-statement ok
-DROP TABLE lake.dbo.variant_rows;
+query I
+SELECT sum(v) FROM lake.dbo.changed;
+----
+15503
 
 query III
-SELECT version, list_transform(tables_skipped, lambda t: t.table_name), list_transform(tables_as_read, lambda t: t.table_name) FROM mssql_backup_apply('s_full', 'lake', step := 'latest', until := getvariable('f2'), foreign_writes := 'ignore');
+SELECT version, list_transform(tables_skipped, lambda t: t.table_name), list_transform(tables_as_read, lambda t: t.table_name) FROM mssql_backup_apply('s_full', 'lake', step := 'latest', until := getvariable('f2'));
 ----
 2	[dbo.changed]	[dbo.changed]
 
