@@ -27,7 +27,7 @@ The work splits in two:
 - **The applier (new).** `CALL mssql_backup_apply('src', 'lake')` applies the feed to an attached
   DuckLake, one DuckLake transaction per source version, through DuckDB's own SQL (DDL, `DELETE`,
   `MERGE`). It keeps its registry in the lake and handles per-table modes (`mirror`, `accumulate`,
-  `retain`, DQ-49), a history log of row versions, the initial load, reloads, retries and retention.
+  `retain`, DQ-49), a history log of row versions, the initial load, reloads and retries.
 
 The applier lives in this extension (owner, 2026-12-17, DQ-53): almost everything it decides depends on
 the backup reader's model. It talks to the target only through DuckDB's catalog and SQL. DuckLake is the
@@ -812,7 +812,6 @@ SELECT * FROM mssql_backup_lake_snapshot('lake', TIMESTAMP '2026-12-17 10:00'); 
 | `initial_load` | `'per_table'` | D11 |
 | `partitioning`, `sorting` | proposed | D12 |
 | `conflict_retries`, `foreign_writes` | 3, `'refuse'` | D13 |
-| `retention` | none | the pruning policy (§ Retention), stored in the registry |
 | `dry_run` | false | returns the plan, applies nothing |
 
 It returns one row per applied version, with these columns:
@@ -838,39 +837,55 @@ A step:
 
 | table | content |
 |---|---|
-| `imports` | one row per source file seen: kind, `is_copy_only`; backup set, family and fork GUIDs; first / last / checkpoint / database-backup LSNs; differential base; start and finish times; files; base (full, differential); transactions undone; role (`snapshot` / `base_only` / `waiting` / `skipped` / `loading`); `expired` (files-as-base § The lake). No `snapshot_id` (PR 2a): DuckLake numbers a snapshot at its commit, after the step's statements ran; the commit is found by its author and its extra_info, which starts with the backup set |
+| `imports` | one row per source file seen: kind, `is_copy_only`; backup set, family and fork GUIDs; first / last / checkpoint / database-backup LSNs; differential base; start and finish times; files; base (full, differential); transactions undone; role (`snapshot` / `base_only` / `waiting` / `skipped` / `loading`). No `snapshot_id` (PR 2a): DuckLake numbers a snapshot at its commit, after the step's statements ran; the commit is found by its author and its extra_info, which starts with the backup set |
 | `tables` | per source table: object id, source and lake names, mode and its parameters, `keep_history`, the key (D4), `applied_backup_set`, status (`live` / `dropped` / `inactive` / `loading`), whether its lake state is `as_read` (D2), the layout proposed and why |
 | `columns` | per column: SQL Server type text, length, collation, code page, nullability, default, computed text, identity seed and increment |
 | `views` | the views' T-SQL definitions per version (a lake cannot run them) |
-| `config` | the `head` row (D13), the registry's layout version, the `tables` patterns, the defaults, the retention policy |
+| `config` | the `head` row (D13), the registry's layout version, the `tables` patterns, the defaults |
 
 The commit's `extra_info` carries files-as-base's JSON (the file's kind, GUIDs, LSNs, times, files,
 base, transactions undone).
 
-## Retention (PR 3)
+## Maintenance (PR 3)
 
-Snapshot pruning by one policy, stored in the registry's `config` and set by `mssql_backup_apply`'s
-`retention := {…}` (files-as-base § The lake; review of #802):
-- `all_days` N: every snapshot of the last N days;
-- `daily_weeks` M: one a day for M weeks;
-- `full_months` K: each generation's full snapshot for K months; generations start at non-copy-only
-  fulls only (DQ-16);
-- `keep_snapshots` n: the last n import snapshots over all kept generations (DQ-30).
+**Snapshots are the lake administrator's** (owner, 2026-12-24). A lake `mssql_backup_apply` fills is
+maintained as any other DuckLake: `ducklake_expire_snapshots`, `ducklake_cleanup_old_files`, compaction,
+`CHECKPOINT`. The importer has no pruning policy: the draft's `retention := {…}`, `mssql_backup_expire` and
+the run after a new full are dropped, and DQ-30, DQ-31 and DQ-32 with them (DQ-33, no compaction by the
+importer, stands). The applier lives with an expiry already (D13, `ducklake_apply.test`).
 
-**A snapshot is kept if any rule keeps it**, since an expiry cannot be undone; with no rule set nothing
-expires. Other writers' snapshots are left alone unless `include_other` names them (DQ-32). The applier
-runs the policy after a step that applied a new non-copy-only full. By hand it is `CALL
-mssql_backup_expire('lake' [, dry_run, include_other])`, which defaults to `dry_run := true` (DQ-31)
-and returns each snapshot with the rule that keeps it, or none. The run is `ducklake_expire_snapshots`
-on the dropped ones, then `ducklake_cleanup_old_files`. It never compacts: compaction stays DuckLake's
-own, on the lake's schedule (DQ-33). The `imports` rows stay, marked `expired`. `__history` tables are
-never pruned.
+What DuckLake cannot know is which **backup files** the importer is done with. One function, after
+`ducklake_cleanup_old_files`:
 
-**The files still needed** (files-as-base open point 2): `mssql_backup_import_status` names, per table,
-the oldest file its P needs (its base and the log backups up to it). That is what the backup retention
-must keep. Past it, D7's comparison by key is the fallback.
+```sql
+CALL mssql_backup_cleanup_old_files('lake', older_than := now() - INTERVAL 30 DAY, dry_run := true);
+```
 
-The defaults N, M, K are the owner's (files-as-base open point 3).
+- `dry_run := true` lists the files; without it they are deleted, through DuckDB's file system, and listed.
+- `older_than` (the backup's finish) or `cleanup_all := true`: exactly one, or the call is refused. There is no
+  default age.
+- **A file is needed** when it belongs to the last non-copy-only full the lake has passed, or to a version after
+  it. "Passed" is by the version the lake holds, not the newest full in the folder: a lake behind keeps what it
+  has yet to apply. A table that lags (D8) holds a version of its own, and the full before that one counts for it.
+  A log backup whose range reaches past that full's FirstLSN is needed whenever it finished.
+- A file of several backup sets goes only when none of them is needed; a striped backup's files go together.
+- Only files the registry names (`imports`) are ever listed: a file the lake has not seen is never touched.
+- The registry knows its own lake. Whether another lake, or a RESTORE of the database, needs a file is the
+  caller's to know; the documentation says so.
+
+Checked on `chain_fulls` (2026-12-24): applied up to its second full, taken while a transaction was open, then
+the files before that full removed: the remaining versions applied as ordinary steps, and the 6 tables equal
+those of a lake applied with every file.
+
+`mssql_backup_import_status` names, per table, the oldest file still needed by the same rule.
+
+**Operations missing, after PR 3** (in this order; each its own PR):
+1. reload one table from the backup: a table another writer changed can today only be put right in a new lake
+   (`foreign_writes := 'ignore'` goes on, the difference may stay);
+2. change the list of tables after the first call (`tables`, `schemas` are fixed there);
+3. remove what the source no longer has: a table gone at the source, archived rows of `accumulate` / `retain`,
+   an old part of a `__history` (today each is a foreign write, or a table the applier misses);
+4. compare the lake with the backup: the tables that differ, and by how many rows.
 
 ## From the 2026-11-05 draft
 
@@ -885,7 +900,7 @@ The defaults N, M, K are the owner's (files-as-base open point 3).
 | D9's "not `INSERT` / `MERGE` into the lake" (R§6.2) | reversed, as DQ-49 already did: rows go in by `DELETE` + `MERGE` (D3) |
 | PR 2: `mssql_backup_export_plan` / `_export` | deferred until measured (D11; § Later versions). DQ-18 and DQ-24 wait with it |
 | task 9's reference importer | the applier itself, against RESTORE in the oracle lane (§ Testing) |
-| mssql-ducklake 022–025 (PRs #56, #57) | superseded. Carried over: 022 D5's partition proposal (D12), DQ-08, DQ-22, DQ-23, DQ-25–27, DQ-30–33. The DQ-49 modes and D10's history replace 025's freeze by `_mssql_page`. What mssql-ducklake hosts is a DuckLake catalog, nothing more |
+| mssql-ducklake 022–025 (PRs #56, #57) | superseded. Carried over: 022 D5's partition proposal (D12), DQ-08, DQ-22, DQ-23, DQ-25–27, DQ-33. The DQ-49 modes and D10's history replace 025's freeze by `_mssql_page`. What mssql-ducklake hosts is a DuckLake catalog, nothing more |
 
 DQ-28 (refuse encrypted lakes) lost its reason: the export and `ducklake_add_data_files` were what could
 not encrypt, and DuckLake now writes every file itself. An encrypted DuckLake is accepted: task 7 ran
@@ -1104,7 +1119,7 @@ is applied by D7's comparison at each step that lists it: correct, slower)
        join with task 10, by the table ids the registry records at their creation (DuckLake keeps a table's id across a
        rename: the snapshot log lists a renamed table's later writes under it).
      - The tables' options (`tables`, `schemas`, `modes`, `retain`, `keep_history`, `unrecoverable`,
-       `initial_load`, `partitioning`, `sorting`, `retention`) and `mssql_backup_import_status` come with the tasks
+       `initial_load`, `partitioning`, `sorting`) and `mssql_backup_import_status` come with the tasks
        that use them (9-12, 14). (PR 2b: a registry a 2a build made lacks `tables` and `columns` and is refused as one
        lacking a table; 2a was never released.)
      - The side connection sets no TimeZone (ICU may not be loaded); task 9's casts name UTC themselves (D5).
@@ -1442,16 +1457,17 @@ is applied by D7's comparison at each step that lists it: correct, slower)
       began anew unless a list names it (review of #903).
     - The initial load is 1.7 times a plain `COPY`: no export ([measured/T13-initial-load.md](measured/T13-initial-load.md)).
 
-**PR 3 — retention**
+**PR 3 — maintenance**
 
-14. The pruning policy, `mssql_backup_expire`, the files-still-needed report — 4 d
+14. `mssql_backup_cleanup_old_files`, the oldest file needed in `mssql_backup_import_status`; the registry's unused
+    `imports.expired` goes
 
 **Across PRs**
 
 15. Docs: README, `DATAMODEL.md` (the import flow and its diagram), `CLAUDE_FUNCTIONS.md`, CLAUDE.md,
     CHANGELOG — 2 d
 
-**Total ≈ 68–71 days** (PR 1 29.5–32.5 over four PRs, PR 2 32.5, PR 3 4, docs 2), on top of 090's chain
+**Total ≈ 68–71 days** (PR 1 29.5–32.5 over four PRs, PR 2 32.5, PR 3 4 as first costed, docs 2), on top of 090's chain
 mode (spec 090 D12: ≈ 28–29 d with C5 and C6, #808; files-as-base costed 22–24 d). PR 2 does not wait for chain mode: on fulls and differentials it
 mirrors at the differentials' cadence, and log backups join as versions when chain mode lands, with no
 change to the applier. For comparison, the 2026-11-05 draft costed 41.5 d here, and mssql-ducklake's 022–024 117 d (PR #56 at
@@ -1459,8 +1475,7 @@ change to the applier. For comparison, the 2026-11-05 draft costed 41.5 d here, 
 
 ## Open points (the owner's)
 
-1. Pruning defaults N, M, K (PR 3).
-2. Whether mssql-ducklake's PRs #56 and #57 are closed with a pointer here.
+1. Whether mssql-ducklake's PRs #56 and #57 are closed with a pointer here.
 
 Decided (owner, 2026-12-17): `initial_load` defaults to `'per_table'` (D11); `keep_history` is in v1
 (D10). Decided (owner, 2026-12-18): D3's two refinements of DQ-49 (review of #802): a delete an

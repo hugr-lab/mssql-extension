@@ -127,16 +127,12 @@ older files.
   - the count of transactions undone at the point.
 - **The imports table** (`__mssql_backup.imports`, as 090 already names it) has one row per file seen.
   - Its columns: identity, kind, LSNs, `as_of` (the backup's finish), role (`snapshot` /
-    `base_only` / `waiting` / `skipped`), `snapshot_id`, `expired`.
+    `base_only` / `waiting` / `skipped`), `snapshot_id`.
   - A point in time goes through it to `AT (VERSION => n)`. DuckLake's own `AT (TIMESTAMP => …)`
     gives the import's commit time, not the source's.
-- **Pruning** runs at each new full, by a policy. For example: every snapshot for N days, one a day for
-  M weeks, the snapshot of each full for K months.
-  - `ducklake_expire_snapshots` on the dropped snapshots, then `ducklake_cleanup_old_files`. Compaction
-    (`ducklake_merge_adjacent_files`, `ducklake_rewrite_data_files`) stays DuckLake's own, on the lake's
-    schedule (DQ-33; 089 § Retention).
-  - The imports rows stay, marked `expired`.
-  - Snapshot retention is independent of the backup files' retention.
+- **Pruning** is the lake administrator's, with DuckLake's own functions (owner, 2026-12-24; 089 § Maintenance).
+  Snapshot retention is independent of the backup files' retention; `mssql_backup_cleanup_old_files` removes the
+  backup files the importer no longer needs.
 - **DQ-49's modes are unchanged:** they act on the change listing. A keyless heap's row whose rid
   changed is a delete and an insert today, which in `accumulate` would duplicate it: 089's `rid_moves`
   reports it as an update, linked to its old rid, so the lake follows it (open point 1, decided by
@@ -213,7 +209,7 @@ older files.
    (`mssql_backup_import_status`); who keeps it is still the owner's. Who holds P's older files until
    the lake passes them: the backup retention, the importer copying what it still needs, or the
    comparison by key as the fallback.
-3. **Pruning defaults** (N, M, K).
+3. **Pruning defaults** (N, M, K): dropped (owner, 2026-12-24): pruning is the lake administrator's.
 4. **Points finer than a file** (STOPAT inside a log backup): decided (owner, 2026-12-18).
    `AT (TIMESTAMP => t)` stops at transaction commit time as STOPAT does, except inside a log backup
    with bulk-logged data: spec 090 D12, PR 5's C5. The lake's snapshots stay one per file.
