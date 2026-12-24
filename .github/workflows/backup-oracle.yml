@@ -435,7 +435,14 @@ jobs:
           # Every file of the run: compare_rows.sh reads the quiet sets, the overlays, the fuzzy sets (spec 085
           # PR 5: FUZZY / FUZZY_OVERLAYS) and every set's log (LOG_SETS, all of sets.txt, a striped one's
           # families and the log backups included), so a list of its own here falls behind it.
-          aws s3 cp --recursive --only-show-errors "${prefix}/${run}/" "${dir}/"
+          # Tried three times, as the upload is: R2 refused a read now and then ("Reduce your rate of simultaneous reads
+          # on the same object", #907's run: a version's jobs start together). A sync, so only what did not arrive again.
+          for attempt in 1 2 3; do
+            aws s3 sync --only-show-errors "${prefix}/${run}/" "${dir}/" && break
+            [ "${attempt}" != 3 ] || { echo "::error::the download from R2 failed three times"; exit 1; }
+            echo "::warning::the download from R2 failed (attempt ${attempt}); trying again"
+            sleep $((attempt * 15))
+          done
           VERSION=${{ matrix.version }} DUCKDB=cli/duckdb test/backup/compare_rows.sh "${dir}"
       # Spec 089 PR 1a / 1c: the change feed over the chain and moves fixtures, DuckDB only, on the files the step above
       # downloaded -- for every pair of their versions (chain's log versions too since spec 090 C3, and chain_fulls' and

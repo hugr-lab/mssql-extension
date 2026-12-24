@@ -223,8 +223,9 @@ namespace {
 //! Whether an operation's records name no page, whatever their fixed part's length: a transaction's, a checkpoint's, a
 //! rowset's in memory. What they hold where a page's record has its page, slot and unit is their own -- a commit's
 //! time, the LSN of the change a LOP_COPY_VERSION_INFO follows. fn_dump_dblog gives them no Page ID, Slot ID or
-//! AllocUnitId (measured with 2025's on 76 log backups of the committed fixtures); 0xe1, 0xe9, 0xf2 and 0xf4, not met
-//! there, are of their kinds. LOP_MIGRATE_LOCKS (0x8f) names a page; an operation not met keeps what its length says.
+//! AllocUnitId (measured with 2025's on 76 log backups of the committed fixtures; 0xe1, 0xe9, 0xf2 and 0xf4, not met
+//! there, with 2022's and 2025's on logs of their own). LOP_MIGRATE_LOCKS (0x8f) names a
+//! page; an operation not met keeps what its length says.
 bool NamesNoPage(uint8_t op) {
 	switch (op) {
 	case log_op::BEGIN_XACT:

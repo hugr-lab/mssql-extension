@@ -67,7 +67,8 @@ find_package(libdeflate CONFIG REQUIRED)
 if(TARGET libdeflate::libdeflate_static)
     set(MSSQL_LIBDEFLATE_TARGET libdeflate::libdeflate_static)
 else()
-    set(MSSQL_LIBDEFLATE_TARGET libdeflate::libdeflate_shared)
+    # A shared one would make the loadable extension need libdeflate at run time, where it is not.
+    message(FATAL_ERROR "libdeflate: no static library (libdeflate::libdeflate_static); use a static vcpkg triplet")
 endif()
 message(STATUS "libdeflate: located via vcpkg (target ${MSSQL_LIBDEFLATE_TARGET})")
 # DuckDB's own third_party/zstd/include/zstd.h (namespace duckdb_zstd) is on the include path

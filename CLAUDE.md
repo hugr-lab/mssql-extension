@@ -222,7 +222,7 @@ make test-ducklake      # test/sql/ducklake: what the backup applier assumes of 
                         # build made with MSSQL_TEST_DUCKLAKE=1, which links DuckLake in)
 make backup-oracle-build # Release build with httpfs and DuckLake linked in statically, for the backup oracle lane
                         # (.github/workflows/backup-oracle.yml: backups of 2017-2025 in R2, read via s3://)
-make fuzz-backup-replay # Replay the backup reader's fuzz corpora (mtf, container, xpress, page, catalog, record, lob,
+make fuzz-backup-replay # Replay the backup reader's fuzz corpora (mtf, container, xpress, deflate, page, catalog, record, lob,
                         # cd, log, page_ci, versions, cs_segment, cs_dictionary, cs_vld, cs_container, in_memory; variant_envelope, vector, hierarchyid, ssclrt, ssclrt_write, json_binary), DuckDB-free, under sanitizers
 
 # Docker
