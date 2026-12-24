@@ -1516,18 +1516,23 @@ static void SayLeftOut(const PageStore &store, CatalogTable &t) {
 	}
 	// Of the partitions here: a file their rows may have pages in, and one the values their rows store off row are in.
 	std::string pages, values;
+	const auto name = [](std::string &names, const std::string &file) {
+		if (names.find(file) == std::string::npos) {
+			names += (names.empty() ? "" : ", ") + file;
+		}
+	};
 	for (const auto &u : t.units) {
 		const auto *file = u.index_id > 1 ? nullptr : LeftOutFileOf(store, u.unit);
 		if (!file || out.count(u.partition_number)) {
 			continue;
 		}
 		const bool elsewhere = u.unit.type != 1 && store.LeftOut(static_cast<uint16_t>(u.unit.first_iam.file));
-		(elsewhere ? values : pages) = file->name;
+		name(elsewhere ? values : pages, file->name);
 	}
 	std::string container;	// its FILESTREAM values' files
 	if (std::any_of(t.columns.begin(), t.columns.end(), [](const CatalogColumn &c) { return c.is_filestream; })) {
 		for (const auto &c : store.ContainersLeftOut()) {
-			container = c.name;
+			name(container, c.name);
 		}
 	}
 	t.rows_left_out = !out.empty() || !pages.empty() || !values.empty() || !container.empty();

@@ -15,3 +15,6 @@ pa_open_primary|pa_open_primary.bak
 pa_open_partial|pa_open_partial.bak
 pa_moved_1|pa_moved_1.bak
 pa_moved_2|pa_moved_2.bak
+pa_cross_1|pa_cross_1.bak
+pa_cross_2|pa_cross_2.bak
+pa_cross_3|pa_cross_3.bak

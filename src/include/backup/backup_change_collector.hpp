@@ -231,6 +231,12 @@ ChangeSide MakeSide(ClientContext &context, const std::shared_ptr<OpenedCatalog>
 //! as deleted or inserted.
 std::set<uint64_t> RowsetsNotCompared(const CatalogTable &new_table, const CatalogTable *old_table);
 
+//! Spec 101 E11: whether a row may have moved between the partitions compared and those `left_out` (RowsetsNotCompared)
+//! -- an UPDATE of its partitioning column, say --, so that it reads as deleted or inserted though it exists. Not when
+//! both states leave each of them out in a filegroup read-only since one LSN: they hold the same rows in both.
+bool RowsMayCrossLeftOut(const PageStore &new_store, const CatalogTable &new_table, const PageStore *old_store,
+						 const CatalogTable *old_table, const std::set<uint64_t> &left_out);
+
 //! Spec 101 E11: a file a state's backup leaves out where pages of the table's base units are, or may be, and may
 //! differ between the states, in words, or "": a file both leave out, read-only since one LSN in both, holds the same
 //! pages.

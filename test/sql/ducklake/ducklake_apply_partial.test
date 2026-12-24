@@ -141,3 +141,45 @@ SELECT count(*) FROM ((SELECT id, n, v FROM lake_every.dbo.t_lob_ro EXCEPT ALL S
     UNION ALL (SELECT id, n, v FROM every.dbo.t_lob_ro EXCEPT ALL SELECT id, n, v FROM lake_every.dbo.t_lob_ro));
 ----
 0
+
+# A row moved by an UPDATE of its partitioning column between a partition the next version leaves out and one it has: the
+# table stays at the whole version before it and catches up at the full, where the row's change is an update.
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial/pa_cross_1.bak')) TO '{TEST_DIR}/ar_1.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial/pa_cross_2.bak')) TO '{TEST_DIR}/ar_2.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial/pa_cross_3.bak')) TO '{TEST_DIR}/ar_3.bak' (FORMAT blob);
+
+statement ok
+ATTACH '{TEST_DIR}/ar_*' AS crossed (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/apply_partial_crossed.db' AS lake_crossed (DATA_PATH '{TEST_DIR}/apply_partial_crossed_files');
+
+query II
+SELECT count(*), count(*) FILTER (WHERE tables_skipped::VARCHAR LIKE '%t_cross%partitions 1%') FROM mssql_backup_apply('crossed', 'lake_crossed');
+----
+3	1
+
+query I
+SELECT count(*) FROM ((SELECT id, part, v FROM lake_crossed.dbo.t_cross EXCEPT ALL SELECT id, part, v FROM crossed.dbo.t_cross)
+    UNION ALL (SELECT id, part, v FROM crossed.dbo.t_cross EXCEPT ALL SELECT id, part, v FROM lake_crossed.dbo.t_cross));
+----
+0
+
+# The changes after the snapshot that first gave the table its rows.
+statement ok
+SET VARIABLE first = (SELECT min(snapshot_id) FROM ducklake_snapshots('lake_crossed') WHERE changes::VARCHAR LIKE '%inserted%');
+
+statement ok
+SET VARIABLE last = (SELECT max(snapshot_id) FROM ducklake_snapshots('lake_crossed'));
+
+query II
+SELECT change_type, list(id ORDER BY id) FROM ducklake_table_changes('lake_crossed', 'dbo', 't_cross', getvariable('first') + 1,
+    getvariable('last')) GROUP BY ALL ORDER BY 1;
+----
+update_postimage	[1, 2, 3, 4, 5, 101, 103]
+update_preimage	[1, 2, 3, 4, 5, 101, 103]

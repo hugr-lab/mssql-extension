@@ -1384,7 +1384,10 @@ over all three (partitioned, rowstore and columnstore), and with their LOBs or a
   part a backup has, the rest would be deleted (found by review; `ducklake_apply_partial`).
 - Changes: partitions either state leaves out are compared in neither, with a WARNING. They are told by rowset; with one
   left out, every rowset only one state has is passed over too, or the rows of a partition rebuilt, or merged into the
-  one left out, would read as deleted (`t_moved`, `t_merged`), those of a SPLIT as inserted. A value in a file either
+  one left out, would read as deleted (`t_moved`, `t_merged`), those of a SPLIT as inserted. A row an UPDATE of its
+  partitioning column moved across that cut still does (review of #912, `t_cross`): `table_changes` says that rows may be,
+  under every `fuzzy`, and `changed_tables` lists the table with `status` 'unknown' and the partitions in `reason`. Not
+  where both states leave the same partitions out, read-only since one LSN: nothing moved. A value in a file either
   state leaves out is told by its pointer in both. A value changed off row in a read-write file both leave out, its row
   untouched, is not seen: said in a WARNING. A table that may have pages in a left-out file of a filegroup carried in
   part is refused by name when a listing meets one. A file both states leave out,

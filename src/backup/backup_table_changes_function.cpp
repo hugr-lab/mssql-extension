@@ -490,15 +490,30 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 												   old_read ? data.states.old_catalog->pages->store.get() : nullptr,
 												   old_read ? data.old_table : nullptr);
 		const FuzzyMode mode = ChangesFuzzyMode(context, data);
-		if (mode != FuzzyMode::Ignore && (!left_out.empty() || !unknown.empty())) {
+		const bool may_cross = RowsMayCrossLeftOut(*data.states.new_catalog->pages->store, *data.new_table,
+												   old_read ? data.states.old_catalog->pages->store.get() : nullptr,
+												   old_read ? data.old_table : nullptr, left_out);
+		// 'ignore' takes what the backups have as it is; a row listed as deleted that still exists is said even then.
+		if ((mode != FuzzyMode::Ignore && (!left_out.empty() || !unknown.empty())) || may_cross) {
+			// What each state's backup leaves out, said once where it is the same.
+			std::string left_out_of = data.new_table->rows_left_out ? data.new_table->reason : "";
+			if (old_read && data.old_table->rows_left_out && data.old_table->reason != left_out_of) {
+				left_out_of +=
+					(left_out_of.empty() ? "in the older state " : "; in the older state ") + data.old_table->reason;
+			}
 			const std::string why =
 				!left_out.empty()
-					? (data.new_table->rows_left_out ? data.new_table : data.old_table)->reason +
+					? left_out_of +
 						  "; no change of the partitions not here in both states, or rebuilt, merged, split or "
-						  "switched since, is "
-						  "listed"
+						  "switched since, is listed" +
+						  (may_cross
+							   ? ", and a row moved between them and the others (its partitioning column updated, "
+								 "say) may be listed as deleted or inserted"
+							   : "")
 					: "some of its pages are, or may be, in " + unknown +
-						  ", which the backup leaves out: a value stored off row changed there alone is not listed";
+						  ", which the backup leaves out: a page of rows there is refused when the listing meets it, "
+						  "and "
+						  "a value stored off row changed there alone is not listed";
 			if (mode == FuzzyMode::Error) {
 				throw InvalidInputException("%s: %s.%s: %s (fuzzy := 'error'; under 'warn' the others are compared)",
 											data.function, data.new_table->schema_name, data.new_table->name, why);

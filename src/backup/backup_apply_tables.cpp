@@ -763,7 +763,8 @@ std::map<int32_t, ChangedTable> ReadChangedTables(ApplySession &session, const s
 		c.unrecoverable = reading != TableReading::RECOVERED;
 		c.reason = Text(row[4]);
 		if (reading == TableReading::IN_DOUBT) {
-			c.reason = std::string(UNKNOWN_STATE) + (c.reason.empty() ? std::string() : ": " + c.reason);
+			// The listing says why: aborted transactions, or a file the backup leaves out (spec 101 E11).
+			c.reason = c.reason.empty() ? std::string(UNKNOWN_STATE) : c.reason;
 		}
 		changed[c.object_id] = std::move(c);
 	}

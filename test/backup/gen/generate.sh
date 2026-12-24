@@ -1029,7 +1029,7 @@ for fixture in ${FIXTURES}; do
 			"pa_primary|pa_primary.bak" "pa_files|pa_files.bak" "pa_partial_diff|pa_partial_diff.bak" "pa_full_2|pa_full_2.bak" "pa_fg_rw|pa_fg_rw.bak"
 			"pa_fg_rw_diff|pa_fg_rw_diff.bak" "pa_file_rw2|pa_file_rw2.bak" "pa_log|pa_log.trn" "pa_full_3|pa_full_3.bak"
 			"pa_open_primary|pa_open_primary.bak" "pa_open_partial|pa_open_partial.bak" "pa_moved_1|pa_moved_1.bak"
-			"pa_moved_2|pa_moved_2.bak")
+			"pa_moved_2|pa_moved_2.bak" "pa_cross_1|pa_cross_1.bak" "pa_cross_2|pa_cross_2.bak" "pa_cross_3|pa_cross_3.bak")
 		;;
 	adr_columnstore_drop)
 		# An aborted DROP COLUMN of a clustered columnstore, which a restored database cannot read (see the script).

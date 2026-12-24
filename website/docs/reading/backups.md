@@ -888,6 +888,9 @@ the history with a WARNING. Between two states of such a history
 the change functions compare what both carry: a table in a read-only filegroup left out by both is not listed as
 changed, and a changed row's value stored there is NULL in its images. A table that is in part in files left out is
 compared for the partitions both carry, with a WARNING; one of a filegroup carried in part may be refused by name.
+A row that an UPDATE of its partitioning column moved between a partition one of the backups leaves out and one both carry
+cannot be told from a deleted or an inserted one, and is listed so: the WARNING says it, under `fuzzy := 'ignore'` too, and
+`mssql_backup_changed_tables` gives such a table the `status` `unknown` (under `recovery := true`) and the `reason`.
 `mssql_backup_apply` skips a table with `rows_left_out`, naming it, and keeps the rows the lake has.
 
 A differential of a filegroup without the primary file, and a database put together from the backups of its
@@ -1201,7 +1204,8 @@ was written between the two states, or allocated or freed), `schema_events` (its
 `est_pages` (about how many pages it differs by: a reload's both states'; NULL, with why in `reason`, when its pages
 could not be listed) and, under `recovery := true`, `status` and
 `reason`: whether recovery makes it exact in each state it is read in (`recovered`, `unrecoverable`,
-`not_recovered`, or `unknown` when rows of aborted transactions may be read), and why. A table with neither row changes nor events is not listed. No row is decoded: the pages
+`not_recovered`, or `unknown` when rows of aborted transactions may be read, or when changes may be in a data file
+one of the backups leaves out), and why. The `reason` of a file left out is given without `recovery` too. A table with neither row changes nor events is not listed. No row is decoded: the pages
 both states list are read for their headers only -- a differential's own when it lies over the older state's full --
 and a page that one state lists and the other does not counts too; under recovery so does a table the newer state's
 log tail holds records of, and one the older state's does when its recovery may have rewritten pages a later copy

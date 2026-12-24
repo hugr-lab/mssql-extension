@@ -1422,6 +1422,31 @@ std::set<uint64_t> RowsetsNotCompared(const CatalogTable &new_table, const Catal
 	return out;
 }
 
+bool RowsMayCrossLeftOut(const PageStore &new_store, const CatalogTable &new_table, const PageStore *old_store,
+						 const CatalogTable *old_table, const std::set<uint64_t> &left_out) {
+	if (!old_table || !old_store || left_out.empty()) {
+		return false;  // no partition is left out, or the newer state's rows are listed alone
+	}
+	size_t same = 0;
+	for (const auto &p : new_table.partitions) {
+		if (p.left_out.empty()) {
+			continue;
+		}
+		for (const auto &o : old_table->partitions) {
+			if (o.rowset_id != p.rowset_id || o.left_out.empty()) {
+				continue;
+			}
+			const auto *now = new_store.LeftOutOfFilegroup(static_cast<uint32_t>(p.filegroup_id));
+			const auto *before = old_store->LeftOutOfFilegroup(static_cast<uint32_t>(o.filegroup_id));
+			same += now && before && !now->read_only_lsn.IsZero() && now->read_only_lsn <= before->read_only_lsn &&
+							before->read_only_lsn <= now->read_only_lsn
+						? 1
+						: 0;
+		}
+	}
+	return same < left_out.size();
+}
+
 std::string UnknownLeftOut(const PageStore &new_store, const CatalogTable &new_table, const PageStore *old_store,
 						   const CatalogTable *old_table) {
 	std::map<uint64_t, const AllocationMap::LeftOutFile *> older;  // by unit

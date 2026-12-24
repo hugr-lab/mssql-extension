@@ -16,6 +16,11 @@
 -- and of a second database, bak_partial_moved, whose partition 1 is in the first and rebuilt before its filegroup is made
 -- read-only and left out of the second:
 --   pa_moved_1, pa_moved_2   partial backups
+-- and of a third, bak_partial_crossed, rows of whose table change partition both ways, then the first one's filegroup is
+-- made read-only:
+--   pa_cross_1       a partial backup before that, every file in it
+--   pa_cross_2       one after it, without that filegroup
+--   pa_cross_3       a full, two rows changed since
 -- Synthetic rows only (spec 085 T4). Written for every version (no GENERATE_SERIES).
 SET NOCOUNT ON;
 GO
@@ -122,4 +127,40 @@ ALTER DATABASE bak_partial_moved MODIFY FILEGROUP fg_old READ_ONLY;
 GO
 BACKUP DATABASE bak_partial_moved READ_WRITE_FILEGROUPS TO DISK = '$(DIR)/pa_moved_2.bak'
 	WITH FORMAT, INIT, COMPRESSION, NAME = 'pa_moved_2';
+GO
+IF DB_ID('bak_partial_crossed') IS NOT NULL DROP DATABASE bak_partial_crossed;
+GO
+CREATE DATABASE bak_partial_crossed ON PRIMARY (NAME = 'pc', FILENAME = '/var/opt/mssql/data/bak_partial_crossed.mdf'),
+	FILEGROUP fg_old (NAME = 'pc_old', FILENAME = '/var/opt/mssql/data/bak_partial_crossed_old.ndf', SIZE = 2MB)
+	LOG ON (NAME = 'pc_log', FILENAME = '/var/opt/mssql/data/bak_partial_crossed_log.ldf');
+ALTER DATABASE bak_partial_crossed SET RECOVERY SIMPLE;
+GO
+USE bak_partial_crossed;
+GO
+CREATE PARTITION FUNCTION pf (int) AS RANGE RIGHT FOR VALUES (1);
+CREATE PARTITION SCHEME ps AS PARTITION pf TO (fg_old, [PRIMARY]);
+-- Its key does not hold the partitioning column, so a row that changes partition is the same row.
+CREATE TABLE dbo.t_cross (id int NOT NULL, part int NOT NULL, v varchar(100) NOT NULL,
+	CONSTRAINT pk_cross PRIMARY KEY NONCLUSTERED (id) ON [PRIMARY]) ON ps (part);
+CREATE CLUSTERED INDEX ci ON dbo.t_cross (id) ON ps (part);
+INSERT INTO dbo.t_cross SELECT i, i % 2, CONCAT('cross ', i) FROM bak_partial.dbo.n WHERE i <= 200;
+CREATE TABLE dbo.t_whole (id int NOT NULL PRIMARY KEY, v varchar(100) NOT NULL) ON [PRIMARY];
+INSERT INTO dbo.t_whole SELECT i, CONCAT('whole ', i) FROM bak_partial.dbo.n WHERE i <= 200;
+GO
+USE master;
+BACKUP DATABASE bak_partial_crossed READ_WRITE_FILEGROUPS TO DISK = '$(DIR)/pa_cross_1.bak'
+	WITH FORMAT, INIT, COMPRESSION, NAME = 'pa_cross_1';
+GO
+-- 1 to 5 (odd: partition 2) into partition 1, 2 and 4 into partition 2.
+UPDATE bak_partial_crossed.dbo.t_cross SET part = 1 - part WHERE id <= 5;
+GO
+ALTER DATABASE bak_partial_crossed MODIFY FILEGROUP fg_old READ_ONLY;
+GO
+BACKUP DATABASE bak_partial_crossed READ_WRITE_FILEGROUPS TO DISK = '$(DIR)/pa_cross_2.bak'
+	WITH FORMAT, INIT, COMPRESSION, NAME = 'pa_cross_2';
+GO
+UPDATE bak_partial_crossed.dbo.t_cross SET v = 'later' WHERE id IN (101, 103);
+GO
+BACKUP DATABASE bak_partial_crossed TO DISK = '$(DIR)/pa_cross_3.bak'
+	WITH FORMAT, INIT, COMPRESSION, COPY_ONLY, NAME = 'pa_cross_3';
 GO

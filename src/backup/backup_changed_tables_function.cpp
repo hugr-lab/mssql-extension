@@ -114,6 +114,10 @@ struct TableWork {
 	std::atomic<size_t> pending{0};
 	//! Why its page lists could not be read: listed as changed, its pages unknown.
 	std::string unlisted;
+	//! Spec 101 E11: a file a state's backup leaves out may hold changes of it (under recovery, `status` 'unknown'),
+	//! and which of its partitions are not in which state's backup.
+	bool cut = false;
+	std::string not_here;
 	//! The candidate list's reserved bytes, given back when its last unit is read.
 	uint64_t candidate_bytes = 0;
 	//! Under recovery, its verdict (Judge): made where the table is known to be listed -- by the task that prepares
@@ -409,7 +413,8 @@ void TailUnits(ClientContext &context, const ChangedTablesState &state, const Op
 //! does not cover, the copy's description against the final one (JudgeAsCopied; review of #811), unrecoverable in a
 //! log version (#813) -- "recovered", "unrecoverable" (a unit not exact, D7, or a table read as copied the tail
 //! described anew), "not_recovered" (a guarded unit the tail changed, an internal table) or "unknown" (accelerated
-//! database recovery: which rows are an aborted transaction's is not known), and why, by state.
+//! database recovery: which rows are an aborted transaction's is not known; MakeRows gives it too, spec 101 E11, to a
+//! table whose changes may be in a file a state's backup leaves out), and why, by state.
 void Judge(ClientContext &context, ChangedTablesState &state, TableWork &t) {
 	std::string unrecoverable, not_recovered, unresolved;
 	auto judge = [&](const OpenedCatalog &catalog, const std::shared_ptr<const RecoveredBackup> &stage,
@@ -456,7 +461,7 @@ void Judge(ClientContext &context, ChangedTablesState &state, TableWork &t) {
 //! Whether `t` is listed whatever its candidate pages say (MakeRows' rule less the pages read): with events, or with
 //! pages or tail records known.
 bool ListedSoFar(const TableWork &t) {
-	return !t.events.empty() || (t.new_table && (t.known > 0 || t.tail || !t.unlisted.empty()));
+	return !t.events.empty() || (t.new_table && (t.known > 0 || t.tail || t.cut || !t.unlisted.empty()));
 }
 
 //! Judge on a task, beside the other tasks' recoveries: one whose reservation memory_limit refuses is left to MakeRows,
@@ -467,6 +472,23 @@ void JudgeOnTask(ClientContext &context, ChangedTablesState &state, TableWork &t
 	} catch (OutOfMemoryException &) {
 		t.judged = false;
 	}
+}
+
+//! The partitions of `t` the backup of its state leaves out, in words, or "".
+std::string PartitionsNotHere(const CatalogTable &t, const char *which) {
+	std::string numbers;
+	for (const auto &p : t.partitions) {
+		if (!p.left_out.empty()) {
+			numbers += (numbers.empty() ? "" : ", ") + std::to_string(p.partition_number);
+		}
+	}
+	if (numbers.empty()) {
+		return "";
+	}
+	const std::string subject = t.partitions.size() == 1				 ? "its rows are"
+								: numbers.find(',') == std::string::npos ? "partition " + numbers + " is"
+																		 : "partitions " + numbers + " are";
+	return subject + " not in the " + which + " state's backup";
 }
 
 //! What is known of `t` without reading a page, and the pages both states list that may have changed (its
@@ -481,8 +503,15 @@ void PrepareLists(ClientContext &context, ChangedTablesState &state, TableWork &
 		t.unlisted = "it is memory-optimized (its rows are in In-Memory OLTP's checkpoint files and log records)";
 		return;
 	}
-	const std::string left_out =
-		UnknownLeftOut(*state.new_store, *t.new_table, state.old_store, t.reload ? nullptr : t.old_table);
+	const CatalogTable *old_table = t.reload ? nullptr : t.old_table;
+	const std::string left_out = UnknownLeftOut(*state.new_store, *t.new_table, state.old_store, old_table);
+	t.cut = !left_out.empty() || RowsMayCrossLeftOut(*state.new_store, *t.new_table, state.old_store, old_table,
+													 RowsetsNotCompared(*t.new_table, old_table));
+	if (t.cut) {
+		t.not_here = PartitionsNotHere(*t.new_table, "newer");
+		const std::string older = old_table ? PartitionsNotHere(*old_table, "older") : "";
+		t.not_here += (t.not_here.empty() || older.empty() ? "" : "; ") + older;
+	}
 	if (!left_out.empty()) {
 		t.unlisted = "some are, or may be, in " + left_out + ", which the backup leaves out";
 		return;
@@ -653,7 +682,7 @@ void MakeRows(ClientContext &context, ChangedTablesState &state) {
 	std::vector<TableWork *> listed;
 	for (const auto &t : state.tables) {
 		const uint64_t pages = t->known + t->changed.load();
-		const bool row_changes = t->new_table && (pages > 0 || t->tail || !t->unlisted.empty());
+		const bool row_changes = t->new_table && (pages > 0 || t->tail || t->cut || !t->unlisted.empty());
 		if (row_changes || !t->events.empty()) {
 			listed.push_back(t.get());
 		}
@@ -669,7 +698,7 @@ void MakeRows(ClientContext &context, ChangedTablesState &state) {
 		row.push_back(Text(t->name));
 		row.push_back(Text(t->type));
 		row.push_back(Value::BOOLEAN(t->is_ms_shipped));
-		row.push_back(Value::BOOLEAN(t->new_table && (pages > 0 || t->tail || !t->unlisted.empty())));
+		row.push_back(Value::BOOLEAN(t->new_table && (pages > 0 || t->tail || t->cut || !t->unlisted.empty())));
 		if (t->events.empty()) {
 			row.push_back(Value(LogicalType::LIST(LogicalType::VARCHAR)));
 		} else {
@@ -685,7 +714,7 @@ void MakeRows(ClientContext &context, ChangedTablesState &state) {
 			if (!t->judged) {
 				Judge(context, state, *t);	// one the tasks' memory left (JudgeOnTask), alone now
 			}
-			status = Value(t->status);
+			status = Value(t->cut && t->status == "recovered" ? "unknown" : t->status);
 			if (!t->reason.empty()) {
 				reason = Value(t->reason);
 			}
@@ -694,6 +723,9 @@ void MakeRows(ClientContext &context, ChangedTablesState &state) {
 			// Its pages unknown: listed as changed, est_pages NULL, why beside recovery's verdict.
 			const std::string why = "its pages are not listed: " + t->unlisted;
 			reason = Value(reason.IsNull() ? why : reason.ToString() + "; " + why);
+		}
+		if (!t->not_here.empty()) {
+			reason = Value(reason.IsNull() ? t->not_here : reason.ToString() + "; " + t->not_here);
 		}
 		row.push_back(status);
 		row.push_back(reason);

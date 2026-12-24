@@ -337,6 +337,63 @@ SELECT name, est_pages, reason FROM mssql_backup_changed_tables(
 t_ix_ro	NULL	its pages are not listed: some are, or may be, in data file pa_rw2 (filegroup fg_rw), which the backup leaves out
 t_rw	NULL	its pages are not listed: some are, or may be, in data file pa_rw2 (filegroup fg_rw), which the backup leaves out
 
+# --- rows moved by an UPDATE of their partitioning column between a partition left out since and one that is here: listed,
+# for they cannot be told from others, as deleted and inserted, with a WARNING whatever fuzzy says; the table 'unknown' ---
+
+query IIIII
+SELECT name, row_changes, est_pages, status, reason FROM mssql_backup_changed_tables(
+    ['test/data/backup/partial/pa_cross_1.bak', 'test/data/backup/partial/pa_cross_2.bak'], start_version := 1,
+    end_version := 2, recovery := true) WHERE schema_name = 'dbo';
+----
+t_cross	true	NULL	unknown	its pages are not listed: some are, or may be, in data file pc_old (filegroup fg_old), which the backup leaves out; partition 1 is not in the newer state's backup
+
+query II
+SELECT status, reason LIKE '%partition 1 is not in the newer state''s backup' FROM mssql_backup_changed_tables(
+    ['test/data/backup/partial/pa_cross_1.bak', 'test/data/backup/partial/pa_cross_2.bak'], start_version := 1,
+    end_version := 2) WHERE schema_name = 'dbo';
+----
+NULL	true
+
+query II
+SELECT change_type, list(id ORDER BY id) FROM mssql_backup_table_changes(
+    ['test/data/backup/partial/pa_cross_1.bak', 'test/data/backup/partial/pa_cross_2.bak'], 'dbo', 't_cross',
+    start_version := 1, end_version := 2, fuzzy := 'ignore') GROUP BY ALL ORDER BY 1;
+----
+delete	[1, 3, 5]
+insert	[2, 4]
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%dbo.t_cross%may be listed as deleted or inserted%';
+----
+1
+
+# The other way: the older state is the one without the partition.
+query II
+SELECT status, reason LIKE '%partition 1 is not in the older state''s backup' FROM mssql_backup_changed_tables(
+    ['test/data/backup/partial/pa_cross_2.bak', 'test/data/backup/partial/pa_cross_3.bak'], start_version := 1,
+    end_version := 2, recovery := true) WHERE name = 't_cross';
+----
+unknown	true
+
+query II
+SELECT change_type, list(id ORDER BY id) FROM mssql_backup_table_changes(
+    ['test/data/backup/partial/pa_cross_2.bak', 'test/data/backup/partial/pa_cross_3.bak'], 'dbo', 't_cross',
+    start_version := 1, end_version := 2, fuzzy := 'ignore') GROUP BY ALL ORDER BY 1;
+----
+update_postimage	[101, 103]
+update_preimage	[101, 103]
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%dbo.t_cross: in the older state the rows of its partitions 1%';
+----
+1
+
+# Partitions both states leave out, read-only since before the first: nothing moved, nothing said of it.
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%dbo.t_part%may be listed as deleted or inserted%';
+----
+0
+
 # --- a history: after a full backup a partial one is left out, with a WARNING; one before it stays a version, and another
 # database's full changes nothing ---
 
