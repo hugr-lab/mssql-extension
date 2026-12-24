@@ -170,17 +170,16 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install build deps (ninja + pkg-config + ccache)
+      # mold: DuckDB's CMake links with it when CI is set and it is installed (duckdb/CMakeLists.txt, DUCKDB_LINKER);
+      # without it every ASan link of the tree went through GNU ld.
+      - name: Install build deps (ninja + pkg-config + ccache + mold)
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build pkg-config ccache
+          sudo apt-get install -y ninja-build pkg-config ccache mold
 
-      # ASan+UBSan-instrumented DuckDB+jemalloc+mssql linking spikes RAM to
-      # >7GB on ubuntu-latest (7GB total, no swap). Without this the build
-      # OOM-kills around [709/721] (linking final unittest binary). Add a
-      # second swapfile (ubuntu-latest already has /swapfile mounted but
-      # only ~4GB which isn't enough). ccache + ninja parallelism keep the
-      # actual working set well under the peak.
+      # Linking DuckDB + jemalloc + mssql under ASan / UBSan takes much memory: when the runner had 7 GB and no swap, the
+      # build was OOM-killed around [709/721] (linking the final unittest binary). It has 16 GB and a 3 GB swapfile now
+      # (2026-12); a 12 GB one is made instead of it, or beside it where the old one is under another path.
       - name: Add swap space (avoid OOM during ASan/UBSan link)
         run: |
           echo "Before:"
@@ -266,7 +265,26 @@ jobs:
         env:
           CMAKE_C_COMPILER_LAUNCHER: ccache
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
-        run: make debug
+          # One link at a time (DuckDB's own pool allows a debug build two). The runner was lost in this step 11 times in
+          # ~300 runs (2026-12-19 to 12-24), its ccache warm each time, so most likely in the links of about twenty
+          # ASan binaries, out of memory (not proven: a lost runner leaves no log). GitHub serves ubuntu-latest from
+          # Azure and from AWS; on AWS those links took 15 minutes against 7, and 9 of the 11 lost runs were timed like
+          # AWS's up to this step.
+          EXT_DEBUG_FLAGS: -DDUCKDB_DEBUG_LINK_JOBS=1
+        run: |
+          # The memory, the swap and the largest processes, every 20 s in the build's log: for the runs that end (GitHub
+          # keeps no log of a lost runner).
+          (
+            while sleep 20; do
+              mem="$(awk '/^MemAvailable/ {a = $2} /^SwapTotal/ {t = $2} /^SwapFree/ {f = $2}
+                END {printf "available %.1fG, swap used %.1fG", a / 1048576, (t - f) / 1048576}' /proc/meminfo || true)"
+              top="$(ps -eo rss=,comm= --sort=-rss | awk 'NR <= 5 {printf " %s %.1fG", $2, $1 / 1048576}' || true)"
+              echo "[memory] $mem |$top"
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          make debug
 
       # Saved on main only (review of #713): an entry is ~1.2 GB and the repository's Actions cache is about full, so
       # one a commit would evict the vcpkg archives, the release ccaches and CodeQL's. A pull request restores main's
