@@ -1,7 +1,7 @@
 # Spec 101: every correct backup reads -- the file forms refused today
 
 Status: **part 1 implemented**, 2026-12-18 (§ Part 1 as built); what is left to read: § Plan (2026-12-23); parts 4 and 5 built 2026-12-19; part 3 waits for a
-Windows sample; part 2 measured 2026-12-21 (E4), its step A built (§ Part 2 step A as built), step B specified.
+Windows sample; part 2 measured 2026-12-21 (E4), its steps A and B built (§ Part 2 ... as built).
 Draft of 2026-12-18. The work was handed to the 097 session by the 090 session's owner while spec 090 does chain
 mode's C2a. The owner chose all five parts on 2026-12-18. Amends spec 085 (the `position` parameter, "What is
 refused"; marked there) and spec 090 D12's history. Markers as in 085.
@@ -301,7 +301,7 @@ Results:
 ## Parts 2-5 (outlines; each measured before it is specified)
 
 - **Part 2 -- FILESTREAM, full-text and In-Memory OLTP files.** *FILESTREAM measured and built 2026-12-23 (E8). In-Memory OLTP measured 2026-12-21 (E4); step A built (such a
-  database's backups read, its memory-optimized tables listed, not read), step B specified (§ Part 2 step B).* The
+  database's backups read, its memory-optimized tables listed, not read), step B built (§ Part 2 step B).* The
   outline was:
   read the disk-based tables and refuse by name the tables stored in those files, after measuring the file list,
   where the files' contents are carried, and how the catalog marks those tables.
@@ -1003,7 +1003,7 @@ them: equal to RESTORE under load.
 crash under this Mac's x64 emulation, on CREATE TABLE and on RESTORE alike, so those versions are compared by the oracle
 lane; the lane's stored 2017, 2019 and 2022 backups of `in_memory` read here to the same counts and sums.
 
-## Part 2 step B -- reading memory-optimized tables (B-1 and B-2 built, § as built; B-3 to do)
+## Part 2 step B -- reading memory-optimized tables (built, § as built)
 
 - **B1 The checkpoint to read.**
   - The boot page names the root; in a differential, its own boot page, and its tree carries every file the root
@@ -1091,7 +1091,7 @@ lane; the lane's stored 2017, 2019 and 2022 backups of `in_memory` read here to 
   lane. Checkpoint files under TDE are not read yet, by name. **Built 2026-12-21** (§ as built), with the tail's ALTERs.
 - **B-2.** TDE's encrypted checkpoint files, decrypted. **Built 2026-12-22** (§ as built).
 - **B-3.** Chain mode (a log version: the base's root plus the LOP_HK along the path) and the change functions over
-  such tables.
+  such tables. **Built 2026-12-23** (§ as built).
 
 **Tasks of step B (≈ 2-3 w):**
 1. Open points 1-9.
@@ -1118,8 +1118,7 @@ lane; the lane's stored 2017, 2019 and 2022 backups of `in_memory` read here to 
   catalog's.
 - **B6:** `mssql_backup_tables.is_memory_optimized`; `row_count` stays NULL (the catalog has none). `_mssql_rid` is
   0x04, BeginTs and seq; `_mssql_page`, `_mssql_page_lsn` and `_mssql_lob` are NULL.
-- **Not read, by name:** a log version, and the change functions' rows (B-3). Until then
-  `mssql_backup_apply` skips every memory-optimized table by name, whatever its `unrecoverable` policy, never the step.
+- **Not read, by name, until B-3:** a log version, and the change functions' rows; `mssql_backup_apply` skipped such tables.
 - **TDE (measured on 2022 and 2025, not on 2017 / 2019; the review of #863):** only a backup WITH neither COMPRESSION nor CHECKSUM carries the
   checkpoint files encrypted, as they lie on disk. One WITH either carries them decrypted and flags those the server
   decrypted in the tree: kind 0x11, a file (1) with 0x10. Step A refused such a backup whole for that kind; its
@@ -1155,6 +1154,49 @@ The reader:
 Checked against the server: five backups each of 2022 and 2025 -- under AES_128, then a regenerated AES_256, then
 another certificate, a differential over it, and a last full -- count, sums and lengths equal; two fulls after TDE was turned
 off; the fixture `in_memory_tde`, its new `in_memory_tde_rotated` among them.
+
+## Part 2 step B-3 as built (2026-12-23): log versions and what changed between two versions
+
+- **A log version** is the data version's checkpoint (full or differential) with the LOP_HK transactions of every log
+  on the path past its root, each log's records read once and a unit of its own. A transaction whose records lie in one
+  log and whose commit in a later one counts from the later.
+- **Measured (64 backups of 2017 to 2025):** a DATA or DELTA file's rows are of (`lower_ts`, `upper_ts`] of its entry in
+  the root; a LARGE DATA file's bounds are 0 and say nothing. The reader checks it of every file it takes changes from.
+- **What changed** (`InMemoryStep`) is versions of rows, (BeginTs, seq): one state's live versions the other has not.
+  Over one root only the logs past the older state are read, and of its files those that hold a version ended since;
+  over two, the files the states do not share, the DELTAs of those they do. The collector pairs what is left by the
+  primary key (`backup_change_collector`), as rows of any table.
+- **ALTER.** One that changes a column's type rewrites no row, so each row is compared as either state reads it:
+  one made shorter, or changed and changed back between the two, among them (a value goes through every type). One that
+  moves a column off row, or makes a text a date, rewrites every row: the values decide. A column added with a default
+  gives older rows that value and is no change of theirs, as in a disk-based table -- unless an ALTER of the same step
+  rewrote the rows: they are then updates, from NULL to the default.
+- **`mssql_backup_changed_tables`** leaves a memory-optimized table out where the step has no file or log record of it;
+  otherwise `row_changes` true, `est_pages` NULL, why in `reason`. A superset: a new checkpoint may list it unchanged.
+- **`mssql_backup_apply`** applies such tables as others. No column says whether a table's changes are listed: all are.
+- **A hash index** (`sys.indexes.type` 7) may be the row key: a memory-optimized table's primary key often is one.
+
+Checked: the fixture `in_memory_chain` (a full, five logs, a differential, a second full; a transaction open across a
+log backup, ALTERs, checkpoints between): every version equal to RESTORE on 2022, and for every pair of versions and
+table the older state's rows with the changes equal to the newer's. The lane compares it on every version.
+At a point in time (spec 090 C5) equal to `RESTORE ... WITH STOPAT` at five times of a history of its own, one of them
+inside an open transaction (2022, 2026-12-24).
+
+**After the review of #918 (2026-12-24).**
+- **What a path's versions share is held once:** the checkpoint's files and its root's list; a version has of its own the
+  tables a log changed, the transactions it has records of and what its log names, and reserves that alone.
+- **`mssql_backup_changed_tables` reads no record for it** (`InMemoryRowsMayDiffer`): the states' descriptions of the
+  table and the tables each log names, kept with the version, tell it.
+- **A value that cannot be given** (of a type before an ALTER, or damaged: the server checked every row before it took
+  the ALTER) is NULL with a WARNING in a scan, and an error in `mssql_backup_apply`, under every `unrecoverable`: the
+  step is refused, naming the column, and the lake is not given a NULL the source has not.
+- **Always Encrypted where `sysobjvalues` is not read:** a memory-optimized table has a rowset of its own that says what
+  its columns are stored as, so they are marked as a disk-based table's are. Measured on 2017 and 2025 with
+  `sysobjvalues` taken as unreadable: every encrypted column but 2017's `varbinary(max)`, a label alone, its bytes read
+  alike. No test: no backup has that page unreadable.
+- **A TDE database's log versions** (`in_memory_tde_c_full`, `_log1` as it lies on disk, `_log2` compressed, the DEK
+  regenerated and wrapped by another certificate before): the last one equal to `RESTORE` (2022).
+- A checkpoint file merged away between two data versions: `in_memory_chain` has them, from 3 to 4 and from 6 to 7.
 
 ## E6 -- pages under TORN_PAGE_DETECTION, as built (2026-12-22)
 
@@ -1459,7 +1501,7 @@ carry (E11, as proposed).
    - D3 per DQ-1;
    - the `sets` fixture, the oracle lane's FILE = n, the tests, and the docs ("What is refused", the function rows).
 2. Part 2: **measured 2026-12-21** (E4); step A and step B-1 **built 2026-12-21**, step
-   B-2 **2026-12-22**; B-3 to do (their task list there).
+   B-2 **2026-12-22**; B-3 **2026-12-23** (their task list there).
 3. Part 3: measure, then build (≈ 2-3 d). **Measured 2026-12-19**: not written on Linux (§ Part 3 measured); **built
    2026-12-23** from a sample made on Windows (E9).
 4. Part 4, after C2a (≈ 1 w). **Built 2026-12-19** (E2, § Part 4 as built).

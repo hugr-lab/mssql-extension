@@ -1250,8 +1250,7 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      versions read anew.
    - A source table with a column named as one the change feed adds (`change_type`, `_mssql_rid`, `_mssql_old_rid`,
      `_mssql_cause`) is skipped with that reason whatever the policy: `mssql_backup_table_changes` would list the name
-     twice, which DuckDB refuses. So is a memory-optimized table, the changes of whose rows are not listed yet (spec 101
-     B-3).
+     twice, which DuckDB refuses.
    - D3 / D4 in `mirror`: a table with row changes reads its change set once into a temporary table (DuckDB lets the
      side transaction write it beside the lake). By key: the removed rows with `_mssql_cause` deleted, then the keys
      removed and not added again, then one `MERGE` of the added rows (`WHEN MATCHED AND` a value differs: a REBUILD's rows
@@ -1462,8 +1461,7 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      an earlier version is refused by name.
 
    **PR 2d as built, part 3: `as_read`, lagging tables by P (2026-12-23).** `ducklake_apply_as_read.test`. No backup SQL
-   Server wrote among the fixtures leaves a user table unrecoverable (every committed one asked, at every version, but for
-   memory-optimized tables), so the test damages copies of `open_tail` and `chain_fulls`: one log record of a table given
+   Server wrote among the fixtures leaves a user table unrecoverable (every committed one asked, at every version), so the test damages copies of `open_tail` and `chain_fulls`: one log record of a table given
    an operation there is none of. What D2 and D8 leave open or have otherwise:
    - **A table read as it is is compared with Q at every step, not moved by the feed in between** (D2 had the feed, P and Q
      as read). Copies taken while a page split can hold a row twice: the lake has it once, and a change set that takes one

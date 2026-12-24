@@ -12,6 +12,7 @@
 
 #include "backup/backup_changes_function.hpp"
 #include "backup/backup_hash.hpp"
+#include "backup/backup_in_memory_step.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_scan_internal.hpp"
 #include "backup/backup_schema_changes.hpp"
@@ -48,9 +49,12 @@ enum class ChangeListing : uint8_t { All, Insertions, Deletions };
 //! A row to return: its state (the older or the newer), partition (of that state's table), place, and
 //! what it is. Spec 089 PR 1d: a clustered columnstore's compressed tuple is no page's -- `page.file` is
 //! COMPRESSED_FILE, `partition` the collector's rowgroup job (CompressedJob), `page.page` its rowgroup's id and `slot`
-//! its tuple, or WHOLE_JOB for every tuple the job names (returned as its rowgroup is read, none listed).
+//! its tuple, or WHOLE_JOB for every tuple the job names (returned as its rowgroup is read, none listed). A
+//! memory-optimized table's row (spec 101 part 2) is no page's either: `page.file` is IN_MEMORY_FILE, `partition` the
+//! step's job (InMemoryStep::Jobs) and `slot` its place among the job's rows, or WHOLE_JOB for every one.
 struct ChangeItem {
 	static constexpr uint16_t COMPRESSED_FILE = 0xFFFF;
+	static constexpr uint16_t IN_MEMORY_FILE = 0xFFFE;
 	static constexpr uint32_t WHOLE_JOB = 0xFFFFFFFFu;
 	bool old_side = false;
 	size_t partition = 0;
@@ -67,6 +71,9 @@ struct ChangeItem {
 
 	bool Compressed() const {
 		return page.file == COMPRESSED_FILE;
+	}
+	bool InMemory() const {
+		return page.file == IN_MEMORY_FILE;
 	}
 };
 
@@ -92,6 +99,8 @@ struct ChangeSide {
 	std::vector<PartitionCursor>
 		cursors;  // a rowstore's by partition index of data.entry; a columnstore's delta stores
 	std::shared_ptr<const ColumnstoreSide> columnstore;
+	//! A memory-optimized table's step between the two states, the newer side's alone (OpenInMemoryStep).
+	std::shared_ptr<const InMemoryStep> in_memory;
 };
 
 struct TableChangesBindData : public TableFunctionData {
@@ -215,6 +224,27 @@ private:
 	uint64_t reserved_ = 0;
 };
 
+//! What one holder has of it, changed as it grows and given back with it.
+class CollectMemoryHold {
+public:
+	explicit CollectMemoryHold(CollectMemory &memory) : memory_(memory) {}
+	~CollectMemoryHold() {
+		memory_.Release(bytes_);
+	}
+	CollectMemoryHold(const CollectMemoryHold &) = delete;
+	CollectMemoryHold &operator=(const CollectMemoryHold &) = delete;
+	void Hold(uint64_t bytes) {
+		memory_.Release(bytes_);
+		bytes_ = 0;
+		memory_.Add(bytes);
+		bytes_ = bytes;
+	}
+
+private:
+	CollectMemory &memory_;
+	uint64_t bytes_ = 0;
+};
+
 //! One state's side of a table, read as the scan reads it: its partitions' cursors. Spec 089 D2: with `stage`, the
 //! table recovered (its pages read through `table`'s store, or the stage's when recovery plans none of its units and
 //! none keeps it from being recovered), as a recovered scan reads it. Spec 089 PR 1d: a clustered columnstore's delta
@@ -309,13 +339,23 @@ private:
 	unique_ptr<ColumnDataCollection> lists_[2];	 // the older side's jobs' listed tuples, the newer's
 };
 
+//! Spec 101 part 2 step B-3: a memory-optimized table's step between the states `data` compares, its rows read in the
+//! listing's columns (`columns`, `old_staged`). What it holds is reserved with DuckDB while it lives.
+std::shared_ptr<const InMemoryStep> OpenInMemoryStep(ClientContext &context, const TableChangesBindData &data);
+
+//! Whether a memory-optimized table's rows may have changed between two states, no row read: false only where they have
+//! not (no log record of it between them over one checkpoint, no file of its rows).
+bool InMemoryMayHaveChanged(ClientContext &context, const char *function, const OpenedCatalog &newer,
+							const CatalogTable &new_table, const OpenedCatalog &older, const CatalogTable &old_table);
+
 //! Spec 089 PR 1d: a clustered columnstore's changed rows digested by their values as DuckDB holds them, whatever
 //! stores them (a delta-store record, a compressed tuple): the newer state's stored columns, by column id, the older
 //! state's values cast to the newer state's types -- a column added in the step NULL in its rows (review of 1d: an
 //! update of an added column is a change; a moved row whose added column holds a default other than NULL reads as an
 //! update to the same values, which an applier applies as none) --, put in DuckDB's sort-key form and hashed
 //! (BytesHash), so the tuple mover's row is one digest in its delta store and in the rowgroup it went to. With `key`
-//! (D4's pick, the same columns in both states), the key's values digested apart, which the rows pair by.
+//! (D4's pick, the same columns in both states), the key's values digested apart, which the rows pair by. A
+//! memory-optimized table's rows the same way, over the columns the listing reads (spec 101 part 2).
 class ColumnstoreDigests {
 public:
 	ColumnstoreDigests(const TableChangesBindData &data, const std::vector<int32_t> &key, bool sha256);
@@ -331,9 +371,14 @@ public:
 	struct Scratch;
 	std::shared_ptr<Scratch> NewScratch(ClientContext &context) const;
 	//! The digests of `values`' first `count` rows (a side's Columns(old_side), in that side's types): `full` each
-	//! row's, and when Keyed() `key` each row's key's (its 16 bytes).
+	//! row's, and when Keyed() `key` each row's key's (its 16 bytes); into `common`, when given, each row's over the
+	//! columns both states have.
 	void Of(ClientContext &context, Scratch &scratch, bool old_side, DataChunk &values, idx_t count,
-			std::vector<Digest> &full, std::vector<std::string> &key) const;
+			std::vector<Digest> &full, std::vector<std::string> &key, std::vector<Digest> *common = nullptr) const;
+	//! The newer state has a column the older has not.
+	bool Added() const {
+		return older_columns_.size() < columns_.size();
+	}
 
 private:
 	std::vector<int32_t> columns_;		  // the newer state's
@@ -383,6 +428,9 @@ public:
 	//! Spec 089 PR 1d: a clustered columnstore's compressed changes (the jobs a compressed item's `partition` names);
 	//! none for a rowstore.
 	const CompressedChanges *Compressed() const;
+	//! Told a column of a memory-optimized table with a value that cannot be given in its type (StageInMemoryRows), by
+	//! any task. Before any task runs.
+	void SayUnread(std::function<void(const std::string &)> say);
 	//! The chunk allowance of each side's stager (the newer state's, the older's; sized over the columns it stages;
 	//! 0: a vector of its widest rows fits): its compressed rowgroups' readers cut a chunk by their encoding-5 values
 	//! at half of it, as the scan's (review of spec 089 PR 1d). Before any task runs.

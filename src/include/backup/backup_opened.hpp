@@ -504,7 +504,10 @@ public:
 																		const RecoveredBackup *stage = nullptr) const;
 	//! Spec 101 part 2: its memory-optimized tables -- the containers' files, the checkpoint the boot page names, what
 	//! the log tail did to the tables --, read at the first scan of one and kept, as Columnstore is.
+	//! A log version's (step B-3): the version before it, with its own log backup's changes.
 	std::shared_ptr<const InMemoryTables> InMemory(ClientContext &context, bool *built = nullptr) const;
+	//! The logs InMemory's tables were read from, in its order (a scan's), through the statement's files.
+	std::vector<InMemoryLog> InMemoryLogs() const;
 	//! Spec 090 D11: table `t` of the final catalog (`stage`'s) recovered alone: its units' records, through the tail's
 	//! log map, over the catalog stage. Its pages live while a statement holds it (step 1.5b: a statement after
 	//! recovers it again); what recovery could not make exact is kept with the entry, so `pages` false (a listing's
@@ -756,8 +759,6 @@ std::shared_ptr<const InMemoryTables> StatementInMemory(ClientContext &context, 
 //! that no secret gives, or a damaged root. A SCHEMA_ONLY table is as the others: one stage reads them all.
 //! The checkpoint's root and, where TDE was ever on, its live files' headers are read; never the log's records.
 std::string InMemoryUnread(ClientContext &context, const OpenedForStatement &opened);
-//! Its log, for a reader of the memory-optimized tables' records, through `tail` (kept by the caller).
-InMemoryLog InMemoryLogOf(const OpenedHeaders &headers, const LogTailReader &tail);
 
 //! A backup attached as a catalog (ATTACH … (TYPE mssql_backup), task 23): what its ATTACH opened, held
 //! for its life -- the opened backup (the ObjectCache's entry, which stays alive while attached even if

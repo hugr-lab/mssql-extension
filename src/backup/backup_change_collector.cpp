@@ -16,6 +16,7 @@
 #include "backup/backup_changes_function.hpp"
 #include "backup/backup_function_common.hpp"
 #include "backup/backup_hash.hpp"
+#include "backup/backup_in_memory_rows.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_record_stager.hpp"
 #include "backup/backup_recovery.hpp"
@@ -1388,6 +1389,9 @@ ChangeSide MakeSide(ClientContext &context, const std::shared_ptr<OpenedCatalog>
 		side.data.table_recovery = table;
 		side.data.recovered = true;
 	}
+	if (entry.memory_optimized) {
+		return side;  // no page's: OpenInMemoryStep
+	}
 	if (entry.shape == TableShape::Columnstore) {
 		AddColumnstoreSide(context, side, left_out);  // spec 089 PR 1d
 		return side;
@@ -1491,7 +1495,7 @@ struct CollectTask {
 	std::unique_ptr<RecordStager> stagers[2];
 	DataChunk staged[2];
 	std::shared_ptr<ColumnstoreDigests::Scratch> digest_scratch;
-	std::vector<Digest> full;
+	std::vector<Digest> full, common;
 	std::vector<std::string> keys;
 };
 
@@ -1538,6 +1542,10 @@ public:
 		  name_(data.schema + "." + data.table),
 		  sha256_(sha256) {
 		new_fetch_ = FetchOf(new_store_);
+		if (now.in_memory) {
+			PairInMemory(context);
+			return;
+		}
 		if (now.columnstore) {
 			// Spec 089 PR 1d: a columnstore's compressed changes, a job a rowgroup (its delta stores are the cursors).
 			compressed_ = make_uniq<CompressedChanges>(context, now, before, whole);
@@ -1563,7 +1571,7 @@ public:
 			// Spec 089 PR 1d: a columnstore's moved rows (the tuple mover, a REORGANIZE merge) pair by D4's key when
 			// both states have the same one -- equal values no change --, else under rid_moves by their values; either
 			// by digests of their values as DuckDB holds them (ColumnstoreDigests).
-			const std::vector<int32_t> key = ColumnstoreKey(context);
+			const std::vector<int32_t> key = StepKey(context);
 			if (!key.empty() || data.rid_moves) {
 				digests_ = make_uniq<ColumnstoreDigests>(data, key, sha256);
 				if (!key.empty() && !digests_->Keyed()) {
@@ -1645,12 +1653,8 @@ public:
 		const uint64_t rows =
 			std::max<uint64_t>(static_cast<uint64_t>(std::max<int64_t>(0, data.new_table->row_count)) +
 								   static_cast<uint64_t>(std::max<int64_t>(0, data.old_table->row_count)),
-							   works_ * 64);					// a stale or unknown count: a page holds dozens of rows
-		const uint64_t limit = mssql::OperatorBudget(context);	// spec 099 D9: the partitions spill past it
-		idx_t bits = 4;
-		while (bits < 10 && ((rows * 240) >> bits) > limit / 2) {
-			bits++;
-		}
+							   works_ * 64);  // a stale or unknown count: a page holds dozens of rows
+		const idx_t bits = LoneBits(context, rows);
 		// Spec 089 PR 1c: under rid_moves every changed row is kept by the digest of its values, paired by it first;
 		// the rows it leaves are paired by _mssql_rid in partitions of their own.
 		// Review of #823: where _mssql_rid is a unique key both states form alike, equal values are one rid -- no row
@@ -1667,6 +1671,39 @@ public:
 		// in-row ones, then the off-row ones' digests where those agree (a shrink moved the LOB pages).
 		for (const auto &c : now.cursors) {
 			off_row_table_ = off_row_table_ || c.off_row.lob != 0 || c.off_row.row_overflow != 0;
+		}
+	}
+
+	//! The radix bits of the partitions `rows` rows left unpaired at most are kept in.
+	static idx_t LoneBits(ClientContext &context, uint64_t rows) {
+		const uint64_t limit = mssql::OperatorBudget(context);	// spec 099 D9: the partitions spill past it
+		idx_t bits = 4;
+		while (bits < 10 && ((rows * 240) >> bits) > limit / 2) {
+			bits++;
+		}
+		return bits;
+	}
+
+	//! Spec 101 part 2 step B-3: a memory-optimized table's changes: the row versions one state has and the other has
+	//! not (InMemoryStep), a unit a job. Where both states have some, each is digested (ColumnstoreDigests) and paired
+	//! by its key -- a durable table always has a primary key --, or under rid_moves with no such key by its values,
+	//! else by its _mssql_rid. A step that only inserts, or only deletes, has nothing to pair: its rows are returned as
+	//! they are read.
+	void PairInMemory(ClientContext &context) {
+		const InMemoryStep &step = *now_.in_memory;
+		bool sides[2] = {false, false};
+		for (const auto &job : step.Jobs()) {
+			sides[job.old_side ? 1 : 0] = true;
+		}
+		if (!before_ || !sides[0] || !sides[1]) {
+			return;
+		}
+		digests_ = make_uniq<ColumnstoreDigests>(data_, StepKey(context), sha256_);
+		rid_moves_ = data_.rid_moves && !digests_->Keyed();
+		const idx_t bits = LoneBits(context, step.RowsAtMost());
+		lone_ = make_uniq<LoneRows>(context, bits, memory_, rid_moves_);
+		if (rid_moves_) {
+			by_rid_ = make_uniq<LoneRows>(context, bits, memory_);
 		}
 	}
 
@@ -1707,11 +1744,20 @@ public:
 		return static_cast<size_t>((works_ + UNIT_PAGES - 1) / UNIT_PAGES);
 	}
 	size_t Units() const {
-		return PageUnits() + (compressed_ ? compressed_->Jobs().size() : 0);
+		return PageUnits() + Jobs();
+	}
+
+	//! The units that are no pages': a columnstore's rowgroups, a memory-optimized table's jobs.
+	size_t Jobs() const {
+		return now_.in_memory ? now_.in_memory->Jobs().size() : compressed_ ? compressed_->Jobs().size() : 0;
 	}
 
 	const CompressedChanges *Compressed() const {
 		return compressed_.get();
+	}
+
+	void SayUnread(std::function<void(const std::string &)> say) {
+		say_unread_ = std::move(say);
 	}
 
 	void LimitReaders(uint64_t new_allowance, uint64_t old_allowance) {
@@ -1728,6 +1774,10 @@ public:
 			// A compressed rowgroup's job: its tuples returned as its rowgroup is read (ChangeItem::WHOLE_JOB) -- or,
 			// to pair (spec 089 PR 1d: not a rowset read whole), each tuple digested and kept unpaired.
 			const size_t j = unit - PageUnits();
+			if (now_.in_memory) {
+				CollectInMemory(task, j);
+				return;
+			}
 			const CompressedJob &job = compressed_->Jobs()[j];
 			if (digests_ && !job.whole) {
 				DigestJob(task, j);
@@ -2023,8 +2073,7 @@ public:
 			   (uint64_t(2) << bits) * buffers.GetBlockAllocSize() <= limit / 8) {
 			bits++;
 		}
-		placed_ =
-			make_uniq<PlacedChanges>(context, bits, works_ + (compressed_ ? compressed_->Jobs().size() : 0), memory_);
+		placed_ = make_uniq<PlacedChanges>(context, bits, works_ + Jobs(), memory_);
 		if (rid_moves_) {
 			SortedRows older(context, true), newer(context, false);
 			for (idx_t i = 0; i < LonePartitions(); i++) {
@@ -2209,6 +2258,11 @@ private:
 
 	//! SameRow over two rows left unpaired, by their digests.
 	bool SameLone(const LoneRow &old_row, const LoneRow &new_row) const {
+		if (now_.in_memory) {
+			return old_row.record == new_row.record ||
+				   (old_row.has_masked && new_row.has_masked && old_row.masked == new_row.masked &&
+					old_row.values == new_row.values);
+		}
 		if (old_row.record == new_row.record) {
 			return !new_row.touches ||
 				   HashesOf(true, old_row.item.partition, old_row.item.page, old_row.item.slot) == new_row.values;
@@ -2483,9 +2537,10 @@ private:
 		}
 	}
 
-	//! Spec 089 PR 1d: D4's key of a columnstore -- the same index columns in both states (PickRowKey over each state's
-	//! indexes) --, none when either state has none or they differ (a key change is the applier's D7 compare).
-	std::vector<int32_t> ColumnstoreKey(ClientContext &context) const {
+	//! Spec 089 PR 1d: D4's key of a columnstore, or of a memory-optimized table -- the same index columns in both
+	//! states (PickRowKey over each state's indexes) --, none when either state has none or they differ (a key change
+	//! is the applier's D7 compare).
+	std::vector<int32_t> StepKey(ClientContext &context) const {
 		auto pick = [&](const ChangeSide &side, const CatalogTable &table, const char *which) {
 			const IndexCatalog indexes =
 				ReadStateIndexes(*side.data.catalog, side.data.Store(), *side.data.catalog->tables, which);
@@ -2579,6 +2634,95 @@ private:
 		}
 	}
 
+	//! Spec 101 part 2 step B-3: job `j`'s rows, a memory-optimized table's: returned as they are read again
+	//! (ChangeItem::WHOLE_JOB) when nothing is paired, else each digested and kept unpaired, by its key's digest or its
+	//! _mssql_rid, handed to the unpaired rows' partitions a chunk at a time.
+	void CollectInMemory(CollectTask &task, size_t j) {
+		const InMemoryStep &step = *now_.in_memory;
+		const bool old_side = step.Jobs()[j].old_side;
+		ChangeItem item;
+		item.old_side = old_side;
+		item.partition = j;
+		item.page.file = ChangeItem::IN_MEMORY_FILE;
+		item.slot = ChangeItem::WHOLE_JOB;
+		item.kind = old_side ? ChangeKind::Delete : ChangeKind::Insert;
+		item.work = works_ + j;
+		if (!digests_) {
+			task.items.push_back(item);
+			return;
+		}
+		CollectMemoryHold versions(memory_), held(memory_);
+		const auto reader = step.Open(j, [&versions](uint64_t bytes) { versions.Hold(bytes); });
+		if (!reader) {
+			return;
+		}
+		const InMemoryScan &scan = step.Scan(old_side);
+		const int s = old_side ? 1 : 0;
+		if (!task.stagers[s]) {
+			task.stagers[s] = make_uniq<RecordStager>(old_side ? *data_.old_table : *data_.new_table,
+													  digests_->Columns(old_side), data_.forms);
+			task.stagers[s]->LimitBytes(reader_allowance_[s], 0);
+			task.staged[s].Initialize(Allocator::Get(context_), task.stagers[s]->Types());
+		}
+		if (!task.digest_scratch) {
+			task.digest_scratch = digests_->NewScratch(context_);
+		}
+		RecordStager &stager = *task.stagers[s];
+		// A chunk's staging, as the listing sizes it (TableChangesInit).
+		const uint64_t chunk =
+			stager.FixedStagingBytes() +
+			(reader_allowance_[s] ? reader_allowance_[s] : 2 * STANDARD_VECTOR_SIZE * stager.VarRowBytes()) +
+			InMemoryValueReader::HELD_BYTES;
+		InMemoryValueReader values(scan);
+		std::vector<InMemoryRow> rows;
+		uint64_t place = 0;
+		// A row version both states have reads, in a column added since, what every row before the ALTER does: no
+		// change of it (SameLone), as a disk table's untouched record is none.
+		const bool versioned = step.Every() && digests_->Added();
+		while (reader->Next(STANDARD_VECTOR_SIZE, rows)) {
+			if (context_.IsInterrupted()) {
+				throw InterruptException();
+			}
+			for (size_t next = 0; next < rows.size();) {
+				task.staged[s].Reset();
+				stager.BeginChunk(task.staged[s]);
+				const size_t most = std::min<size_t>(stager.Room(), rows.size() - next);
+				uint64_t off_row = 0;
+				const size_t count = InMemoryRowsTogether(scan, values, rows.data() + next, most, off_row);
+				held.Hold(chunk + reader->HeldBytes() + off_row);
+				StageInMemoryRows(scan, values, rows.data() + next, count, stager, say_unread_);
+				stager.FinalizeChunk();
+				task.staged[s].SetChildCardinality(count);
+				digests_->Of(context_, *task.digest_scratch, old_side, task.staged[s], count, task.full, task.keys,
+							 versioned ? &task.common : nullptr);
+				for (size_t k = 0; k < count; k++) {
+					if (place >= ChangeItem::WHOLE_JOB) {
+						throw FormatError("backup: " + name_ + " changes more than 4294967295 rows in one file");
+					}
+					LoneRow lone;
+					lone.item = item;
+					lone.item.slot = static_cast<uint32_t>(place++);
+					lone.rid = digests_->Keyed() ? task.keys[k] : InMemoryRowId(rows[next + k].version);
+					lone.record = task.full[k];
+					if (versioned && k < task.common.size()) {
+						lone.has_masked = true;
+						lone.masked = task.common[k];
+						ValueDigest version;
+						const auto &v = rows[next + k].version;
+						std::memset(version.digest.bytes, 0, sizeof(version.digest.bytes));
+						std::memcpy(version.digest.bytes, &v.first, sizeof(v.first));
+						version.length = v.second;
+						lone.values.push_back(version);
+					}
+					task.lone.push_back(std::move(lone));
+				}
+				lone_->Add(task.appender, task.lone);  // into the partitions, which spill
+				task.lone.clear();
+				next += count;
+			}
+		}
+	}
+
 	//! Spec 089 PR 1d: job `j`'s tuples (a compressed rowgroup's, not of a rowset read whole), its rowgroup read a
 	//! chunk at a time (RowgroupReader, the digests' columns), each it names digested and kept unpaired -- keyed, by
 	//! the key's digest; else (rid_moves) by its _mssql_rid --, handed to the unpaired rows' partitions a chunk at a
@@ -2602,18 +2746,7 @@ private:
 				hbcolids.push_back(h->second);
 			}
 		}
-		struct Held {
-			CollectMemory &memory;
-			uint64_t bytes = 0;
-			void Hold(uint64_t more) {
-				memory.Release(bytes);
-				bytes = more;
-				memory.Add(bytes);
-			}
-			~Held() {
-				memory.Release(bytes);
-			}
-		} held{memory_};
+		CollectMemoryHold held(memory_);
 		held.Hold(columnstore::RowgroupReader::OpenBytes(ip, g, hbcolids));
 		columnstore::RowgroupReader reader(side.data.Store(), *side.data.catalog->tables, table, ip, g, columns,
 										   data_.forms, nullptr, columnstore::BlobPageFetch(),
@@ -2743,6 +2876,7 @@ private:
 	//! A columnstore's shared primary dictionaries, its jobs' readers', a cache a state (the newer's, the older's): a
 	//! primary is decoded as its state's table reads the column (review of spec 089 PR 1d).
 	columnstore::PrimaryDictionaries primaries_[2];
+	std::function<void(const std::string &)> say_unread_ = [](const std::string &) {};
 	uint64_t reader_allowance_[2] = {0, 0};	 // each side's chunk allowance (LimitReaders), the newer's first
 	bool rid_moves_ = false;
 	std::unique_ptr<LoneRows> by_rid_;	// under rid_moves: the rows no value paired, by _mssql_rid
@@ -2762,6 +2896,9 @@ size_t ChangeCollector::Units() const {
 }
 const CompressedChanges *ChangeCollector::Compressed() const {
 	return impl_->Compressed();
+}
+void ChangeCollector::SayUnread(std::function<void(const std::string &)> say) {
+	impl_->SayUnread(std::move(say));
 }
 void ChangeCollector::LimitReaders(uint64_t new_allowance, uint64_t old_allowance) {
 	impl_->LimitReaders(new_allowance, old_allowance);

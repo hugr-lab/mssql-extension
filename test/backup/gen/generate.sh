@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -46,7 +46,8 @@
 # from before TDE across its encryption scan (not run by default: the lane holds no key; committed under
 # test/data/backup/tde_tail, made by its generate.sh on 2025);
 # in_memory_tde.sql, a memory-optimized table of a TDE database, a plain and a compressed full under the same sample
-# certificate, then a plain one after the DEK was regenerated and wrapped by the other (not run by default; committed under test/data/backup/in_memory_tde);
+# certificate, then a plain one after the DEK was regenerated and wrapped by the other, then a full and two log backups,
+# in_memory_tde_c_*, checked against their RESTORE (not run by default; committed under test/data/backup/in_memory_tde);
 # open_tail.sql, one transaction held open across a full and a differential (PR 5: open_tail_base, _full,
 # _diff; not run by default; committed under test/data/backup/open_tail, made by its generate.sh); undo_keys.sql, tables
 # of every key form, then one transaction on each held open across a full (spec 090 PR 4a: undo_keys_base, _full; run by
@@ -126,6 +127,9 @@
 # every storage form by always_encrypted_tables.sql, then always_encrypted_changes.sql's changes and a differential
 # (always_encrypted_full, always_encrypted_diff, paired as always_encrypted_over; always_encrypted_mem_full, a
 # memory-optimized table; 2025's committed under test/data/backup/always_encrypted);
+# in_memory_chain.sql, memory-optimized tables along a history -- a full, five log backups, a differential, a second full
+# (in_memory_chain_changes.sql; in_memory_chain_t.sql a transaction open across the first log backup) --, compressed (every
+# version; 2022's committed under test/data/backup/in_memory_chain);
 # vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
 # dimension limits) in every storage form and off row, then vector_changes.sql's changes and a differential
 # (spec 093 T8d: vector_full, vector_diff, paired as vector_over; skipped before 2025, which has no vector;
@@ -236,7 +240,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -1097,6 +1101,20 @@ for fixture in ${FIXTURES}; do
 		run_sql in_memory_alter_changes.sql
 		sets+=("in_memory_alter_full|in_memory_alter_full.bak" "in_memory_alter_diff|in_memory_alter_diff.bak")
 		overlays+=("in_memory_alter_over|in_memory_alter_full|in_memory_alter_diff")
+		;;
+	in_memory_chain)
+		# Spec 101 part 2 step B-3: in_memory_chain.sql's full, a transaction in the background open across the first log
+		# backup (its output in /tmp, shown when the step failed), then the history's rest.
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/in_memory_chain_t.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/in_memory_chain_t.sql
+		run_sql in_memory_chain_changes.sql || {
+			echo "ERROR: the in_memory_chain fixture failed past imc_full1; its background transaction's log:" >&2
+			docker exec "${CONTAINER}" cat /tmp/in_memory_chain_t.log >&2 || true
+			exit 1
+		}
+		sets+=("imc_full1|imc_full1.bak" "imc_log1|imc_log1.trn" "imc_log2|imc_log2.trn" "imc_diff1|imc_diff1.bak"
+			"imc_log3|imc_log3.trn" "imc_log4|imc_log4.trn" "imc_full2|imc_full2.bak" "imc_log5|imc_log5.trn")
+		chains+=("in_memory_chain|imc_full1,imc_log1,imc_log2,imc_diff1,imc_log3,imc_log4,imc_full2,imc_log5")
 		;;
 	in_memory_cci)
 		# A memory-optimized table with a clustered columnstore index (review of #845), a compressed full; not in
@@ -2022,7 +2040,8 @@ for fixture in ${FIXTURES}; do
 	in_memory_tde)
 		# Spec 101 part 2: a memory-optimized table of a TDE database, plain and compressed (in_memory_tde.sql).
 		sets+=("in_memory_tde_full|in_memory_tde_full.bak" "in_memory_tde_xpress|in_memory_tde_xpress.bak"
-			"in_memory_tde_rotated|in_memory_tde_rotated.bak")
+			"in_memory_tde_rotated|in_memory_tde_rotated.bak" "in_memory_tde_c_full|in_memory_tde_c_full.bak"
+			"in_memory_tde_c_log1|in_memory_tde_c_log1.trn" "in_memory_tde_c_log2|in_memory_tde_c_log2.trn")
 		for k in sample_enc_cert.cer sample_enc_cert.pvk sample_tde_cert.cer sample_tde_cert.pvk; do
 			cp "${HERE}/../../data/backup/encryption/${k}" "${OUT}/"
 		done

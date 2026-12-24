@@ -218,8 +218,8 @@ statement ok
 DETACH bk
 
 # Its history: the full, the copy-only compressed full, the log backup, the differential. Between two versions a
-# memory-optimized table is listed as changed, its pages not listed, why in reason -- never left out as unchanged
-# (its changes are LOP_HK records, no page's).
+# memory-optimized table whose log records or files say it may have changed is listed, its pages not, why in reason
+# (its changes are LOP_HK records, no page's); m_schema_only, which has neither, is not.
 statement ok
 ATTACH 'test/data/backup/in_memory/in_memory_*.[bt][ar][kn]' AS ch (TYPE mssql_backup, history true, recovery true)
 
@@ -242,26 +242,33 @@ FROM mssql_backup_changed_tables('ch', start_version := 1, end_version := 3) WHE
 ----
 d_heap	true	2	recovered	NULL
 d_keyed	true	13	recovered	NULL
-m_hash	true	NULL	unrecoverable	true
-m_rows	true	NULL	unrecoverable	true
-m_schema_only	true	NULL	unrecoverable	true
+m_hash	true	NULL	recovered	true
+m_rows	true	NULL	recovered	true
 
-statement error
-SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'm_rows', start_version := 1, end_version := 3)
+query TI
+SELECT change_type, count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'm_rows', start_version := 1, end_version := 3) GROUP BY ALL ORDER BY ALL
 ----
-the changes of its rows are not listed yet
+delete	17
+insert	1
+update_postimage	32
+update_preimage	32
 
-# At a full's and a differential's version it is read; at a log backup's, whose LOP_HK records are not applied over it
-# yet, refused by name.
+# The log backup's version, its transactions over the full's checkpoint, is the differential's, taken right after it.
+foreach t m_rows m_hash
+
+query III
+SELECT (SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', '{t}', version := 3)) = (SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', '{t}', version := 4)),
+	(SELECT count(*) FROM (FROM mssql_backup_scan('ch', 'dbo', '{t}', version := 3) EXCEPT ALL FROM mssql_backup_scan('ch', 'dbo', '{t}', version := 4))),
+	(SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', '{t}', start_version := 3, end_version := 4))
+----
+true	0	0
+
+endloop
+
 query II
-SELECT (SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', 'm_rows', version := 1)), (SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', 'm_rows', version := 4))
+SELECT (SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', 'm_rows', version := 1)), (SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', 'm_rows', version := 3))
 ----
 401	385
-
-statement error
-SELECT count(*) FROM mssql_backup_scan('ch', 'dbo', 'm_rows', version := 3)
-----
-memory-optimized
 
 statement ok
 DETACH ch

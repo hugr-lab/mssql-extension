@@ -1986,13 +1986,23 @@ std::shared_ptr<const columnstore::ColumnstoreMetadata> OpenedBackup::Columnstor
 		});
 }
 
-InMemoryLog InMemoryLogOf(const OpenedHeaders &headers, const LogTailReader &tail) {
+//! `headers`' log, its records from `from`, for the readers of LOP_HK.
+static InMemoryLog InMemoryLogOf(const OpenedHeaders &headers, const Lsn &from) {
 	InMemoryLog log;
-	log.tail = &tail;
+	log.tail = std::make_shared<const LogTailReader>(headers.LogTail());
+	log.from = from;
 	log.stream = &headers.LogStream();
 	log.block_header = LogBlockHeaderBytes(headers.Set().software_major);
 	log.last = headers.Set().last_lsn;
 	return log;
+}
+
+std::vector<InMemoryLog> OpenedBackup::InMemoryLogs() const {
+	std::vector<InMemoryLog> logs;
+	for (const OpenedBackup *e : PathOf(this)) {
+		logs.push_back(InMemoryLogOf(e->Headers(), logs.empty() ? Lsn() : logs.back().last));
+	}
+	return logs;
 }
 
 //! The checkpoint files `headers`' backup carries, and the root its boot page names.
@@ -2078,6 +2088,9 @@ std::shared_ptr<const OpenedBackup::CheckpointDeks> OpenedBackup::ReadCheckpoint
 }
 
 std::string OpenedBackup::InMemoryKeyless(int32_t object_id) const {
+	if (IsLogVersion()) {
+		return base_->InMemoryKeyless(object_id);  // the checkpoint files are its path's full's or differential's
+	}
 	const auto known = ReadCheckpointDeks();
 	if (known->schema_only.count(object_id)) {
 		return std::string();
@@ -2089,6 +2102,10 @@ std::string OpenedBackup::InMemoryKeyless(int32_t object_id) const {
 }
 
 void OpenedBackup::RequireCheckpointKeys(ClientContext &context) const {
+	if (IsLogVersion()) {
+		base_->RequireCheckpointKeys(context);
+		return;
+	}
 	const auto wanted = ReadCheckpointDeks();
 	if (wanted->deks.empty()) {
 		return;
@@ -2103,20 +2120,40 @@ void OpenedBackup::RequireCheckpointKeys(ClientContext &context) const {
 
 std::shared_ptr<const InMemoryTables> OpenedBackup::InMemory(ClientContext &context, bool *built) const {
 	RequireLogKey(context);	 // before the lock, as Fuzzy asks it
+	// A log version's (step B-3): the version before it, asked every statement for its keys, and its own log over it.
+	const auto below = IsLogVersion() ? base_->InMemory(context) : nullptr;
 	const auto in_memory_error = [this](const FormatError &e) {
 		return FormatError("backup file \"" + headers_->Path(headers_->families.front()->file) +
 						   "\": its memory-optimized tables: " + WithoutPrefix(e));
 	};
 	try {
-		RequireCheckpointKeys(context);
+		if (!below) {
+			RequireCheckpointKeys(context);
+		}
 	} catch (FileChangedError &) {
 		throw;
 	} catch (FormatError &e) {
 		throw in_memory_error(e);
 	}
 	return Kept<InMemoryTables>(context, in_memory_, built, "its memory-optimized tables",
-								[this, &context, &in_memory_error](ReservedBytes &memory) {
+								[this, &context, &in_memory_error, &below](ReservedBytes &memory) {
 									memory.Hold(LOG_CURSOR_BYTES);
+									const auto poll = [&context]() {
+										if (context.IsInterrupted()) {
+											throw InterruptException();
+										}
+									};
+									if (below) {
+										try {
+											return std::make_shared<const InMemoryTables>(
+												*below, InMemoryLogOf(*headers_, base_->Headers().Set().last_lsn),
+												poll);
+										} catch (FileChangedError &) {
+											throw;
+										} catch (FormatError &e) {
+											throw in_memory_error(e);
+										}
+									}
 									std::string root;
 									ContainerFiles files = CheckpointFilesOf(*headers_, *pages_->store, root);
 									if (const auto keys = std::atomic_load(&checkpoint_keys_)) {
@@ -2124,14 +2161,9 @@ std::shared_ptr<const InMemoryTables> OpenedBackup::InMemory(ClientContext &cont
 											files.at(file.first).key = keys->at(file.second).key;
 										}
 									}
-									const LogTailReader tail = headers_->LogTail();
 									try {
 										return std::make_shared<const InMemoryTables>(
-											std::move(files), root, InMemoryLogOf(*headers_, tail), [&context]() {
-												if (context.IsInterrupted()) {
-													throw InterruptException();
-												}
-											});
+											std::move(files), root, InMemoryLogOf(*headers_, Lsn()), poll);
 									} catch (FileChangedError &) {
 										throw;
 									} catch (FormatError &e) {
@@ -3124,7 +3156,7 @@ std::shared_ptr<const InMemoryTables> StatementInMemory(ClientContext &context, 
 
 std::string InMemoryUnread(ClientContext &context, const OpenedForStatement &opened) {
 	try {
-		opened.backup->RequireLogKey(context);
+		opened.backup->RequirePathLogKeys(context);
 		opened.backup->RequireCheckpointKeys(context);
 	} catch (FileChangedError &) {
 		throw;

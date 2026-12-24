@@ -15,6 +15,7 @@
 #include "backup/backup_changes_function.hpp"
 #include "backup/backup_function_common.hpp"
 #include "backup/backup_hash.hpp"
+#include "backup/backup_in_memory_rows.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_record_stager.hpp"
 #include "backup/backup_reservation.hpp"
@@ -132,6 +133,19 @@ struct TableChangesLocal : public LocalTableFunctionState {
 		bool listed = false;  // `next` holds the next listed tuple
 		uint32_t next = 0;
 	} compressed;
+	//! Spec 101 part 2 step B-3: the memory-optimized table's job being returned, read again: its rows, those of them
+	//! listed kept, each with its item's place in the queue.
+	struct InMemoryStream {
+		size_t job = DConstants::INVALID_INDEX;
+		std::unique_ptr<CollectMemoryHold> versions;  // what the reader's choice of rows holds (InMemoryStep::Open)
+		std::unique_ptr<InMemoryUnitReader> reader;
+		std::unique_ptr<InMemoryValueReader> values;
+		std::vector<InMemoryRow> rows;
+		std::vector<size_t> items;
+		size_t next = 0;	 // of `rows`, the first not returned
+		uint64_t place = 0;	 // rows read
+		size_t match = 0;	 // the queue's next item to find
+	} in_memory;
 };
 
 //! The call's arguments: the files, the table, the two versions.
@@ -188,12 +202,6 @@ void FindNewTable(TableChangesBindData &data) {
 	if (!data.new_table->decodable) {
 		throw InvalidInputException("%s: %s.%s is not read: %s", data.function, data.schema, data.table,
 									data.new_table->reason);
-	}
-	if (data.new_table->memory_optimized) {
-		throw InvalidInputException(
-			"%s: %s.%s is memory-optimized: the changes of its rows are not listed yet "
-			"(mssql_backup_scan reads each state)",
-			data.function, data.schema, data.table);
 	}
 }
 
@@ -444,6 +452,15 @@ unique_ptr<FunctionData> TableDeletionsBind(ClientContext &context, TableFunctio
 	return TableChangesBind(context, input, return_types, names, ChangeListing::Deletions);
 }
 
+//! A memory-optimized table's column with a value that cannot be given in its type, said once a call.
+void SayUnreadOnce(ClientContext &context, const TableChangesBindData &data, TableChangesState &global,
+				   const std::string &column) {
+	std::lock_guard<std::mutex> guard(global.noted_lock);
+	if (global.noted.insert(column).second) {
+		SayUnreadInMemory(context, data.function, data.schema + "." + data.table, column);
+	}
+}
+
 unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, TableFunctionInitInput &input) {
 	const auto &data = input.bind_data->Cast<TableChangesBindData>();
 	auto state = make_uniq<TableChangesState>();
@@ -461,7 +478,7 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 		if (data.recovery) {
 			written = StepWritten(context, data.states, data.states.old_watermark);
 		}
-		if (data.recovery && old_read && written &&
+		if (data.recovery && old_read && written && !data.new_table->memory_optimized &&
 			TouchOf(written.get(), data.old_stage.get(), data.new_stage.get(), *data.old_table, *data.new_table)
 				.Untouched()) {
 			// Spec 090 C3 speed-ups: the step wrote no page of the table and the catalogs, RESTORE's, show nothing of
@@ -527,11 +544,14 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 			state->old_side = make_uniq<ChangeSide>(
 				MakeSide(context, data.states.old_catalog, *data.old_table, data.old_stage, old_own, left_out));
 		}
+		if (data.new_table->memory_optimized) {
+			state->new_side->in_memory = OpenInMemoryStep(context, data);
+		}
 		// Spec 089 PR 1c (D3): the rowsets read whole, their owners in the whole models (a switch out to a table an
 		// ATTACH's filters leave out is one too), as schema_changes reports them; the TRUNCATEs the logs between the
 		// states hold read here, not at bind (second review of #823: a DESCRIBE reads no log).
 		WholeRowsets whole;
-		if (old_read) {
+		if (old_read && !data.new_table->memory_optimized) {  // no rowset, no TRUNCATE, no SWITCH there
 			const CatalogModel &old_whole =
 				data.states.old_whole ? *data.states.old_whole : data.states.old_catalog->Model();
 			const CatalogModel &new_whole =
@@ -590,6 +610,9 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 		size_side(1, *data.old_table, data.old_staged, 2);
 	}
 	state->collector->LimitReaders(state->chunk_allowance[0], state->chunk_allowance[1]);
+	TableChangesState *call = state.get();
+	state->collector->SayUnread(
+		[&context, &data, call](const std::string &column) { SayUnreadOnce(context, data, *call, column); });
 	BufferManager *manager = &buffers;
 	state->gate = make_uniq<ReservationGate>(
 		budget,
@@ -809,7 +832,7 @@ std::vector<bool> NeededForChanges(const RecordStager &stager, const PartitionCu
 	return needed;
 }
 
-//! Where the chunk starting at the queue's position ends: items of one state and one partition (one
+//! Where the chunk starting at the queue's position ends (a page's items): items of one state and one partition (one
 //! layout), STANDARD_VECTOR_SIZE at most.
 size_t ChunkEnd(const TableChangesLocal &local) {
 	const size_t begin = local.pos;
@@ -1157,6 +1180,106 @@ void StageCompressed(ClientContext &context, const TableChangesBindData &data, T
 	output.SetChildCardinality(count);
 }
 
+//! Spec 101 part 2 step B-3: the next chunk of the memory-optimized table's job at the queue's position: its unit read
+//! again, the rows listed (the queue's items of it from here, or every one: ChangeItem::WHOLE_JOB) staged as the scan
+//! stages them. D17 as the scan's.
+void StageInMemory(ClientContext &context, const TableChangesBindData &data, TableChangesState &global,
+				   TableChangesLocal &local, DataChunk &output) {
+	const ChangeItem &item = local.queue[local.pos];
+	const bool old_side = item.old_side;
+	const size_t job = item.partition;
+	const bool whole = item.slot == ChangeItem::WHOLE_JOB;
+	const InMemoryStep &step = *global.new_side->in_memory;
+	const InMemoryScan &scan = step.Scan(old_side);
+	auto &stream = local.in_memory;
+	auto item_of_job = [&](size_t at) {
+		return at < local.queue.size() && local.queue[at].old_side == old_side && local.queue[at].partition == job;
+	};
+	if (stream.job != job) {
+		stream = TableChangesLocal::InMemoryStream();
+		stream.versions.reset(new CollectMemoryHold(*global.memory));
+		CollectMemoryHold *hold = stream.versions.get();
+		stream.reader = step.Open(job, [hold](uint64_t bytes) { hold->Hold(bytes); });
+		stream.values.reset(new InMemoryValueReader(scan));
+		stream.job = job;
+		stream.match = local.pos;
+	}
+	CallReservations held(*global.gate, [&context]() { return context.IsInterrupted(); });
+	const uint64_t chunk = global.chunk_bytes[old_side ? 1 : 0] + (stream.reader ? stream.reader->HeldBytes() : 0) +
+						   InMemoryValueReader::HELD_BYTES;
+	held.Acquire(chunk, chunk);
+	RecordStager &stager = old_side ? *local.old_stager : *local.new_stager;
+	stager.BeginChunk(ChangeTargets(data, local, output, old_side));
+	std::vector<std::string> rids;
+	std::vector<const ChangeItem *> staged;
+	std::string what;
+	uint64_t asked = 0;
+	bool done = false;
+	while (const idx_t room = stager.Room()) {
+		if (stream.next >= stream.rows.size()) {
+			stream.next = 0;
+			stream.items.clear();
+			if (!stream.reader || (!whole && !item_of_job(stream.match)) ||
+				!stream.reader->Next(STANDARD_VECTOR_SIZE, stream.rows)) {
+				stream.rows.clear();
+				done = true;
+				break;
+			}
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			if (!whole) {
+				// Those listed, in the queue's order.
+				size_t kept = 0;
+				for (size_t r = 0; r < stream.rows.size() && item_of_job(stream.match); r++) {
+					if (local.queue[stream.match].slot == stream.place + r) {
+						stream.rows[kept++] = stream.rows[r];
+						stream.items.push_back(stream.match++);
+					}
+				}
+				stream.place += stream.rows.size();
+				stream.rows.erase(stream.rows.begin() + static_cast<std::ptrdiff_t>(kept), stream.rows.end());
+				continue;
+			}
+		}
+		const InMemoryRow *rows = stream.rows.data() + stream.next;
+		const size_t count =
+			ReserveInMemoryRows(scan, *stream.values, rows, std::min<size_t>(room, stream.rows.size() - stream.next),
+								chunk, held, stager.Count() > 0, what, asked);
+		if (count == 0) {
+			break;
+		}
+		StageInMemoryRows(scan, *stream.values, rows, count, stager,
+						  [&](const std::string &column) { SayUnreadOnce(context, data, global, column); });
+		for (size_t r = 0; r < count; r++) {
+			rids.push_back(InMemoryRowId(rows[r].version));
+			staged.push_back(whole ? &item : &local.queue[stream.items[stream.next + r]]);
+		}
+		stream.next += count;
+	}
+	// The queue's last item of the job may fill the chunk: the next queue's items are matched from its own start.
+	done = done || (!whole && stream.next >= stream.rows.size() && !item_of_job(stream.match));
+	const idx_t count = stager.Count();
+	stager.FinalizeChunk();
+	if (count > 0) {
+		global.type_warnings.Say(context, data.function, stager.TypeNotes());
+		if (old_side) {
+			CastOldValues(context, data, local, output, count);
+		}
+		WriteKindsAndRids(data, output, staged, rids, count);
+	}
+	output.SetChildCardinality(count);
+	if (done) {
+		if (!whole && item_of_job(stream.match)) {
+			throw FormatError("backup: " + data.schema + "." + data.table + " gave fewer rows on its second read");
+		}
+		stream = TableChangesLocal::InMemoryStream();
+		local.pos = whole ? local.pos + 1 : local.pos + count;
+	} else if (!whole) {
+		local.pos += count;
+	}
+}
+
 void TableChangesExecute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	const auto &data = input.bind_data->Cast<TableChangesBindData>();
 	auto &global = input.global_state->Cast<TableChangesState>();
@@ -1177,6 +1300,8 @@ void TableChangesExecute(ClientContext &context, TableFunctionInput &input, Data
 			}
 			if (local.queue[local.pos].Compressed()) {
 				StageCompressed(context, data, global, local, output);
+			} else if (local.queue[local.pos].InMemory()) {
+				StageInMemory(context, data, global, local, output);
 			} else {
 				StageChanges(context, data, global, local, output);
 			}

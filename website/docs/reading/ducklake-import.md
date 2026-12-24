@@ -69,8 +69,6 @@ and only the differences are written.
 | `schema_only` | `false` | Make the lake's tables and load nothing: see [below](#setting-up-the-tables-before-the-first-load) |
 | `dry_run` | `false` | Return the statements instead of running them, as `mssql_backup_apply_plan('bk', 'lake')` does |
 
-Memory-optimized tables are not applied yet: `tables_skipped` names them at every version.
-
 ## What a table looks like in the lake
 
 A lake table has its source's schema, name and column names. The types are those the backup is

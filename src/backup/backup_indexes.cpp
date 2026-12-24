@@ -286,8 +286,10 @@ RowKey PickRowKey(const CatalogTable &table, const std::vector<CatalogIndex> &in
 	typedef std::pair<const CatalogIndex *, mssql::RowIdKeyCandidate> Usable;
 	std::vector<Usable> usable;
 	for (const auto &index : indexes) {
-		if (!index.is_unique || (index.type != 1 && index.type != 2)) {
-			continue;  // not a unique B-tree index: no candidate (a columnstore's, an xml or spatial index's)
+		if (!index.is_unique || (index.type != 1 && index.type != 2 && index.type != 7)) {
+			// Not a unique B-tree index, nor a memory-optimized table's unique hash index (its primary key, often): no
+			// candidate (a columnstore's, an xml or spatial index's).
+			continue;
 		}
 		if (!doubt.empty()) {
 			key.unusable[index.index_id] = doubt;

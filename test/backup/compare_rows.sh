@@ -151,10 +151,15 @@ moves_of() {
 		path = ($3 == "S" && own != "") ? "cmp_" own NR ".f" : "cmp_" NR ".f"
 		printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/%s'\''", $1, path }' "${DIR}/$1.filelistonly.txt"
 }
+# Whether $1, what a failed RESTORE's sqlcmd said, is the server's own failure that restore_cmp tries once more.
+could_not_compile() {
+	grep -q "Msg 3414," <<<"$1" &&
+		docker exec -u 0 "${CONTAINER}" tail -n 30 /var/opt/mssql/log/errorlog 2>/dev/null | grep -a "Msg 41311," >/dev/null
+}
 # RESTORE statement(s) $1 of cmp. One failure is the server's own and is tried once more, said so: an In-Memory set whose
 # recovery stopped (3414) as the server could not write a table's C code (41311 in its log, "error code was 13", access
-# denied; seen on 2019 right after another In-Memory cmp was dropped). The second try drops cmp and moves the container
-# into another directory. Any other failure, and a second one, stands.
+# denied; seen on 2017, 2019 and 2022 right after another In-Memory cmp was dropped). The second try drops cmp and moves
+# the container into another directory. Any other failure, and a second one, stands. The chains' loop has the same.
 restore_cmp() {
 	local out own
 	if out="$(sql -Q "$1" 2>&1)"; then
@@ -162,9 +167,9 @@ restore_cmp() {
 		return 0
 	fi
 	own="$(grep -oE "cmp_[A-Za-z0-9_]+_[0-9]{10}_" <<<"$1" | head -1)" || true
-	if [ -n "${own}" ] && grep -q "Msg 3414," <<<"${out}" &&
-		docker exec -u 0 "${CONTAINER}" tail -n 30 /var/opt/mssql/log/errorlog 2>/dev/null | grep -a "Msg 41311," >/dev/null; then
+	if [ -n "${own}" ] && could_not_compile "${out}"; then
 		echo "   the server could not compile an In-Memory table (41311): RESTORE tried once more" >&2
+		server_log
 		sql -Q "IF DB_ID('cmp') IS NOT NULL DROP DATABASE cmp" >/dev/null 2>&1 || true
 		sql -Q "${1//${own}/${own}again_}" 2>&1
 		return
@@ -512,8 +517,9 @@ done
 # RESTOREd database (compare_apply.py version); APPLY=0 leaves both out (a DuckDB with no DuckLake linked in).
 # LAKE_CHAIN: the chains of fixtures an applier needs, compared as RECOVERY_CHAIN's are, a part of their own (the lane's
 # time): load (under a workload), columnstore_rebuild, schema_changes, history_break, lob_changes, switch_in, lake_*.
+# in_memory_chain: memory-optimized tables along log backups, a differential and a second full (spec 101 part 2, B-3).
 # RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
-RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain torn_page versioned_chain iam_moves}"
+RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain torn_page versioned_chain iam_moves in_memory_chain}"
 # Accelerated database recovery (2019 on): adr_chain, aborted transactions whose rows stay on the pages, two transactions
 # open across a log backup and a differential, the version cleaner; adr_on, it turned on and off between log backups.
 RECOVERY_CHAIN_ADR="${RECOVERY_CHAIN_ADR-adr_chain adr_on}"
@@ -546,8 +552,6 @@ for want in ${RECOVERY_CHAIN}; do
 			case ",${chain_files}," in *",${f},"*) ;; *) chain_files="${chain_files:+${chain_files},}${f}" ;; esac
 		done
 	done
-	moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
-		"${DIR}/${members[0]}.filelistonly.txt")"
 	versions=0
 	too_early=0
 	approximate=""
@@ -567,35 +571,49 @@ for want in ${RECOVERY_CHAIN}; do
 	while IFS='|' read -r k kind path; do
 		versions=$((versions + 1))
 		echo ">> ${want} version ${k} (${kind}: ${path}, recovery)"
-		IFS=, read -r -a steps <<<"${path}"	# set:full, set:diff, set:log
-		ok=1
-		previous=""
-		for ((i = 0; i < ${#steps[@]}; i++)); do
-			step="${steps[i]%:*}"
-			case "${steps[i]##*:}" in
-			full) restore="RESTORE DATABASE cmp FROM $(staged_from "${step}"), REPLACE, NORECOVERY${moves}" ;;
-			diff) restore="RESTORE DATABASE cmp FROM $(staged_from "${step}"), NORECOVERY" ;;
-			*) restore="RESTORE LOG cmp FROM $(staged_from "${step}"), NORECOVERY" ;;
-			esac
-			if ! restored="$(sql -Q "${restore}" 2>&1)"; then
-				if [ "${steps[i]##*:}" = log ] && [ "${previous}" = diff ] && grep -q "Msg 4326," <<<"${restored}"; then
-					echo "   ${step}: too early to apply after the differential (4326), passed over"
-					too_early=$((too_early + 1))
-					previous=log
+		for try in 1 2; do	# the second only for the server's own failure, below
+			moves="$(moves_of "${members[0]}")"	# an In-Memory container into a directory of its own, each version's
+			early=0
+			IFS=, read -r -a steps <<<"${path}"	# set:full, set:diff, set:log
+			ok=1
+			previous=""
+			for ((i = 0; i < ${#steps[@]}; i++)); do
+				step="${steps[i]%:*}"
+				case "${steps[i]##*:}" in
+				full) restore="RESTORE DATABASE cmp FROM $(staged_from "${step}"), REPLACE, NORECOVERY${moves}" ;;
+				diff) restore="RESTORE DATABASE cmp FROM $(staged_from "${step}"), NORECOVERY" ;;
+				*) restore="RESTORE LOG cmp FROM $(staged_from "${step}"), NORECOVERY" ;;
+				esac
+				if ! restored="$(sql -Q "${restore}" 2>&1)"; then
+					if [ "${steps[i]##*:}" = log ] && [ "${previous}" = diff ] && grep -q "Msg 4326," <<<"${restored}"; then
+						echo "   ${step}: too early to apply after the differential (4326), passed over"
+						early=$((early + 1))
+						previous=log
+						continue
+					fi
+					echo "ERROR: RESTORE of ${want} version ${k} failed at ${step}:" >&2
+					echo "${restored}" | tail -5 >&2
+					ok=0
+					break
+				fi
+				previous="${steps[i]##*:}"
+			done
+			if [ "${ok}" = 1 ] && ! restored="$(sql -Q "RESTORE DATABASE cmp WITH RECOVERY" 2>&1)"; then
+				# restore_cmp's one retry, the whole path again; moves_of names another directory.
+				if [ "${try}" = 1 ] && [[ "${moves}" == *"/cmp_${members[0]}_"* ]] && could_not_compile "${restored}"; then
+					echo "   the server could not compile an In-Memory table (41311): the path restored once more" >&2
+					server_log
+					sql -Q "IF DB_ID('cmp') IS NOT NULL DROP DATABASE cmp" >/dev/null 2>&1 || true
 					continue
 				fi
-				echo "ERROR: RESTORE of ${want} version ${k} failed at ${step}:" >&2
+				echo "ERROR: RESTORE of ${want} version ${k} failed WITH RECOVERY:" >&2
 				echo "${restored}" | tail -5 >&2
+				server_log
 				ok=0
-				break
 			fi
-			previous="${steps[i]##*:}"
+			break
 		done
-		if [ "${ok}" = 1 ] && ! restored="$(sql -Q "RESTORE DATABASE cmp WITH RECOVERY" 2>&1)"; then
-			echo "ERROR: RESTORE of ${want} version ${k} failed WITH RECOVERY:" >&2
-			echo "${restored}" | tail -5 >&2
-			ok=0
-		fi
+		too_early=$((too_early + early))
 		if [ "${ok}" = 1 ] && python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --recovery --version "${k}" \
 			${approximate} --unrecoverable "$(of_set "${want}_${k}" "${RECOVERY_UNRECOVERABLE}")" "${chain_files}"; then
 			compared=$((compared + 1))

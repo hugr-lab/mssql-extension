@@ -1,0 +1,8 @@
+imc_full1|imc_full1.bak
+imc_log1|imc_log1.trn
+imc_log2|imc_log2.trn
+imc_diff1|imc_diff1.bak
+imc_log3|imc_log3.trn
+imc_log4|imc_log4.trn
+imc_full2|imc_full2.bak
+imc_log5|imc_log5.trn
