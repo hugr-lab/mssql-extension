@@ -21,8 +21,8 @@ namespace backup {
 namespace {
 
 std::string TypeOf(const CatalogColumn &c) {
-	return SqlTypeText(c.type_name, c.system_type_name, c.system_type_id, c.max_length, c.precision, c.scale,
-					   c.user_type_id);
+	// Always Encrypted turned on or off leaves the declared type as it is, and the values are of another.
+	return SqlTypeText(c) + (c.is_encrypted ? " ENCRYPTED" : "");
 }
 
 SchemaChange TableChange(const std::string &type, const CatalogTable *now, const CatalogTable *old) {

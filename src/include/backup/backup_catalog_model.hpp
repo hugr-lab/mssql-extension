@@ -114,6 +114,22 @@ struct ModuleDefinition {
 //! (at most MAX_MODULE_TEXT_BYTES); a FormatError naming the reason for an Unreadable or Absent one.
 std::string ReadModuleDefinition(const PageStore &store, const ModuleDefinition &definition, const std::string &what);
 
+//! sys.columns.encryption_type: whether equal values of a column have equal ciphertext. Unknown: marked encrypted by
+//! sysrscols alone (sysobjvalues not readable).
+enum class ColumnEncryption : uint8_t { Unknown = 0, Deterministic = 1, Randomized = 2 };
+
+//! A column's type as syscolpars declares it.
+struct ColumnType {
+	uint8_t system_type_id = 0;
+	int32_t user_type_id = 0;
+	std::string type_name;
+	std::string system_type_name;
+	int16_t max_length = 0;
+	uint8_t precision = 0;
+	uint8_t scale = 0;
+	uint32_t collation_id = 0;
+};
+
 struct CatalogColumn {
 	int32_t column_id = 0;
 	std::string name;
@@ -146,6 +162,14 @@ struct CatalogColumn {
 	bool is_sparse = false;
 	bool is_column_set = false;
 	bool is_rowguidcol = false;
+	//! Under Always Encrypted (spec 101, E10): every type field above is of the varbinary its ciphertext is stored as,
+	//! so that whatever decodes a value reads that, and `declared` the type sys.columns lists, which only a listing
+	//! shows (Declared).
+	bool is_encrypted = false;
+	ColumnEncryption encryption = ColumnEncryption::Unknown;
+	ColumnType declared;
+	//! The type the column is declared as: the fields above, or an encrypted column's own.
+	ColumnType Declared() const;
 	//! A graph table's column of the engine's (backup_graph). Its $ columns are flagged computed in syscolpars and not
 	//! in sys.columns: `is_computed` says as sys.columns does, false.
 	GraphRole graph = GraphRole::None;
@@ -325,6 +349,9 @@ struct CatalogModel {
 //! default, so a caller says which type it describes (0: a system type, or a type that cannot be a vector).
 std::string SqlTypeText(const std::string &type_name, const std::string &system_type_name, uint8_t system_type_id,
 						int16_t max_length, uint8_t precision, uint8_t scale, int32_t user_type_id);
+
+//! `c`'s declared type (Declared): an encrypted column's too.
+std::string SqlTypeText(const CatalogColumn &c);
 
 //! The most bytes of one module's text the catalog reads (a view's definition is nvarchar(max)).
 static constexpr uint64_t MAX_MODULE_TEXT_BYTES = 64ull << 20;

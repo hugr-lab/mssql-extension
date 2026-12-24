@@ -550,7 +550,8 @@ static std::vector<SourceTable> ReadTables(ApplySession &session, const std::str
 						column = &c;
 					}
 				}
-				if (!column || !OrdersLikeDuckDB(column->sql_type)) {
+				if (!column || column->duckdb_type == "BLOB" || !OrdersLikeDuckDB(column->sql_type)) {
+					// A BLOB: a column under Always Encrypted, ordered by its ciphertext whatever its sql_type.
 					orders = false;
 					break;
 				}

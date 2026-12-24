@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -120,6 +120,10 @@
 # from 2022 on; 2022's committed under test/data/backup/in_memory_alter); in_memory_cci.sql, a memory-optimized table with a
 # clustered columnstore index, a compressed full the oracle lane does not restore (review of #845: its RESTORE's
 # recovery failed now and then on the lane's runners; 2025's committed under test/data/backup/in_memory_cci);
+# always_encrypted.sql, columns under Always Encrypted (spec 101, E10): synthetic ciphertext loaded with bcp, copied into
+# every storage form by always_encrypted_tables.sql, then always_encrypted_changes.sql's changes and a differential
+# (always_encrypted_full, always_encrypted_diff, paired as always_encrypted_over; always_encrypted_mem_full, a
+# memory-optimized table; 2025's committed under test/data/backup/always_encrypted);
 # vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
 # dimension limits) in every storage form and off row, then vector_changes.sql's changes and a differential
 # (spec 093 T8d: vector_full, vector_diff, paired as vector_over; skipped before 2025, which has no vector;
@@ -230,7 +234,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over stripe_log_short moves vardecimal xml_compression table_kinds torn_page versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -356,6 +360,21 @@ for f in "${HERE}"/*.sql; do
 		docker cp "${f}" "${CONTAINER}:/tmp/gen/$(basename "${f}")"
 	fi
 done
+load_ciphertext() {	# $1 = database, $2 = a table of varbinary(max) columns, $3 = the one of encrypted columns it goes into
+	# bcp sends varbinary for a column whatever it is declared as only with a format file, made of the source's; as
+	# ae_loader, since a sysadmin is dbo, a user without ALLOW_ENCRYPTED_VALUE_MODIFICATIONS.
+	docker exec -w /tmp -e MKPASS -e BCP="${SQLCMD[0]%sqlcmd}bcp" "${CONTAINER}" bash -c '
+		set -e -o pipefail
+		trust=(); [[ "$BCP" != *tools18* ]] || trust=(-u)
+		run() { "$BCP" "$@" -S localhost -U ae_loader "${trust[@]}" <<<"$MKPASS"; }
+		rm -f /tmp/ae.fmt /tmp/ae.dat
+		run "$1.dbo.$2" format nul -n -f /tmp/ae.fmt
+		run "$1.dbo.$2" out /tmp/ae.dat -n
+		run "$1.dbo.$3" in /tmp/ae.dat -f /tmp/ae.fmt -b 1000 | tee /tmp/ae.log
+		grep -q "120 rows copied" /tmp/ae.log' sh "$@" >"${OUT}/load.log" 2>&1 ||
+		{ cat "${OUT}/load.log" >&2; echo "ERROR: the ciphertext of $1.dbo.$2 was not loaded" >&2; exit 1; }
+	rm -f "${OUT}/load.log"
+}
 run_sql() {	# $1 = a script of /tmp/gen
 	sql -v DIR="${DIR}" GEN=/tmp/gen LARGE_ROWS="${LARGE_ROWS}" DDL_DEFERRED="${DDL_WINDOW_DEFERRED:-1}" UNDO_ROWS="${UNDO_WINDOW_ROWS:-300000}" \
 		LONG_TAIL_MB="${LONG_TAIL_MB:-256}" LONG_TAIL_ROWS="${LONG_TAIL_ROWS:-200000}" \
@@ -901,6 +920,19 @@ for fixture in ${FIXTURES}; do
 		run_sql clr_types_changes.sql
 		sets+=("clr_types_full|clr_types_full.bak" "clr_types_diff|clr_types_diff.bak")
 		overlays+=("clr_types_over|clr_types_full|clr_types_diff")
+		;;
+	always_encrypted)
+		# Columns under Always Encrypted (spec 101, E10): dbo.src's synthetic ciphertext loaded into them as ae_loader,
+		# then copied into every storage form, compressed; then always_encrypted_changes.sql's changes and differential.
+		# The memory-optimized table is in a database of its own, which the oracle lane does not restore.
+		load_ciphertext bak_always_encrypted src ae_heap
+		load_ciphertext bak_always_encrypted_mem m_load m_ae
+		run_sql always_encrypted_tables.sql
+		golden bak_always_encrypted always_encrypted_full
+		run_sql always_encrypted_changes.sql
+		sets+=("always_encrypted_full|always_encrypted_full.bak" "always_encrypted_diff|always_encrypted_diff.bak"
+			"always_encrypted_mem_full|always_encrypted_mem_full.bak")
+		overlays+=("always_encrypted_over|always_encrypted_full|always_encrypted_diff")
 		;;
 	variant)
 		# sql_variant (spec 093 T8b), compressed; then variant_changes.sql's changes and differential.

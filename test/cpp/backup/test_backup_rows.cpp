@@ -307,6 +307,12 @@ int main() {
 		Check(c.scale == 3 && c.FixedLength("t") == 9, "datetimeoffset(3), 9 bytes");
 		SetTypeInfo(c, (0x03u << 8) | XTYPE_TIME);
 		Check(c.FixedLength("t") == 4, "time(3), 4 bytes");
+		// Always Encrypted (spec 101, E10), against 2017's sysrscols, which lists the ciphertext's own length: an int,
+		// a decimal(18, 4), a char(10), an nvarchar(60); past a varbinary(8000), and of a (max) type, 0.
+		Check(CiphertextLength(4) == 81 && CiphertextLength(9) == 81 && CiphertextLength(10) >= 65 &&
+				  CiphertextLength(120) == 177 && CiphertextLength(7935) == 7985 && CiphertextLength(8000) == 0 &&
+				  CiphertextLength(-1) == 0,
+			  "the longest ciphertext of a declared length");
 		SetTypeInfo(c, (200u << 8) | XTYPE_NVARCHAR);
 		Check(c.length == 200 && c.precision == 0, "nvarchar(100): 200 bytes");
 		SetTypeInfo(c, XTYPE_VARBINARY);

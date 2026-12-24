@@ -20,6 +20,7 @@ namespace backup {
 namespace {
 
 constexpr int64_t CLASS_SCHEMA = 50;
+constexpr int64_t CLASS_COLUMN_ENCRYPTION_KEY = 102;
 constexpr uint8_t OWNER_PARTITION = 1;
 constexpr uint8_t OWNER_DELTA_STORE = 3;
 
@@ -117,6 +118,53 @@ std::map<ModuleKey, ModuleDefinition> ReadModuleTexts(const PageStore &store, co
 			return;
 		}
 		out[key] = DefinitionOf(row, value, imageval, lob, what);
+	});
+	return out;
+}
+
+// Whether the database has a column encryption key (sysclsobjs class 102): only then can a column be under Always
+// Encrypted, and only then is sysobjvalues read for it.
+bool HasColumnEncryptionKey(const SystemTable &classes) {
+	const size_t cls = classes.Column("class");
+	for (size_t r = 0; r < classes.rows.size(); r++) {
+		if (classes.Int(r, cls) == CLASS_COLUMN_ENCRYPTION_KEY) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// The columns under Always Encrypted (spec 101, E10): sysobjvalues valclass 115 by (table, column), valnum 0 -- an int,
+// the encryption type (sys.columns.encryption_type) above the algorithm's byte; valnum 1 names the key.
+std::map<std::pair<int32_t, int32_t>, ColumnEncryption> ReadColumnEncryption(const PageStore &store,
+																			 const BootstrapTables &tables) {
+	std::map<std::pair<int32_t, int32_t>, ColumnEncryption> out;
+	const SysObject *object = tables.SystemObject("sysobjvalues");
+	if (!object) {
+		throw FormatError("backup: the database has no system table sysobjvalues");
+	}
+	RowsetLayout layout = tables.BaseLayout(object->id);
+	layout.table = "sysobjvalues";
+	const size_t vc = layout.IndexOf("valclass"), oid = layout.IndexOf("objid"), sid = layout.IndexOf("subobjid"),
+				 vn = layout.IndexOf("valnum"), value = layout.IndexOf("value");
+	ForEachRowsetRow(store, tables.InRowUnit(layout.rowset_id, "sysobjvalues"), layout, [&](const SystemRow &row) {
+		if (ValueInt(layout, vc, row.values[vc]) != 115 || ValueInt(layout, vn, row.values[vn]) != 0) {
+			return;
+		}
+		const auto key = std::make_pair(static_cast<int32_t>(ValueInt(layout, oid, row.values[oid])),
+										static_cast<int32_t>(ValueInt(layout, sid, row.values[sid])));
+		const SystemValue &v = row.values[value];
+		int64_t type = 0;
+		if (!v.is_null && !v.off_row) {
+			try {
+				type = SqlVariantInt(ParseSqlVariant(v.bytes, "a column's encryption"), "a column's encryption") >> 8;
+			} catch (FormatError &) {
+				// Encrypted all the same: only which way is not known.
+			}
+		}
+		out[key] = type == 1   ? ColumnEncryption::Deterministic
+				   : type == 2 ? ColumnEncryption::Randomized
+							   : ColumnEncryption::Unknown;
 	});
 	return out;
 }
@@ -1038,6 +1086,28 @@ std::string SqlTypeText(const std::string &type_name, const std::string &system_
 	}
 }
 
+ColumnType CatalogColumn::Declared() const {
+	if (is_encrypted) {
+		return declared;
+	}
+	ColumnType type;
+	type.system_type_id = system_type_id;
+	type.user_type_id = user_type_id;
+	type.type_name = type_name;
+	type.system_type_name = system_type_name;
+	type.max_length = max_length;
+	type.precision = precision;
+	type.scale = scale;
+	type.collation_id = collation_id;
+	return type;
+}
+
+std::string SqlTypeText(const CatalogColumn &c) {
+	const ColumnType t = c.Declared();
+	return SqlTypeText(t.type_name, t.system_type_name, t.system_type_id, t.max_length, t.precision, t.scale,
+					   t.user_type_id);
+}
+
 std::string ModuleText(const std::string &bytes, int64_t flags, const std::string &what) {
 	if (flags & MODULE_TEXT_LATIN1) {
 		return Utf8OfLatin1(bytes);
@@ -1155,9 +1225,12 @@ private:
 	void ReadSchemas(const SystemTable &classes);
 	void ReadTypes();
 	void ReadTexts();
+	void ReadEncryption();
 	void ReadDefaults();
 	std::string SchemaOf(const SysObject &o, std::string &reason) const;
 	CatalogColumn DescribeColumn(const SysObject &o, const SysColumn &c);
+	void EncryptedColumnsOf(int32_t object_id, std::set<int32_t> &marked, std::map<int32_t, uint16_t> &varbinary) const;
+	void MarkEncrypted(CatalogTable &t) const;
 	void AddRowset(const SysRowset &r, CatalogTable &t, RowsetSummary &summary) const;
 	//! A clustered columnstore's rowgroups onto its partitions (spec 088), the base tables read at the first.
 	void DescribeColumnstore(CatalogTable &t);
@@ -1184,6 +1257,9 @@ private:
 	// tables the model is built from (bootstrap, sysclsobjs, ...) still fail it: they are read whole.
 	std::map<ModuleKey, ModuleDefinition> texts_;
 	std::string texts_pending_;
+	std::map<std::pair<int32_t, int32_t>, ColumnEncryption> encryption_;  // by (table, column), ReadColumnEncryption
+	bool has_encryption_key_ = false;
+	bool encryption_unread_ = false;  // sysobjvalues could not be read for encryption_
 	PartitionCatalog partition_catalog_;
 	AddedDefaults defaults_;
 	//! syscsrowgroups, read when the first columnstore is described; a failure kept (every columnstore says it).
@@ -1220,6 +1296,16 @@ void ModelBuilder::ReadTexts() {
 	} catch (PendingPageError &e) {
 		texts_.clear();
 		texts_pending_ = std::string("sysobjvalues cannot be read: ") + e.what();
+	}
+}
+
+void ModelBuilder::ReadEncryption() {
+	try {
+		encryption_ = ReadColumnEncryption(store_, tables_);
+	} catch (PendingPageError &) {
+		// MarkEncrypted finds the columns without it, by how they are stored.
+		encryption_.clear();
+		encryption_unread_ = true;
 	}
 }
 
@@ -1282,6 +1368,52 @@ CatalogColumn ModelBuilder::DescribeColumn(const SysObject &o, const SysColumn &
 		}
 	}
 	return col;
+}
+
+//! The columns of table `object_id` that Always Encrypted may hold, by its base rowsets (EncryptedColumns).
+void ModelBuilder::EncryptedColumnsOf(int32_t object_id, std::set<int32_t> &marked,
+									  std::map<int32_t, uint16_t> &varbinary) const {
+	for (const SysRowset *r : tables_.RowsetsOf(object_id)) {
+		if ((r->index_id == 0 || r->index_id == 1) && r->owner_type == OWNER_PARTITION) {
+			tables_.EncryptedColumns(r->rowset_id, marked, varbinary);
+		}
+	}
+}
+
+//! The table's columns under Always Encrypted (spec 101, E10): by sysobjvalues, on every version; by sysrscols' mark,
+//! from 2019; and, where neither says it (2017 with sysobjvalues unreadable), a column stored as the varbinary its
+//! ciphertext needs. Described as the varbinary their values are, their declared type kept (CatalogColumn::declared).
+void ModelBuilder::MarkEncrypted(CatalogTable &t) const {
+	if (!has_encryption_key_) {
+		return;
+	}
+	std::set<int32_t> marked;
+	std::map<int32_t, uint16_t> varbinary;
+	EncryptedColumnsOf(t.object_id, marked, varbinary);
+	for (auto &c : t.columns) {
+		auto type = encryption_.find(std::make_pair(t.object_id, c.column_id));
+		auto stored = varbinary.find(c.column_id);
+		// A varbinary column is told by its length, its ciphertext's, and only where sysobjvalues does not say: a wrong
+		// guess is a wrong label alone, its bytes read alike.
+		const bool stored_so =
+			stored != varbinary.end() && c.system_type_id != XTYPE_CLR &&
+			(c.system_type_id != XTYPE_VARBINARY ||
+			 (encryption_unread_ && c.max_length > 0 && stored->second == CiphertextLength(c.max_length)));
+		if (type == encryption_.end() && !marked.count(c.column_id) && !stored_so) {
+			continue;
+		}
+		c.encryption = type == encryption_.end() ? ColumnEncryption::Unknown : type->second;
+		c.declared = c.Declared();
+		c.is_encrypted = true;
+		c.system_type_id = XTYPE_VARBINARY;
+		c.user_type_id = XTYPE_VARBINARY;
+		c.type_name = c.system_type_name = "varbinary";
+		const uint16_t length = CiphertextLength(c.declared.max_length);
+		c.max_length = length == 0 ? -1 : static_cast<int16_t>(length);
+		c.precision = 0;
+		c.scale = 0;
+		c.collation_id = 0;
+	}
 }
 
 //! Rowset `r` of the table: its allocation units, and for its base rowset (index 0 or 1 with an in-row
@@ -1364,6 +1496,7 @@ CatalogTable ModelBuilder::Describe(const SysObject &o, const std::string &schem
 	for (const SysColumn *c : cols) {
 		t.columns.push_back(DescribeColumn(o, *c));
 	}
+	MarkEncrypted(t);
 	AssignDuckDBNames(t.columns);
 	if (o.status2 & (OBJECT_GRAPH_NODE | OBJECT_GRAPH_EDGE)) {
 		t.graph_names = Graph();
@@ -1649,9 +1782,24 @@ CatalogModel ModelBuilder::Build() {
 			}
 		}
 	}
-	WarmSystemTables(store_, tables_, ModelWarmTables(classes, texts_needed, columnstore_needed));
+	// The columns' encryption (sysobjvalues too) only where the scope has a table with a column that may be encrypted.
+	has_encryption_key_ = HasColumnEncryptionKey(classes);
+	bool encryption_needed = false;
+	for (size_t i = 0; has_encryption_key_ && !encryption_needed && i < table_objects.size(); i++) {
+		std::string reason;
+		if (scope_.WantsTable(SchemaOf(*table_objects[i], reason), table_objects[i]->name)) {
+			std::set<int32_t> marked;
+			std::map<int32_t, uint16_t> varbinary;
+			EncryptedColumnsOf(table_objects[i]->id, marked, varbinary);
+			encryption_needed = !marked.empty() || !varbinary.empty();
+		}
+	}
+	WarmSystemTables(store_, tables_, ModelWarmTables(classes, texts_needed || encryption_needed, columnstore_needed));
 	if (texts_needed) {
 		ReadTexts();
+	}
+	if (encryption_needed) {
+		ReadEncryption();
 	}
 	partition_catalog_ = ReadPartitionCatalog(store_, tables_, classes);
 	ReadDefaults();

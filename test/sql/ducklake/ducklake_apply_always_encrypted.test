@@ -1,0 +1,53 @@
+# name: test/sql/ducklake/ducklake_apply_always_encrypted.test
+# description: tables with columns under Always Encrypted applied to a lake: their ciphertext as a BLOB, no sort by an encrypted key
+# group: [ducklake]
+#
+# test/data/backup/always_encrypted (test/backup/gen/always_encrypted.sql): a full, then a differential after an UPDATE of
+# encrypted columns, a DELETE and an encrypted column added to ae_alter.
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+ATTACH 'test/data/backup/always_encrypted/always_encrypted_[fd]*.bak' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/encrypted.ducklake' AS lake (DATA_PATH '{TEST_DIR}/encrypted/');
+
+# The clustered key of ae_key is an int, ae_det_key's an encrypted int: ordered by its ciphertext on disk.
+query I
+SELECT DISTINCT regexp_extract(statement, 'ALTER TABLE lake\.dbo\.(ae_\w+) SET SORTED BY', 1) AS t
+FROM mssql_backup_apply_plan('src', 'lake') WHERE statement LIKE '%SET SORTED BY%' ORDER BY t;
+----
+ae_key
+ae_page
+
+statement ok
+FROM mssql_backup_apply('src', 'lake');
+
+foreach tbl ae_heap ae_key ae_det_key ae_row ae_page ae_part ae_cs
+
+query III
+WITH t AS (SELECT id, i_det, i_ran, s_det, bt, c10, plain FROM lake.dbo.${tbl}),
+     s AS (SELECT id, i_det, i_ran, s_det, bt, c10, plain FROM src.dbo.src)
+SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM (FROM t EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM t));
+----
+111	0	0
+
+endloop
+
+query II
+SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = 'lake' AND table_name = 'ae_alter' AND column_name IN ('i_det', 'i_late') ORDER BY 1;
+----
+i_det	BLOB
+i_late	BLOB

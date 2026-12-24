@@ -2171,6 +2171,9 @@ flowchart LR
   (SQL Server 2025) is decoded from its stored binary form by the codec's Json kernel (spec 086 PR 6:
   `JSON`, or a `VARIANT` under `json_as 'variant'`); an `xml` column, typed or not, is rendered from its stored
   MS-BINXML form to the server's text by the codec's Xml kernel (spec 086 PR 4, `codec/xml`: a `VARCHAR`).
+  A column under Always Encrypted (spec 101 E10) is its ciphertext, a `BLOB`: the model describes it as the
+  varbinary it is stored as whatever its declaration (`CatalogColumn::declared`, the listings' alone), so every decoder
+  reads what is stored.
   Not readable, named: a computed column not persisted (no stored value), a column set (computed from
   the sparse columns, not stored). The scan registers the columns that are not readable as virtual columns, so
   `SELECT *` leaves them out and naming one is refused with its reason. A sparse column is read from the record's sparse vector (spec 086 PR 3,
