@@ -971,6 +971,9 @@ commit, with `recovery := true` or without. Its row changes are listed between a
 `mssql_backup_tables` marks it `is_memory_optimized`, its `row_count` NULL (the database's catalog holds none). A
 `SCHEMA_ONLY` table has no rows, as after a `RESTORE`.
 
+The memory-optimized tables of a SQL Server 2014 backup are not read yet: `mssql_backup_tables` says `decodable` false
+with the reason, and the other tables are read.
+
 ## A history of backups
 
 A database backed up as a full a day and a differential an hour is a history of states, one an hour.
