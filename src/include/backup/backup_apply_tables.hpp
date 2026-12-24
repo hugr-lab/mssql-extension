@@ -124,6 +124,8 @@ struct SourceTable {
 	std::vector<SourceColumn> columns;
 	//! Columns the scan does not read (a column set): not in the lake, recorded in the registry.
 	std::vector<SourceColumn> omitted;
+	//! Those of them computed and not persisted, of which a backup holds no value: id and name.
+	std::vector<std::pair<int32_t, std::string>> not_stored;
 	//! D4's pick at Q (is_row_key); empty: keyless, matched by `_mssql_rid` (D4 (c)).
 	std::vector<KeyColumn> key;
 	//! Under recovery the table is unrecoverable at Q (mssql_backup_tables' fuzzy_status), and why.
@@ -211,6 +213,8 @@ struct RegisteredTable {
 	//! among them, in column order: a change of one -- a widened varchar, its nullability, collation -- rewrites
 	//! `columns` (D5).
 	std::vector<std::string> described;
+	//! The ids of the source's columns the lake has none of (SourceTable::omitted).
+	std::set<int32_t> omitted;
 	//! D12's layout at its creation, and why (a call's `sorting` / `partitioning` kept when the table is made again).
 	std::string sorting;
 	std::string partitioning;

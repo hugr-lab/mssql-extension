@@ -430,7 +430,8 @@ static std::vector<SourceTable> ReadTables(ApplySession &session, const std::str
 		"{'column_id': c.column_id, 'name': c.name, 'duckdb_name': c.duckdb_name, 'sql_type': c.sql_type, "
 		"'max_length': c.max_length, 'precision': c.precision, 'scale': c.scale, 'collation': c.collation, "
 		"'code_page': c.code_page, 'is_nullable': c.is_nullable, 'is_identity': c.is_identity, 'is_computed': "
-		"c.is_computed, 'duckdb_type': c.duckdb_type, 'decodable': c.decodable}), row_count, "
+		"c.is_computed, 'duckdb_type': c.duckdb_type, 'decodable': c.decodable, "
+		"'not_stored': c.is_computed AND NOT c.decodable AND contains(c.reason, 'not persisted')}), row_count, "
 		"partitioning.column_id, partitioning.parameter_type, partitioning.range_right, partitioning.reason, "
 		// The boundaries counted in BoundaryUnitOf's units; one TRY_CAST cannot read is NULL.
 		"list_transform(partitioning.boundaries, lambda b: CASE WHEN partitioning.parameter_type = 'date' THEN "
@@ -490,6 +491,9 @@ static std::vector<SourceTable> ReadTables(ApplySession &session, const std::str
 			if (!Bool(f[13])) {
 				// A column the scan does not read (a column set, computed from the sparse columns): not in the
 				// table's catalog entry, nor in the lake; the registry records it with no lake type.
+				if (Bool(f[14])) {
+					t.not_stored.emplace_back(c.column_id, c.name);
+				}
 				t.omitted.push_back(std::move(c));
 				continue;
 			}
@@ -677,7 +681,9 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const L
 		c.is_identity = Bool(row[12]);
 		c.is_computed = Bool(row[13]);
 		c.crs = Text(row[14]);
-		if (!row[4].IsNull()) {
+		if (row[4].IsNull()) {
+			t.omitted.insert(c.column_id);
+		} else {
 			auto &columns_of = Bool(row[17]) ? t.kept : t.columns;
 			columns_of.push_back(
 				{c.column_id, c.duckdb_name, c.duckdb_type, Text(row[4]), Text(row[15]), c.sql_type, Text(row[16])});

@@ -133,7 +133,7 @@ def digests_of(binary, listing, tables_of, versions):
             scan = (f"mssql_backup_scan({listing}, {sql_string(schema)}, {sql_string(table)}, version := {k}, "
                     "recovery := true, fuzzy := 'error')")
             statements.append(f"SELECT {k} AS version, {sql_string(schema)} AS s, {sql_string(table)} AS t, "
-                              f"count(*) AS n, sum(hash(x))::VARCHAR AS h FROM {scan} x")
+                              f"count(*) AS n, sum(hash(_row))::VARCHAR AS h FROM {scan} _row")
     return statements
 
 

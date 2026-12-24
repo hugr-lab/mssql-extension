@@ -615,3 +615,28 @@ statement ok
 DETACH lake;
 
 endloop
+
+# A history taken off a table that lags stays on until it moves; the same call again, with nothing to apply, says nothing
+statement ok
+SET VARIABLE b1 = (SELECT backup_set_guid::VARCHAR FROM mssql_backup_snapshots('s_both') WHERE snapshot_id = 1);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar_hist.ducklake' AS hist (DATA_PATH '{TEST_DIR}/ar_hist/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_both', 'hist', keep_history := ['dbo.*'], until := getvariable('b1'));
+
+loop i 0 2
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_both', 'hist', keep_history := ['dbo.s*']);
+
+endloop
+
+query II
+SELECT table_name, keep_history FROM hist.__mssql_backup.tables ORDER BY 1;
+----
+changed	true
+control	false
+static	true
+variant_rows	false

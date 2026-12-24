@@ -1,0 +1,343 @@
+# name: test/sql/ducklake/ducklake_apply_patterns.test
+# description: Spec 089 PR 6: modes, retain and keep_history take patterns of table names -- a table's own name before a pattern, the closer pattern before the wider --, recorded in the registry, so a table made later takes them; a pattern no table's name matches is refused, one given with nothing to apply too, and a computed column that is not persisted is named in a WARNING
+# group: [ducklake]
+#
+# test/data/backup/lake_modes and keys (test/backup/gen/lake_modes.sql, keys.sql). dbo.sw_new is made in version 2, dbo.gone
+# dropped in version 4, dbo.mover moved to the schema other there.
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+statement ok
+ATTACH 'test/data/backup/lake_modes/lm_*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+SET VARIABLE v1 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 1);
+
+statement ok
+SET VARIABLE v2 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 2);
+
+statement ok
+SET VARIABLE v4 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 4);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_lake.ducklake' AS lake (DATA_PATH '{TEST_DIR}/pt_lake/');
+
+# Mistyped: refused, whichever parameter gives it
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), modes := MAP {'dob.*': 'accumulate'});
+----
+name dob.*, no user table
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), keep_history := ['dbo.*', 'dob.*']);
+----
+name dob.*, no user table
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), retain := MAP {'dob.*': {'column': 'at', 'older_than': INTERVAL 1 DAY}});
+----
+name dob.*, no user table
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), modes := MAP {'dbo.*': 'retain'});
+----
+retain := MAP {'dbo.*':
+
+# Every table of dbo keeps its deletes, but those of a closer pattern, and one named
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'), modes := MAP {'DBO.*': 'accumulate', 'dbo.lay_*': 'mirror', 'dbo.lay_key': 'accumulate'}, keep_history := ['dbo.s*', 'dbo.gone']);
+
+query TTI
+SELECT mode, string_agg(table_name, ' ' ORDER BY table_name) FILTER (table_name LIKE 'lay%' OR table_name IN ('acc', 'gone')), count(*) > 2 FROM mssql_backup_import_status('lake') WHERE status = 'live' GROUP BY ALL ORDER BY 1;
+----
+accumulate	acc gone lay_key	true
+mirror	lay_drop lay_type	false
+
+query I
+SELECT string_agg(table_name, ' ' ORDER BY table_name) FROM mssql_backup_import_status('lake') WHERE history_table IS NOT NULL;
+----
+gone slots sw
+
+query II
+SELECT key, value FROM lake.__mssql_backup.config WHERE key LIKE 'mode:%' OR key LIKE 'keep_history:%' ORDER BY 1;
+----
+keep_history:dbo.gone	true
+keep_history:dbo.s*	true
+mode:dbo.*	accumulate
+mode:dbo.lay_*	mirror
+mode:dbo.lay_key	accumulate
+
+# A table made later takes them, in a call that gives none
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake', until := getvariable('v2'));
+----
+1
+
+query II
+SELECT mode, history_table FROM mssql_backup_import_status('lake') WHERE table_name = 'sw_new';
+----
+accumulate	sw_new__history
+
+# One that moves to a schema of no pattern goes on as it was
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake', until := getvariable('v4'));
+----
+2
+
+query TI
+SELECT mode, (SELECT count(*) FROM lake.dbo.gone WHERE _mssql_deleted_at IS NOT NULL) > 0 FROM mssql_backup_import_status('lake') WHERE schema_name = 'other' AND table_name = 'mover';
+----
+accumulate	true
+
+# The same as every table named
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_named.ducklake' AS named (DATA_PATH '{TEST_DIR}/pt_named/');
+
+statement ok
+SET VARIABLE names = (SELECT map_from_entries(list((n, 'accumulate'))) FROM (SELECT DISTINCT schema_name || '.' || table_name AS n FROM (SELECT schema_name, table_name FROM mssql_backup_tables('src', version := 1, recovery := true) WHERE type = 'U' AND NOT is_ms_shipped
+  UNION ALL SELECT schema_name, table_name FROM mssql_backup_tables('src', version := 2, recovery := true) WHERE type = 'U' AND NOT is_ms_shipped
+  UNION ALL SELECT schema_name, table_name FROM mssql_backup_tables('src', version := 3, recovery := true) WHERE type = 'U' AND NOT is_ms_shipped
+  UNION ALL SELECT schema_name, table_name FROM mssql_backup_tables('src', version := 4, recovery := true) WHERE type = 'U' AND NOT is_ms_shipped) WHERE schema_name = 'dbo' AND table_name NOT IN ('lay_drop', 'lay_type')));
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'named', until := getvariable('v4'), modes := getvariable('names'), keep_history := ['dbo.slots', 'dbo.sw', 'dbo.sw_new', 'dbo.gone']);
+----
+4
+
+query I
+SELECT count(*) FROM ((SELECT schema_name, table_name, lake_schema, lake_table, status, mode, keep_history, history_table FROM lake.__mssql_backup.tables EXCEPT SELECT schema_name, table_name, lake_schema, lake_table, status, mode, keep_history, history_table FROM named.__mssql_backup.tables)
+UNION ALL (SELECT schema_name, table_name, lake_schema, lake_table, status, mode, keep_history, history_table FROM named.__mssql_backup.tables EXCEPT SELECT schema_name, table_name, lake_schema, lake_table, status, mode, keep_history, history_table FROM lake.__mssql_backup.tables));
+----
+0
+
+statement ok
+SET VARIABLE cmp = (SELECT string_agg(format('SELECT (SELECT count(*) FROM (SELECT * {} FROM lake.{} EXCEPT ALL SELECT * {} FROM named.{})) + (SELECT count(*) FROM (SELECT * {} FROM named.{} EXCEPT ALL SELECT * {} FROM lake.{})) AS differ', e, n, e, n, e, n, e, n), ' UNION ALL ')
+  FROM (SELECT '"' || lake_schema || '"."' || lake_table || '"' AS n, CASE WHEN mode = 'mirror' THEN '' ELSE 'EXCLUDE (_mssql_deleted_at)' END AS e FROM lake.__mssql_backup.tables WHERE status IN ('live', 'inactive')));
+
+query II
+SELECT count(*) > 20, sum(differ) FROM query(getvariable('cmp'));
+----
+true	0
+
+# A pattern newly given that makes its tables keep less is followed; one named keeps its own mode; one off keep_history's
+# list, a pattern among them, ends the histories
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake', step := 'latest', modes := MAP {'dbo.*': 'mirror', 'dbo.acc': 'accumulate'}, keep_history := ['dbo.sl*']);
+----
+1
+
+query TI
+SELECT string_agg(table_name, ' ' ORDER BY table_name) FILTER (mode = 'accumulate' AND schema_name = 'dbo'), count(*) FILTER (keep_history) FROM lake.__mssql_backup.tables WHERE status = 'live';
+----
+acc lay_key	1
+
+# Nothing to apply: a pattern that changes no table would not be recorded, so it is refused; the recorded ones are not
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', modes := MAP {'other.mover?': 'accumulate'});
+----
+other.mover
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', keep_history := ['dbo.sl*', 'dbo.slo*']);
+----
+the pattern dbo.slo* in modes / retain / keep_history is recorded with a version applied, and the lake holds the newest
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.*': 'mirror', 'dbo.acc': 'accumulate'}, keep_history := ['dbo.sl*']);
+----
+0
+
+# retain by a pattern: a table with no such column keeps every row, with a WARNING; one named so is refused
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_retain.ducklake' AS ret (DATA_PATH '{TEST_DIR}/pt_retain/');
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'ret', until := getvariable('v1'), retain := MAP {'dbo.trunc': {'column': 'at', 'older_than': INTERVAL 1 YEAR}});
+----
+retain judges table dbo.trunc by column at, which it has not
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'ret', until := getvariable('v2'), retain := MAP {'dbo.*': {'column': 'at', 'older_than': INTERVAL 1 YEAR}});
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%retain judges table dbo.trunc by column at, which it has not: every row deleted is kept%';
+----
+1
+
+statement ok
+CALL disable_logging();
+
+query II
+SELECT count(*) FILTER (mode = 'retain') = count(*) FILTER (status = 'live'), max(retain_column) FILTER (table_name = 'ages') FROM ret.__mssql_backup.tables WHERE table_name NOT IN ('named', 'mark', 'mark_ren');
+----
+true	at
+
+query II
+SELECT (SELECT count(*) FROM src.dbo.ages AT (VERSION => 1) WHERE id NOT IN (SELECT id FROM src.dbo.ages AT (VERSION => 2)) AND "at" < TIMESTAMP '2020-01-01') > 0, (SELECT count(*) FROM ret.dbo.ages WHERE _mssql_deleted_at IS NOT NULL) > 0;
+----
+true	true
+
+# A new rule naming a column a table lacks: its old column does not judge its deletes, at this step or a later one
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_rule.ducklake' AS rule (DATA_PATH '{TEST_DIR}/pt_rule/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'rule', tables := ['dbo.ages', 'dbo.acc'], until := getvariable('v1'), retain := MAP {'dbo.*': {'column': 'at', 'older_than': INTERVAL 100 YEAR}});
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'rule', until := getvariable('v2'), retain := MAP {'dbo.*': {'column': 'created', 'older_than': INTERVAL 1 DAY}});
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'rule');
+----
+4
+
+query II
+SELECT table_name, retain_column FROM rule.__mssql_backup.tables ORDER BY 1;
+----
+acc	created
+ages	NULL
+
+query I
+SELECT count(*) FROM (SELECT id FROM src.dbo.ages AT (VERSION => 1) UNION SELECT id FROM src.dbo.ages AT (VERSION => 3)) WHERE id NOT IN (SELECT id FROM rule.dbo.ages);
+----
+0
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'rule', retain := MAP {'dbo.*': {'column': 'created', 'older_than': INTERVAL 1 DAY}});
+----
+0
+
+# ... and a dropped column no rule named does not become the rule's: the same call again changes nothing
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_drop.ducklake' AS dropped (DATA_PATH '{TEST_DIR}/pt_drop/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'dropped', tables := ['dbo.acc'], until := getvariable('v1'), modes := MAP {'dbo.*': 'accumulate'});
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'dropped', until := getvariable('v2'));
+----
+1
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_apply('src', 'dropped', retain := MAP {'dbo.*': {'column': 'at', 'older_than': INTERVAL 1 YEAR}});
+----
+true
+
+query III
+SELECT t.mode, t.retain_column, count(*) FILTER (c.kept) > 0 FROM dropped.__mssql_backup.tables t JOIN dropped.__mssql_backup.columns c USING (object_id) GROUP BY ALL;
+----
+retain	NULL	true
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'dropped', retain := MAP {'dbo.*': {'column': 'at', 'older_than': INTERVAL 1 YEAR}});
+----
+0
+
+# 'retain' with no rule for a pattern is refused when it is given, not when a table is made later
+statement error
+SELECT * FROM mssql_backup_apply('src', 'rule', modes := MAP {'dbo.a*': 'retain'});
+----
+the pattern dbo.a* is given the mode 'retain' with no rule
+
+# A closer pattern given before goes before a wider one given now, with a WARNING; a class counts for no character
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_closer.ducklake' AS closer (DATA_PATH '{TEST_DIR}/pt_closer/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'closer', tables := ['dbo.ages', 'dbo.acc'], until := getvariable('v1'), modes := MAP {'dbo.ac*': 'mirror', 'dbo.[abcdefgh]*': 'mirror', 'dbo.age*': 'accumulate'}, keep_history := ['dbo.*']);
+
+query II
+SELECT table_name, mode FROM closer.__mssql_backup.tables ORDER BY 1;
+----
+acc	mirror
+ages	accumulate
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'closer', modes := MAP {'dbo.*': 'accumulate'});
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%table dbo.acc is in mode ''mirror''%entry for dbo.ac* from an earlier call%the pattern dbo.* given now with the mode ''accumulate''%';
+----
+1
+
+statement ok
+CALL disable_logging();
+
+# With nothing to apply a new 'mirror' pattern is refused as any other
+statement error
+SELECT * FROM mssql_backup_apply('src', 'closer', modes := MAP {'dbo.ages': 'mirror'});
+----
+takes effect at a version applied
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'closer', modes := MAP {'dbo.acc*': 'mirror'});
+----
+the pattern dbo.acc* in modes / retain / keep_history is recorded with a version applied
+
+# schema_only records the patterns it is given, and takes them back
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_so.ducklake' AS so (DATA_PATH '{TEST_DIR}/pt_so/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'so', schema_only := true, until := getvariable('v1'), modes := MAP {'dbo.*': 'accumulate'}, keep_history := ['dbo.*']);
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'so', schema_only := true, until := getvariable('v1'), keep_history := ['dbo.sl*']);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'so', until := getvariable('v2'));
+----
+2
+
+query II
+SELECT table_name, history_table FROM mssql_backup_import_status('so') WHERE mode <> 'accumulate' AND lake_schema = 'dbo' OR history_table IS NOT NULL OR table_name = 'sw_new' ORDER BY 1;
+----
+slots	slots__history
+sw_new	NULL
+
+# A computed column that is not persisted: named once, when its table is made
+statement ok
+ATTACH 'test/data/backup/keys/keys_*.bak' AS keys (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_keys.ducklake' AS k (DATA_PATH '{TEST_DIR}/pt_keys/');
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('keys', 'k', tables := ['dbo.f_*']);
+----
+2
+
+query I
+SELECT regexp_extract(message, 'table [^ ]+ has no column .* in the lake') FROM duckdb_logs WHERE message LIKE '%computed and not persisted%';
+----
+table dbo.f_computed has no column b in the lake
+
+statement ok
+CALL disable_logging();

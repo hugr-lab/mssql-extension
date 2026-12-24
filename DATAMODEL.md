@@ -2376,7 +2376,7 @@ the caller's transaction. The steps come from `PlanSteps` (`backup_apply_steps`,
   the source's side and the change set's, `lake_name` (`AssignLakeNames`, `columns.lake_name`) the lake's. `mirror` keeps
   neither rows nor columns, and there the two are one. A step's row work runs while a column of another type still has its
   old lake column beside it, so an archived row keeps the value it had. The modes are declarative: `config` holds one a
-  table name, a call's over it, and a table keeps less than its registry row says only by a mode newly given for the
+  table name or pattern of names (PR 6, `RuleFor`: a name before a pattern), a call's over it, and a table keeps less than its registry row says only by a mode newly given for the
   name it already has. A lake name an archive table holds for good makes another's `<name>__v2` (`tables.lake_table`).
 - **A history is the step's changes, logged before they are made** (PR 2d, `keep_history`, `backup_apply_history`): the
   removed rows' values are read from the lake table's own live rows, the added ones' from the change set or Q, both in the

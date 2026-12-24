@@ -57,14 +57,30 @@ struct ModeRequest {
 	static ModeRequest FromText(const std::string &text);
 };
 
-//! The `config` key of the mode a table's name (`schema.table`, lower case) is given.
+//! A key of `modes` / `retain` / `keep_history` is a table's name (`schema.table`, lower case) or, with one of `*?[`, a
+//! GLOB over such names, as `tables` takes; a table whose own name holds one of those is still found by it.
+bool IsNamePattern(const std::string &key);
+bool MatchesName(const std::string &key, const std::string &name);
+
+//! The entry of `rules` for the table `name` (lower case): its own; else, of the patterns it matches, the one with the
+//! most characters that are no wildcard, of two alike the one that keeps more. end(): none.
+std::map<std::string, ModeRequest>::const_iterator RuleFor(const std::map<std::string, ModeRequest> &rules,
+														   const std::string &name);
+
+//! Whether keep_history's `keys` name the table `name` (lower case).
+bool IsListed(const std::set<std::string> &keys, const std::string &name);
+
+//! mirror < retain < accumulate, by what a mode keeps.
+int Strength(const std::string &mode);
+
+//! The `config` key of the mode a key of the modes' map is given.
 constexpr const char *MODE_KEY = "mode:";
 
 //! The statements that record `rules` in `config` where the registry's (`recorded`) are others.
 std::vector<std::string> ModeRulesSql(const LakeTarget &lake, const std::map<std::string, ModeRequest> &recorded,
 									  const std::map<std::string, ModeRequest> &rules);
 
-//! The `config` key of a table name (`schema.table`, lower case) in keep_history.
+//! The `config` key of a name or pattern in keep_history.
 constexpr const char *HISTORY_KEY = "keep_history:";
 
 //! The statements that make keep_history's names in `config` `names` where the registry's (`recorded`) are others.

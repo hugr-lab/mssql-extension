@@ -11,6 +11,9 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/function/scalar/string_common.hpp"
+
+#include <algorithm>
 
 namespace duckdb {
 namespace mssql {
@@ -201,6 +204,52 @@ ModeRequest ModeRequest::FromText(const std::string &text) {
 		request.column = text.substr(by + BY.size());
 	}
 	return request;
+}
+
+bool IsNamePattern(const std::string &key) {
+	return key.find_first_of("*?[") != std::string::npos;
+}
+
+bool MatchesName(const std::string &key, const std::string &name) {
+	return key == name || (IsNamePattern(key) && Glob(name.data(), name.size(), key.data(), key.size()));
+}
+
+int Strength(const std::string &mode) {
+	return mode == "accumulate" ? 2 : mode == "retain" ? 1 : 0;
+}
+
+std::map<std::string, ModeRequest>::const_iterator RuleFor(const std::map<std::string, ModeRequest> &rules,
+														   const std::string &name) {
+	auto found = rules.find(name);
+	if (found != rules.end()) {
+		return found;
+	}
+	auto rank = [](const std::pair<const std::string, ModeRequest> &rule) {
+		int64_t literal = 0;
+		for (size_t i = 0; i < rule.first.size(); i++) {
+			const auto c = rule.first[i];
+			if (c == '[') {
+				// A class is a wildcard, whatever it lists; a ']' right after its '[' or '[!' is of the list.
+				const size_t first = i + (i + 1 < rule.first.size() && rule.first[i + 1] == '!' ? 2 : 1);
+				const auto end = rule.first.find(']', first + 1);
+				i = end == std::string::npos ? rule.first.size() : end;
+			} else if (c != '*' && c != '?') {
+				literal++;
+			}
+		}
+		return std::make_pair(literal, Strength(rule.second.mode));
+	};
+	for (auto it = rules.begin(); it != rules.end(); ++it) {
+		if (MatchesName(it->first, name) && (found == rules.end() || rank(*found) < rank(*it))) {
+			found = it;
+		}
+	}
+	return found;
+}
+
+bool IsListed(const std::set<std::string> &keys, const std::string &name) {
+	return keys.count(name) > 0 ||
+		   std::any_of(keys.begin(), keys.end(), [&](const std::string &key) { return MatchesName(key, name); });
 }
 
 std::vector<std::string> ModeRulesSql(const LakeTarget &lake, const std::map<std::string, ModeRequest> &recorded,

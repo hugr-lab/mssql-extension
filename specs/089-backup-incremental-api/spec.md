@@ -977,6 +977,24 @@ that come from no backup (a medallion's layers).
 full name before a pattern, and a table made later takes the pattern's: today it is `mirror` unless its name was given
 beforehand, and its deleted rows are lost without a word. A computed column that is not persisted is named in a WARNING.
 
+**As built (PR 6, 2026-12-24):**
+- A key with one of `*?[` is a GLOB over `schema.table`, whatever its case. A table goes by its own name's entry, else by
+  the pattern with the most characters that are no wildcard, of two alike by the one that keeps more (`RuleFor`).
+- `config` records a pattern as it records a name (`mode:dbo.*`), so a later call that gives no modes follows it for tables
+  made since. `keep_history`'s list is still the whole of it: a pattern left out of a new list ends its histories.
+- A pattern no table's name matches is refused, as a name is. With nothing to apply, a pattern the registry does not have
+  is refused, as it would not be recorded.
+- A pattern newly given that keeps less is followed, for a table renamed in the step too when it covers both names. A table
+  that lags does not wait for it: the pattern is recorded for the others, and the skipped row says to give the mode by name.
+- `retain` by a pattern: a table with no such date column keeps every row, with a WARNING; one given by name is refused.
+  Its registry row then names no column, the one of a rule before it included. A pattern given `retain` with no rule is
+  refused at once.
+- An entry recorded before that is closer to a table's name goes before a wider pattern given now. When it keeps less, a
+  WARNING names both. A class (`[abc]`) counts as no character.
+- `sorting` and `partitioning` take names alone: a layout names a table's columns.
+- The 58 schema changes are the fixture `lake_changes` (`LAKE_CHAIN`), not committed. Each version equals RESTORE but for
+  `c05.x`, the computed column (`compare_apply.py`'s `NOT_STORED`).
+
 ## From the 2026-11-05 draft
 
 | draft part | fate |
