@@ -28,6 +28,7 @@
 #include "duckdb/storage/external_file_cache/caching_file_system.hpp"
 #include "duckdb/storage/external_file_cache/file_buffer_handle_group.hpp"
 
+#include <set>
 #include <string>
 
 namespace duckdb {
@@ -144,6 +145,16 @@ public:
 									   vector<std::string> &gone);
 	//! `paths` expanded as Open expands them, opening nothing.
 	static vector<std::string> Expand(ClientContext &context, const vector<std::string> &paths);
+	//! A file as Expand finds it, and what a store's listing says of it: its ETag, size and time in one text, compared
+	//! with an earlier listing's only (a version tag may be another thing than the listing's ETag: a GCS generation).
+	//! Empty for a path given by name, a local file, and a listing with no ETag or size.
+	struct ListedFile {
+		std::string path;
+		std::string listed;
+	};
+	//! `globs`: patterns known to name no file of their own, which is not asked again; those expanded are added.
+	static vector<ListedFile> List(ClientContext &context, const vector<std::string> &paths,
+								   std::set<std::string> *globs = nullptr);
 	//! Spec 090 C3's speed-ups (PR 3): the remote ones of `paths` opened for this statement, side by side on DuckDB's
 	//! ASYNC pool (one after another under DuckDB's threads 1 or a serial scope), each kept for the statement's later
 	//! opens of it (Open takes it, its size and version tag the statement's); a path opened already is not opened
@@ -165,6 +176,9 @@ public:
 	//! the file system gives neither (such a file is never cached).
 	std::string VersionTag(size_t file) const;
 	bool IsRemote(size_t file) const;
+	//! Whether the file's size and version tag are its own now; false where the open may answer from DuckDB's file
+	//! cache unasked (validate_external_file_cache off).
+	bool Validates(size_t file) const;
 	//! Its last-modified time in microseconds of the epoch; 0 when the file system gives none.
 	int64_t LastModified(size_t file) const;
 	//! Whether `file`'s reads are kept for the reads that follow (a warm-up pays only then: spec 097 task 5). A local

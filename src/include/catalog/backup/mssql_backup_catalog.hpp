@@ -42,8 +42,8 @@ class MSSQLBackupSchemaEntry;
 class MSSQLBackupTransaction;
 
 //! The catalog of an attached backup. Each version's entries are built whole (the model, its schemas
-//! and tables) at its first lookup and never changed after; a version's entries are kept for the
-//! catalog's life, by its backups (a refresh renumbers the versions, never drops what was read).
+//! and tables) at its first lookup and never changed after; a version's entries are kept by its
+//! backups while the history has it (a refresh renumbers the versions), until idle past the TTL (DropIdle).
 class MSSQLBackupCatalog : public Catalog {
 public:
 	static constexpr const char *TYPE = "mssql_backup";
@@ -215,6 +215,8 @@ public:
 	struct State {
 		std::shared_ptr<const mssql::backup::AttachedBackup> backup;
 		std::map<std::string, unique_ptr<MSSQLBackupSchemaEntry>> schemas;
+		//! When a query last took it; under lock_.
+		std::chrono::steady_clock::time_point touched = std::chrono::steady_clock::now();
 	};
 
 private:
@@ -246,9 +248,11 @@ private:
 	//! The points past MAX_POINTS go, with their states; under lock_.
 	void DropOldPoints();
 	unique_ptr<State> MakeState(std::shared_ptr<const mssql::backup::AttachedBackup> backup);
-	//! The default version's entries, held by the caller while it reads them: a refresh may drop them from
-	//! the catalog meanwhile (review of #579).
-	std::shared_ptr<State> DefaultState() const;
+	//! Spec 090 C6: the states no lookup took for `ttl` seconds and no query or transaction holds go, each built again
+	//! at its next read. The default's stays: every lookup takes it, a listing of the versions too, which must answer
+	//! while its files are out of reach. The opened files stay the ObjectCache's, evicted under memory, which a state
+	//! here holds on to.
+	void DropIdle(ClientContext &context, int64_t ttl);
 
 	std::string name_;
 	//! dbo, as SQL Server resolves a one-part name; the first schema the filters kept at the ATTACH where they hid
@@ -285,7 +289,7 @@ private:
 	mutable std::mutex lock_;
 	std::shared_ptr<const Versions> versions_;
 	//! By StateKey. A refresh drops the states of versions the history no longer has; a query that read one
-	//! keeps it (MSSQLBackupQueryStates) to its end (review of #579).
+	//! keeps it (MSSQLBackupQueryStates) to its end (review of #579). A check drops those idle past the TTL (DropIdle).
 	std::map<std::string, std::shared_ptr<State>> states_;
 	//! Spec 090 C5: the points in time read last, the newest at the back, each of `points_of_`'s history; MAX_POINTS of
 	//! them, and their states in states_, are kept (a history has as many versions as files, but any number of times).

@@ -1107,6 +1107,13 @@ SELECT count(*) FROM b.dbo.orders;   -- the latest state, at most a minute behin
   `CALL b.refresh()` reports the error.
 - A WARNING, in `duckdb_logs`, is given when the problem is first met, and again only when what it says changes.
 - One query makes the check; others running meanwhile read the versions listed before it.
+- **In an object store** a check that finds nothing changed costs one listing (one request per 1000 objects): a file is
+  opened again only when its size, ETag or time in the listing is another. A file left out, or read only in part, is
+  opened at every check; so is every file where the store's listing has no ETag, or with
+  `validate_external_file_cache` off.
+- **A version nobody has read for `cache_ttl` seconds**, other than the one read without `AT`, lets go of its catalog at
+  the next check that reads the folder, and builds it again when it is read. What DuckDB has cached of its files stays
+  while `memory_limit` leaves room for it.
 
 **A point in time.** Under recovery a history with log backups is read at any moment they cover:
 `AT (TIMESTAMP => t)`, `as_of := t` and `snapshot_time` give the state `RESTORE … WITH STOPAT = 't'` gives,

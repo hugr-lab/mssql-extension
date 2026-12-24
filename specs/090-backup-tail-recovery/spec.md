@@ -725,7 +725,7 @@ log backups (R§8 phase 4 stays out).
     - *A change of meaning* (review of #808): a `history true` ATTACH, which today stays as it was until `CALL
       b.refresh()`, takes new backups in on its own and moves its head once the TTL has passed. That is C6's point;
       C6's PR records it in the CHANGELOG, and `cache_ttl 0` keeps today's behaviour.
-    - *As built (C6 PR 1, 2026-12-23): the checks; the eviction and the S3 requests are PR 2.*
+    - *As built (C6 PR 1, 2026-12-23): the checks.*
       - A check takes a new or changed local file only when it was last modified 60 s ago or more, or when the checks have
         found it with the same size and time for 60 s (its time may lie ahead of this clock); an object of a store at
         once. The sets of a file being appended to stay. ATTACH and a refresh take every file at
@@ -746,8 +746,25 @@ log backups (R§8 phase 4 stays out).
       - The schema of a one-part name is fixed at the ATTACH (DuckDB asks for it with no transaction to ask of).
       - One query checks (the refresh's lock, tried); the others read the versions before it.
       - Not seen: a hole left by a copy written out of order and older than 60 s, as before.
-    - On S3 a check is one LIST: the listing's size and ETag go into the open in place of a HEAD per file, and a
-      file whose size and ETag are unchanged keeps its header.
+    - On S3 a check is one LIST: a file whose size, ETag and time in the listing are unchanged keeps its header and is
+      not opened. *Revised by PR 2: the listing's ETag does not go into the open in place of a HEAD, as first planned.
+      The version tag an open gives may be another thing (a GCS object's generation), and a version opened later by its
+      path would then be refused as changed. The listing is compared with the earlier listing only; ATTACH and a new
+      file cost their HEAD as before.*
+    - *As built (C6 PR 2, 2026-12-24): the eviction and the S3 requests.*
+      - A state untouched for the TTL goes at the next check, unless a query or a transaction holds it. *Revised: the
+        default's stays (above: the head's included). Every lookup takes it, `b.snapshots()` too, so without it a
+        listing of the versions would open its files again, and fail while they are out of reach.* A dropped state's
+        opened files' entries, a log version's redo stages among them, are left to the ObjectCache, which evicts them
+        under memory: while a state held them their eviction freed nothing. So a read after an idle spell builds its
+        catalog again (milliseconds) and recovers its log only where memory was short.
+      - A file left out or read in part is opened at every check, and so is every file with
+        `validate_external_file_cache` off: an open may then answer with a replaced object's old identity, which the new
+        listing would have confirmed for good.
+      - A check does not ask whether the glob is a file's own name (a HEAD): the read before told.
+      - Measured (a chain of 21 files over a local S3 server, one run each; +0 / +20 / +100 ms each way): a query that
+        makes the check 21 / 151 / 624 ms before (22 HEAD, 1 LIST), 9 / 93 / 412 ms now (3 HEAD, the query's own, and
+        1 LIST).
     - The versions renumber at a check (*Version numbers*, above). A file that a state reads and that changed or
       left after the check fails that statement, naming the file, as a changed file does today.
 
