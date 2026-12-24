@@ -1466,6 +1466,10 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      on under any other list, so a call repeated through a rotation is stable. `[]` turns every one off, renamed or not.
      A history turned off stays, and goes on when it is turned on again; `history_since`, the finish time
      from which it has no gap, is then that step's.
+     A name taken off the list while its table lags (D8) is recorded with the value `left_on` instead of `true`: its
+     history stays on until a step moves the table, whether that call gives the list again or none. With nothing to
+     apply, only such a name may be missing from a list given, and one listed again is refused, as is any other table
+     that would change.
    - The name is `<lake table>__history`, following the table's renames; one taken makes it `<lake table>__history__v2`, ….
      A source table of such a name keeps it when it was there first, else goes to `__v2` itself.
    - Tables with a history go where archive tables go: one moved to another schema keeps its lake table (a history cannot

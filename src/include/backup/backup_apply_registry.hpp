@@ -83,9 +83,8 @@ std::vector<std::string> ModeRulesSql(const LakeTarget &lake, const std::map<std
 //! The `config` key of a name or pattern in keep_history.
 constexpr const char *HISTORY_KEY = "keep_history:";
 
-//! The statements that make keep_history's names in `config` `names` where the registry's (`recorded`) are others.
-std::vector<std::string> HistoryNamesSql(const LakeTarget &lake, const std::set<std::string> &recorded,
-										 const std::set<std::string> &names);
+//! Its value for a table's name no list holds: the table lagged when a call took its history off (`true`: listed).
+constexpr const char *HISTORY_LEFT_ON = "left_on";
 
 //! What the registry says, read in the step's transaction.
 struct RegistryState {
@@ -115,7 +114,14 @@ struct RegistryState {
 	std::map<std::string, ModeRequest> rules;
 	//! The table names the last call that gave keep_history listed, in lower case (`config`, HISTORY_KEY).
 	std::set<std::string> histories;
+	//! Of them, the names of tables that lagged when a call took them off (HISTORY_LEFT_ON).
+	std::set<std::string> histories_left_on;
 };
+
+//! The statements that make keep_history's names in `config` `names`, `left_on` of them left on, where the registry's
+//! are others.
+std::vector<std::string> HistoryNamesSql(const LakeTarget &lake, const RegistryState &registry,
+										 const std::set<std::string> &names, const std::set<std::string> &left_on);
 
 RegistryState ReadRegistry(ApplySession &session, const LakeTarget &lake);
 

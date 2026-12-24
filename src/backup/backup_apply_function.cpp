@@ -1596,9 +1596,17 @@ std::map<std::string, ModeRequest> RulesOf(const ApplyBindData &bind, const Regi
 	return rules;
 }
 
-//! keep_history's names a step follows: the call's list, else the registry's.
+//! keep_history's names a step follows: the call's list, else the registry's, less those only left on for a table that
+//! lags: a list took them off, and the version that moves the table turns its history off.
 std::set<std::string> HistoriesOf(const ApplyBindData &bind, const RegistryState &registry) {
-	return bind.histories_given ? bind.histories : registry.histories;
+	if (bind.histories_given) {
+		return bind.histories;
+	}
+	auto names = registry.histories;
+	for (const auto &name : registry.histories_left_on) {
+		names.erase(name);
+	}
+	return names;
 }
 
 //! Whether a table named `name` at Q logs its changes after the step, `row` its registry's (null: the lake has none of
@@ -1922,23 +1930,21 @@ std::string ModeWarning(const std::string &name, const TableMode &mode, bool eac
 //! A name in `modes` / `retain` that is no table's, or a pattern no table's name matches, is refused: mistyped, its
 //! table would mirror the deletes. The tables
 //! are the registry's, those given a mode before among them, and those of the versions the call goes over: the first
-//! and the last, then, for a name at neither, the ones between.
+//! and the last, then, for a name at neither, the ones between. `held`: with no step, the version whose tables
+//! `schema_only` makes, for it records the keys all the same.
 void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplyState &state,
 					   const std::vector<PlannedStep> &steps, const TableScope &scope,
-					   const std::vector<RegisteredTable> &registered) {
-	if (state.modes_checked || (bind.modes.empty() && bind.histories.empty()) || steps.empty()) {
+					   const std::vector<RegisteredTable> &registered, const SourceVersion *held = nullptr) {
+	if (state.modes_checked || (bind.modes.empty() && bind.histories.empty()) || (steps.empty() && !held)) {
 		return;
 	}
 	std::set<std::string> names;
 	for (const auto &r : registered) {
 		names.insert(StringUtil::Lower(QualifiedName(r.schema_name, r.table_name)));
 	}
-	for (const auto &rule : state.registry.rules) {
-		names.insert(rule.first);  // given while a table had it
-	}
-	names.insert(state.registry.histories.begin(), state.registry.histories.end());
 	auto known = [&](const std::string &key) {
-		return names.count(key) > 0 ||
+		// A key recorded was some table's when it was given; it is no name a pattern may match.
+		return names.count(key) > 0 || state.registry.rules.count(key) > 0 || state.registry.histories.count(key) > 0 ||
 			   std::any_of(names.begin(), names.end(), [&](const std::string &name) { return MatchesName(key, name); });
 	};
 	auto check = [&]() -> const std::string * {
@@ -1954,15 +1960,22 @@ void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplySt
 		}
 		return nullptr;
 	};
-	std::vector<size_t> versions = {steps.front().q, steps.back().q};
-	for (const auto &step : steps) {
-		versions.insert(versions.end(), step.skipped.begin(), step.skipped.end());
-		versions.push_back(step.q);
+	std::vector<int64_t> versions;
+	if (steps.empty()) {
+		versions.push_back(held->number);
+	} else {
+		versions = {state.versions[steps.front().q].number, state.versions[steps.back().q].number};
 	}
-	std::set<size_t> read;
+	for (const auto &step : steps) {
+		for (const auto v : step.skipped) {
+			versions.push_back(state.versions[v].number);
+		}
+		versions.push_back(state.versions[step.q].number);
+	}
+	std::set<int64_t> read;
 	for (const auto v : versions) {
 		if (check() && read.insert(v).second) {
-			const auto there = SourceTableNames(session, bind.source, state.versions[v].number, scope);
+			const auto there = SourceTableNames(session, bind.source, v, scope);
 			names.insert(there.begin(), there.end());
 		}
 	}
@@ -1995,15 +2008,22 @@ void RequireModesApplied(ApplySession &session, const ApplyBindData &bind, Apply
 		if (bind.histories_given && KeepsHistory(state, name, &r, nullptr) != r.history.keep &&
 			(r.status == "live" || r.history.keep) &&
 			// One that lags follows the list recorded for it with the version that moves it, and one a step could not
-			// turn off is in the registry's under its own name (HistoriesRecorded): the same call again changes
-			// nothing.
+			// turn off is in the registry's as left on (LeftOnRecorded): the same call again changes nothing.
 			(r.applied_backup_set.empty() ||
 			 (IsListed(state.histories, lower) != IsListed(state.registry.histories, lower) &&
-			  !state.registry.histories.count(lower)))) {
+			  !state.registry.histories_left_on.count(lower)))) {
 			throw InvalidInputException(
 				"%s: keep_history takes effect at a version applied, and %s (table %s %s): give it with the next "
 				"version",
 				APPLY, why, name, r.history.keep ? "keeps a history" : "keeps none");
+		}
+		if (bind.histories_given && !bind.schema_only && state.registry.histories_left_on.count(lower) &&
+			IsListed(state.histories, lower)) {
+			// Not recorded here, it would be off again with the version that moves the table.
+			throw InvalidInputException(
+				"%s: keep_history takes effect at a version applied, and %s (table %s keeps its history only until it "
+				"moves, a list before took it off): give it with the next version",
+				APPLY, why, name);
 		}
 		const auto rule = RuleOf(bind, state, name, &r, r.columns);
 		if (!rule.given) {
@@ -2021,10 +2041,12 @@ void RequireModesApplied(ApplySession &session, const ApplyBindData &bind, Apply
 		if (!ModeChanges(rule, r, after, r.columns)) {
 			continue;
 		}
-		// One that lags takes the mode recorded for it with the version that moves it.
+		// One that lags takes the mode recorded for it with the version that moves it, but no pattern's that keeps
+		// less of it.
 		auto recorded = RuleFor(state.registry.rules, lower);
 		if (!r.applied_backup_set.empty() && recorded != state.registry.rules.end() &&
-			recorded->second.Text() == rule.entry->Text()) {
+			recorded->second.Text() == rule.entry->Text() &&
+			(recorded->first == lower || !KeepsLess(recorded->second, false, r, r.columns))) {
 			continue;
 		}
 		throw InvalidInputException(
@@ -3315,6 +3337,19 @@ std::set<std::string> HistoriesRecorded(const std::set<std::string> &recorded, c
 	return after;
 }
 
+//! Those of `names`, keep_history's a commit leaves, that the call does not list as they are: left on for a table that
+//! lags (`newly`, or recorded so before), until a step turns its history off or a call lists the name.
+std::set<std::string> LeftOnRecorded(const ApplyBindData &bind, const RegistryState &registry,
+									 const std::set<std::string> &names, const std::set<std::string> &newly) {
+	std::set<std::string> left_on;
+	for (const auto &name : names) {
+		if (!bind.histories.count(name) && (newly.count(name) || registry.histories_left_on.count(name))) {
+			left_on.insert(name);
+		}
+	}
+	return left_on;
+}
+
 //! A table's load, committed on its own before its step (D11's per_table): the registry made first when the lake has
 //! none (its head row naming no version yet), Q's `imports` row as `loading`, the head's count moved (D13: two
 //! appliers loading at once conflict), a commit message naming the table.
@@ -3335,8 +3370,8 @@ std::vector<std::string> LoadCommitStatements(const ApplyBindData &bind, const A
 		statements.push_back(std::move(s));
 	}
 	// A name taken off the list goes with the step.
-	for (auto &s : HistoryNamesSql(bind.lake, registry.histories,
-								   HistoriesRecorded(registry.histories, state.histories, registry.histories))) {
+	const auto histories = HistoriesRecorded(registry.histories, state.histories, registry.histories);
+	for (auto &s : HistoryNamesSql(bind.lake, registry, histories, LeftOnRecorded(bind, registry, histories, {}))) {
 		statements.push_back(std::move(s));
 	}
 	statements.push_back(DropLoadingSql(bind.lake, q.backup_set));
@@ -3399,9 +3434,9 @@ std::vector<PlannedStatement> StepStatements(const ApplyBindData &bind, const Ap
 		 ModeRulesSql(bind.lake, registry.rules, RulesRecorded(registry.rules, state.rules, work.rules_not_applied))) {
 		statements.push_back({std::move(s), ""});
 	}
-	for (auto &s :
-		 HistoryNamesSql(bind.lake, registry.histories,
-						 HistoriesRecorded(registry.histories, state.histories, work.histories_not_applied))) {
+	const auto histories = HistoriesRecorded(registry.histories, state.histories, work.histories_not_applied);
+	for (auto &s : HistoryNamesSql(bind.lake, registry, histories,
+								   LeftOnRecorded(bind, registry, histories, work.histories_not_applied))) {
 		statements.push_back({std::move(s), ""});
 	}
 	if (registry.complete) {
@@ -3482,7 +3517,7 @@ SchemaWork PlanSchema(ApplySession &session, const ApplyBindData &bind, ApplySta
 	RequireSameSource(registry, q);
 	const auto registered =
 		registry.complete ? ReadRegisteredTables(session, bind.lake) : std::vector<RegisteredTable>();
-	RequireModeTables(session, bind, state, steps, scope, registered);
+	RequireModeTables(session, bind, state, steps, scope, registered, work.q);
 	RequireModesApplied(session, bind, state);
 	state.rules = RulesOf(bind, registry);
 	state.histories = HistoriesOf(bind, registry);
@@ -3497,6 +3532,11 @@ SchemaWork PlanSchema(ApplySession &session, const ApplyBindData &bind, ApplySta
 	for (const auto &key : registry.histories) {
 		if (bind.histories_given && IsNamePattern(key)) {
 			kept_on.erase(key);	 // the call's list alone says which patterns stay
+		}
+	}
+	for (const auto &name : registry.histories_left_on) {
+		if (bind.histories_given && IsListed(bind.histories, name)) {
+			kept_on.erase(name);  // listed again, by a pattern too
 		}
 	}
 	for (const auto &t : tables) {
@@ -3633,7 +3673,7 @@ SchemaWork PlanSchema(ApplySession &session, const ApplyBindData &bind, ApplySta
 	// What the call gives is kept for the calls after it, though it made no table.
 	const auto histories = HistoriesRecorded(registry.histories, state.histories, kept_on);
 	auto recorded = ModeRulesSql(bind.lake, registry.rules, state.rules);
-	for (auto &s : HistoryNamesSql(bind.lake, registry.histories, histories)) {
+	for (auto &s : HistoryNamesSql(bind.lake, registry, histories, LeftOnRecorded(bind, registry, histories, {}))) {
 		recorded.push_back(std::move(s));
 	}
 	for (auto &s : JsonTypeSql(bind, registry)) {
@@ -3699,6 +3739,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 		state.registry.rules = registry.rules;	// what the commits before it record
 		state.rules = RulesOf(bind, registry);
 		state.registry.histories = registry.histories;
+		state.registry.histories_left_on = registry.histories_left_on;
 		state.histories = HistoriesOf(bind, registry);
 		state.histories_off = bind.histories_given && bind.histories.empty();
 		auto work = PlanStepWork(session, bind, state, step, scope, JsonTypeOf(bind, registry), registered, views);
@@ -3729,6 +3770,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 			registry.head_row = true;
 			registry.rules = RulesRecorded(registry.rules, state.rules, work.rules_not_loaded);
 			registry.histories = HistoriesRecorded(registry.histories, state.histories, registry.histories);
+			registry.histories_left_on = LeftOnRecorded(bind, registry, registry.histories, {});
 		}
 		std::vector<std::string> own;
 		for (const auto &s : StepStatements(bind, state, registry, step, scope, work, {}, -1)) {
@@ -3740,6 +3782,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 		registry.json_type = JsonTypeOf(bind, registry);
 		registry.rules = RulesRecorded(registry.rules, state.rules, work.rules_not_applied);
 		registry.histories = HistoriesRecorded(registry.histories, state.histories, work.histories_not_applied);
+		registry.histories_left_on = LeftOnRecorded(bind, registry, registry.histories, work.histories_not_applied);
 		registered = std::move(work.after);
 		views = std::move(work.views);
 		number++;

@@ -287,6 +287,22 @@ SELECT count(*) FROM duckdb_logs WHERE message LIKE '%table dbo.acc is in mode '
 statement ok
 CALL disable_logging();
 
+# A pattern that matches the text of a recorded pattern alone fits no table
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_text.ducklake' AS txt (DATA_PATH '{TEST_DIR}/pt_text/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'txt', tables := ['dbo.ages', 'dbo.acc'], until := getvariable('v1'), modes := MAP {'dbo.acc*': 'accumulate'}, keep_history := ['dbo.ages*']);
+
+foreach arg modes:=MAP{'dbo.acc?':'mirror'} keep_history:=['dbo.ages?']
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'txt', {arg});
+----
+no user table of the source in the registry's scope
+
+endloop
+
 # With nothing to apply a new 'mirror' pattern is refused as any other
 statement error
 SELECT * FROM mssql_backup_apply('src', 'closer', modes := MAP {'dbo.ages': 'mirror'});
@@ -318,6 +334,27 @@ SELECT table_name, history_table FROM mssql_backup_import_status('so') WHERE mod
 ----
 slots	slots__history
 sw_new	NULL
+
+# ... and refuses a key that fits no table when the lake holds the newest version too; one that fits is recorded
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'so');
+
+foreach arg modes:=MAP{'dob.*':'accumulate'} modes:=MAP{'dbo.nope':'accumulate'} keep_history:=['dbo.sl*','dob.*']
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'so', schema_only := true, {arg});
+----
+no user table of the source in the registry's scope
+
+endloop
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'so', schema_only := true, modes := MAP {'dbo.acc*': 'accumulate'});
+
+query I
+SELECT string_agg(key, ' ' ORDER BY key) FROM so.__mssql_backup.config WHERE key LIKE 'mode:%' OR key LIKE 'keep_history:%';
+----
+keep_history:dbo.sl* mode:dbo.* mode:dbo.acc*
 
 # A computed column that is not persisted: named once, when its table is made
 statement ok

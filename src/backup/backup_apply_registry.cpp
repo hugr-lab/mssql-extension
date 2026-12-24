@@ -270,19 +270,22 @@ std::vector<std::string> ModeRulesSql(const LakeTarget &lake, const std::map<std
 	return sql;
 }
 
-std::vector<std::string> HistoryNamesSql(const LakeTarget &lake, const std::set<std::string> &recorded,
-										 const std::set<std::string> &names) {
+std::vector<std::string> HistoryNamesSql(const LakeTarget &lake, const RegistryState &registry,
+										 const std::set<std::string> &names, const std::set<std::string> &left_on) {
 	std::vector<std::string> sql;
+	const auto config = RegistryTable(lake, "config");
 	for (const auto &name : names) {
-		if (!recorded.count(name)) {
-			sql.push_back("INSERT INTO " + RegistryTable(lake, "config") + " (key, value, commits) VALUES (" +
-						  SQLString::ToString(HISTORY_KEY + name) + ", 'true', NULL)");
+		const auto key = SQLString::ToString(HISTORY_KEY + name);
+		const auto value = SQLString::ToString(left_on.count(name) ? HISTORY_LEFT_ON : "true");
+		if (!registry.histories.count(name)) {
+			sql.push_back("INSERT INTO " + config + " (key, value, commits) VALUES (" + key + ", " + value + ", NULL)");
+		} else if (registry.histories_left_on.count(name) != left_on.count(name)) {
+			sql.push_back("UPDATE " + config + " SET value = " + value + " WHERE key = " + key);
 		}
 	}
-	for (const auto &name : recorded) {
+	for (const auto &name : registry.histories) {
 		if (!names.count(name)) {
-			sql.push_back("DELETE FROM " + RegistryTable(lake, "config") +
-						  " WHERE key = " + SQLString::ToString(HISTORY_KEY + name));
+			sql.push_back("DELETE FROM " + config + " WHERE key = " + SQLString::ToString(HISTORY_KEY + name));
 		}
 	}
 	return sql;
@@ -325,7 +328,11 @@ RegistryState ReadRegistry(ApplySession &session, const LakeTarget &lake) {
 		} else if (StringUtil::StartsWith(key, MODE_KEY)) {
 			state.rules[key.substr(std::string(MODE_KEY).size())] = ModeRequest::FromText(Text(config[i][1]));
 		} else if (StringUtil::StartsWith(key, HISTORY_KEY)) {
-			state.histories.insert(key.substr(std::string(HISTORY_KEY).size()));
+			const auto name = key.substr(std::string(HISTORY_KEY).size());
+			state.histories.insert(name);
+			if (Text(config[i][1]) == HISTORY_LEFT_ON) {
+				state.histories_left_on.insert(name);
+			}
 		} else if (key == "json_type") {
 			state.json_type = Text(config[i][1]);
 		} else if (key == "source_family") {
