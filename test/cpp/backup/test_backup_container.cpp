@@ -416,13 +416,14 @@ int main() {
 				  "flags " + std::to_string(flags) + ": a combination not known, refused");
 		}
 		// Spec 087 E4b: 0x87 is encrypted and ZSTD; E4c: 0x2B / 0xAB / 0x2F, spec 101 E9: 0xAF / 0x6B (0x6F not seen),
+		// E14: 0x1B / 0x1F, SQL Server 2016's and 2017's --
 		// a TDE database's compressed backup, its wrapped DEK at 0x214.
 		auto enc_zstd = Pack(data, 8, {}, 0x87);
 		MemoryAccess ez("enc_zstd.bak", enc_zstd.file.data(), enc_zstd.file.size());
 		const auto ezh = ReadContainerHeader(ez);
 		Check(ezh.encrypted && ezh.algorithm == CompressionAlgorithm::Zstd && ezh.wrapped_key.size() == 384,
 			  "flags 0x87: encrypted and ZSTD, a 384-byte wrapped key");
-		for (uint32_t flags : {0x2Bu, 0xABu, 0x2Fu, 0xAFu, 0x6Bu, 0x6Fu}) {
+		for (uint32_t flags : {0x2Bu, 0xABu, 0x2Fu, 0xAFu, 0x6Bu, 0x6Fu, 0x1Bu, 0x1Fu}) {
 			auto x = Pack(data, 8, {}, flags);
 			MemoryAccess bare("tde.bak", x.file.data(), x.file.size());
 			Check(ErrorOf([&]() { ReadContainerHeader(bare); }).find("TDE certificate's thumbprint of 0 bytes") !=
@@ -1255,6 +1256,118 @@ int main() {
 		ContainerStream off_stream(off_file, off_chain, BlockDecoder());
 		Check(!off_stream.PlaceByStride(off.block_logical[2], off.block_logical[TO] + 512),
 			  "stride, a seek entry 512 bytes off: the outputs not a whole number of blocks, nothing placed");
+	}
+
+	{
+		// Spec 101 E14: SQL Server 2017's container of a TDE database's compressed backup -- the end of its first set's
+		// data in pieces, a block each after a filemark of its own -- is one chain; the sets appended to it are any
+		// container's. t17_block: the same in blocks of 16 KB.
+		for (const auto &sample : {std::make_pair("t17_sets.bak", 4096u), std::make_pair("t17_block.bak", 16384u)}) {
+			const std::string name = sample.first;
+			const uint32_t bs = sample.second;
+			std::ifstream in("test/data/backup/tde_2017/" + name, std::ios::binary);
+			const Bytes bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			if (bytes.empty()) {
+				Check(false, name + ": read (run from the repository's root)");
+				continue;
+			}
+			MemoryAccess f(name, bytes.data(), bytes.size());
+			const auto header = ReadContainerHeader(f);
+			Check(header.flags == 0x1B && header.tde && header.compressed && !header.encrypted, name + ": flags 0x1B");
+			const auto sets = LocateContainerSets(f, bs);
+			Check(sets.size() == (bs == 4096 ? 4u : 1u) && sets[0].pieces.size() >= 2 && sets[0].before == bs &&
+					  sets[0].pieces.front() > sets[0].before && sets[0].tail > sets[0].pieces.back() &&
+					  sets[0].close > sets[0].tail,
+				  name + ": its sets, the first's end in pieces");
+			for (size_t s = 1; s < sets.size(); s++) {
+				Check(sets[s].pieces.empty() && sets[s].before == sets[s - 1].close, name + ": an appended set, whole");
+			}
+			for (uint32_t p = 1; p <= sets.size(); p++) {
+				const auto marks = LocateFilemarks(f, bs, sets, p);
+				const auto walked = WalkChain(f, marks);
+				BlockChain located;
+				std::vector<SeekEntry> seek;
+				const bool found = OpenChainFromTail(f, marks, located, seek);
+				const std::string what = name + " set " + std::to_string(p);
+				Check(found && located.logical_size == walked.logical_size && located.end == walked.end &&
+						  walked.end <= marks.tail && located.parts.size() == walked.parts.size() &&
+						  walked.parts.size() == (p == 1 ? marks.pieces.size() + 1 : 0),
+					  what + ": its chain located from its tail as walked");
+				Check(ReadSeekIndex(f, walked).size() == seek.size() && !seek.empty(), what + ": its seek index");
+				Check(walked.checkpoints.front().DekLayer() == (p == 1), what + ": its blocks under the DEK, or not");
+				// Every block is found, from either chain, up to the last piece's.
+				bool same = true;
+				uint64_t blocks = 0;
+				for (uint64_t at = 0; at < walked.logical_size; blocks++) {
+					const auto a = FindBlock(f, walked, at);
+					const auto b = FindBlock(f, located, at);
+					same = same && a.physical == b.physical && a.logical == at && b.logical == at;
+					at += a.output;
+				}
+				Check(same && blocks == walked.block_count, what + ": every block found from either");
+			}
+			// Cut short past the first set's end, its last block listing no filemarks: its pieces found one by one. Cut
+			// inside them, what there is.
+			const auto whole = WalkChain(f, LocateFilemarks(f, bs, sets, 1));
+			MemoryAccess cut(name, bytes.data(), static_cast<size_t>(sets[0].tail + 2 * bs));
+			const auto cut_marks = LocateFilemarks(cut, bs);
+			const auto cut_chain = WalkChain(cut, cut_marks);
+			Check(!cut_marks.listed && cut_chain.logical_size == whole.logical_size && cut_chain.end == whole.end &&
+					  cut_chain.parts.size() == whole.parts.size(),
+				  name + " cut short after its first set: that set's chain whole");
+			MemoryAccess inside(name, bytes.data(), static_cast<size_t>(sets[0].pieces[1] + 100));
+			Check(WalkChain(inside, LocateFilemarks(inside, bs)).parts.size() == 2,
+				  name + " cut short after its first piece: the parts it has");
+			// A piece whose filemark is not one, and one that holds no block: refused, not read past.
+			auto spoiled = [&](uint64_t at) {
+				Bytes b = bytes;
+				b[at] ^= 0xFF;
+				MemoryAccess sf(name, b.data(), b.size());
+				return ErrorOf([&]() { WalkChain(sf, LocateFilemarks(f, bs, sets, 1)); });
+			};
+			Check(spoiled(sets[0].pieces[1]).find("no filemark between two pieces") != std::string::npos,
+				  name + ": a piece with no filemark before it is refused");
+			Check(spoiled(sets[0].pieces[1] + bs).find("a piece of a data set's end that is not blocks") !=
+					  std::string::npos,
+				  name + ": a piece that is not a block is refused");
+		}
+		// One filemark of the data's kind and one without it, in a container of these flags, is a set as any other.
+		auto x = Pack(data, 8, {0, 3}, 0x1B, false, true);
+		const uint64_t tail_mark = x.file.size() - 3 * 4096;
+		x.file[tail_mark + 6] |= 0x04;
+		Put16(x.file, tail_mark + 50, 0);
+		Put16(x.file, tail_mark + 50, Xor16(x.file, tail_mark, 50));
+		MemoryAccess xf("whole.bak", x.file.data(), x.file.size());
+		const auto one = LocateContainerSets(xf, 4096);
+		Check(one.size() == 1 && one[0].pieces.empty() && one[0].tail == tail_mark,
+			  "flags 0x1B, a set with no pieces: its data's end at its one filemark");
+	}
+
+	{
+		// Spec 101 E14: SQL Server 2016's seek index names an offset inside a block that is a multiple of 512, by the
+		// block the entry before it names: that block is no start of its own.
+		auto x = Pack(data, 8, {0, 3, 3}, 0x3, false, true);
+		Put64(x.file, x.index_at + 40 + 16 * 0, x.block_logical[2]);
+		Put64(x.file, x.index_at + 48 + 16 * 0, x.block_physical[2]);
+		Put64(x.file, x.index_at + 40 + 16 * 2, x.block_logical[3] + 1024);
+		MemoryAccess xf("inside.bak", x.file.data(), x.file.size());
+		const auto marks = LocateFilemarks(xf, 4096);
+		BlockChain located;
+		std::vector<SeekEntry> seek;
+		const bool found = OpenChainFromTail(xf, marks, located, seek);
+		const auto walked = ReadSeekIndex(xf, WalkChain(xf, marks));
+		Check(found && seek.size() == 3 && walked.size() == 3 && !seek[1].inside && seek[2].inside &&
+				  !walked[1].inside && walked[2].inside && located.checkpoints.size() == 3,
+			  "a seek index entry inside the block before it: no checkpoint of its own");
+		ContainerStream s(xf, located, BlockDecoder());
+		Bytes whole(static_cast<size_t>(s.Size()));
+		s.ReadAt(0, whole.data(), whole.size());
+		Check(whole == data, "... and the data set reads whole");
+		Put64(x.file, x.index_at + 40 + 16 * 2, x.block_logical[3] + 65536);
+		MemoryAccess past("past.bak", x.file.data(), x.file.size());
+		Check(ErrorOf([&]() { OpenChainFromTail(past, marks, located, seek); }).find("outside the block it names") !=
+				  std::string::npos,
+			  "... one past that block is refused");
 	}
 
 	{

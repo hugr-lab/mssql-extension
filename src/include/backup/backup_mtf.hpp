@@ -207,6 +207,9 @@ struct MtfSetBounds {
 	uint64_t before = 0;  // the filemark before the set: the head SFMB, or the previous set's closing one
 	uint64_t tail = 0;	  // the filemark after its data
 	uint64_t close = 0;	  // the filemark after its ESET: the set ends where this block ends
+	//! Spec 101 E14: the filemarks inside its data, before `tail`: a container whose data's end is written in pieces,
+	//! each after a filemark of its own (LocateContainerSets). Empty in every other file.
+	std::vector<uint64_t> pieces;
 };
 //! Every set of `file`, from the filemark list of its last block: an SFMB names every filemark before it (u32 its
 //! entries in use at +56, u32 where they start at +60, u64 offsets, the latest first). `block_bytes` is a filemark's
@@ -215,6 +218,12 @@ struct MtfSetBounds {
 //! boundaries below it, the first in `heads` (a file cut short, or still being written). Reads the last block only.
 std::vector<MtfSetBounds> LocateMtfSets(const RandomAccess &file, uint32_t block_bytes,
 										const std::vector<uint64_t> &heads);
+//! The filemarks LocateMtfSets pairs, ascending, less the last block's own; empty where it finds none.
+std::vector<uint64_t> LocateFilemarkList(const RandomAccess &file, uint32_t block_bytes,
+										 const std::vector<uint64_t> &heads);
+//! The sets of `marks` (LocateFilemarkList's) from the one whose `before` is marks[from], two filemarks a set, added to
+//! `sets`; false, nothing added, when they do not pair. `last` is the file's last block.
+bool PairFilemarks(const std::vector<uint64_t> &marks, size_t from, uint64_t last, std::vector<MtfSetBounds> &sets);
 //! Spec 101 D2: where the sets of a plain family file lie, located once for every set read of it (oluies's review of
 //! #815, (4): each position located them again). From the last block's filemark list (LocateMtfSets), else from a walk
 //! of the file from its start as far as its blocks read, each set taken by its SSET: a set whose closing SFMB the walk

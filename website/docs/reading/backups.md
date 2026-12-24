@@ -280,7 +280,9 @@ scope or each at its own; under `QAT_DEFLATE` this has not been seen); a databas
 rotated to another certificate (the new certificate's secret reads it). The backup's key is unwrapped with
 RSA-OAEP / SHA-256 (`EncryptorType` `CERTIFICATE_OAEP_256`, SQL Server 2025) or PKCS#1 v1.5 (`CERTIFICATE`,
 2019 and 2022, a TDE database's key too), the latter only under OpenSSL's implicit rejection, so that a crafted
-backup learns nothing from the error. Measured on SQL Server 2019, 2022 and 2025; 2017 is not measured. A TDE
+backup learns nothing from the error. Measured on SQL Server 2017, 2019, 2022 and 2025 (on 2017, not every
+form). A compressed backup of a TDE database made by SQL Server 2017 or 2016 with `MAXTRANSFERSIZE` above 64 KB, a
+container of its own form, is read too (of 2016, one sample). A TDE
 page that carries a checksum is checked against it once decrypted: a page that does not verify (under another
 key, or damaged) is not read, with a WARNING, and the table's other pages are (`fuzzy := 'error'` refuses it);
 a value stored off row on it is NULL, with a WARNING of its own. A page of a database under `PAGE_VERIFY NONE`

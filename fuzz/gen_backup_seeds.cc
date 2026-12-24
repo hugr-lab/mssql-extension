@@ -220,6 +220,32 @@ static Bytes Container(const std::vector<uint32_t> &extents, bool tde_pages = fa
 	return file;
 }
 
+//! Spec 101 E14: `container` as SQL Server 2017 writes a TDE database's -- flags 0x1B, its data's end in a piece after a
+//! filemark of the data's kind (attribute bit 0x40000), then the data's end and the closing one, without it.
+static Bytes PiecedContainer(const Bytes &container) {
+	Bytes file(container.begin(), container.end() - 4096);	// the tail's filemark and a block after it, the last ones
+	const size_t mark = file.size() - 2 * 4096;
+	Bytes sfmb(file.begin() + mark, file.begin() + mark + 4096);
+	const Bytes eset(file.begin() + mark + 4096, file.end());
+	file[mark + 6] |= 0x04;
+	Put16(file, mark + 50, 0);
+	Put16(file, mark + 50, Xor16(file, mark, 50));
+	const size_t tail = file.size();
+	file.insert(file.end(), sfmb.begin(), sfmb.end());
+	file.insert(file.end(), eset.begin(), eset.end());
+	Put32(sfmb, 52, 503);
+	Put32(sfmb, 56, 3);
+	Put32(sfmb, 60, 72);
+	Put32(sfmb, 72, static_cast<uint32_t>(tail));
+	Put32(sfmb, 80, static_cast<uint32_t>(mark));
+	Put32(sfmb, 88, 4096);
+	file.insert(file.end(), sfmb.begin(), sfmb.end());
+	Put32(file, 0x0C, 0x1B);
+	Put32(file, 0x214, 20);
+	Put32(file, 0x214 + 24, 256);
+	return file;
+}
+
 // Spec 087: the keys fuzz_backup_enc_chain decrypts with (AES-256: 32 bytes of 0x11 for the backup's, of 0x22
 // for the DEK).
 static Bytes Aes256Key(uint8_t byte) {
@@ -1042,6 +1068,17 @@ int main(int argc, char **argv) {
 	Options log;
 	log.with_msda = false;
 	Write("backup_mtf", "log.mtf", BuildImage(log));
+	// Spec 101 E14: a log stream longer than its MSTL's range says, a stream header where the range ends.
+	auto by_range = BuildImage(log);
+	MemoryAccess by_range_file("log", by_range.data(), by_range.size());
+	const auto by_range_layout = WalkMtf(by_range_file);
+	const MtfBlock &mstl = *by_range_layout.Find("MSTL");
+	const MtfStream &mqtl = mstl.streams.front();
+	Put32(by_range, mstl.offset + 68, static_cast<uint32_t>(mqtl.length - 2));
+	Put32(by_range, mstl.offset + 92, 35);
+	Put32(by_range, mqtl.header_offset + 8, 131074);
+	Put16(by_range, mqtl.header_offset + 20, Xor16(by_range, mqtl.header_offset, 20));
+	Write("backup_mtf", "log_by_range.mtf", by_range);
 	Options diff;
 	diff.sset_attributes = 0x8;
 	Write("backup_mtf", "differential.mtf", BuildImage(diff));
@@ -1054,6 +1091,7 @@ int main(int argc, char **argv) {
 
 	const Bytes container = Container({0, 1, 2, 3, 0xFFFFFFFFu, 5});
 	Write("backup_container", "pages.container", container);
+	Write("backup_container", "pieces.container", PiecedContainer(container));
 	// Spec 087 (task 8).
 	Write("backup_enc_chain", "encrypted_zstd.container", EncryptedContainer(container, 0x87));
 	Write("backup_enc_chain", "tde_zstd.container", EncryptedContainer(container, 0xAB));

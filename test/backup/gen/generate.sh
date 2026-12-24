@@ -102,7 +102,9 @@
 # points (spec 101 E11: pa_*; 2025's committed under test/data/backup/partial); torn_page_tde.sql, such a database under TDE, under the same sample
 # certificate (not run by default; committed under test/data/backup/torn_page_tde); tde_regenerate.sql, a TDE database
 # whose key change trace flag 5004 stopped half way, its pages under two DEKs (tde_regenerate_full, tde_regenerate_diff;
-# not run by default; committed under test/data/backup/tde_regenerate); versioned_chain.sql,
+# not run by default; committed under test/data/backup/tde_regenerate); tde_2017.sql, compressed backups of a TDE database
+# WITH MAXTRANSFERSIZE above 64 KB, whose container 2016 and 2017 write in a form of their own (t17_*; to be run on 2017,
+# not run by default; committed under test/data/backup/tde_2017); versioned_chain.sql,
 # a log chain under READ_COMMITTED_SNAPSHOT: deletes from heaps, a rollback, REORGANIZE, SHRINKFILE, a transaction open at
 # a log backup's end (vc_full, vc_log1 to vc_log6; 2025's committed under test/data/backup/versioned_chain); iam_moves.sql,
 # a log chain in which SHRINKFILE moves the IAM pages of tables on two data files (im_full, im_log1 to im_log4; 2025's
@@ -527,7 +529,8 @@ for fixture in ${FIXTURES}; do
 		continue
 	fi
 	if [ "${fixture}" = encrypted_blocksize ] || [ "${fixture}" = stripe_log_enc ] || [ "${fixture}" = tde_tail ] ||
-		[ "${fixture}" = in_memory_tde ] || [ "${fixture}" = torn_page_tde ] || [ "${fixture}" = tde_regenerate ]; then
+		[ "${fixture}" = in_memory_tde ] || [ "${fixture}" = torn_page_tde ] || [ "${fixture}" = tde_regenerate ] ||
+		[ "${fixture}" = tde_2017 ]; then
 		for k in sample_enc_cert.cer sample_enc_cert.pvk sample_tde_cert.cer sample_tde_cert.pvk; do
 			docker cp "${HERE}/../../data/backup/encryption/${k}" "${CONTAINER}:/tmp/gen/${k}"
 		done
@@ -2052,6 +2055,22 @@ for fixture in ${FIXTURES}; do
 		sets+=("torn_tde_full|torn_tde_full.bak")
 		cp "${HERE}/../../data/backup/encryption/sample_tde_cert.cer" "${HERE}/../../data/backup/encryption/sample_tde_cert.pvk" \
 			"${OUT}/"
+		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"
+		;;
+	tde_2017)
+		# Spec 101 E14: 2017's container of a TDE database's compressed backup (tde_2017.sql).
+		sets+=("t17_full|t17_full.bak" "t17_enc|t17_enc.bak" "t17_block|t17_block.bak"
+			"t17_str|t17_str_1.bak,t17_str_2.bak" "t17_diff|t17_diff.bak" "t17_log|t17_log.trn")
+		for n in 1 2 3 4; do
+			if [ "${n}" -lt 4 ] || [ "${major}" -lt 15 ]; then
+				sets+=("t17_sets_${n}|t17_sets.bak")
+				positions+=("t17_sets_${n}|${n}")
+			fi
+		done
+		overlays+=("t17_over|t17_full|t17_diff")
+		for k in sample_enc_cert.cer sample_enc_cert.pvk sample_tde_cert.cer sample_tde_cert.pvk; do
+			cp "${HERE}/../../data/backup/encryption/${k}" "${OUT}/"
+		done
 		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"
 		;;
 	tde_regenerate)

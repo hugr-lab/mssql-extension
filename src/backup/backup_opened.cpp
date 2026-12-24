@@ -174,6 +174,12 @@ static std::unique_ptr<OpenedFamily> OpenFamily(const OpenedHeaders &headers, si
 			f->chain = WalkChain(access, marks);
 			f->seek = ReadSeekIndex(access, f->chain);
 		}
+		if (f->container_header.tde && !f->chain.checkpoints.front().DekLayer()) {
+			// Spec 101 E14: SQL Server 2017 writes a set appended to a TDE database's compressed backup as any
+			// compressed one, a TDE database's pages in it still under their DEK (its boot page names it: ApplyTde) --
+			// of any database. The header's DEK is the first set's and the media label's alone.
+			f->container_header.tde = false;
+		}
 		f->tape = located.tape;
 		f->data_set.reset(new ContainerStream(access, f->chain, f->decoder, f->keys));
 		f->layout = WalkMtfDataSet(*f->data_set, located.block_size);
@@ -1037,7 +1043,7 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 			c.file = f.access.get();
 			c.stream = f.data_set.get();
 			c.seek = &f.seek;
-			c.chain_end = f.chain.end;
+			c.chain_end = f.chain.FirstEnd();
 			c.decoder = f.decoder;
 			c.prefix_decoder = f.prefix_decoder;
 			c.keys = f.keys;
