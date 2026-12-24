@@ -1,0 +1,5 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+pm|/var/opt/mssql/data/bak_partial_moved.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|AC759700-43A9-465F-8F60-CAFEFA2990C8|0|0|4194304|4096|1|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+pm_old|/var/opt/mssql/data/bak_partial_moved_old.ndf|D|fg_old|2097152|35184372080640|3|44000000019200001|0|1E722203-39D2-4591-A69B-E7A00FE5B4A7|0|0|524288|4096|2|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+pm_log|/var/opt/mssql/data/bak_partial_moved_log.ldf|L|NULL|8388608|2199023255552|2|0|0|8B9F7E9F-B5DF-45BF-A066-AFA10F0DC085|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

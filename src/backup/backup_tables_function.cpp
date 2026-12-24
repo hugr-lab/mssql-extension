@@ -163,7 +163,9 @@ std::vector<Column> TableColumns() {
 			{"partitioning", PartitioningType()},
 			{"partitions", LogicalType::LIST(PartitionStructType())},
 			// Spec 101 part 2: sys.tables.is_memory_optimized -- its rows are the checkpoint files', its counts NULL.
-			{"is_memory_optimized", LogicalType::BOOLEAN}};
+			{"is_memory_optimized", LogicalType::BOOLEAN},
+			// Spec 101 E11: rows or off-row values of it are, or may be, in data files the backup leaves out.
+			{"rows_left_out", LogicalType::BOOLEAN}};
 }
 
 std::vector<Column> SchemaColumns() {
@@ -476,6 +478,7 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 	}
 	row.push_back(Value::LIST(PartitionStructType(), std::move(partitions)));
 	row.push_back(Value::BOOLEAN(t.memory_optimized));
+	row.push_back(Value::BOOLEAN(t.rows_left_out));
 	return row;
 }
 

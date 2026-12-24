@@ -218,14 +218,29 @@ private:
 //! One state's side of a table, read as the scan reads it: its partitions' cursors. Spec 089 D2: with `stage`, the
 //! table recovered (its pages read through `table`'s store, or the stage's when recovery plans none of its units and
 //! none keeps it from being recovered), as a recovered scan reads it. Spec 089 PR 1d: a clustered columnstore's delta
-//! stores (OPEN and CLOSED rowgroups) its cursors, its columnstore read as the scan reads it.
+//! stores (OPEN and CLOSED rowgroups) its cursors, its columnstore read as the scan reads it. Spec 101 E11: a partition
+//! of `left_out` (by rowset: one either state's backup leaves out, RowsetsNotCompared) is read on neither side.
 ChangeSide MakeSide(ClientContext &context, const std::shared_ptr<OpenedCatalog> &catalog, const CatalogTable &entry,
 					const std::shared_ptr<const RecoveredBackup> &stage = nullptr,
-					const std::shared_ptr<const RecoveredTable> &table = nullptr);
+					const std::shared_ptr<const RecoveredTable> &table = nullptr,
+					const std::set<uint64_t> &left_out = std::set<uint64_t>());
+
+//! Spec 101 E11: the rowsets of the table's partitions either state's backup leaves out (`old_table` null: the newer's
+//! alone). With one, every rowset only one state has is among them too: a rebuilt partition's rows are in another
+//! rowset, and a MERGE or a SPLIT moves rows between a partition left out and one that is here, whose rows would read
+//! as deleted or inserted.
+std::set<uint64_t> RowsetsNotCompared(const CatalogTable &new_table, const CatalogTable *old_table);
+
+//! Spec 101 E11: a file a state's backup leaves out where pages of the table's base units are, or may be, and may
+//! differ between the states, in words, or "": a file both leave out, read-only since one LSN in both, holds the same
+//! pages.
+std::string UnknownLeftOut(const PageStore &new_store, const CatalogTable &new_table, const PageStore *old_store,
+						   const CatalogTable *old_table);
 
 //! Spec 089 PR 1d: the delta stores (OPEN and CLOSED rowgroups) of clustered columnstore `side`'s table as its cursors,
-//! and its columnstore -- rowgroups, segments, dictionaries, delete bitmaps -- as its scan reads them.
-void AddColumnstoreSide(ClientContext &context, ChangeSide &side);
+//! and its columnstore -- rowgroups, segments, dictionaries, delete bitmaps -- as its scan reads them; the partitions
+//! of `left_out` (MakeSide) are none of it.
+void AddColumnstoreSide(ClientContext &context, ChangeSide &side, const std::set<uint64_t> &left_out);
 
 //! Spec 089 PR 1d: a compressed rowgroup's tuples that changed between the states -- those listed, or every one but
 //! those listed (`except`: a rowgroup one state alone has, its bitmap's tuples the listed) -- deleted from the older

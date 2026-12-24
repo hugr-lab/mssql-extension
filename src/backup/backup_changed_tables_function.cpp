@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "backup/backup_catalog_model.hpp"
+#include "backup/backup_change_collector.hpp"
 #include "backup/backup_changes_function.hpp"
 #include "backup/backup_function_common.hpp"
 #include "backup/backup_fuzzy.hpp"
@@ -340,16 +341,17 @@ private:
 	}
 };
 
-//! The pages the IAM chains of `t`'s base units (its in-row, LOB and row-overflow data; no nonclustered index's)
-//! list through `store`, sorted, each once. Reserved in `lists` before it is made: each chain read once and checked
-//! against what the backup carries (ReadUnitChain: a chain listing more is a FormatError, nothing made), the most
-//! pages its units list (UnitPagesBound), twice -- the list, and a unit's own list beside it while it is copied in --,
-//! put right once made.
+//! The pages the IAM chains of `t`'s base units (its in-row, LOB and row-overflow data; no nonclustered index's) but
+//! those the state leaves out (PageStore::LeftOut) list through `store`, sorted, each once. Reserved in `lists` before
+//! it is made: each chain read once and checked against what the backup carries (ReadUnitChain: a chain listing more is
+//! a FormatError, nothing made), the most pages its units list (UnitPagesBound), twice -- the list, and a unit's own
+//! list beside it while it is copied in --, put right once made.
 std::vector<PagePointer> TablePages(const PageStore &store, const CatalogTable &t, ListBytes &lists) {
 	std::vector<std::pair<const SysAllocUnit *, AuPages>> chains;
 	uint64_t count = 0;
 	for (const auto &u : t.units) {
-		if (u.index_id <= 1) {
+		if (u.index_id <= 1 &&
+			(u.unit.first_iam.IsNull() || !store.LeftOut(static_cast<uint16_t>(u.unit.first_iam.file)))) {
 			chains.emplace_back(&u.unit, ReadUnitChain(store, u.unit));
 			count += UnitPagesBound(store, u.unit, chains.back().second);
 		}
@@ -378,7 +380,7 @@ std::vector<PagePointer> TablePages(const PageStore &store, const CatalogTable &
 void TailUnits(ClientContext &context, const ChangedTablesState &state, const OpenedCatalog &catalog,
 			   const RecoveryInput *path, const CatalogTable &table, TableWork &t) {
 	if (path) {
-		for (uint64_t unit : BaseUnitsOf(table)) {
+		for (uint64_t unit : BaseUnitsOf(table, true)) {
 			RecoveryInput past;	 // the unit's records past the older state: those files' summaries alone
 			for (size_t i = 0; i < path->files.size(); i++) {
 				if (!(path->files[i].until <= state.watermark) && path->files[i].map->units.count(unit)) {
@@ -394,7 +396,7 @@ void TailUnits(ClientContext &context, const ChangedTablesState &state, const Op
 	}
 	const LogMap &map = catalog.opened.backup->TailMap(context);
 	const FuzzySummary &summary = StatementTail(context, catalog.opened);
-	for (uint64_t unit : BaseUnitsOf(table)) {
+	for (uint64_t unit : BaseUnitsOf(table, true)) {
 		if (map.units.count(unit)) {
 			t.tail = true;
 			t.known += summary.ChangedPages(unit);
@@ -479,6 +481,12 @@ void PrepareLists(ClientContext &context, ChangedTablesState &state, TableWork &
 		t.unlisted = "it is memory-optimized (its rows are in In-Memory OLTP's checkpoint files and log records)";
 		return;
 	}
+	const std::string left_out =
+		UnknownLeftOut(*state.new_store, *t.new_table, state.old_store, t.reload ? nullptr : t.old_table);
+	if (!left_out.empty()) {
+		t.unlisted = "some are, or may be, in " + left_out + ", which the backup leaves out";
+		return;
+	}
 	ListBytes lists(state);
 	std::vector<PagePointer> new_pages, old_pages;
 	try {
@@ -514,7 +522,7 @@ void PrepareLists(ClientContext &context, ChangedTablesState &state, TableWork &
 	if (state.states.written && state.states.written->units_known) {
 		// Spec 090 chain mode (C3): the step's own written set in place of the LSN read (the lists' difference, which
 		// a free that writes no data page makes, counted above).
-		for (uint64_t unit : BaseUnitsOf(*t.new_table)) {
+		for (uint64_t unit : BaseUnitsOf(*t.new_table, true)) {
 			auto w = state.states.written->by_unit.find(unit);
 			t.known += w == state.states.written->by_unit.end() ? 0 : w->second.size();
 		}

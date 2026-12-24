@@ -1,0 +1,365 @@
+# name: test/sql/backup/mssql_backup_partial.test
+# description: backups that leave data files out (partial, filegroup, file): the tables they carry, each other one said
+# group: [mssql]
+#
+# test/data/backup/partial (test/backup/gen/partial.sql, partial_changes.sql, partial_open.sql), SQL Server 2025: PRIMARY,
+# fg_rw (two files) and the read-only fg_ro; pa_full, pa_full_2 and pa_full_3 the whole database at the same points.
+# No SQL Server is needed.
+
+require mssql
+
+# --- what each backup is ---
+
+foreach f pa_full.bak:full pa_partial_ro.bak:partial pa_partial.bak:partial pa_primary.bak:file pa_files.bak:file pa_fg_ro.bak:file pa_log.trn:log
+
+query I
+SELECT backup_type = split_part('${f}', ':', 2) FROM mssql_backup_info('test/data/backup/partial/' || split_part('${f}', ':', 1));
+----
+true
+
+endloop
+
+query I
+SELECT backup_type FROM mssql_backup_info('test/data/backup/partial/pa_partial_diff.bak');
+----
+partial differential
+
+query I
+SELECT backup_type FROM mssql_backup_info('test/data/backup/partial/pa_fg_rw_diff.bak');
+----
+file differential
+
+# --- a partial backup that names the read-only filegroup too holds every table ---
+
+foreach t t_primary t_rw t_ro t_lob_ro t_ix_ro t_part t_empty_ro cs_rw cs_ro cs_part
+
+query I
+SELECT count(*) FROM (
+    (FROM mssql_backup_scan('test/data/backup/partial/pa_full.bak', 'dbo', '${t}')
+     EXCEPT ALL FROM mssql_backup_scan('test/data/backup/partial/pa_partial_ro.bak', 'dbo', '${t}'))
+    UNION ALL
+    (FROM mssql_backup_scan('test/data/backup/partial/pa_partial_ro.bak', 'dbo', '${t}')
+     EXCEPT ALL FROM mssql_backup_scan('test/data/backup/partial/pa_full.bak', 'dbo', '${t}')));
+----
+0
+
+endloop
+
+# --- without it: the tables of the files it carries are the full's ---
+
+foreach t t_primary t_rw t_ix_ro cs_rw
+
+query II
+SELECT count(*), (SELECT count(*) FROM (
+    FROM mssql_backup_scan('test/data/backup/partial/pa_full.bak', 'dbo', '${t}')
+    EXCEPT ALL FROM mssql_backup_scan('test/data/backup/partial/pa_partial.bak', 'dbo', '${t}')))
+FROM mssql_backup_scan('test/data/backup/partial/pa_partial.bak', 'dbo', '${t}');
+----
+3000	0
+
+endloop
+
+query III
+SELECT table_name, decodable, reason FROM mssql_backup_tables('test/data/backup/partial/pa_partial.bak')
+WHERE schema_name = 'dbo' AND reason IS NOT NULL ORDER BY ALL;
+----
+cs_part	true	the rows of its partitions 1 are in data file pa_ro (filegroup fg_ro), which the backup leaves out; the others are read
+cs_ro	false	its rows are in data file pa_ro (filegroup fg_ro), which the backup leaves out
+t_lob_ro	true	the values its rows store off row are in data file pa_ro (filegroup fg_ro), which the backup leaves out: they are read as NULL, with a WARNING
+t_part	true	the rows of its partitions 1 are in data file pa_ro (filegroup fg_ro), which the backup leaves out; the others are read
+t_ro	false	its rows are in data file pa_ro (filegroup fg_ro), which the backup leaves out
+
+statement error
+FROM mssql_backup_scan('test/data/backup/partial/pa_partial.bak', 'dbo', 't_ro');
+----
+dbo.t_ro is not read: its rows are in data file pa_ro (filegroup fg_ro), which the backup leaves out
+
+# Partitioned: the partitions it carries, and a WARNING naming the other.
+statement ok
+CALL enable_logging(level := 'warning', storage := 'memory');
+
+foreach t t_part cs_part
+
+query III
+SELECT count(*), min(id), max(id) FROM mssql_backup_scan('test/data/backup/partial/pa_partial.bak', 'dbo', '${t}');
+----
+2001	1000	3000
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%dbo.${t}: the rows of its partitions 1 are in data file pa_ro%';
+----
+1
+
+endloop
+
+# A value stored off row in the file left out is NULL, its row read, one WARNING; refused under fuzzy := 'error'.
+query III
+SELECT count(*), count(v), count(*) FILTER (WHERE v = 'short')
+FROM mssql_backup_scan('test/data/backup/partial/pa_partial.bak', 'dbo', 't_lob_ro');
+----
+20	10	10
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%dbo.t_lob_ro: a value stored off row is read as NULL%data file pa_ro%';
+----
+1
+
+statement error
+FROM mssql_backup_scan('test/data/backup/partial/pa_partial.bak', 'dbo', 't_lob_ro', fuzzy := 'error');
+----
+the values its rows store off row are in data file pa_ro (filegroup fg_ro), which the backup leaves out
+
+# A table with no page is empty wherever it is.
+query I
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/partial/pa_partial.bak', 'dbo', 't_empty_ro');
+----
+0
+
+query I
+SELECT table_name FROM mssql_backup_tables('test/data/backup/partial/pa_partial.bak') WHERE rows_left_out ORDER BY 1;
+----
+cs_part
+cs_ro
+t_lob_ro
+t_part
+t_ro
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/partial/pa_partial.bak', 'dbo', 't_lob_ro', fuzzy := 'error');
+----
+the values its rows store off row are in data file pa_ro (filegroup fg_ro), which the backup leaves out
+
+foreach t t_part cs_part
+
+statement error
+FROM mssql_backup_scan('test/data/backup/partial/pa_partial.bak', 'dbo', '${t}', fuzzy := 'error');
+----
+the rows of its partitions 1 are in data file pa_ro (filegroup fg_ro), which the backup leaves out
+
+endloop
+
+query II
+SELECT count(*) FILTER (WHERE rows_left_out), count(*) FILTER (WHERE reason IS NOT NULL)
+FROM mssql_backup_tables('test/data/backup/partial/pa_full.bak') WHERE schema_name = 'dbo';
+----
+0	0
+
+# --- one of a filegroup's two files: the pages there are read, the others passed over ---
+
+query II
+SELECT count(*) BETWEEN 1 AND 2999, (SELECT count(*) FROM (
+    FROM mssql_backup_scan('test/data/backup/partial/pa_files.bak', 'dbo', 't_rw')
+    EXCEPT ALL FROM mssql_backup_scan('test/data/backup/partial/pa_full.bak', 'dbo', 't_rw')))
+FROM mssql_backup_scan('test/data/backup/partial/pa_files.bak', 'dbo', 't_rw');
+----
+true	0
+
+query I
+SELECT reason FROM mssql_backup_tables('test/data/backup/partial/pa_files.bak') WHERE table_name = 't_rw';
+----
+some of its pages may be in data file pa_rw2 (filegroup fg_rw), which the backup leaves out: those are not read, with a WARNING
+
+# --- without the primary file there is no catalog ---
+
+foreach f pa_fg_ro pa_fg_rw pa_file_rw2
+
+statement error
+FROM mssql_backup_tables('test/data/backup/partial/${f}.bak');
+----
+without the primary data file it holds no catalog of its tables
+
+endloop
+
+# Its log is read all the same, with no table's name.
+query II
+SELECT count(*) > 0, count(table_name) FROM mssql_backup_transaction_records('test/data/backup/partial/pa_fg_rw.bak');
+----
+true	0
+
+# --- ATTACH, and a partial differential over its partial ---
+
+statement ok
+ATTACH 'test/data/backup/partial/pa_partial.bak' AS p (TYPE mssql_backup, diff 'test/data/backup/partial/pa_partial_diff.bak');
+
+foreach t t_primary t_rw t_ix_ro cs_rw
+
+query I
+SELECT count(*) FROM (
+    (FROM p.dbo.${t} EXCEPT ALL FROM mssql_backup_scan('test/data/backup/partial/pa_full_2.bak', 'dbo', '${t}'))
+    UNION ALL
+    (FROM mssql_backup_scan('test/data/backup/partial/pa_full_2.bak', 'dbo', '${t}') EXCEPT ALL FROM p.dbo.${t}));
+----
+0
+
+endloop
+
+statement ok
+DETACH p;
+
+# --- a history of a partial, its differential and a log backup ---
+
+foreach t t_primary t_rw cs_rw
+
+query I
+SELECT count(*) FROM (
+    (FROM mssql_backup_scan(['test/data/backup/partial/pa_partial.bak', 'test/data/backup/partial/pa_partial_diff.bak',
+                             'test/data/backup/partial/pa_log.trn'], 'dbo', '${t}', version := 3, recovery := true)
+     EXCEPT ALL FROM mssql_backup_scan('test/data/backup/partial/pa_full_3.bak', 'dbo', '${t}'))
+    UNION ALL
+    (FROM mssql_backup_scan('test/data/backup/partial/pa_full_3.bak', 'dbo', '${t}')
+     EXCEPT ALL FROM mssql_backup_scan(['test/data/backup/partial/pa_partial.bak',
+                                        'test/data/backup/partial/pa_partial_diff.bak',
+                                        'test/data/backup/partial/pa_log.trn'], 'dbo', '${t}', version := 3, recovery := true)));
+----
+0
+
+endloop
+
+query II
+SELECT count(*), count(*) FILTER (WHERE v = 'later')
+FROM mssql_backup_scan(['test/data/backup/partial/pa_partial.bak', 'test/data/backup/partial/pa_partial_diff.bak',
+                        'test/data/backup/partial/pa_log.trn'], 'dbo', 't_part', version := 3, recovery := true);
+----
+2001	20
+
+# --- its changes: of the partitions both states carry; a value in the file left out is NULL, its row listed ---
+
+query III
+SELECT name, row_changes, reason
+FROM mssql_backup_changed_tables(['test/data/backup/partial/pa_partial.bak', 'test/data/backup/partial/pa_partial_diff.bak',
+                                  'test/data/backup/partial/pa_log.trn'], start_version := 1, end_version := 2, recovery := true)
+WHERE schema_name = 'dbo' ORDER BY name;
+----
+cs_part	true	NULL
+cs_rw	true	NULL
+t_lob_ro	true	NULL
+t_part	true	NULL
+t_primary	true	NULL
+t_rw	true	NULL
+
+query II
+SELECT change_type, count(*)
+FROM mssql_backup_table_changes(['test/data/backup/partial/pa_partial.bak', 'test/data/backup/partial/pa_partial_diff.bak',
+                                 'test/data/backup/partial/pa_log.trn'], 'dbo', 't_part', start_version := 1, end_version := 3,
+                                recovery := true) GROUP BY ALL ORDER BY 1;
+----
+update_postimage	40
+update_preimage	40
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%dbo.t_part%no change of the partitions not here in both states%';
+----
+1
+
+query II
+SELECT change_type, count(*)
+FROM mssql_backup_table_changes(['test/data/backup/partial/pa_partial.bak', 'test/data/backup/partial/pa_partial_diff.bak',
+                                 'test/data/backup/partial/pa_log.trn'], 'dbo', 'cs_part', start_version := 1, end_version := 3,
+                                recovery := true) GROUP BY ALL ORDER BY 1;
+----
+delete	1
+insert	1
+
+query IIII
+SELECT change_type, id, n, v
+FROM mssql_backup_table_changes(['test/data/backup/partial/pa_partial.bak', 'test/data/backup/partial/pa_partial_diff.bak',
+                                 'test/data/backup/partial/pa_log.trn'], 'dbo', 't_lob_ro', start_version := 1, end_version := 3,
+                                recovery := true) ORDER BY id, n;
+----
+update_preimage	4	0	NULL
+update_postimage	4	1	NULL
+update_preimage	5	0	short
+update_postimage	5	1	short
+
+statement error
+FROM mssql_backup_table_changes(['test/data/backup/partial/pa_partial.bak', 'test/data/backup/partial/pa_partial_diff.bak',
+                                 'test/data/backup/partial/pa_log.trn'], 'dbo', 't_ro', start_version := 1, end_version := 3,
+                                recovery := true);
+----
+its rows are in data file pa_ro (filegroup fg_ro), which the backup leaves out
+
+# --- recovery under an open transaction that changed files the backup leaves out ---
+
+foreach f pa_open_primary pa_open_partial
+
+query III
+SELECT count(*), count(*) FILTER (WHERE v = 'open'), (SELECT count(*) FROM (
+    FROM mssql_backup_scan('test/data/backup/partial/pa_full_3.bak', 'dbo', 't_primary')
+    EXCEPT ALL FROM mssql_backup_scan('test/data/backup/partial/${f}.bak', 'dbo', 't_primary', recovery := true)))
+FROM mssql_backup_scan('test/data/backup/partial/${f}.bak', 'dbo', 't_primary', recovery := true);
+----
+3050	0	0
+
+query I
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/partial/${f}.bak', 'dbo', 't_part', recovery := true) WHERE v = 'open';
+----
+0
+
+query I
+SELECT fuzzy_status FROM mssql_backup_tables('test/data/backup/partial/${f}.bak', recovery := true) WHERE table_name = 't_part';
+----
+recovered
+
+endloop
+
+# --- a partition rebuilt, or one merged into another, then left out: none of its rows is a deleted one ---
+
+foreach t t_moved t_merged
+
+query II
+SELECT change_type, count(*) FROM mssql_backup_table_changes(
+    ['test/data/backup/partial/pa_moved_1.bak', 'test/data/backup/partial/pa_moved_2.bak'], 'dbo', '${t}',
+    start_version := 1, end_version := 2) GROUP BY ALL ORDER BY 1;
+----
+update_postimage	2
+update_preimage	2
+
+endloop
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%dbo.t_moved%no change of the partitions not here in both states%';
+----
+1
+
+statement error
+FROM mssql_backup_table_changes(['test/data/backup/partial/pa_moved_1.bak', 'test/data/backup/partial/pa_moved_2.bak'],
+    'dbo', 't_moved', start_version := 1, end_version := 2, fuzzy := 'error');
+----
+which the backup leaves out
+
+# --- one of a filegroup's files left out: its tables may have changed, their pages not listed ---
+
+query III
+SELECT name, est_pages, reason FROM mssql_backup_changed_tables(
+    ['test/data/backup/partial/pa_files.bak', 'test/data/backup/partial/pa_open_partial.bak'], start_version := 1,
+    end_version := 2) WHERE name IN ('t_rw', 't_ix_ro') ORDER BY name;
+----
+t_ix_ro	NULL	its pages are not listed: some are, or may be, in data file pa_rw2 (filegroup fg_rw), which the backup leaves out
+t_rw	NULL	its pages are not listed: some are, or may be, in data file pa_rw2 (filegroup fg_rw), which the backup leaves out
+
+# --- a history: after a full backup a partial one is left out, with a WARNING; one before it stays a version, and another
+# database's full changes nothing ---
+
+query II
+SELECT snapshot_id, backup_type FROM mssql_backup_snapshots(['test/data/backup/partial/pa_full.bak',
+    'test/data/backup/partial/pa_partial.bak']);
+----
+1	full
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE '%pa_partial.bak" is left out of the history: a partial backup%';
+----
+true
+
+query II
+SELECT snapshot_id, is_copy_only FROM mssql_backup_snapshots(['test/data/backup/partial/pa_partial.bak',
+    'test/data/backup/partial/pa_partial_diff.bak', 'test/data/backup/partial/pa_log.trn',
+    'test/data/backup/partial/pa_full_3.bak', 'test/data/backup/torn_page/torn_plain.bak']) ORDER BY 1;
+----
+1	false
+2	false
+3	false
+4	true
+
+statement ok
+CALL disable_logging();

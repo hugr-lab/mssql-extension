@@ -52,6 +52,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -140,6 +141,7 @@ uint64_t PageKeyOf(uint16_t file, uint32_t page);
 //! hash a touching row's values.
 struct OffRowCheck {
 	const LobPageFetch *fetch = nullptr;
+	const LobPageFetch *hash_fetch = nullptr;  // what a value's digest is read through (HashFetchOf)
 	LobUnits units;
 	const std::vector<uint64_t> *changed = nullptr;	 // PageKeyOf, sorted
 	//! The older state's pages: a node on a changed page touches the change only when its record differs
@@ -221,6 +223,22 @@ void HashFileName(const OffRowPointer &pointer, LobSink &hash) {
 	hash.Data(reinterpret_cast<const uint8_t *>(name.data()), name.size());
 }
 
+//! The value `pointer` names, assembled into `hash`. Spec 101 E11: one in a data file either state's backup leaves out
+//! (HashFetchOf) is told by its pointer -- the same value in both states where the file is read-only, as a partial
+//! backup leaves out --, its bytes not here to compare.
+void HashOffRowValue(const LobPageFetch &fetch, const OffRowPointer &pointer, const LobUnits &units,
+					 const std::string &what, LobSink &hash) {
+	if (pointer.form == OffRowForm::File) {
+		HashFileName(pointer, hash);
+		return;
+	}
+	try {
+		WalkLob(fetch, pointer, units, LobWalk::Assemble, MAX_CHANGE_VALUE_BYTES, what, hash);
+	} catch (LeftOutPageError &) {
+		hash.Data(pointer.bytes, pointer.size);
+	}
+}
+
 //! `row`'s off-row values checked as `check` says, into `out`.
 void CheckOffRow(const RowsetLayout &layout, const RowRecord &row, const OffRowCheck &check, PageRow &out) {
 	ForEachOffRow(layout, row, [&](size_t k, const OffRowPointer &pointer) {
@@ -231,7 +249,10 @@ void CheckOffRow(const RowsetLayout &layout, const RowRecord &row, const OffRowC
 		// A FILESTREAM value has no page: an UPDATE names another file in the record itself.
 		if (check.changed && !check.changed->empty() && !out.touches && pointer.form != OffRowForm::File) {
 			NodeSink nodes;
-			WalkLob(*check.fetch, pointer, check.units, LobWalk::MapOnly, MAX_CHANGE_VALUE_BYTES, what, nodes);
+			try {
+				WalkLob(*check.fetch, pointer, check.units, LobWalk::MapOnly, MAX_CHANGE_VALUE_BYTES, what, nodes);
+			} catch (LeftOutPageError &) {	// not here to have changed: the nodes met before it are asked
+			}
 			// A node on a changed page whose record is the older state's at its place is that node: a value
 			// whose every node is the same is the same value (each record holds its links, a leaf its bytes).
 			// So a root on a page another value's change rewrote is no change (spec 085, the LOB tail:
@@ -278,12 +299,7 @@ void CheckOffRow(const RowsetLayout &layout, const RowRecord &row, const OffRowC
 			if (check.sha256) {
 				hash.UseSha256();
 			}
-			if (pointer.form == OffRowForm::File) {
-				HashFileName(pointer, hash);
-			} else {
-				WalkLob(*check.fetch, pointer, check.units, LobWalk::Assemble, MAX_CHANGE_VALUE_BYTES,
-						layout.table + "." + layout.columns[k].name, hash);
-			}
+			HashOffRowValue(*check.hash_fetch, pointer, check.units, layout.table + "." + layout.columns[k].name, hash);
 			out.hashes.push_back(hash.Result());
 		});
 	}
@@ -617,12 +633,7 @@ public:
 			if (v.state == ValueState::OffRow) {
 				const std::string what = layout_.table + "." + c.name;
 				IntoHash sink(hash);
-				const OffRowPointer pointer = ParseOffRowPointer(v.data, v.size, what);
-				if (pointer.form == OffRowForm::File) {
-					HashFileName(pointer, sink);
-				} else {
-					WalkLob(fetch, pointer, units, LobWalk::Assemble, MAX_CHANGE_VALUE_BYTES, what, sink);
-				}
+				HashOffRowValue(fetch, ParseOffRowPointer(v.data, v.size, what), units, what, sink);
 				length = sink.length;
 			} else if (c.xtype == XTYPE_BIT && v.size >= 1) {
 				const uint8_t bit = BitIsSet(c, v) ? 1 : 0;
@@ -827,6 +838,9 @@ std::vector<uint64_t> ChangedOffRowPages(const ChangeSide &now, const std::funct
 		}
 		if (now.columnstore && !off_row.count(u.unit.auid)) {
 			continue;
+		}
+		if (!u.unit.first_iam.IsNull() && store.LeftOut(static_cast<uint16_t>(u.unit.first_iam.file))) {
+			continue;  // spec 101 E11: not in the backup
 		}
 		for (const auto &p : UnitPages(store, u.unit)) {
 			if (!changed(p)) {
@@ -1361,7 +1375,7 @@ private:
 
 ChangeSide MakeSide(ClientContext &context, const std::shared_ptr<OpenedCatalog> &catalog, const CatalogTable &entry,
 					const std::shared_ptr<const RecoveredBackup> &stage,
-					const std::shared_ptr<const RecoveredTable> &table) {
+					const std::shared_ptr<const RecoveredTable> &table, const std::set<uint64_t> &left_out) {
 	ChangeSide side;
 	side.data.catalog = catalog;
 	side.data.entry = &entry;
@@ -1375,13 +1389,64 @@ ChangeSide MakeSide(ClientContext &context, const std::shared_ptr<OpenedCatalog>
 		side.data.recovered = true;
 	}
 	if (entry.shape == TableShape::Columnstore) {
-		AddColumnstoreSide(context, side);	// spec 089 PR 1d
+		AddColumnstoreSide(context, side, left_out);  // spec 089 PR 1d
 		return side;
 	}
 	for (const auto &p : entry.partitions) {
-		side.cursors.push_back(BuildPartition(side.data, p));
+		if (!left_out.count(p.rowset_id)) {
+			side.cursors.push_back(BuildPartition(side.data, p));
+		}
 	}
 	return side;
+}
+
+std::set<uint64_t> RowsetsNotCompared(const CatalogTable &new_table, const CatalogTable *old_table) {
+	std::set<uint64_t> out;
+	std::set<uint64_t> of[2];
+	const CatalogTable *tables[2] = {&new_table, old_table};
+	for (int i = 0; i < 2; i++) {
+		if (!tables[i]) {
+			continue;
+		}
+		for (const auto &p : tables[i]->partitions) {
+			of[i].insert(p.rowset_id);
+			if (!p.left_out.empty()) {
+				out.insert(p.rowset_id);
+			}
+		}
+	}
+	if (old_table && !out.empty()) {
+		std::set_symmetric_difference(of[0].begin(), of[0].end(), of[1].begin(), of[1].end(),
+									  std::inserter(out, out.end()));
+	}
+	return out;
+}
+
+std::string UnknownLeftOut(const PageStore &new_store, const CatalogTable &new_table, const PageStore *old_store,
+						   const CatalogTable *old_table) {
+	std::map<uint64_t, const AllocationMap::LeftOutFile *> older;  // by unit
+	if (old_table && old_store) {
+		for (const auto &u : old_table->units) {
+			const auto *file = u.index_id <= 1 ? LeftOutFileOf(*old_store, u.unit) : nullptr;
+			if (file) {
+				older[u.unit.auid] = file;
+			}
+		}
+	}
+	for (const auto &u : new_table.units) {
+		const auto *now = u.index_id <= 1 ? LeftOutFileOf(new_store, u.unit) : nullptr;
+		if (!now) {
+			continue;
+		}
+		auto before = older.find(u.unit.auid);
+		if (before == older.end() || now->read_only_lsn.IsZero() ||
+			!(now->read_only_lsn <= before->second->read_only_lsn &&
+			  before->second->read_only_lsn <= now->read_only_lsn)) {
+			return now->name;
+		}
+		older.erase(before);
+	}
+	return older.empty() ? "" : older.begin()->second->name;  // one the newer state carries, or has no more
 }
 
 //! What a task found on a unit's pages.
@@ -1461,6 +1526,14 @@ public:
 		}
 		old_store_ = &before->data.Store();
 		old_fetch_ = FetchOf(*old_store_);
+		if ((now.data.entry && now.data.entry->rows_left_out) ||
+			(before->data.entry && before->data.entry->rows_left_out)) {
+			new_hash_fetch_ = HashFetchOf(new_fetch_, *old_store_);
+			old_hash_fetch_ = HashFetchOf(old_fetch_, new_store_);
+		} else {
+			new_hash_fetch_ = new_fetch_;
+			old_hash_fetch_ = old_fetch_;
+		}
 		if (now.columnstore && before->columnstore) {
 			// Spec 089 PR 1d: a columnstore's moved rows (the tuple mover, a REORGANIZE merge) pair by D4's key when
 			// both states have the same one -- equal values no change --, else under rid_moves by their values; either
@@ -1975,6 +2048,18 @@ private:
 		});
 	}
 
+	//! Spec 101 E11: `fetch`, refusing also a fragment in a data file the other state's backup leaves out: a value
+	//! there is told by its pointer in both states, or an untouched one would differ from itself.
+	static LobPageFetch HashFetchOf(const LobPageFetch &fetch, const PageStore &other) {
+		const PageStore *other_store = &other;
+		return LobPageFetch([fetch, other_store](const PagePointer &at, Page &out) {
+			if (other_store->LeftOut(at.file)) {
+				throw LeftOutPageError("backup: a value in a data file one of the states leaves out", other_store);
+			}
+			fetch(at, out);
+		});
+	}
+
 	//! Changed since the older state: a page the differential holds when it lies over the older state's full
 	//! (the rest is the full's, unchanged), every page otherwise; then by its LSN. Under recovery (spec 089 D2) the
 	//! older state is not the full's copy, nor the newer the differential's: also a page either state's recovery
@@ -2058,6 +2143,7 @@ private:
 	OffRowCheck NewCheck(size_t partition) const {
 		OffRowCheck check;
 		check.fetch = &new_fetch_;
+		check.hash_fetch = &new_hash_fetch_;
 		check.units = now_.cursors[partition].off_row;
 		check.changed = &changed_lob_;
 		check.old_store = old_store_;
@@ -2071,6 +2157,7 @@ private:
 	OffRowCheck MaskOnly(size_t partition) const {
 		OffRowCheck check;
 		check.fetch = &old_fetch_;
+		check.hash_fetch = &old_hash_fetch_;
 		check.units = before_->cursors[partition].off_row;
 		check.newer_columns = &newer_columns_;
 		check.older_columns = &older_columns_;
@@ -2081,6 +2168,7 @@ private:
 		const ChangeSide &side = old_state ? *before_ : now_;
 		OffRowCheck check;
 		check.fetch = old_state ? &old_fetch_ : &new_fetch_;
+		check.hash_fetch = old_state ? &old_hash_fetch_ : &new_hash_fetch_;
 		check.units = side.cursors[partition].off_row;
 		check.hash_always = true;
 		check.sha256 = sha256_;
@@ -2146,7 +2234,7 @@ private:
 		const RowsetLayout &layout = *cursor.layout;
 		SlotReader reader(side.data, layout, page, std::vector<bool>(layout.columns.size(), true));
 		const RowValues values(layout, form_);
-		const LobPageFetch &fetch = old_side ? old_fetch_ : new_fetch_;
+		const LobPageFetch &fetch = old_side ? old_hash_fetch_ : new_hash_fetch_;
 		for (const auto &r : rows) {
 			if (!std::binary_search(slots.begin(), slots.end(), r.slot)) {
 				continue;
@@ -2587,6 +2675,7 @@ private:
 	//! the copies read as they are, its abort) writes no page, so no page the differential holds says so.
 	bool older_undone_ = false;
 	LobPageFetch new_fetch_, old_fetch_;
+	LobPageFetch new_hash_fetch_, old_hash_fetch_;	// HashFetchOf where a state leaves out some of the table
 	PageOwnerIndex old_owners_, new_owners_;
 	std::vector<uint64_t> changed_lob_;	 // PageKeyOf, sorted
 	bool lob_changed_ = false;

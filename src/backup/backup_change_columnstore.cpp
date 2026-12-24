@@ -295,7 +295,7 @@ const SysRowset &BitmapRowset(const BootstrapTables &tables, int32_t object_id, 
 
 }  // namespace
 
-void AddColumnstoreSide(ClientContext &context, ChangeSide &side) {
+void AddColumnstoreSide(ClientContext &context, ChangeSide &side, const std::set<uint64_t> &left_out) {
 	const CatalogTable &entry = *side.data.entry;
 	const BootstrapTables &tables = *side.data.catalog->tables;
 	const std::string name = entry.schema_name + "." + entry.name;
@@ -304,6 +304,11 @@ void AddColumnstoreSide(ClientContext &context, ChangeSide &side) {
 	cs->metadata =
 		StatementColumnstore(context, side.data.catalog->opened, side.data.recovered ? side.data.stage.get() : nullptr);
 	cs->index = cs->metadata->IndexOf(tables, entry.object_id, name);
+	auto &partitions = cs->index.partitions;
+	partitions.erase(
+		std::remove_if(partitions.begin(), partitions.end(),
+					   [&](const columnstore::ColumnstorePartition &p) { return left_out.count(p.columnstore) > 0; }),
+		partitions.end());
 	for (const auto &ip : cs->index.partitions) {
 		ColumnstoreSide::Bitmap bitmap;
 		if (ip.delete_bitmap != 0) {

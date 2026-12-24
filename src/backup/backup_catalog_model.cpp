@@ -17,6 +17,14 @@ namespace duckdb {
 namespace mssql {
 namespace backup {
 
+const AllocationMap::LeftOutFile *LeftOutFileOf(const PageStore &store, const SysAllocUnit &unit) {
+	if (unit.first_iam.IsNull()) {
+		return nullptr;
+	}
+	const auto *file = store.LeftOut(static_cast<uint16_t>(unit.first_iam.file));
+	return file ? file : store.LeftOutOfFilegroup(static_cast<uint32_t>(unit.filegroup_id));
+}
+
 namespace {
 
 constexpr int64_t CLASS_SCHEMA = 50;
@@ -1209,6 +1217,7 @@ struct RowsetSummary {
 	bool columnstore = false;
 	std::map<int32_t, int64_t> delta_rows;	// a columnstore's delta store rows, by partition
 	std::unordered_map<uint64_t, const SysRowset *> rowset_of;
+	std::map<int32_t, std::string> left_out;  // by partition number: a rowset of it in a file the backup leaves out
 };
 
 //! The catalog model built from the base tables: what every object's description reads from (the schemas,
@@ -1354,6 +1363,7 @@ CatalogColumn ModelBuilder::DescribeColumn(const SysObject &o, const SysColumn &
 	col.is_ansi_padded = (c.status & COLUMN_ANSI_PADDED) != 0;
 	col.is_identity = (c.status & COLUMN_IDENTITY) != 0;
 	col.is_rowguidcol = (c.status & COLUMN_ROWGUIDCOL) != 0;
+	col.is_filestream = (c.status & COLUMN_FILESTREAM) != 0;
 	col.graph = GraphRoleOf(o.status2, c.column_id, (c.status & COLUMN_HIDDEN) != 0);
 	col.is_computed = (c.status & COLUMN_COMPUTED) != 0 && !IsGraphId(col.graph);
 	col.is_persisted = (c.status & COLUMN_PERSISTED) != 0;
@@ -1431,6 +1441,17 @@ void ModelBuilder::AddRowset(const SysRowset &r, CatalogTable &t, RowsetSummary 
 	if (!in_row) {
 		return;	 // another index, or a deferred drop
 	}
+	// Spec 101 E11: a partition's pages lie in one filegroup, its first IAM page saying whether the backup has them. A
+	// columnstore's segments are in its LOB unit, its open rowgroups' rows in rowsets of their own. A rowstore's LOB
+	// unit may lie elsewhere (TEXTIMAGE_ON): its rows are read all the same.
+	for (const SysAllocUnit *a : tables_.UnitsOf(r.rowset_id)) {
+		const bool holds_rows = a == in_row || r.compression >= 3;
+		const auto *left_out =
+			holds_rows && !a->first_iam.IsNull() ? store_.LeftOut(static_cast<uint16_t>(a->first_iam.file)) : nullptr;
+		if (left_out) {
+			summary.left_out[r.partition_number] = left_out->name;
+		}
+	}
 	summary.heap = summary.heap || r.index_id == 0;
 	summary.columnstore = summary.columnstore || r.compression >= 3;
 	if (r.owner_type == OWNER_PARTITION) {
@@ -1474,6 +1495,69 @@ std::shared_ptr<const GraphNames> ModelBuilder::Graph() {
 	return graph_names_;
 }
 
+//! Spec 101 E11: a table all of whose partitions' rows are in data files the backup leaves out is not decodable, as one
+//! this reader cannot read; of one some of whose are, the others are read, and the reason names those not here. A
+//! partition the backup holds of a filegroup it leaves a file of out (a file backup) may have pages there.
+static void SayLeftOut(const PageStore &store, CatalogTable &t) {
+	std::set<int32_t> out;	// the partitions not here
+	bool whole = true;		// nor any other file of their filegroups
+	std::string numbers, files;
+	for (const auto &p : t.partitions) {
+		if (p.left_out.empty()) {
+			continue;
+		}
+		out.insert(p.partition_number);
+		numbers += (numbers.empty() ? "" : ", ") + std::to_string(p.partition_number);
+		const auto *file = store.LeftOutOfFilegroup(static_cast<uint32_t>(p.filegroup_id));
+		whole = whole && file && file->whole_filegroup;
+		if (files.find(p.left_out) == std::string::npos) {
+			files += (files.empty() ? "" : ", ") + p.left_out;
+		}
+	}
+	// Of the partitions here: a file their rows may have pages in, and one the values their rows store off row are in.
+	std::string pages, values;
+	for (const auto &u : t.units) {
+		const auto *file = u.index_id > 1 ? nullptr : LeftOutFileOf(store, u.unit);
+		if (!file || out.count(u.partition_number)) {
+			continue;
+		}
+		const bool elsewhere = u.unit.type != 1 && store.LeftOut(static_cast<uint16_t>(u.unit.first_iam.file));
+		(elsewhere ? values : pages) = file->name;
+	}
+	std::string container;	// its FILESTREAM values' files
+	if (std::any_of(t.columns.begin(), t.columns.end(), [](const CatalogColumn &c) { return c.is_filestream; })) {
+		for (const auto &c : store.ContainersLeftOut()) {
+			container = c.name;
+		}
+	}
+	t.rows_left_out = !out.empty() || !pages.empty() || !values.empty() || !container.empty();
+	if (!t.decodable || !t.rows_left_out) {
+		return;
+	}
+	const std::string in = (whole ? " are in " : " begin in ") + files + ", which the backup leaves out";
+	if (out.size() == t.partitions.size()) {
+		t.decodable = false;
+		t.reason = "its rows" + in;
+		return;
+	}
+	if (!out.empty()) {
+		t.reason = "the rows of its partitions " + numbers + in + "; the others are read";
+	}
+	if (!pages.empty()) {
+		t.reason += (t.reason.empty() ? "some of its pages" : ", but some of their pages") +
+					std::string(" may be in ") + pages +
+					", which the backup leaves out: those are not read, with a WARNING";
+	}
+	if (!values.empty()) {
+		t.reason += (t.reason.empty() ? "" : "; ") + std::string("the values its rows store off row are in ") + values +
+					", which the backup leaves out: they are read as NULL, with a WARNING";
+	}
+	if (!container.empty()) {
+		t.reason += (t.reason.empty() ? "" : "; ") + std::string("the files of its FILESTREAM values may be in ") +
+					container + ", which the backup leaves out: such a value is read as NULL, with a WARNING";
+	}
+}
+
 //! A table, or an indexed view's stored rows (task 16f: its clustered index is a rowset of the view's
 //! object, laid out as a clustered table's): its columns, allocation units, partitions, shape,
 //! partitioning, and whether the scan reads it.
@@ -1506,6 +1590,10 @@ CatalogTable ModelBuilder::Describe(const SysObject &o, const std::string &schem
 		AddRowset(*r, t, summary);
 	}
 	for (auto &p : t.partitions) {
+		auto left_out = summary.left_out.find(p.partition_number);
+		if (left_out != summary.left_out.end()) {
+			p.left_out = left_out->second;
+		}
 		auto delta = summary.delta_rows.find(p.partition_number);
 		if (delta == summary.delta_rows.end()) {
 			continue;
@@ -1543,6 +1631,7 @@ CatalogTable ModelBuilder::Describe(const SysObject &o, const std::string &schem
 		// What DescribeColumnstore could not describe (its metadata, a delta store's layout) is in the reason.
 		t.decodable = t.decodable && t.reason.empty();
 	}
+	SayLeftOut(store_, t);
 	return t;
 }
 

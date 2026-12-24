@@ -62,6 +62,7 @@ static constexpr int32_t COLUMN_ANSI_PADDED = 0x2;	// sys.columns.is_ansi_padded
 static constexpr int32_t COLUMN_IDENTITY = 0x4;
 static constexpr int32_t COLUMN_ROWGUIDCOL = 0x8;
 static constexpr int32_t COLUMN_COMPUTED = 0x10;
+static constexpr int32_t COLUMN_FILESTREAM = 0x20;	// sys.columns.is_filestream (spec 101 E8)
 static constexpr int32_t COLUMN_PERSISTED = 0x40;
 static constexpr int32_t COLUMN_SPARSE = 0x1000000;
 static constexpr int32_t COLUMN_SET = 0x2000000;
@@ -170,6 +171,7 @@ struct CatalogColumn {
 	ColumnType declared;
 	//! The type the column is declared as: the fields above, or an encrypted column's own.
 	ColumnType Declared() const;
+	bool is_filestream = false;
 	//! A graph table's column of the engine's (backup_graph). Its $ columns are flagged computed in syscolpars and not
 	//! in sys.columns: `is_computed` says as sys.columns does, false.
 	GraphRole graph = GraphRole::None;
@@ -202,6 +204,9 @@ struct CatalogPartition {
 	uint8_t compression = 0;   // sysrowsets.cmprlevel: 0 none, 1 row, 2 page, 3 columnstore, 4 archive
 	int16_t filegroup_id = 0;  // its in-row unit's (= the scheme's destination, E7)
 	std::string filegroup;	   // its name (sysclsobjs class 31), "" when not listed
+	//! Spec 101 E11: the data file its rows' first IAM page is in, in words, when the backup leaves that file out (a
+	//! partial, file or filegroup backup): its rows are not here. Empty otherwise -- a partition with no page too.
+	std::string left_out;
 	//! Its layout, an index into CatalogTable::layouts (CatalogTable::Layout); only when the table is
 	//! decodable. Rows are decoded per rowset: partitions may differ (in compression, after a SWITCH). A clustered
 	//! columnstore's partition has none (its rowset is no rowstore: CatalogTable::Layout refuses it), its delta
@@ -265,6 +270,10 @@ struct CatalogUnit {
 
 enum class TableShape : uint8_t { Heap, Clustered, Columnstore };
 
+//! Spec 101 E11: a data file the backup `store` reads leaves out that pages of `unit` are in (its first IAM page's), or
+//! may be in (another of its filegroup's); null when there is none, or the unit has no page.
+const AllocationMap::LeftOutFile *LeftOutFileOf(const PageStore &store, const SysAllocUnit &unit);
+
 struct CatalogTable {
 	int32_t object_id = 0;
 	int32_t schema_id = 0;
@@ -296,6 +305,9 @@ struct CatalogTable {
 	//! Whether the scan can read the table; `reason` names what it cannot when not (spec 085 D13).
 	bool decodable = false;
 	std::string reason;
+	//! Spec 101 E11: rows of it, or values its rows store off row, are or may be in data files the backup leaves out: a
+	//! scan gives what the backup has, with a WARNING, so no state to bring another copy of the table to.
+	bool rows_left_out = false;
 	//! The layouts of its partitions, each distinct one once (a table of 15000 partitions has one
 	//! layout, not 15000 copies of it, review of #551); only when decodable. A shared layout's
 	//! `rowset_id` is 0: a partition's own is CatalogPartition::rowset_id (a unit looked up by the

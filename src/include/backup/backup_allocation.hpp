@@ -25,8 +25,10 @@
 #include "backup/backup_page_index.hpp"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace duckdb {
@@ -47,6 +49,41 @@ public:
 	//! Not copied: a thread's last answers (GamFree, PfsByte) are kept by the map's id.
 	AllocationMap(const AllocationMap &) = delete;
 	AllocationMap &operator=(const AllocationMap &) = delete;
+
+	//! Spec 101 E11: a data file of the database the backup leaves out: its name in words ("data file ro1 (filegroup
+	//! fg_ro)"), and the LSN since which it is read-only (DatabaseFile::read_only_lsn; zero: read-write).
+	struct LeftOutFile {
+		std::string name;
+		Lsn read_only_lsn;
+		uint32_t filegroup_id = 0;
+		bool whole_filegroup = true;  // the backup leaves out every file of the filegroup
+	};
+	//! Those files by id: none of their pages is live here, and a read of one is told why (PageStore).
+	void LeaveOut(std::map<uint16_t, LeftOutFile> files) {
+		left_out_ = std::move(files);
+	}
+	//! The FILESTREAM containers left out: no page is in one. (No backup with the primary file leaves a
+	//! memory-optimized filegroup's out: the server refuses it, 41347.)
+	void LeaveOutContainers(std::vector<LeftOutFile> containers) {
+		containers_left_out_ = std::move(containers);
+	}
+	const std::vector<LeftOutFile> &ContainersLeftOut() const {
+		return containers_left_out_;
+	}
+	//! A file of filegroup `filegroup_id` the backup leaves out, else null.
+	const LeftOutFile *LeftOutOfFilegroup(uint32_t filegroup_id) const {
+		for (const auto &f : left_out_) {
+			if (f.second.filegroup_id == filegroup_id) {
+				return &f.second;
+			}
+		}
+		return nullptr;
+	}
+	//! File `file` when the backup leaves it out, else null.
+	const LeftOutFile *LeftOut(uint16_t file) const {
+		auto f = left_out_.find(file);
+		return f == left_out_.end() ? nullptr : &f->second;
+	}
 
 	//! The file's Size in pages as its header records it, or 0 when the file is not one of the map's.
 	//! A lower bound, not the end of the data: a backup can carry allocated extents past it (a header
@@ -87,6 +124,8 @@ private:
 	std::vector<uint8_t> ReadPage(uint16_t file, uint32_t page, uint8_t type, const char *what) const;
 
 	const PageIndex &index_;
+	std::vector<LeftOutFile> containers_left_out_;
+	std::map<uint16_t, LeftOutFile> left_out_;	// set before the map is shared
 	//! This map among every one made, so a thread's last answer is never another map's.
 	const uint64_t id_;
 	mutable std::vector<File> files_;  // the GAM intervals are filled in on demand, under lock_

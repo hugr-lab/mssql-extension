@@ -437,7 +437,8 @@ static std::vector<SourceTable> ReadTables(ApplySession &session, const std::str
 		"'datetimeoffset%' THEN epoch_us(TRY_CAST(b AS TIMESTAMPTZ)) WHEN partitioning.parameter_type = "
 		"'datetime2(7)' THEN epoch_ns(TRY_CAST(b AS TIMESTAMP_NS)) // 100 "
 		"WHEN partitioning.parameter_type LIKE '%datetime%' THEN epoch_us(TRY_CAST(b AS TIMESTAMP)) WHEN "
-		"partitioning.parameter_type LIKE '%int' THEN TRY_CAST(b AS BIGINT) END), shape, is_memory_optimized FROM "
+		"partitioning.parameter_type LIKE '%int' THEN TRY_CAST(b AS BIGINT) END), shape, is_memory_optimized, "
+		"rows_left_out FROM "
 		"mssql_backup_tables(" +
 		Str(source) + at + " WHERE type = 'U' AND NOT is_ms_shipped AND " + where + " ORDER BY object_id");
 	std::vector<SourceTable> tables;
@@ -459,6 +460,11 @@ static std::vector<SourceTable> ReadTables(ApplySession &session, const std::str
 			// it is skipped at every version, named, whatever the unrecoverable policy.
 			t.unreadable = row[5].IsNull() ? std::string("memory-optimized: the changes of its rows are not listed yet")
 										   : Text(row[5]);
+		} else if (Bool(row[15])) {
+			// Spec 101 E11: the lake's table is not made what a backup that leaves out some of its rows holds -- they
+			// would read as deleted, its values stored elsewhere as NULL. Asked before the unrecoverable policy, as
+			// above: such a table is unrecoverable at a log backup's version for its left-out file alone.
+			t.unreadable = "not whole in this backup" + (row[5].IsNull() ? std::string() : ": " + Text(row[5]));
 		} else if (reading == TableReading::AS_COPIED) {
 			t.unrecoverable = true;
 			t.as_copied = true;

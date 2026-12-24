@@ -186,3 +186,20 @@ statement error
 SELECT change_type, id, doc FROM mssql_backup_table_changes('{TEST_DIR}/filestream_missing.bak', 'dbo', 'docs', diff := 'test/data/backup/filestream/filestream_diff.bak', fuzzy := 'error');
 ----
 does not carry its FILESTREAM file 00000027-000001c8-0073 (fuzzy := 'error'
+
+# Spec 101 E11: a backup without the FILESTREAM container -- the full's two SFIN records of it saying so (flag 0x4 at +8
+# cleared), as a partial backup's do of a read-only filegroup's data file. No such backup was made: its tables say it.
+statement ok
+COPY (SELECT content[1:13388] || '\x80'::BLOB || content[13390:8490060] || '\x80'::BLOB || content[8490062:] AS c FROM read_blob('test/data/backup/filestream/filestream_full.bak')) TO '{TEST_DIR}/filestream_left_out.bak' (FORMAT blob);
+
+query III
+SELECT table_name, rows_left_out, reason FROM mssql_backup_tables('{TEST_DIR}/filestream_left_out.bak') WHERE type = 'U' AND NOT is_ms_shipped ORDER BY 1;
+----
+docs	true	the files of its FILESTREAM values may be in container fs_stream (filegroup fs_group), which the backup leaves out: such a value is read as NULL, with a WARNING
+files	true	the files of its FILESTREAM values may be in container fs_stream (filegroup fs_group), which the backup leaves out: such a value is read as NULL, with a WARNING
+ordinary	false	NULL
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('{TEST_DIR}/filestream_left_out.bak', 'dbo', 'docs', fuzzy := 'error');
+----
+which the backup leaves out

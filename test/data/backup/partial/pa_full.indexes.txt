@@ -1,0 +1,16 @@
+schema_name|table_name|index_id|index_name|type|is_unique|is_primary_key|is_unique_constraint|has_filter|is_disabled|is_hypothetical|key_columns|included_columns
+-----------|----------|--------|----------|----|---------|--------------|--------------------|----------|-----------|---------------|-----------|----------------
+dbo|cs_part|1|cci|5|0|0|0|0|0|0|NULL|1,2
+dbo|cs_ro|1|cci|5|0|0|0|0|0|0|NULL|1,2
+dbo|cs_rw|1|cci|5|0|0|0|0|0|0|NULL|1,2
+dbo|n|1|PK__n__3BD01996A1C74159|1|1|1|0|0|0|0|1|NULL
+dbo|opened|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|t_empty_ro|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|t_ix_ro|1|PK__t_ix_ro__3213E83FDB49C2BB|1|1|1|0|0|0|0|1|NULL
+dbo|t_ix_ro|2|ix|2|0|0|0|0|0|0|2|NULL
+dbo|t_lob_ro|1|PK__t_lob_ro__3213E83F8B99A849|1|1|1|0|0|0|0|1|NULL
+dbo|t_part|1|PK__t_part__3213E83F16065BA3|1|1|1|0|0|0|0|1|NULL
+dbo|t_primary|1|PK__t_primar__3213E83FDA138412|1|1|1|0|0|0|0|1|NULL
+dbo|t_ro|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|t_rw|1|PK__t_rw__3213E83F2B0C5F7D|1|1|1|0|0|0|0|1|NULL
+dbo|told|0|NULL|0|0|0|0|0|0|0|NULL|NULL

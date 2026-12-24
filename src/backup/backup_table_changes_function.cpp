@@ -484,11 +484,33 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 					RecoverSide(context, data, *data.states.old_catalog, data.old_stage, *data.old_table, "older");
 			}
 		}
-		state->new_side =
-			make_uniq<ChangeSide>(MakeSide(context, data.states.new_catalog, *data.new_table, data.new_stage, new_own));
+		// Spec 101 E11: the partitions whose rows a state's backup leaves out are compared in neither, and said.
+		const std::set<uint64_t> left_out = RowsetsNotCompared(*data.new_table, old_read ? data.old_table : nullptr);
+		const std::string unknown = UnknownLeftOut(*data.states.new_catalog->pages->store, *data.new_table,
+												   old_read ? data.states.old_catalog->pages->store.get() : nullptr,
+												   old_read ? data.old_table : nullptr);
+		const FuzzyMode mode = ChangesFuzzyMode(context, data);
+		if (mode != FuzzyMode::Ignore && (!left_out.empty() || !unknown.empty())) {
+			const std::string why =
+				!left_out.empty()
+					? (data.new_table->rows_left_out ? data.new_table : data.old_table)->reason +
+						  "; no change of the partitions not here in both states, or rebuilt, merged, split or "
+						  "switched since, is "
+						  "listed"
+					: "some of its pages are, or may be, in " + unknown +
+						  ", which the backup leaves out: a value stored off row changed there alone is not listed";
+			if (mode == FuzzyMode::Error) {
+				throw InvalidInputException("%s: %s.%s: %s (fuzzy := 'error'; under 'warn' the others are compared)",
+											data.function, data.new_table->schema_name, data.new_table->name, why);
+			}
+			DUCKDB_LOG_WARNING(context, "%s: %s.%s: %s", data.function, data.new_table->schema_name,
+							   data.new_table->name, why);
+		}
+		state->new_side = make_uniq<ChangeSide>(
+			MakeSide(context, data.states.new_catalog, *data.new_table, data.new_stage, new_own, left_out));
 		if (old_read) {
 			state->old_side = make_uniq<ChangeSide>(
-				MakeSide(context, data.states.old_catalog, *data.old_table, data.old_stage, old_own));
+				MakeSide(context, data.states.old_catalog, *data.old_table, data.old_stage, old_own, left_out));
 		}
 		// Spec 089 PR 1c (D3): the rowsets read whole, their owners in the whole models (a switch out to a table an
 		// ATTACH's filters leave out is one too), as schema_changes reports them; the TRUNCATEs the logs between the
@@ -950,10 +972,11 @@ void StageChanges(ClientContext &context, const TableChangesBindData &data, Tabl
 	stager.FinalizeChunk();
 	global.type_warnings.Say(context, data.function, stager.TypeNotes());
 	if (stager.UnreadableValues() > 0 && !global.unread_file_warned.exchange(true)) {
-		DUCKDB_LOG_WARNING(context,
-						   "%s: %s.%s: a FILESTREAM value of a changed row is NULL, the row listed: %s (further such "
-						   "values are NULL without another WARNING; fuzzy := 'error' refuses the call)",
-						   data.function, data.schema, data.table, stager.FirstUnreadable().c_str());
+		DUCKDB_LOG_WARNING(
+			context,
+			"%s: %s.%s: a value of a changed row stored outside it is NULL, the row listed: %s (further such "
+			"values are NULL without another WARNING; fuzzy := 'error' refuses the call)",
+			data.function, data.schema, data.table, stager.FirstUnreadable().c_str());
 	}
 	if (old_side) {
 		CastOldValues(context, data, local, output, count);

@@ -988,6 +988,12 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 	for (size_t p = 0; p < data.entry->partitions.size(); p++) {
 		const CatalogPartition &cp = data.entry->partitions[p];
 		bool found = false;
+		if (!cp.left_out.empty()) {
+			for (size_t ip = 0; ip < index.partitions.size(); ip++) {
+				listed[ip] = listed[ip] || index.partitions[ip].partition_number == cp.partition_number;
+			}
+			continue;  // not in the backup: said once, at init
+		}
 		for (size_t ip = 0; ip < index.partitions.size(); ip++) {
 			if (index.partitions[ip].partition_number != cp.partition_number) {
 				continue;
@@ -1464,6 +1470,20 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 							FuzzyModeOf(context, data.fuzzy, data.function.c_str()), data.function.c_str(),
 							not_recovered);
 	}
+	if (data.entry->rows_left_out) {
+		const FuzzyMode mode = FuzzyModeOf(context, data.fuzzy, data.function.c_str());
+		if (mode == FuzzyMode::Error) {
+			throw InvalidInputException("%s: %s.%s: %s (fuzzy := 'error'; under 'warn' what the backup has is read)",
+										data.function, data.schema, data.table, data.entry->reason);
+		}
+		// Rows not here are said at once; a page or a value not here when one is met.
+		const auto &parts = data.entry->partitions;
+		if (mode == FuzzyMode::Warn &&
+			std::any_of(parts.begin(), parts.end(), [](const CatalogPartition &p) { return !p.left_out.empty(); })) {
+			DUCKDB_LOG_WARNING(context, "%s: %s.%s: %s", data.function.c_str(), data.schema, data.table,
+							   data.entry->reason);
+		}
+	}
 	auto state = make_uniq<ScanGlobalState>();
 	std::vector<int32_t> &staged = state->staged;
 	for (idx_t c = 0; c < input.column_ids.size(); c++) {
@@ -1725,6 +1745,10 @@ void PassOverPending(ClientContext &context, const ScanBindData &data, const Sca
 //! Under global.claim: the next partition to cut units from, its pages listed (BuildPartition); false when none is
 //! left.
 bool NextPartitionLocked(const ScanBindData &data, ScanGlobalState &global) {
+	while (global.next_partition < data.entry->partitions.size() &&
+		   !data.entry->partitions[global.next_partition].left_out.empty()) {
+		global.next_partition++;  // not in the backup: said once, at init
+	}
 	if (global.next_partition >= data.entry->partitions.size()) {
 		return false;
 	}

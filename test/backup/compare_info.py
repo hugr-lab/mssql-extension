@@ -31,9 +31,9 @@ import os
 import subprocess
 import sys
 
-# 4 / 6: a file or filegroup backup and its differential (one that leaves data files out); a partial
-# backup (7 / 8) is not told apart from them yet.
-BACKUP_TYPES = {"1": "full", "5": "differential", "2": "log", "4": "file", "6": "file differential"}
+# 4 / 6: a file or filegroup backup and its differential; 7 / 8: a partial one's (spec 101 E11).
+BACKUP_TYPES = {"1": "full", "5": "differential", "2": "log", "4": "file", "6": "file differential",
+                "7": "partial", "8": "partial differential"}
 # Not located yet (spec 085): must be NULL.
 UNLOCATED = ["page_count"]
 # Returned, and compared with nothing, for the reason given.

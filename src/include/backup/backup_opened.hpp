@@ -224,6 +224,8 @@ struct OpenPagesOptions {
 	const PageIndex *base = nullptr;
 	//! And its files (OpenedPages::files), set with it.
 	const FileStreams *base_files = nullptr;
+	//! And its allocation, set with it: a data file it leaves out (spec 101 E11) is left out of a log version too.
+	const AllocationMap *base_allocation = nullptr;
 	//! Spec 090 C2a: a log backup's data section over `base` -- the version before it on a log version's path --, as
 	//! a differential's pages are over its full's: under BULK_LOGGED the extents its bulk operations changed, as the
 	//! log backup copied them, and their GAM intervals' allocation pages (spec 090 D12, measured on bulk_logged).

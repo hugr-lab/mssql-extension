@@ -24,6 +24,8 @@ static constexpr size_t SCIN_TYPE_AT = 87;
 static constexpr size_t SFIN_MIN = 202;
 static constexpr uint32_t SFIN_REMOVED = 0x20;
 static constexpr uint32_t SFIN_PRESENT = 0x4;
+static constexpr uint32_t SFIN_READ_ONLY = 0x40;
+static constexpr size_t SFIN_READ_ONLY_LSN_AT = 274;
 // Spec 087 D10: a TDE data file's DEK in its SFIN (DatabaseFile::tde).
 static constexpr size_t SFIN_TDE_AT = 452;
 
@@ -77,21 +79,22 @@ std::string MtfDate::ToString() const {
 std::vector<const DatabaseFile *> BackupSetHeader::AbsentDataFiles() const {
 	std::vector<const DatabaseFile *> absent;
 	for (const auto &f : files) {
-		if (f.type == 'D' && !f.present && !f.marked_removed) {
+		if (f.type != 'L' && !f.present && !f.marked_removed) {
 			absent.push_back(&f);
 		}
 	}
 	return absent;
 }
 
-std::string BackupSetHeader::NotWholeDatabase() const {
-	const auto absent = AbsentDataFiles();
-	if (absent.empty() || kind == BackupKind::Log) {
-		return std::string();
-	}
+static bool IsPartialLetter(char letter) {
+	return letter == 'P' || letter == 'Q';
+}
+
+//! "a partial backup: it carries p1 (PRIMARY), ..., not the database's other data files (...)".
+static std::string CarriedText(const BackupSetHeader &set) {
 	std::string carried, left_out;
-	for (const auto &f : files) {
-		if (f.type != 'D' || f.marked_removed) {
+	for (const auto &f : set.files) {
+		if (f.type == 'L' || f.marked_removed) {
 			continue;
 		}
 		std::string &list = f.present ? carried : left_out;
@@ -100,15 +103,35 @@ std::string BackupSetHeader::NotWholeDatabase() const {
 			(f.filegroup_name.empty() ? std::string("filegroup ") + std::to_string(f.filegroup_id) : f.filegroup_name) +
 			")";
 	}
-	return std::string("a ") + (kind == BackupKind::Differential ? "file differential" : "file") +
-		   " backup: it carries " + (carried.empty() ? std::string("no data file") : carried) +
-		   ", not the database's other data files (" + left_out +
-		   "), so it is no state of the whole database (a file, filegroup or partial backup is not read)";
+	return "a " + BackupTypeName(set) + " backup: it carries " +
+		   (carried.empty() ? std::string("no data file") : carried) + ", not the database's other data files (" +
+		   left_out + ")";
+}
+
+std::string BackupSetHeader::NotWholeDatabase() const {
+	if (kind == BackupKind::Log || AbsentDataFiles().empty()) {
+		return std::string();
+	}
+	return CarriedText(*this) + ", so it is no state of the whole database";
+}
+
+std::string BackupSetHeader::NoCatalog() const {
+	if (kind == BackupKind::Log) {
+		return std::string();
+	}
+	for (const DatabaseFile *f : AbsentDataFiles()) {
+		if (f->file_id == 1) {
+			return CarriedText(*this) + ": without the primary data file it holds no catalog of its tables";
+		}
+	}
+	return std::string();
 }
 
 std::string BackupTypeName(const BackupSetHeader &set) {
-	if (set.kind != BackupKind::Log && !set.AbsentDataFiles().empty()) {
-		return set.kind == BackupKind::Differential ? "file differential" : "file";
+	if (set.kind != BackupKind::Log && (IsPartialLetter(set.type_letter) || !set.AbsentDataFiles().empty() ||
+										set.type_letter == 'F' || set.type_letter == 'G')) {
+		const std::string name = IsPartialLetter(set.type_letter) ? "partial" : "file";
+		return set.kind == BackupKind::Differential ? name + " differential" : name;
 	}
 	return BackupKindName(set.kind);
 }
@@ -268,7 +291,8 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 			// The kind as the server records it. The streams tell it apart only while a log backup has no data
 			// stream, and one whose log holds bulk-logged changes carries their extents as one (E25: it read as a
 			// full). An unknown letter leaves the streams' kind.
-			switch (record.U8(SCIN_TYPE_AT)) {
+			set.type_letter = static_cast<char>(record.U8(SCIN_TYPE_AT));
+			switch (set.type_letter) {
 			case 'D':
 			case 'F':
 			case 'P':
@@ -286,6 +310,7 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 				set.kind_recorded = true;
 				break;
 			default:
+				set.type_letter = 0;
 				break;
 			}
 			set.server_version = record.U32(24);
@@ -320,7 +345,10 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 								 : (model & 0x04) ? RecoveryModel::BulkLogged
 												  : RecoveryModel::Full;
 			if (set.kind == BackupKind::Differential) {
-				set.differential_base_guid = ReadGuid(record, 200);
+				// +200 is the database's base (the last full's), which a file or partial differential (G, Q) is not
+				// over: theirs is at +272, beside its LSN (spec 101 E11; HEADERONLY's DifferentialBaseGUID).
+				const bool own = set.type_letter == 'G' || set.type_letter == 'Q';
+				set.differential_base_guid = ReadGuid(record, own ? 272 : 200);
 				set.differential_base_lsn = ReadLsn(record, 260);
 			}
 			scin = true;
@@ -351,6 +379,9 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 			f.max_size_bytes = record.U64(86);
 			f.create_lsn = ReadLsn(record, 138);
 			f.unique_id = ReadGuid(record, 186);
+			if ((record.U32(8) & SFIN_READ_ONLY) != 0 && length >= SFIN_READ_ONLY_LSN_AT + 10) {
+				f.read_only_lsn = ReadLsn(record, SFIN_READ_ONLY_LSN_AT);
+			}
 			// The DEK at +452 was measured on 2025 only (D10): a record that does not hold one in that form is
 			// read as naming none (review of 087), never refused -- the boot page names the DEK too (ApplyTde).
 			const uint32_t wrapped = length >= SFIN_TDE_AT + 28 ? record.U32(SFIN_TDE_AT + 24) : 0;

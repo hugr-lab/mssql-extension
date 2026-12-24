@@ -974,11 +974,11 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	if (set.kind == BackupKind::Log && !log_extents) {
 		throw FormatError("backup file \"" + first + "\" is a log backup: it holds no data pages to read");
 	}
-	const std::string partial = set.NotWholeDatabase();
-	if (!partial.empty()) {
-		// Its other files' pages are not in it, and the base's are of another time (a read/write
-		// filegroup is consistent with the rest of the database only through the log).
-		throw FormatError("backup file \"" + first + "\" is " + partial);
+	// Spec 101 E11: a backup that leaves data files out is read for what it carries (the model says which tables' rows
+	// are not in it), but not without the primary file's catalog.
+	const std::string no_catalog = set.NoCatalog();
+	if (!no_catalog.empty()) {
+		throw FormatError("backup file \"" + first + "\" is " + no_catalog);
 	}
 	if (set.kind == BackupKind::Differential && !options.base) {
 		// It lacks every page that did not change since its base, the catalog's among them (089 D5).
@@ -1037,7 +1037,21 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	index_options.mapper = BoundPassMapper(scan_options);
 	std::vector<uint16_t> data_files;
 	std::vector<uint16_t> marked_removed;
+	std::map<uint16_t, AllocationMap::LeftOutFile> left_out;
+	// A log backup lists them as present too: a version over a base without one has none of its earlier files.
+	std::vector<AllocationMap::LeftOutFile> containers_out;
+	if (log_extents && options.base_allocation) {
+		containers_out = options.base_allocation->ContainersLeftOut();
+	}
 	for (const auto &file : set.files) {
+		if (file.type == 'S' && !file.present && !file.marked_removed && !log_extents) {
+			AllocationMap::LeftOutFile out;
+			out.name = "container " + file.logical_name + " (filegroup " +
+					   (file.filegroup_name.empty() ? std::to_string(file.filegroup_id) : file.filegroup_name) + ")";
+			out.read_only_lsn = file.read_only_lsn;
+			out.filegroup_id = file.filegroup_id;
+			containers_out.push_back(std::move(out));
+		}
 		if (file.type != 'D') {
 			continue;
 		}
@@ -1045,6 +1059,27 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 		if (file.file_id == 0 || file.file_id > 32767) {
 			throw FormatError("backup file \"" + first + "\" lists data file \"" + file.logical_name + "\" with id " +
 							  std::to_string(file.file_id) + ", outside 1..32767");
+		}
+		// A log backup lists every file as present, whatever the backup its version starts from carries.
+		const bool base_lacks = log_extents && options.base_allocation &&
+								options.base_allocation->LeftOut(static_cast<uint16_t>(file.file_id));
+		if (!file.marked_removed && (log_extents ? base_lacks : !file.present)) {
+			auto &out = left_out[static_cast<uint16_t>(file.file_id)];
+			out.name = "data file " + file.logical_name + " (filegroup " +
+					   (file.filegroup_name.empty() ? std::to_string(file.filegroup_id) : file.filegroup_name) + ")";
+			out.read_only_lsn = file.read_only_lsn;
+			out.filegroup_id = file.filegroup_id;
+			for (const auto &other : set.files) {
+				const bool other_out =
+					other.file_id == file.file_id ||
+					(log_extents ? options.base_allocation->LeftOut(static_cast<uint16_t>(other.file_id)) != nullptr
+								 : !other.present);
+				if (other.type == 'D' && other.filegroup_id == file.filegroup_id && !other.marked_removed &&
+					!other_out) {
+					out.whole_filegroup = false;
+				}
+			}
+			continue;
 		}
 		(file.marked_removed ? marked_removed : data_files).push_back(static_cast<uint16_t>(file.file_id));
 	}
@@ -1096,6 +1131,8 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 			throw FormatError("the set lists no data file");
 		}
 		pages->allocation.reset(new AllocationMap(pages->index, data_files));
+		pages->allocation->LeaveOut(std::move(left_out));
+		pages->allocation->LeaveOutContainers(std::move(containers_out));
 	} catch (FormatError &e) {
 		// Name the backup, as the headers' stage does (a page or file id alone does not say which).
 		throw FormatError("backup file \"" + first + "\": " + e.what());
@@ -1253,6 +1290,7 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 			base_->EnsureTables(context, sweep);
 			options.base = &base_->Pages().index;
 			options.base_files = &base_->Pages().files;
+			options.base_allocation = base_->Pages().allocation.get();
 			options.log_extents = IsLogVersion();
 		}
 		const std::string path = headers_->Path(headers_->families.front()->file);

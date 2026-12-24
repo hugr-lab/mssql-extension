@@ -126,8 +126,8 @@ public:
 	void PendingValuesAsNull(bool on) {
 		pending_as_null_ = on;
 	}
-	//! PendingValuesAsNull for FILESTREAM values alone (UnreadableFileError): a change listing's, which a page not read
-	//! still refuses.
+	//! PendingValuesAsNull for FILESTREAM values and those in a data file the backup leaves out alone
+	//! (UnreadableFileError, LeftOutPageError): a change listing's, which a page not read still refuses.
 	void UnreadFilesAsNull(bool on) {
 		files_as_null_ = on;
 	}

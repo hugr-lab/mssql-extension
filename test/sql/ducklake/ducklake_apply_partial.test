@@ -1,0 +1,143 @@
+# name: test/sql/ducklake/ducklake_apply_partial.test
+# description: Spec 101 E11: a table some of whose rows a version's backup leaves out (a partial backup) is not applied, named, the lake's rows kept; a full after it applies it
+# group: [ducklake]
+#
+# test/data/backup/partial (test/backup/gen/partial.sql): pa_full whole, then pa_partial, its differential and a log
+# backup without the read-only fg_ro, then pa_full_3 whole at the log's end.
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+SET TimeZone = 'UTC';
+
+foreach f pa_full.bak pa_partial.bak pa_partial_diff.bak pa_log.trn pa_full_3.bak
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial/{f}')) TO '{TEST_DIR}/ap_{f}' (FORMAT blob);
+
+endloop
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/apply_partial.db' AS lake (DATA_PATH '{TEST_DIR}/apply_partial_files');
+
+statement ok
+ATTACH '{TEST_DIR}/ap_pa_full.bak' AS whole (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+FROM mssql_backup_apply('whole', 'lake');
+
+query IIII
+SELECT (SELECT count(*) FROM lake.dbo.t_part), (SELECT count(*) FROM lake.dbo.cs_part),
+    (SELECT count(v) FROM lake.dbo.t_lob_ro), (SELECT count(*) FROM lake.dbo.t_ro);
+----
+3000	3000	20	3000
+
+statement ok
+DETACH whole;
+
+# The partial history: what it carries whole is applied, the others keep the lake's rows.
+statement ok
+ATTACH '{TEST_DIR}/ap_pa_[pl]*' AS parts (TYPE mssql_backup, history true, recovery true);
+
+query I
+SELECT count(*) > 0 AND bool_and(tables_skipped::VARCHAR LIKE '%t_part%' AND tables_skipped::VARCHAR LIKE '%cs_part%' AND tables_skipped::VARCHAR LIKE '%t_lob_ro%'
+    AND tables_skipped::VARCHAR LIKE '%t_ro%')
+FROM mssql_backup_apply('parts', 'lake');
+----
+true
+
+query IIII
+SELECT (SELECT count(*) FROM lake.dbo.t_part), (SELECT count(*) FROM lake.dbo.cs_part),
+    (SELECT count(v) FROM lake.dbo.t_lob_ro), (SELECT count(*) FROM lake.dbo.t_ro);
+----
+3000	3000	20	3000
+
+query II
+SELECT count(*), count(*) FILTER (WHERE v = 'later') FROM lake.dbo.t_rw;
+----
+3020	50
+
+statement ok
+DETACH parts;
+
+# The whole full after them: every table is its rows.
+statement ok
+ATTACH '{TEST_DIR}/ap_pa_full_3.bak' AS last (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+FROM mssql_backup_apply('last', 'lake');
+
+foreach t t_primary t_rw t_ro t_part t_ix_ro cs_part cs_ro
+
+query I
+SELECT count(*) FROM ((SELECT id, v FROM lake.dbo.{t} EXCEPT ALL SELECT id, v FROM last.dbo.{t})
+    UNION ALL (SELECT id, v FROM last.dbo.{t} EXCEPT ALL SELECT id, v FROM lake.dbo.{t}));
+----
+0
+
+endloop
+
+query I
+SELECT count(*) FROM ((SELECT id, n, v FROM lake.dbo.t_lob_ro EXCEPT ALL SELECT id, n, v FROM last.dbo.t_lob_ro)
+    UNION ALL (SELECT id, n, v FROM last.dbo.t_lob_ro EXCEPT ALL SELECT id, n, v FROM lake.dbo.t_lob_ro));
+----
+0
+
+statement ok
+DETACH last;
+
+# One history of them all, from a partial backup of every file on: a table a version leaves out stays at the version the
+# lake holds and catches up at the full. 'strict' refuses none of it: a file left out is no failed recovery.
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial/pa_partial_ro.bak')) TO '{TEST_DIR}/aq_1.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial/pa_partial.bak')) TO '{TEST_DIR}/aq_2.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial/pa_partial_diff.bak')) TO '{TEST_DIR}/aq_3.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial/pa_log.trn')) TO '{TEST_DIR}/aq_4.trn' (FORMAT blob);
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial/pa_full_3.bak')) TO '{TEST_DIR}/aq_5.bak' (FORMAT blob);
+
+statement ok
+ATTACH '{TEST_DIR}/aq_*' AS every (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/apply_partial_every.db' AS lake_every (DATA_PATH '{TEST_DIR}/apply_partial_every_files');
+
+query II
+SELECT count(*), count(*) FILTER (WHERE tables_skipped::VARCHAR LIKE '%t_part%')
+FROM mssql_backup_apply('every', 'lake_every', unrecoverable := 'strict');
+----
+5	3
+
+foreach t t_primary t_rw t_ro t_part t_ix_ro cs_part cs_ro
+
+query I
+SELECT count(*) FROM ((SELECT id, v FROM lake_every.dbo.{t} EXCEPT ALL SELECT id, v FROM every.dbo.{t})
+    UNION ALL (SELECT id, v FROM every.dbo.{t} EXCEPT ALL SELECT id, v FROM lake_every.dbo.{t}));
+----
+0
+
+endloop
+
+query I
+SELECT count(*) FROM ((SELECT id, n, v FROM lake_every.dbo.t_lob_ro EXCEPT ALL SELECT id, n, v FROM every.dbo.t_lob_ro)
+    UNION ALL (SELECT id, n, v FROM every.dbo.t_lob_ro EXCEPT ALL SELECT id, n, v FROM lake_every.dbo.t_lob_ro));
+----
+0
