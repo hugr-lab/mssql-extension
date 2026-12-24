@@ -1362,8 +1362,9 @@ over all three (partitioned, rowstore and columnstore), and with their LOBs or a
   HEADERONLY's 4, 6, 7, 8. A partial backup that names the read-only filegroups too carries every file and is still `P`.
 - A file's SFIN flags (+8): 0x4 it is here (IsPresent), **0x40 it is read-only**; the LSN it is read-only since at **+274**
   (ReadOnlyLSN), 0 for a read-write file. A log backup's SFINs say every file is present.
-- A differential's base: SCIN +200 is the database's (its last full's), **+272** (LSN +260) this backup's own. They are
-  one for `I`; for `G` and `Q` they differ. We gave +200 for all.
+- A differential's base: SCIN +200 is the database's (its last full's), **+272** (LSN +260) this backup's own. They
+  differ for `G` and `Q`, and for an `I` whose files were backed up by themselves (not `COPY_ONLY`) after that full
+  (fixture `diff_base`; `RESTORE` refuses it over the full, 3136). +272 is read for all.
 - The server refuses a partial differential whose files have different bases (3006).
 
 **Decisions.**

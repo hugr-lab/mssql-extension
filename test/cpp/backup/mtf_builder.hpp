@@ -197,7 +197,7 @@ struct Options {
 	bool with_msda = true;
 	bool with_log = true;
 	uint8_t string_type = 2;
-	size_t scin_size = 300;
+	size_t scin_size = 320;
 	uint16_t sfgi_name_offset = 224;
 	uint16_t soft_filemark_units = 8;
 	//! Pad MSDA / MSTL / MSLS to 512 bytes, as a compressed container's data set needs (its
@@ -286,7 +286,7 @@ inline Bytes BuildImage(const Options &o) {
 	// The trailer MQCI: SCIN (fixed part 270+), SFGI PRIMARY, SFIN for one data file.
 	// Filled at full size, then cut to scin_size (a test of a short SCIN), so no field is
 	// written past the buffer.
-	Bytes scin(o.scin_size > 300 ? o.scin_size : 300, 0);
+	Bytes scin(o.scin_size > 320 ? o.scin_size : 320, 0);
 	PutTag(scin, 0, "SCIN");
 	PutLsn(scin, 32, 47, 400, 1);
 	PutLsn(scin, 42, 47, 480, 1);
@@ -306,16 +306,17 @@ inline Bytes BuildImage(const Options &o) {
 	scin[87] = o.type_letter;
 	scin[244] = 0x08;
 	PutLsn(scin, 260, 46, 100, 1);
+	PutGuid(scin, 272, 0x68);
 	{
 		// DatabaseName and ServerName: descriptors at +104 / +108, the strings past the fixed part.
 		Bytes db = Utf16("salesdb");
 		Bytes server = Utf16("srv1");
 		Put16(scin, 104, static_cast<uint16_t>(db.size()));
-		Put16(scin, 106, 272);
-		std::memcpy(&scin[272], db.data(), db.size());
+		Put16(scin, 106, 288);
+		std::memcpy(&scin[288], db.data(), db.size());
 		Put16(scin, 108, static_cast<uint16_t>(server.size()));
-		Put16(scin, 110, static_cast<uint16_t>(272 + db.size()));
-		std::memcpy(&scin[272 + db.size()], server.data(), server.size());
+		Put16(scin, 110, static_cast<uint16_t>(288 + db.size()));
+		std::memcpy(&scin[288 + db.size()], server.data(), server.size());
 	}
 	scin.resize(o.scin_size);
 	Put32(scin, 4, static_cast<uint32_t>(scin.size()));

@@ -138,8 +138,8 @@ int main() {
 		MemoryAccess file("diff.bak", image.data(), image.size());
 		auto set = ReadBackupSet(file, WalkMtf(file));
 		Check(set.kind == BackupKind::Differential && set.differential_base_lsn.ToDecimal() == "46000000010000001" &&
-				  !set.differential_base_guid.IsZero(),
-			  "a differential reports its base from SCIN +260 / +200");
+				  set.differential_base_guid.ToString() == "6b6a6968-6d6c-6f6e-7071-727374757677",
+			  "a differential reports its own base, SCIN +260 / +272, not the last full's (+200)");
 	}
 	{
 		Options o;
