@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include "backup/backup_apply_target.hpp"
+
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/connection.hpp"
 
@@ -65,11 +67,14 @@ public:
 	//! The schemas, quoted with their database, that may hold the `ducklake_*` tables of `lake`: of the database
 	//! DuckLake attached for its metadata, which no listing shows (unless METADATA_CATALOG named it: then the lake's
 	//! path tells it).
-	std::vector<std::string> LakeMetadataSchemas(const std::string &lake);
+	std::vector<std::string> LakeMetadataSchemas(const LakeTarget &lake);
 
-	//! The tables of `lake`, and its views when asked for, by schema and name, as the open transaction sees them. Those
-	//! of its root schemas only: a listing gives a nested schema's last name, `crm.dbo.t` as `dbo.t`.
-	std::set<std::pair<std::string, std::string>> LakeNames(const std::string &lake, bool views);
+	//! The tables an import into `lake` can meet, and the views when asked for, by schema and name, as the open
+	//! transaction sees them: those of the schemas right under its parent, or of the lake's root schemas. By the
+	//! schemas' own parents: a listing (duckdb_tables) gives a nested schema's last name, `crm.dbo.t` as `dbo.t`, and
+	//! what tells them apart, duckdb_schemas(), lists every attached catalog. `schema`: that schema's alone.
+	std::set<std::pair<std::string, std::string>> LakeNames(const LakeTarget &lake, bool views,
+															const std::string &schema = std::string());
 
 	void Begin();
 	void Commit();

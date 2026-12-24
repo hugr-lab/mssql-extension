@@ -92,6 +92,14 @@ std::string RequireLake(ClientContext &context, const char *function, const std:
 	if (writes && db->IsReadOnly()) {
 		throw InvalidInputException("%s: the DuckLake %s is attached read-only", function, name);
 	}
+	// The format's first version with schemas within schemas.
+	if (!db->GetCatalog().SupportsNestedSchemas()) {
+		throw InvalidInputException(
+			"%s: the DuckLake %s is of format 1.0; the import needs 1.1 or later: attach it with AUTOMATIC_MIGRATION "
+			"true, "
+			"which upgrades it for good, or import into a new one",
+			function, name);
+	}
 	return db->GetName().GetIdentifierName();
 }
 
@@ -100,39 +108,6 @@ std::string StringArgument(const Value &value, const char *function, const char 
 		throw InvalidInputException("%s: the %s is NULL", function, what);
 	}
 	return value.ToString();
-}
-
-//! A JSON string literal.
-std::string JsonString(const std::string &text) {
-	std::string out = "\"";
-	for (const unsigned char c : text) {
-		switch (c) {
-		case '"':
-			out += "\\\"";
-			break;
-		case '\\':
-			out += "\\\\";
-			break;
-		case '\n':
-			out += "\\n";
-			break;
-		case '\r':
-			out += "\\r";
-			break;
-		case '\t':
-			out += "\\t";
-			break;
-		default:
-			if (c < 0x20) {
-				char buffer[8];
-				snprintf(buffer, sizeof(buffer), "\\u%04x", c);
-				out += buffer;
-			} else {
-				out += static_cast<char>(c);
-			}
-		}
-	}
-	return out + "\"";
 }
 
 //! A value of mssql_backup_snapshots as JSON: NULL null, a boolean as one, a list an array of its values' text, any
@@ -155,17 +130,18 @@ std::string JsonValue(const Value &value) {
 	return JsonString(value.ToString());
 }
 
-std::string ExtraInfoPrefix(const std::string &backup_set) {
-	return "{\"backup_set_guid\":" + JsonString(backup_set);
+//! What a step's extra_info goes on with after LakeTarget::ExtraInfoStart.
+std::string StepInfo(const std::string &backup_set) {
+	return "\"backup_set_guid\":" + JsonString(backup_set);
 }
 
 //! The step's commit: its author, a message naming the version, and files-as-base's JSON in extra_info -- Q's
 //! mssql_backup_snapshots values (`row`, SnapshotColumns()' order, backup_set_guid first: mssql_backup_lake_snapshot
 //! finds a version's commit by that prefix), P and how Q follows it, the tables read as the backup copied them.
-std::string CommitMessageSql(const std::string &lake, const SourceVersion &q, const std::vector<Value> &row,
+std::string CommitMessageSql(const LakeTarget &lake, const SourceVersion &q, const std::vector<Value> &row,
 							 const PlannedStep &step, const StepReadings &readings) {
 	const auto &columns = SnapshotColumns();
-	std::string extra = "{";
+	std::string extra = lake.ExtraInfoStart();
 	for (size_t i = 0; i < columns.size(); i++) {
 		extra += (i ? "," : "") + JsonString(columns[i]) + ":" + JsonValue(row[i]);
 	}
@@ -190,8 +166,8 @@ std::string CommitMessageSql(const std::string &lake, const SourceVersion &q, co
 	extra += "}";
 	const auto message =
 		StringUtil::Format("%s version %lld, backup set %s", q.kind, static_cast<long long>(q.number), q.backup_set);
-	return "CALL ducklake_set_commit_message(" + SQLString::ToString(lake) + ", " + SQLString::ToString(APPLY_AUTHOR) +
-		   ", " + SQLString::ToString(message) + ", extra_info => " + SQLString::ToString(extra) + ")";
+	return "CALL ducklake_set_commit_message(" + lake.Literal() + ", " + SQLString::ToString(APPLY_AUTHOR) + ", " +
+		   SQLString::ToString(message) + ", extra_info => " + SQLString::ToString(extra) + ")";
 }
 
 //! Another writer's change to the registry (D13): a row written, or its columns changed.
@@ -207,11 +183,13 @@ struct ForeignWrite {
 //! write that committed while that step ran is below its commit and above its check. Snapshots expired since (a
 //! CHECKPOINT's expiry) are gone from the log: the range starts at the oldest one left, and what they wrote is not
 //! seen.
-std::vector<ForeignWrite> RegistryForeignWrites(ApplySession &session, const std::string &lake, int64_t from,
+std::vector<ForeignWrite> RegistryForeignWrites(ApplySession &session, const LakeTarget &lake, int64_t from,
 												int64_t through) {
 	std::vector<ForeignWrite> writes;
-	const auto lake_literal = SQLString::ToString(lake);
+	const auto lake_literal = lake.Literal();
 	const auto author = SQLString::ToString(APPLY_AUTHOR);
+	const auto schema = SQLString::ToString(lake.SchemaPath(REGISTRY_SCHEMA));
+	const auto label = "the registry's " + lake.SchemaLabel(REGISTRY_SCHEMA) + ".";
 	const auto range =
 		" WHERE snapshot_id > " + std::to_string(from) + " AND snapshot_id <= " + std::to_string(through);
 	const auto first = session.Query("SELECT min(snapshot_id) FROM ducklake_snapshots(" + lake_literal + ")" + range);
@@ -219,13 +197,14 @@ std::vector<ForeignWrite> RegistryForeignWrites(ApplySession &session, const std
 	if (any) {
 		// The registry's schema or a table of it made by another writer: dropped and made again, or another table
 		// renamed into it -- its rows and columns may look as the applier left them.
+		const auto entry = LakeTarget::Folded("entry");
+		const auto own = LakeTarget::Folded(schema);
 		const auto made = session.Query(
 			"SELECT snapshot_id, author, entry FROM (SELECT snapshot_id, author, unnest(list_concat(coalesce("
 			"changes['schemas_created'], []), coalesce(changes['tables_created'], []))) AS entry FROM "
 			"ducklake_snapshots(" +
-			lake_literal + ")" + range + " AND author IS DISTINCT FROM " + author +
-			") WHERE entry = " + SQLString::ToString(REGISTRY_SCHEMA) + " OR starts_with(entry, " +
-			SQLString::ToString(std::string(REGISTRY_SCHEMA) + ".") + ") ORDER BY 1");
+			lake_literal + ")" + range + " AND author IS DISTINCT FROM " + author + ") WHERE " + entry + " = " + own +
+			" OR starts_with(" + entry + ", " + own + " || '.') ORDER BY 1");
 		for (size_t i = 0; i < made.size(); i++) {
 			ForeignWrite w;
 			w.snapshot = made[i][0].GetValue<int64_t>();
@@ -238,16 +217,16 @@ std::vector<ForeignWrite> RegistryForeignWrites(ApplySession &session, const std
 	for (const auto &table : RegistryLayout()) {
 		if (any) {
 			// The rows ducklake_table_changes lists: a flush or a compaction lists the table and changes no row.
-			const auto rows = session.Query(
-				"SELECT DISTINCT c.snapshot_id, s.author FROM ducklake_table_changes(" + lake_literal + ", " +
-				SQLString::ToString(REGISTRY_SCHEMA) + ", " + SQLString::ToString(table.table) + ", " +
-				first[0][0].ToString() + ", " + std::to_string(through) + ") c JOIN ducklake_snapshots(" +
-				lake_literal + ") s USING (snapshot_id) WHERE s.author IS DISTINCT FROM " + author + " ORDER BY 1");
+			const auto rows =
+				session.Query("SELECT DISTINCT c.snapshot_id, s.author FROM ducklake_table_changes(" + lake_literal +
+							  ", " + schema + ", " + SQLString::ToString(table.table) + ", " + first[0][0].ToString() +
+							  ", " + std::to_string(through) + ") c JOIN ducklake_snapshots(" + lake_literal +
+							  ") s USING (snapshot_id) WHERE s.author IS DISTINCT FROM " + author + " ORDER BY 1");
 			for (size_t i = 0; i < rows.size(); i++) {
 				ForeignWrite w;
 				w.snapshot = rows[i][0].GetValue<int64_t>();
 				w.author = rows[i][1].IsNull() ? std::string() : rows[i][1].ToString();
-				w.table = "the registry's " + std::string(REGISTRY_SCHEMA) + "." + table.table;
+				w.table = label + table.table;
 				w.kind = "rows";
 				writes.push_back(std::move(w));
 			}
@@ -265,7 +244,7 @@ std::vector<ForeignWrite> RegistryForeignWrites(ApplySession &session, const std
 		}
 		if (!same) {
 			ForeignWrite w;
-			w.table = "the registry's table " + std::string(REGISTRY_SCHEMA) + "." + table.table;
+			w.table = "the registry's table " + lake.SchemaLabel(REGISTRY_SCHEMA) + "." + table.table;
 			w.kind = "columns";
 			writes.push_back(std::move(w));
 		}
@@ -278,11 +257,11 @@ std::vector<ForeignWrite> RegistryForeignWrites(ApplySession &session, const std
 //! types, nullability); a table gone from the lake is refused whatever the policy (the step would fail on it). Only the
 //! tables those snapshots touch are read: their changes name tables by id, mapped to names through
 //! ducklake_table_info (a name of another schema costs a check, never a miss).
-std::vector<ForeignWrite> ImportedForeignWrites(ApplySession &session, const std::string &lake,
+std::vector<ForeignWrite> ImportedForeignWrites(ApplySession &session, const LakeTarget &lake,
 												const std::vector<RegisteredTable> &registered, int64_t from,
 												int64_t through) {
 	std::vector<ForeignWrite> writes;
-	const auto lake_literal = SQLString::ToString(lake);
+	const auto lake_literal = lake.Literal();
 	const auto present = session.LakeNames(lake, false);
 	for (const auto &t : registered) {
 		if (t.InLake() && !present.count({t.lake_schema, t.lake_table})) {
@@ -290,20 +269,20 @@ std::vector<ForeignWrite> ImportedForeignWrites(ApplySession &session, const std
 				"%s: the lake table %s.%s, which the registry follows (source table %s.%s), is gone: dropped or "
 				"renamed "
 				"by another writer (spec 089 D13); put it back",
-				APPLY, t.lake_schema, t.lake_table, t.schema_name, t.table_name);
+				APPLY, lake.SchemaLabel(t.lake_schema), t.lake_table, t.schema_name, t.table_name);
 		}
 		if (t.InLake() && t.history.Exists() && !present.count({t.lake_schema, t.history.lake_table})) {
 			throw InvalidInputException(
 				"%s: the history %s.%s of table %s.%s is gone: dropped or renamed by another writer (spec 089 D13); "
 				"put "
 				"it back",
-				APPLY, t.lake_schema, t.history.lake_table, t.schema_name, t.table_name);
+				APPLY, lake.SchemaLabel(t.lake_schema), t.history.lake_table, t.schema_name, t.table_name);
 		}
 	}
 	// No imported table is older than the applier's first commit (a table's load): what other writers did before it
 	// is the lake's own history, not a write to a table the registry follows.
-	const auto own = session.Query("SELECT min(snapshot_id) FROM ducklake_snapshots(" + lake_literal +
-								   ") WHERE author = " + SQLString::ToString(APPLY_AUTHOR));
+	const auto own = session.Query("SELECT min(snapshot_id) FROM ducklake_snapshots(" + lake_literal + ") WHERE " +
+								   lake.IsOwnCommit());
 	if (own[0][0].IsNull()) {
 		return writes;
 	}
@@ -334,8 +313,9 @@ std::vector<ForeignWrite> ImportedForeignWrites(ApplySession &session, const std
 										 "unnest(coalesce(changes['tables_created'], [])) AS entry FROM "
 										 "ducklake_snapshots(" +
 										 lake_literal + ")" + range + ") ORDER BY snapshot_id")) {
-		created.emplace(row[2].ToString(), std::make_pair(row[0].GetValue<int64_t>(),
-														  row[1].IsNull() ? std::string() : row[1].ToString()));
+		created.emplace(
+			StringUtil::Lower(row[2].ToString()),
+			std::make_pair(row[0].GetValue<int64_t>(), row[1].IsNull() ? std::string() : row[1].ToString()));
 	}
 	std::set<std::string> touched_names;
 	if (!touched_ids.empty()) {
@@ -348,11 +328,12 @@ std::vector<ForeignWrite> ImportedForeignWrites(ApplySession &session, const std
 	}
 	auto check = [&](const std::string &lake_schema, const std::string &lake_table,
 					 const std::function<std::vector<std::pair<std::string, std::string>>()> &columns_of) {
-		const auto name = lake_schema + "." + lake_table;
+		const auto name = lake.SchemaLabel(lake_schema) + "." + lake_table;
 		const auto label = "the lake table " + name;
-		auto made = created.find(SQLIdentifier::ToString(lake_schema) + "." + SQLIdentifier::ToString(lake_table));
+		auto made =
+			created.find(StringUtil::Lower(lake.SchemaPath(lake_schema) + "." + SQLIdentifier::ToString(lake_table)));
 		if (made == created.end()) {
-			made = created.find(name);
+			made = created.find(StringUtil::Lower(name));
 		}
 		if (made != created.end()) {
 			ForeignWrite w;
@@ -365,12 +346,12 @@ std::vector<ForeignWrite> ImportedForeignWrites(ApplySession &session, const std
 		if (!touched_names.count(lake_table)) {
 			return;
 		}
-		const auto rows =
-			session.Query("SELECT DISTINCT c.snapshot_id, s.author FROM ducklake_table_changes(" + lake_literal + ", " +
-						  SQLString::ToString(lake_schema) + ", " + SQLString::ToString(lake_table) + ", " +
-						  std::to_string(first) + ", " + std::to_string(through) + ") c JOIN ducklake_snapshots(" +
-						  lake_literal + ") s USING (snapshot_id) WHERE s.author IS DISTINCT FROM " +
-						  SQLString::ToString(APPLY_AUTHOR) + " ORDER BY 1");
+		const auto rows = session.Query("SELECT DISTINCT c.snapshot_id, s.author FROM ducklake_table_changes(" +
+										lake_literal + ", " + SQLString::ToString(lake.SchemaPath(lake_schema)) + ", " +
+										SQLString::ToString(lake_table) + ", " + std::to_string(first) + ", " +
+										std::to_string(through) + ") c JOIN ducklake_snapshots(" + lake_literal +
+										") s USING (snapshot_id) WHERE s.author IS DISTINCT FROM " +
+										SQLString::ToString(APPLY_AUTHOR) + " ORDER BY 1");
 		for (const auto &row : rows) {
 			ForeignWrite w;
 			w.snapshot = row[0].GetValue<int64_t>();
@@ -432,7 +413,7 @@ enum class ForeignPolicy { REFUSE, IGNORE };
 
 struct ApplyBindData : public TableFunctionData {
 	std::string source;
-	std::string lake;
+	LakeTarget lake;
 	StepOptions options;
 	bool refresh = true;
 	int64_t conflict_retries = 3;
@@ -578,12 +559,32 @@ std::vector<std::string> Patterns(const Value &value, const char *function, cons
 	return patterns;
 }
 
+//! `parent_schema`: one name of a schema at the lake's root; empty when it is not given.
+std::string ParentSchema(const Value &value, const char *function) {
+	if (value.IsNull()) {
+		return std::string();
+	}
+	const auto name = value.ToString();
+	if (name.empty()) {
+		throw InvalidInputException("%s: parent_schema is empty: leave it out to import at the lake's root", function);
+	}
+	if (StringUtil::CIEquals(name, REGISTRY_SCHEMA)) {
+		throw InvalidInputException("%s: parent_schema is %s, the name of an import's own registry", function, name);
+	}
+	return name;
+}
+
+std::string ParentSchemaOf(const TableFunctionBindInput &input, const char *function) {
+	const auto given = input.named_parameters.find("parent_schema");
+	return given == input.named_parameters.end() ? std::string() : ParentSchema(given->second, function);
+}
+
 unique_ptr<FunctionData> BindApply(ClientContext &context, TableFunctionBindInput &input,
 								   vector<LogicalType> &return_types, vector<Identifier> &names, bool plan_function) {
 	const char *function = plan_function ? APPLY_PLAN : APPLY;
 	auto data = make_uniq<ApplyBindData>();
 	data->source = StringArgument(input.inputs[0], function, "source");
-	data->lake = StringArgument(input.inputs[1], function, "target");
+	data->lake.catalog = StringArgument(input.inputs[1], function, "target");
 	data->plan_only = plan_function;
 	for (const auto &kv : input.named_parameters) {
 		const auto name = kv.first.GetIdentifierName();
@@ -612,6 +613,8 @@ unique_ptr<FunctionData> BindApply(ClientContext &context, TableFunctionBindInpu
 												kv.second.ToString());
 				}
 			}
+		} else if (name == "parent_schema") {
+			data->lake.parent = ParentSchema(kv.second, function);
 		} else if (name == "dry_run") {
 			data->plan_only = data->plan_only || (!kv.second.IsNull() && kv.second.GetValue<bool>());
 		} else if (name == "tables" || name == "schemas") {
@@ -714,7 +717,7 @@ unique_ptr<FunctionData> BindApply(ClientContext &context, TableFunctionBindInpu
 			function);
 	}
 	data->source = RequireSource(context, function, data->source);
-	data->lake = RequireLake(context, function, data->lake, !data->plan_only);
+	data->lake.catalog = RequireLake(context, function, data->lake.catalog, !data->plan_only);
 	for (const auto &column : data->plan_only ? PlanColumns() : ApplyColumns()) {
 		names.emplace_back(column.first);
 		return_types.push_back(column.second);
@@ -779,21 +782,35 @@ void RequireUsableRegistry(ApplySession &session, const ApplyBindData &bind, con
 		throw InvalidInputException(
 			"%s: the lake's registry (schema %s) is of layout %lld, made by an earlier build; this one reads layout "
 			"%lld: apply into another lake",
-			APPLY, REGISTRY_SCHEMA, static_cast<long long>(registry.version), static_cast<long long>(REGISTRY_VERSION));
+			APPLY, bind.lake.SchemaLabel(REGISTRY_SCHEMA), static_cast<long long>(registry.version),
+			static_cast<long long>(REGISTRY_VERSION));
 	}
 	if (registry.exists) {
 		throw InvalidInputException(
 			"%s: the lake's registry (schema %s) lacks a table of imports, config, tables, columns, history_columns, "
 			"views: it was "
 			"dropped or renamed (or made by a build before spec 089 PR 2c); put it back, or apply into another lake",
-			APPLY, REGISTRY_SCHEMA);
+			APPLY, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
 	}
 	if (HasApplierSnapshots(session, bind.lake)) {
 		throw InvalidInputException(
 			"%s: the lake holds snapshots mssql_backup_apply committed, but no registry (schema %s): it was dropped or "
 			"renamed. The applier does not make it again over a lake it applied (every version would be applied from "
 			"the first); put it back, or apply into another lake",
-			APPLY, REGISTRY_SCHEMA);
+			APPLY, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
+	}
+	if (bind.lake.parent.empty()) {
+		// A call that forgets its import's parent would make a second import, unseen.
+		const auto parents = session.Query("SELECT string_agg(DISTINCT p, ', ' ORDER BY p) FROM (SELECT " +
+										   LakeTarget::ParentOfCommit("commit_extra_info") +
+										   " AS p FROM ducklake_snapshots(" + bind.lake.Literal() +
+										   ") WHERE author = " + SQLString::ToString(APPLY_AUTHOR) + ") WHERE p <> ''");
+		if (!parents[0][0].IsNull()) {
+			session.Warn(StringUtil::Format(
+				"%s: the lake holds imports under a parent_schema (%s); this call, which gives none, starts another "
+				"at the lake's root",
+				APPLY, parents[0][0].ToString()));
+		}
 	}
 }
 
@@ -847,6 +864,8 @@ struct TableLoad {
 	std::vector<std::string> sql;
 	//! Said once it committed: the step after it may not.
 	std::vector<std::string> warnings;
+	//! The lake table schema_only made that this fills, quoted; empty: the load makes its own.
+	std::string into_empty;
 };
 
 //! What a step does to the tables (PR 2b, mirror): the loads committed before it, then its own statements.
@@ -869,6 +888,8 @@ struct StepWork {
 	bool resets_loaded = false;
 	//! A load is into a table schema_only made, which another writer may have changed since.
 	bool loads_into_empty = false;
+	//! Such tables the step's own statements fill, quoted: looked at again in the step's transaction.
+	std::vector<std::string> filled_in_step;
 	//! The registry's tables once the step committed: the next step of a plan starts from them.
 	std::vector<RegisteredTable> after;
 	//! The source's views at Q, the registry's `views` once the step committed.
@@ -1148,17 +1169,17 @@ std::vector<std::string> TableLoadStatements(const ApplyBindData &bind, int64_t 
 
 //! DuckLake's target_file_size for a table of `schema` made now, as DuckLake reads it (GetTargetFileSize): the setting,
 //! else the lake's option, else its default.
-idx_t TargetFileSize(ApplySession &session, const std::string &lake, const std::string &schema) {
+idx_t TargetFileSize(ApplySession &session, const LakeTarget &lake, const std::string &schema) {
 	constexpr idx_t DUCKLAKE_DEFAULT = 1ULL << 29;
 	// Not current_setting: with extension autoloading off it refuses a setting that has no value.
 	const auto rows = session.Query(
 		"SELECT coalesce((SELECT nullif(nullif(value, ''), 'NULL') FROM duckdb_settings() WHERE name = "
 		"'ducklake_target_file_size'), (SELECT value FROM "
 		"ducklake_options(" +
-		SQLString::ToString(lake) +
-		") WHERE option_name = 'target_file_size' AND (scope = 'GLOBAL' OR (scope = 'SCHEMA' " +
-		"AND lower(scope_entry) = lower(" + SQLString::ToString(schema) +
-		"))) ORDER BY scope = 'SCHEMA' DESC LIMIT 1))");
+		lake.Literal() + ") WHERE option_name = 'target_file_size' AND (scope = 'GLOBAL' OR (scope = 'SCHEMA' " +
+		"AND " + LakeTarget::Folded("scope_entry") + " = " +
+		LakeTarget::Folded(SQLString::ToString(lake.SchemaPath(schema))) +
+		")) ORDER BY scope = 'SCHEMA' DESC LIMIT 1))");
 	if (rows[0][0].IsNull()) {
 		return DUCKLAKE_DEFAULT;
 	}
@@ -1375,6 +1396,15 @@ bool CallSetsLayout(const ApplyBindData &bind, const RegisteredTable &registered
 	const auto call = by_call.find(StringUtil::Lower(name));
 	return registered.IsEmpty() && call != by_call.end() && !LayoutGiven(registered.layout_reason, sorting) &&
 		   !SameLayout(call->second, sorting ? registered.sorting : registered.partitioning, sorting);
+}
+
+//! The registry's record of a table's layout.
+std::string LayoutSql(const LakeTarget &lake, int32_t object_id, const std::string &sorting,
+					  const std::string &partitioning, const std::string &reason) {
+	auto nullable = [](const std::string &text) { return text.empty() ? "NULL" : SQLString::ToString(text); };
+	return "UPDATE " + RegistryTable(lake, "tables") + " SET sorting = " + nullable(sorting) +
+		   ", partitioning = " + nullable(partitioning) + ", layout_reason = " + nullable(reason) +
+		   " WHERE object_id = " + std::to_string(object_id);
 }
 
 //! Said of a call's sorting / partitioning that an empty table does not take: `table`, settled, keeps the lake's.
@@ -1888,7 +1918,7 @@ void RequireModesApplied(ApplySession &session, const ApplyBindData &bind, Apply
 	state.rules = RulesOf(bind, state.registry);
 	state.histories = HistoriesOf(bind, state.registry);
 	state.histories_off = bind.histories_given && bind.histories.empty();
-	for (const auto &r : ReadRegisteredTables(session, bind.lake)) {
+	for (const auto &r : ReadRegisteredTables(session, bind.lake, false)) {
 		const auto name = QualifiedName(r.schema_name, r.table_name);
 		if (!r.InLake() || (bind.schema_only && r.IsEmpty())) {
 			continue;
@@ -1934,7 +1964,7 @@ void RequireModesApplied(ApplySession &session, const ApplyBindData &bind, Apply
 }
 
 //! Whether a registered table of an archive mode holds rows the source deleted.
-bool HoldsArchive(ApplySession &session, const std::string &lake, const RegisteredTable &r) {
+bool HoldsArchive(ApplySession &session, const LakeTarget &lake, const RegisteredTable &r) {
 	if (!r.mode.Archives()) {
 		return false;
 	}
@@ -1966,7 +1996,7 @@ bool HadTable(ApplySession &session, const std::string &source, int64_t version,
 	return rows[0][0].GetValue<int64_t>() > 0;
 }
 
-std::string SetModeSql(const std::string &lake, int32_t object_id, const TableMode &mode) {
+std::string SetModeSql(const LakeTarget &lake, int32_t object_id, const TableMode &mode) {
 	auto nullable = [](const std::string &text) { return text.empty() ? "NULL" : SQLString::ToString(text); };
 	return "UPDATE " + RegistryTable(lake, "tables") + " SET mode = " + SQLString::ToString(mode.mode) +
 		   ", retain_column = " + nullable(mode.retain_column) + ", retain_older_than = " + nullable(mode.older_than) +
@@ -1975,7 +2005,7 @@ std::string SetModeSql(const std::string &lake, int32_t object_id, const TableMo
 
 //! A table gone at the source given another archive mode (`m.mode`): recorded with it, and the archive's column added
 //! to one that mirrored, so later calls keep it. `gone`: the registry's table after the step.
-std::vector<std::string> KeepGoneSql(const std::string &lake, const TableMove &m, RegisteredTable &gone) {
+std::vector<std::string> KeepGoneSql(const LakeTarget &lake, const TableMove &m, RegisteredTable &gone) {
 	std::vector<std::string> sql;
 	const auto name = QualifiedName(gone.schema_name, gone.table_name);
 	const auto alter = "ALTER TABLE " + LakeTableName(lake, gone.lake_schema, gone.lake_table) + " ";
@@ -2020,7 +2050,7 @@ std::vector<std::string> KeepGoneSql(const std::string &lake, const TableMove &m
 }
 
 //! The names in the lake of tables and views the applier did not make, lower case.
-std::set<LakeName> ForeignNames(ApplySession &session, const std::string &lake,
+std::set<LakeName> ForeignNames(ApplySession &session, const LakeTarget &lake,
 								const std::vector<RegisteredTable> &registered) {
 	std::set<LakeName> names;
 	for (const auto &name : session.LakeNames(lake, true)) {
@@ -2039,20 +2069,24 @@ std::set<LakeName> ForeignNames(ApplySession &session, const std::string &lake,
 }
 
 //! A lake table is made or renamed under a name another writer's table or view has: refused by name.
-void RequireNameFree(const ApplyState &state, const std::string &source_name, const std::string &schema,
-					 const std::string &table) {
+void RequireNameFree(const ApplyState &state, const LakeTarget &lake, const std::string &source_name,
+					 const std::string &schema, const std::string &table) {
 	if (state.foreign_names.count({StringUtil::Lower(schema), StringUtil::Lower(table)})) {
 		throw InvalidInputException(
 			"%s: the lake has a table or view %s that the applier did not make, under the name table %s needs: drop or "
 			"rename it. To set up partitions, sort or options before the rows are loaded, let schema_only := true make "
 			"the empty tables, then ALTER those",
-			APPLY, QualifiedName(schema, table), source_name);
+			APPLY, QualifiedName(lake.SchemaLabel(schema), table), source_name);
 	}
 }
 
 //! Whether a table schema_only made has rows all the same: another writer's.
-bool HoldsRows(ApplySession &session, const std::string &lake, const RegisteredTable &r) {
-	return session.Query("SELECT 1 FROM " + LakeTableName(lake, r.lake_schema, r.lake_table) + " LIMIT 1").size() > 0;
+bool HoldsRows(ApplySession &session, const std::string &lake_table) {
+	return session.Query("SELECT 1 FROM " + lake_table + " LIMIT 1").size() > 0;
+}
+
+bool HoldsRows(ApplySession &session, const LakeTarget &lake, const RegisteredTable &r) {
+	return HoldsRows(session, LakeTableName(lake, r.lake_schema, r.lake_table));
 }
 
 void SetMode(SourceTable &t, const TableMode &mode, const std::string &archived_at) {
@@ -2518,11 +2552,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 	// A table that goes takes the layout the lake gave it along: the registry's, for the source's table back again.
 	auto keep_layout = [&](const RegisteredTable &r) {
 		if (LayoutGiven(r.layout_reason, true) || LayoutGiven(r.layout_reason, false)) {
-			auto nullable = [](const std::string &text) { return text.empty() ? "NULL" : SQLString::ToString(text); };
-			body.push_back({"UPDATE " + RegistryTable(bind.lake, "tables") + " SET sorting = " + nullable(r.sorting) +
-								", partitioning = " + nullable(r.partitioning) + ", layout_reason = " +
-								nullable(r.layout_reason) + " WHERE object_id = " + std::to_string(r.object_id),
-							""});
+			body.push_back({LayoutSql(bind.lake, r.object_id, r.sorting, r.partitioning, r.layout_reason), ""});
 		}
 	};
 	for (const auto &r : given_up) {
@@ -2783,7 +2813,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 			warn_of_lost(name, r, table);
 			WarnLayoutLeft(bind, r, table, work.warnings);
 			table.lake_table = m.lake_table;
-			RequireNameFree(state, name, table.schema_name, table.lake_table);
+			RequireNameFree(state, bind.lake, name, table.schema_name, table.lake_table);
 			drops.push_back({"DROP TABLE " + lake_name, ""});
 			names_freed.insert(lower_name(r.lake_schema, r.lake_table));
 			for (auto &s : TableLoadStatements(bind, q.number, table, "")) {
@@ -2824,7 +2854,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		next.lake_table = m.lake_table;
 		const bool renamed = m.lake_table != r.lake_table;
 		if (renamed) {
-			RequireNameFree(state, name, r.lake_schema, m.lake_table);
+			RequireNameFree(state, bind.lake, name, r.lake_schema, m.lake_table);
 		}
 		if (r.history.Exists() && m.history_table != r.history.lake_table) {
 			const auto temporary = "__mssql_apply_rename_history_" + std::to_string(m.registry_id);
@@ -2882,12 +2912,14 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 					body.push_back(std::move(s));
 				}
 				work.tables_changed++;
+				work.filled_in_step.push_back(LakeTableName(bind.lake, r.lake_schema, r.lake_table));
 			} else {
 				std::vector<std::string> load;
 				for (auto &s : sql) {
 					load.push_back(std::move(s.sql));
 				}
-				work.loads.push_back({name, std::move(load), {}});
+				work.loads.push_back(
+					{name, std::move(load), {}, LakeTableName(bind.lake, r.lake_schema, r.lake_table)});
 				work.loads_into_empty = true;
 				work.resets_loaded = true;
 			}
@@ -3054,7 +3086,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		ProposePartitions(session, bind, q.number, t);
 		std::vector<std::string> history_sql;
 		const auto lake_table = t.lake_table.empty() ? t.table_name : t.lake_table;
-		RequireNameFree(state, name, t.schema_name, lake_table);
+		RequireNameFree(state, bind.lake, name, t.schema_name, lake_table);
 		if (t.history.keep) {
 			if (last.history.Exists() && last.object_id != t.object_id) {
 				for (auto &s : ForgetHistorySql(bind.lake, last.object_id)) {
@@ -3109,7 +3141,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 			work.tables_changed++;
 		} else {
 			work.loads.push_back(
-				{name, TableLoadStatements(bind, q.number, t, q.backup_set, history_sql), std::move(warnings)});
+				{name, TableLoadStatements(bind, q.number, t, q.backup_set, history_sql), std::move(warnings), ""});
 			work.resets_loaded = true;
 		}
 		work.after.push_back(RegisteredFrom(t));
@@ -3184,11 +3216,11 @@ std::vector<std::string> LoadCommitStatements(const ApplyBindData &bind, const A
 	statements.push_back(HeadSql(bind.lake, "", !registry.head_row));
 	const auto message = StringUtil::Format("table %s loaded for %s version %lld, backup set %s", load.table, q.kind,
 											static_cast<long long>(q.number), q.backup_set);
-	statements.push_back(
-		"CALL ducklake_set_commit_message(" + SQLString::ToString(bind.lake) + ", " +
-		SQLString::ToString(APPLY_AUTHOR) + ", " + SQLString::ToString(message) + ", extra_info => " +
-		SQLString::ToString("{\"loading\":" + JsonString(q.backup_set) + ",\"table\":" + JsonString(load.table) + "}") +
-		")");
+	statements.push_back("CALL ducklake_set_commit_message(" + bind.lake.Literal() + ", " +
+						 SQLString::ToString(APPLY_AUTHOR) + ", " + SQLString::ToString(message) + ", extra_info => " +
+						 SQLString::ToString(bind.lake.ExtraInfoStart() + "\"loading\":" + JsonString(q.backup_set) +
+											 ",\"table\":" + JsonString(load.table) + "}") +
+						 ")");
 	return statements;
 }
 
@@ -3340,11 +3372,28 @@ SchemaWork PlanSchema(ApplySession &session, const ApplyBindData &bind, ApplySta
 			}
 			const auto name = QualifiedName(t.schema_name, t.table_name);
 			const auto rule = RuleOf(bind, state, name, &r, t.columns);
+			const bool laid_out = CallSetsLayout(bind, r, name, true) || CallSetsLayout(bind, r, name, false);
+			auto as_is = t;
+			as_is.mode = r.mode;  // a layout may name _mssql_deleted_at
+			KeepJsonDecisions(r, as_is);
 			if (!ModeChanges(rule, r, ModeAfter(rule, name, r.mode), t.columns) &&
-				KeepsHistory(state, name, &r, nullptr) == r.history.keep && !CallSetsLayout(bind, r, name, true) &&
-				!CallSetsLayout(bind, r, name, false)) {
-				auto as_is = t;
-				SettleLayout(bind, &r, as_is);
+				KeepsHistory(state, name, &r, nullptr) == r.history.keep &&
+				(!laid_out ||
+				 (!ShapeChanged(r, as_is) && r.schema_name == t.schema_name && r.table_name == t.table_name))) {
+				if (laid_out) {
+					// A layout alone is set in place: the table keeps its id, its comment and its options.
+					bool sorting = false, partitioning = false;
+					EvolveLayout(session, bind, q.number, r, TableEvolution(), as_is, sorting, partitioning);
+					for (auto &s : EvolutionSql(LakeTableName(bind.lake, r.lake_schema, r.lake_table), TableEvolution(),
+												as_is, sorting, partitioning)) {
+						made.push_back(std::move(s));
+					}
+					made.push_back(
+						LayoutSql(bind.lake, r.object_id, as_is.sorting, as_is.partitioning, as_is.layout_reason));
+					work.tables++;
+				} else {
+					SettleLayout(bind, &r, as_is);
+				}
 				WarnLayoutLeft(bind, r, as_is, work.warnings);
 				continue;
 			}
@@ -3409,7 +3458,7 @@ SchemaWork PlanSchema(ApplySession &session, const ApplyBindData &bind, ApplySta
 									  "step that frees the name");
 			continue;
 		}
-		RequireNameFree(state, name, t.schema_name, t.table_name);
+		RequireNameFree(state, bind.lake, name, t.schema_name, t.table_name);
 		SettleLayout(bind, was, t);
 		if (was) {
 			WarnLayoutLeft(bind, *was, t, work.warnings);
@@ -3470,12 +3519,12 @@ SchemaWork PlanSchema(ApplySession &session, const ApplyBindData &bind, ApplySta
 	}
 	work.statements.push_back(HeadSql(bind.lake, "", !registry.head_row));
 	work.statements.push_back(
-		"CALL ducklake_set_commit_message(" + SQLString::ToString(bind.lake) + ", " +
-		SQLString::ToString(APPLY_AUTHOR) + ", " +
+		"CALL ducklake_set_commit_message(" + bind.lake.Literal() + ", " + SQLString::ToString(APPLY_AUTHOR) + ", " +
 		SQLString::ToString(StringUtil::Format("%lld tables made empty as of %s version %lld, backup set %s",
 											   static_cast<long long>(work.tables), q.kind,
 											   static_cast<long long>(q.number), q.backup_set)) +
-		", extra_info => " + SQLString::ToString("{\"schema_only\":" + JsonString(q.backup_set) + "}") + ")");
+		", extra_info => " +
+		SQLString::ToString(bind.lake.ExtraInfoStart() + "\"schema_only\":" + JsonString(q.backup_set) + "}") + ")");
 	return work;
 }
 
@@ -3609,7 +3658,7 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 		accepted.clear();
 		if (state.registry.complete) {
 			auto writes = RegistryForeignWrites(session, bind.lake, state.registry.checked_through, through);
-			for (auto &w : ImportedForeignWrites(session, bind.lake, ReadRegisteredTables(session, bind.lake),
+			for (auto &w : ImportedForeignWrites(session, bind.lake, ReadRegisteredTables(session, bind.lake, false),
 												 state.registry.checked_through, through)) {
 				writes.push_back(std::move(w));
 			}
@@ -3674,6 +3723,14 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 				if (next_load == 0 && work.loads_into_empty) {
 					check_foreign();  // before rows are committed beside another writer's
 				}
+				const auto &into = work.loads[next_load].into_empty;
+				if (!into.empty() && HoldsRows(session, into)) {
+					// Written since the step was planned: refused, or the step planned again over those rows.
+					check_foreign();
+					session.Rollback();
+					planned = false;
+					continue;
+				}
 				for (const auto &sql :
 					 LoadCommitStatements(bind, state, state.registry, step, scope, work, work.loads[next_load])) {
 					session.Query(sql);
@@ -3688,6 +3745,15 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 				continue;
 			}
 			const auto through = check_foreign();
+			bool written = false;
+			for (const auto &table : work.filled_in_step) {
+				written = written || HoldsRows(session, table);
+			}
+			if (written) {
+				session.Rollback();
+				planned = false;
+				continue;
+			}
 			counts[0] = counts[1] = counts[2] = 0;
 			for (const auto &s : StepStatements(bind, state, state.registry, step, scope, work, accepted, through)) {
 				session.Query(s.sql);
@@ -3760,9 +3826,8 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 	// Committed: what follows reports the step, and an error here is no reason to apply it again.
 	const auto &q = state.versions[step.q];
 	const auto made =
-		session.Query("SELECT max(snapshot_id) FROM ducklake_snapshots(" + SQLString::ToString(bind.lake) +
-					  ") WHERE author = " + SQLString::ToString(APPLY_AUTHOR) + " AND starts_with(commit_extra_info, " +
-					  SQLString::ToString(ExtraInfoPrefix(q.backup_set)) + ")");
+		session.Query("SELECT max(snapshot_id) FROM ducklake_snapshots(" + bind.lake.Literal() + ") WHERE " +
+					  bind.lake.IsOwnCommitWith(SQLString::ToString(StepInfo(q.backup_set))));
 	const auto elapsed =
 		std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
 	vector<Value> foreign;
@@ -3852,9 +3917,8 @@ bool ApplySchema(const ApplyBindData &bind, ApplyState &state, vector<Value> &ro
 	const auto &q = *work.q;
 	Value snapshot(LogicalType::BIGINT);
 	if (!work.statements.empty()) {
-		snapshot = session.Query("SELECT max(snapshot_id) FROM ducklake_snapshots(" + SQLString::ToString(bind.lake) +
-								 ") WHERE author = " + SQLString::ToString(APPLY_AUTHOR) +
-								 " AND starts_with(commit_extra_info, '{\"schema_only\"')")[0][0];
+		snapshot = session.Query("SELECT max(snapshot_id) FROM ducklake_snapshots(" + bind.lake.Literal() + ") WHERE " +
+								 bind.lake.IsOwnCommitWith("'\"schema_only\"'"))[0][0];
 	}
 	const auto elapsed =
 		std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
@@ -3946,7 +4010,7 @@ void ApplyExecute(ClientContext &context, TableFunctionInput &input, DataChunk &
 
 // mssql_backup_lake_snapshot(lake, t): the lake snapshot holding the newest version applied that finished by t.
 struct LakeSnapshotBindData : public TableFunctionData {
-	std::string lake;
+	LakeTarget lake;
 	timestamp_t at;
 
 	bool SupportStatementCache() const override {
@@ -3961,12 +4025,13 @@ struct LakeSnapshotState : public GlobalTableFunctionState {
 unique_ptr<FunctionData> LakeSnapshotBind(ClientContext &context, TableFunctionBindInput &input,
 										  vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto data = make_uniq<LakeSnapshotBindData>();
-	data->lake = StringArgument(input.inputs[0], LAKE_SNAPSHOT, "lake");
+	data->lake.catalog = StringArgument(input.inputs[0], LAKE_SNAPSHOT, "lake");
+	data->lake.parent = ParentSchemaOf(input, LAKE_SNAPSHOT);
 	if (input.inputs[1].IsNull()) {
 		throw InvalidInputException("%s: the time is NULL", LAKE_SNAPSHOT);
 	}
 	data->at = input.inputs[1].GetValue<timestamp_t>();
-	data->lake = RequireLake(context, LAKE_SNAPSHOT, data->lake, false);
+	data->lake.catalog = RequireLake(context, LAKE_SNAPSHOT, data->lake.catalog, false);
 	names = {Identifier("snapshot_id"), Identifier("backup_set_guid"), Identifier("backup_type"),
 			 Identifier("backup_finish_date")};
 	return_types = {LogicalType::BIGINT, LogicalType::UUID, LogicalType::VARCHAR, LogicalType::TIMESTAMP};
@@ -3988,7 +4053,7 @@ void LakeSnapshotExecute(ClientContext &context, TableFunctionInput &input, Data
 	ApplySession session(context);
 	if (!ReadRegistry(session, bind.lake).complete) {
 		throw InvalidInputException("%s: %s holds no registry of mssql_backup_apply (schema %s)", LAKE_SNAPSHOT,
-									bind.lake, REGISTRY_SCHEMA);
+									bind.lake.catalog, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
 	}
 	// The newest version applied by then, then its commit: a commit expired since gives NULL, not an older version's.
 	const auto rows = session.Query(
@@ -3997,9 +4062,9 @@ void LakeSnapshotExecute(ClientContext &context, TableFunctionInput &input, Data
 		RegistryTable(bind.lake, "imports") +
 		" WHERE role = 'snapshot' AND backup_finish_date <= " + SQLString::ToString(Timestamp::ToString(bind.at)) +
 		"::TIMESTAMP ORDER BY backup_finish_date DESC, last_lsn DESC LIMIT 1) v LEFT JOIN ducklake_snapshots(" +
-		SQLString::ToString(bind.lake) + ") s ON s.author = " + SQLString::ToString(APPLY_AUTHOR) +
-		" AND starts_with(s.commit_extra_info, '{\"backup_set_guid\":\"' || v.backup_set_guid::VARCHAR || '\"') "
-		"GROUP BY ALL");
+		bind.lake.Literal() + ") s ON " +
+		bind.lake.IsOwnCommitWith("'\"backup_set_guid\":\"' || v.backup_set_guid::VARCHAR || '\"'", "s.") +
+		" GROUP BY ALL");
 	if (rows.size() == 0) {
 		output.SetChildCardinality(0);
 		return;
@@ -4013,7 +4078,7 @@ void LakeSnapshotExecute(ClientContext &context, TableFunctionInput &input, Data
 // mssql_backup_import_status(lake): a row per table the registry follows -- its lake table, mode, key, the version it
 // holds and why it lags (PR 2b; the oldest file still needed comes with PR 3's retention).
 struct ImportStatusBindData : public TableFunctionData {
-	std::string lake;
+	LakeTarget lake;
 
 	bool SupportStatementCache() const override {
 		return false;
@@ -4029,7 +4094,9 @@ struct ImportStatusState : public GlobalTableFunctionState {
 unique_ptr<FunctionData> ImportStatusBind(ClientContext &context, TableFunctionBindInput &input,
 										  vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto data = make_uniq<ImportStatusBindData>();
-	data->lake = RequireLake(context, IMPORT_STATUS, StringArgument(input.inputs[0], IMPORT_STATUS, "lake"), false);
+	data->lake.parent = ParentSchemaOf(input, IMPORT_STATUS);
+	data->lake.catalog =
+		RequireLake(context, IMPORT_STATUS, StringArgument(input.inputs[0], IMPORT_STATUS, "lake"), false);
 	const std::vector<std::pair<const char *, LogicalType>> columns = {
 		{"object_id", LogicalType::INTEGER},
 		{"schema_name", LogicalType::VARCHAR},
@@ -4092,7 +4159,13 @@ void ImportStatusExecute(ClientContext &context, TableFunctionInput &input, Data
 				const auto &layout = layouts[row[0].GetValue<int32_t>()];
 				row[13] = text(layout.first);
 				row[14] = text(layout.second);
+				if (!bind.lake.parent.empty()) {
+					row[3] = Value(bind.lake.SchemaPath(row[3].ToString()));  // as DuckLake's functions take it
+				}
 			}
+		} else if (!bind.lake.parent.empty()) {
+			throw InvalidInputException("%s: %s holds no registry of mssql_backup_apply (schema %s)", IMPORT_STATUS,
+										bind.lake.catalog, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
 		}
 	}
 	idx_t count = 0;
@@ -4106,7 +4179,12 @@ void ImportStatusExecute(ClientContext &context, TableFunctionInput &input, Data
 	output.SetChildCardinality(count);
 }
 
+void AddParentSchema(TableFunction &function) {
+	function.GetSignature().AddKeywordOnly("parent_schema", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+}
+
 void AddApplyParameters(TableFunction &function, bool apply) {
+	AddParentSchema(function);
 	function.GetSignature().AddKeywordOnly("step", LogicalType::ANY, Value());
 	function.GetSignature().AddKeywordOnly("until", LogicalType::ANY, Value());
 	function.GetSignature().AddKeywordOnly("tables", LogicalType::ANY, Value());
@@ -4184,8 +4262,9 @@ void RegisterBackupApplyFunctions(ExtensionLoader &loader) {
 	}
 	{
 		TableFunctionSet set(IMPORT_STATUS);
-		set.AddFunction(TableFunction(IMPORT_STATUS, {LogicalType::VARCHAR}, ImportStatusExecute, ImportStatusBind,
-									  ImportStatusInit));
+		TableFunction f(IMPORT_STATUS, {LogicalType::VARCHAR}, ImportStatusExecute, ImportStatusBind, ImportStatusInit);
+		AddParentSchema(f);
+		set.AddFunction(std::move(f));
 		mssql::RegisterDocumentedFunction(
 			loader, std::move(set),
 			{{},
@@ -4199,8 +4278,10 @@ void RegisterBackupApplyFunctions(ExtensionLoader &loader) {
 	}
 	{
 		TableFunctionSet set(LAKE_SNAPSHOT);
-		set.AddFunction(TableFunction(LAKE_SNAPSHOT, {LogicalType::VARCHAR, LogicalType::TIMESTAMP},
-									  LakeSnapshotExecute, LakeSnapshotBind, LakeSnapshotInit));
+		TableFunction f(LAKE_SNAPSHOT, {LogicalType::VARCHAR, LogicalType::TIMESTAMP}, LakeSnapshotExecute,
+						LakeSnapshotBind, LakeSnapshotInit);
+		AddParentSchema(f);
+		set.AddFunction(std::move(f));
 		mssql::RegisterDocumentedFunction(
 			loader, std::move(set),
 			{{},

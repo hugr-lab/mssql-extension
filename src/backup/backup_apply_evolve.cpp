@@ -465,7 +465,7 @@ std::set<std::string> LayoutColumns(const std::string &text, bool sorting) {
 	return names;
 }
 
-std::vector<std::string> FillSql(const std::string &lake, const std::string &source, int64_t version,
+std::vector<std::string> FillSql(const LakeTarget &lake, const std::string &source, int64_t version,
 								 const SourceTable &table, const RegisteredTable &registered,
 								 const TableEvolution &evolution) {
 	if (evolution.filled.empty()) {
@@ -502,7 +502,7 @@ std::vector<std::string> FillSql(const std::string &lake, const std::string &sou
 			" WHEN MATCHED AND " + ValuesDiffer(filled, "l", "s") + " THEN UPDATE SET " + SetList(filled, "s")};
 }
 
-std::vector<std::string> CompareSql(const std::string &lake, const std::string &source, int64_t version,
+std::vector<std::string> CompareSql(const LakeTarget &lake, const std::string &source, int64_t version,
 									const SourceTable &table, const RegisteredTable &registered,
 									const TableEvolution &evolution, bool kept_key, const HistoryLog *log) {
 	const auto name = LakeTableName(lake, registered.lake_schema, registered.lake_table);

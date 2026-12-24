@@ -551,3 +551,79 @@ query III
 SELECT table_name, lake_table, mode FROM mssql_backup_import_status('ahead') WHERE status <> 'dropped' ORDER BY ALL;
 ----
 sw	sw	accumulate
+
+# A layout alone, given by a second schema_only: set in place, the table and what an administrator gave it kept
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_place.ducklake' AS place (DATA_PATH '{TEST_DIR}/so_place/');
+
+query I
+SELECT tables_changed FROM mssql_backup_apply('src', 'place', schema_only := true, tables := ['dbo.kt', 'dbo.quiet'], until := getvariable('v1'));
+----
+2
+
+statement ok
+COMMENT ON TABLE place.dbo.kt IS 'mine';
+
+statement ok
+CREATE TABLE place_ids AS SELECT table_name, table_id FROM ducklake_table_info('place');
+
+query I
+SELECT tables_changed FROM mssql_backup_apply('src', 'place', schema_only := true, until := getvariable('v1'), sorting := MAP {'dbo.kt': 'v DESC', 'dbo.quiet': ''}, partitioning := MAP {'dbo.kt': 'bucket(2, id)'});
+----
+2
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'place', schema_only := true, until := getvariable('v1'), sorting := MAP {'dbo.kt': 'v DESC', 'dbo.quiet': ''}, partitioning := MAP {'dbo.kt': 'bucket(2, id)'});
+----
+0
+
+query IIII
+SELECT s.table_name, s.sorting LIKE 'v DESC%', s.partitioning, i.table_id = p.table_id FROM mssql_backup_import_status('place') s JOIN ducklake_table_info('place') i USING (table_name) JOIN place_ids p USING (table_name) ORDER BY 1;
+----
+kt	true	bucket(2, id)	true
+quiet	NULL	NULL	true
+
+query I
+SELECT comment FROM duckdb_tables() WHERE database_name = 'place' AND table_name = 'kt';
+----
+mine
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'place');
+----
+6
+
+query I
+SELECT count(*) FROM ((SELECT id, v FROM place.dbo.kt EXCEPT ALL SELECT id, v FROM src.dbo.kt) UNION ALL (SELECT id, v FROM src.dbo.kt EXCEPT ALL SELECT id, v FROM place.dbo.kt));
+----
+0
+
+# So for an archive table, whose sort may be by _mssql_deleted_at: a partitioning given alone leaves it, a sorting gives
+# way to it with a WARNING
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/so_archive.ducklake' AS arch (DATA_PATH '{TEST_DIR}/so_archive/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'arch', schema_only := true, tables := ['dbo.kt'], until := getvariable('v1'), modes := MAP {'dbo.kt': 'accumulate'});
+
+statement ok
+ALTER TABLE arch.dbo.kt SET SORTED BY (_mssql_deleted_at, id);
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'arch', schema_only := true, until := getvariable('v1'), partitioning := MAP {'dbo.kt': 'bucket(2, id)'}, sorting := MAP {'dbo.kt': 'v'});
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%the empty lake table of dbo.kt keeps the sort set before (%_mssql_deleted_at%';
+----
+1
+
+statement ok
+CALL disable_logging();
+
+query II
+SELECT starts_with(sorting, '_mssql_deleted_at'), partitioning FROM mssql_backup_import_status('arch');
+----
+true	bucket(2, id)

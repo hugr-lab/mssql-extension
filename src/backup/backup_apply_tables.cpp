@@ -622,7 +622,7 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 	return tables;
 }
 
-std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const std::string &lake) {
+std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const LakeTarget &lake, bool layouts) {
 	std::vector<RegisteredTable> tables;
 	const auto rows = session.Query(
 		"SELECT object_id, schema_name, table_name, lake_schema, lake_table, mode, key_columns, "
@@ -711,7 +711,9 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const s
 		auto &history = tables[found->second].history;
 		(Bool(row[5]) ? history.kept : history.columns).push_back(std::move(c));
 	}
-	ReadLakeLayouts(session, lake, tables);
+	if (layouts) {
+		ReadLakeLayouts(session, lake, tables);
+	}
 	return tables;
 }
 
@@ -794,12 +796,12 @@ std::vector<SourceView> ReadSourceViews(ApplySession &session, const std::string
 		" ORDER BY object_id"));
 }
 
-std::vector<SourceView> ReadRegisteredViews(ApplySession &session, const std::string &lake) {
+std::vector<SourceView> ReadRegisteredViews(ApplySession &session, const LakeTarget &lake) {
 	return Views(session.Query("SELECT object_id, schema_name, view_name, definition, is_encrypted, reason FROM " +
 							   RegistryTable(lake, "views") + " ORDER BY object_id"));
 }
 
-std::vector<std::string> ViewsSql(const std::string &lake, const std::vector<SourceView> &was,
+std::vector<std::string> ViewsSql(const LakeTarget &lake, const std::vector<SourceView> &was,
 								  const std::vector<SourceView> &now) {
 	std::string gone;
 	for (const auto &w : was) {
@@ -827,15 +829,15 @@ std::vector<std::string> ViewsSql(const std::string &lake, const std::vector<Sou
 	return sql;
 }
 
-std::string LakeTableName(const std::string &lake, const std::string &schema, const std::string &table) {
-	return Id(lake) + "." + Id(schema) + "." + Id(table);
+std::string LakeTableName(const LakeTarget &lake, const std::string &schema, const std::string &table) {
+	return lake.Schema(schema) + "." + Id(table);
 }
 
-std::vector<std::string> CreateSql(const std::string &lake, const SourceTable &table) {
+std::vector<std::string> CreateSql(const LakeTarget &lake, const SourceTable &table) {
 	std::vector<std::string> sql;
 	const auto name =
 		LakeTableName(lake, table.schema_name, table.lake_table.empty() ? table.table_name : table.lake_table);
-	sql.push_back("CREATE SCHEMA IF NOT EXISTS " + Id(lake) + "." + Id(table.schema_name));
+	sql.push_back("CREATE SCHEMA IF NOT EXISTS " + lake.Schema(table.schema_name));
 	std::string create = "CREATE TABLE " + name + " (";
 	for (size_t i = 0; i < table.columns.size(); i++) {
 		create += (i ? ", " : "") + Id(table.columns[i].lake_name) + " " + table.columns[i].lake_type;
@@ -869,7 +871,7 @@ std::string LoadSql(const std::string &name, const std::string &source, int64_t 
 		   SourceRowsAt(source, table, version);
 }
 
-std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::string &source, int64_t version,
+std::vector<std::string> CreateAndLoadSql(const LakeTarget &lake, const std::string &source, int64_t version,
 										  const SourceTable &table) {
 	auto sql = CreateSql(lake, table);
 	sql.push_back(
@@ -878,7 +880,7 @@ std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::st
 	return sql;
 }
 
-std::vector<std::string> ReloadSql(const std::string &lake, const std::string &source, int64_t version,
+std::vector<std::string> ReloadSql(const LakeTarget &lake, const std::string &source, int64_t version,
 								   const SourceTable &table, const RegisteredTable &registered, const HistoryLog *log) {
 	const auto name = LakeTableName(lake, registered.lake_schema, registered.lake_table);
 	std::string select = LakeSelectList(table, "s");
@@ -903,7 +905,7 @@ std::vector<std::string> ReloadSql(const std::string &lake, const std::string &s
 	return sql;
 }
 
-std::vector<std::string> RowChangesSql(const std::string &lake, const std::string &source, int64_t from, int64_t to,
+std::vector<std::string> RowChangesSql(const LakeTarget &lake, const std::string &source, int64_t from, int64_t to,
 									   const SourceTable &table, const RegisteredTable &registered,
 									   const HistoryLog *log) {
 	std::vector<std::string> sql;
@@ -1003,7 +1005,7 @@ std::string ColumnDescription(const SourceColumn &c) {
 		   (c.is_identity ? "1" : "0") + (c.is_computed ? "1" : "0") + "|" + c.crs;
 }
 
-std::vector<std::string> RegisterTableSql(const std::string &lake, const SourceTable &table,
+std::vector<std::string> RegisterTableSql(const LakeTarget &lake, const SourceTable &table,
 										  const std::string &backup_set, const std::string &lake_schema,
 										  const std::string &lake_table) {
 	std::vector<std::string> sql;
@@ -1073,7 +1075,7 @@ std::vector<std::string> RegisterTableSql(const std::string &lake, const SourceT
 	return sql;
 }
 
-std::string SetTableStateSql(const std::string &lake, int32_t object_id, const std::string &backup_set,
+std::string SetTableStateSql(const LakeTarget &lake, int32_t object_id, const std::string &backup_set,
 							 const std::string &status) {
 	return "UPDATE " + RegistryTable(lake, "tables") +
 		   " SET applied_backup_set = " + (backup_set.empty() ? std::string("NULL") : Str(backup_set) + "::UUID") +

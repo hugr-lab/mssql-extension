@@ -261,6 +261,7 @@ set(EXTENSION_SOURCES
     src/backup/backup_apply_session.cpp
     src/backup/backup_apply_steps.cpp
     src/backup/backup_apply_tables.cpp
+    src/backup/backup_apply_target.cpp
     src/backup/backup_apply_variant.cpp
     src/backup/backup_sql_variant.cpp
     src/backup/backup_system_tables.cpp

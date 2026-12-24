@@ -22,7 +22,7 @@ namespace backup {
 //! Puts the layout each of `tables` has in the lake into its `sorting` / `partitioning` where it is not the registry's,
 //! as one a call gave (`layout_reason`), and the options it has into `lake_options`. The registry's stay for a lake
 //! whose metadata database is not found (attached under a name and a path of its own).
-void ReadLakeLayouts(ApplySession &session, const std::string &lake, std::vector<RegisteredTable> &tables);
+void ReadLakeLayouts(ApplySession &session, const LakeTarget &lake, std::vector<RegisteredTable> &tables);
 
 //! Whether two layouts, as `SET SORTED BY` / `SET PARTITIONED BY` take them, are the same: names in any case, ASC the
 //! default, a NULL order only where `registered` says one.

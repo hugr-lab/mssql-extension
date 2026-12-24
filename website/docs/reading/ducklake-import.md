@@ -45,7 +45,8 @@ flowchart LR
   `recovery true`. The second makes every version read
   [as `RESTORE` gives it](backups.md#reading-a-table-as-restore-gives-it); without it the call is refused. Encrypted and
   TDE backups need their key in a secret, as for any other read ([Encrypted and TDE backups](backups.md#encrypted-and-tde-backups)).
-- **The target** is an attached DuckLake, writable. No other catalog type is accepted.
+- **The target** is an attached DuckLake, writable, of DuckLake's format 1.1 or later. One of format 1.0 is refused: attach
+  it with `AUTOMATIC_MIGRATION true`, which upgrades it for good. No other catalog type is accepted.
 - **No open transaction**: each version is committed in a transaction of its own, so the call is refused between `BEGIN`
   and `COMMIT`.
 
@@ -64,6 +65,7 @@ and only the differences are written.
 | `until` | | Stop at this backup set (its GUID) or at the last version finished by this `TIMESTAMP` |
 | `schemas`, `tables` | all user tables | Patterns: `schemas := 'sales'`, `tables := ['dbo.*', 'sales.orders']`. Fixed at the first call |
 | `initial_load` | `'per_table'` | A new table is loaded in a commit of its own before its version's; `'atomic'` loads it in the version's commit |
+| `parent_schema` | the lake's root | Import into schemas under this one: see [below](#several-databases-in-one-lake) |
 | `schema_only` | `false` | Make the lake's tables and load nothing: see [below](#setting-up-the-tables-before-the-first-load) |
 | `dry_run` | `false` | Return the statements instead of running them, as `mssql_backup_apply_plan('bk', 'lake')` does |
 
@@ -103,7 +105,9 @@ FROM mssql_backup_apply('bk', 'lake');
 
 Until a version is applied, `mssql_backup_import_status` shows such a table with the status `empty`. Called again,
 `schema_only` makes the tables that are still missing, and gives those still empty the `modes`, `retain`, `keep_history`,
-`sorting` and `partitioning` of the new call. A layout you set in the lake wins over the call's: a warning says so. A mode
+`sorting` and `partitioning` of the new call. A new `sorting` or `partitioning` alone is set in place. Any other of these
+makes the empty table again, with its partitions, sort and table options but without its comments and
+`skip_stats_columns`. A layout you set in the lake wins over the call's: a warning says so. A mode
 or a history for a table already loaded is refused there: give it to a call that applies a version. The first load may be of a later version than the one the tables
 were made for: they are brought to its columns first.
 
@@ -139,6 +143,35 @@ New partitions apply to rows written from then on, as in any DuckLake. Changes a
 **Schema changes are made in place.** A column renamed, added, dropped or changed at the source is changed so in the lake
 table, and a renamed table is renamed. Earlier snapshots keep the schema they had. An added column comes last, so
 `SELECT *` can order columns otherwise than the source does.
+
+## Several databases in one lake
+
+`parent_schema` puts everything one import writes under a schema of the lake, so the lake can hold the backups of several
+databases beside tables of your own:
+
+```sql
+FROM mssql_backup_apply('crm_bk', 'lake', parent_schema := 'crm');
+FROM mssql_backup_apply('erp_bk', 'lake', parent_schema := 'erp');
+
+SELECT count(*) FROM lake.crm.dbo.orders;
+```
+
+The source's `dbo.orders` is `lake.crm.dbo.orders`. Each parent is an import of its own, with its own progress, modes and
+histories, and follows one database. Give the same `parent_schema` to every call about that import,
+`mssql_backup_import_status` and `mssql_backup_lake_snapshot` among them. A call that leaves it out means the import at the
+lake's root; if there is none yet it starts one, with a warning that the lake holds others.
+
+DuckLake's own functions take the schema as a path: `CALL lake.set_option('parquet_compression', 'zstd', schema =>
+'crm.dbo', table_name => 'orders')`.
+
+`duckdb_tables()` shows only the last part of a schema's name, `dbo` for both. Its `schema_oid` tells them apart:
+
+```sql
+SELECT s.parent_schema, t.schema_name, t.table_name
+FROM duckdb_tables() t
+JOIN duckdb_schemas() s ON s.oid = t.schema_oid AND s.database_name = t.database_name
+WHERE t.database_name = 'lake';
+```
 
 ## Reading the lake as of a backup
 

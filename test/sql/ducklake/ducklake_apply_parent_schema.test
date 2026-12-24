@@ -1,0 +1,282 @@
+# name: test/sql/ducklake/ducklake_apply_parent_schema.test
+# description: Spec 089 PR 5: parent_schema puts all of an import under one schema of the lake -- two databases' backups under two parents, one of them at the root too, beside tables of no backup under the same names; each has a registry, a head and a history of its own, every version equals the source's, and each other's commits are not foreign writes
+# group: [ducklake]
+#
+# test/data/backup/lake_ddl and lake_identity (test/backup/gen/lake_ddl.sql, lake_identity.sql).
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+statement ok
+ATTACH 'test/data/backup/lake_ddl/ld_*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'test/data/backup/lake_identity/li_*.[bt][ar][kn]' AS li (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+SET VARIABLE v1 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 1);
+
+statement ok
+SET VARIABLE v2 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 2);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ps_lake.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ps_lake/');
+
+# Tables of no backup, under the names the import has: at the root, and beside it under its parent
+statement ok
+CREATE SCHEMA lake.dbo;
+
+statement ok
+CREATE TABLE lake.dbo.ev AS SELECT 'mine' AS v;
+
+statement ok
+CREATE SCHEMA lake.crm;
+
+statement ok
+CREATE SCHEMA lake.crm.gold;
+
+statement ok
+CREATE TABLE lake.crm.gold.ev AS SELECT 'gold' AS v;
+
+# The plan names the parent and runs nothing
+query II
+SELECT count(*) FILTER (statement LIKE 'CREATE TABLE lake.crm.dbo.%'), count(*) FILTER (statement LIKE '%lake.dbo.%') FROM mssql_backup_apply_plan('src', 'lake', parent_schema := 'crm', schema_only := true, until := getvariable('v1'));
+----
+14	0
+
+query II
+SELECT transition, tables_changed FROM mssql_backup_apply('src', 'lake', parent_schema := 'crm', schema_only := true, until := getvariable('v1'));
+----
+schema_only	14
+
+# The lake's settings under the parent
+statement ok
+ALTER TABLE lake.crm.dbo.ev SET PARTITIONED BY (bucket(4, b));
+
+statement ok
+CALL lake.set_option('target_file_size', '10MB', schema => 'crm.dbo', table_name => 'ev');
+
+query IIII
+SELECT schema_name, lake_schema, status, partitioning FROM mssql_backup_import_status('lake', parent_schema := 'crm') WHERE table_name = 'ev';
+----
+dbo	crm.dbo	empty	bucket(4, b)
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('src', 'lake', parent_schema := 'crm', until := getvariable('v2')) ORDER BY 1;
+----
+1	0
+2	0
+
+# Another database under a parent whose name needs quotes
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('li', 'lake', parent_schema := 'My "P.x') ORDER BY 1;
+----
+1	0
+2	0
+3	0
+4	0
+
+query I
+SELECT DISTINCT lake_schema FROM mssql_backup_import_status('lake', parent_schema := 'My "P.x');
+----
+"My ""P.x".dbo
+
+# The parent in another case is the same parent; the other import's commits and the table beside are not foreign writes
+statement ok
+INSERT INTO lake.crm.gold.ev VALUES ('more');
+
+query III
+SELECT version, len(tables_skipped), foreign_snapshots FROM mssql_backup_apply('src', 'lake', parent_schema := 'CRM') ORDER BY 1;
+----
+3	0	[]
+4	0	[]
+5	0	[]
+6	0	[]
+
+# One parent follows one database
+statement error
+SELECT * FROM mssql_backup_apply('li', 'lake', parent_schema := 'crm');
+----
+the lake's registry follows the backups of database bak_lake_ddl
+
+# The snapshot of each import
+query II
+SELECT (SELECT snapshot_id FROM mssql_backup_lake_snapshot('lake', TIMESTAMP '2030-01-01', parent_schema := 'crm')) = (SELECT max(snapshot_id) FROM ducklake_snapshots('lake')),
+       (SELECT commit_extra_info FROM ducklake_snapshots('lake') WHERE snapshot_id = (SELECT snapshot_id FROM mssql_backup_lake_snapshot('lake', TIMESTAMP '2030-01-01', parent_schema := 'My "P.x'))) LIKE '{"parent_schema":"my \"p.x",%';
+----
+true	true
+
+statement error
+SELECT * FROM mssql_backup_lake_snapshot('lake', TIMESTAMP '2030-01-01');
+----
+holds no registry of mssql_backup_apply
+
+# Without the parent it is another import, at the root: said, and there dbo.ev is somebody else's
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'lake', until := getvariable('v1'));
+----
+dbo.ev
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE '%holds imports under a parent_schema (crm, my %this call, which gives none, starts another at the lake''s root%';
+----
+true
+
+statement ok
+CALL disable_logging();
+
+statement ok
+DROP TABLE lake.dbo.ev;
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'lake');
+----
+6
+
+# Every version, under the parent and at the root: the source's tables, rows both ways
+foreach place crm. root.
+
+statement ok
+CREATE OR REPLACE TABLE applied AS SELECT v.snapshot_id AS version, max(s.snapshot_id) AS sid FROM mssql_backup_snapshots('src') v
+JOIN ducklake_snapshots('lake') s ON s.author = 'mssql_backup_apply'
+ AND starts_with(s.commit_extra_info, CASE '{place}' WHEN 'crm.' THEN '{"parent_schema":"crm",' ELSE '{' END || '"backup_set_guid":"' || v.backup_set_guid::VARCHAR || '"')
+GROUP BY ALL;
+
+loop n 1 7
+
+statement ok
+SET VARIABLE sid = (SELECT sid FROM applied WHERE version = {n});
+
+statement ok
+SET VARIABLE cmp = (SELECT string_agg(format('SELECT (SELECT count(*) FROM (SELECT {} FROM lake.{} AT (VERSION => {}) EXCEPT ALL SELECT {} FROM src.{} AT (VERSION => {}))) + (SELECT count(*) FROM (SELECT {} FROM src.{} AT (VERSION => {}) EXCEPT ALL SELECT {} FROM lake.{} AT (VERSION => {}))) AS differ',
+    c, l, getvariable('sid'), c, n, {n}, c, n, {n}, c, l, getvariable('sid')), ' UNION ALL ')
+  FROM (SELECT t.schema_name || '.' || t.table_name AS n, replace('{place}', 'root.', '') || n AS l,
+          array_to_string(list_transform(t.columns, lambda c: '"' || c.duckdb_name || '"'), ', ') AS c
+        FROM mssql_backup_tables('src', version := {n}, recovery := true) t WHERE t.type = 'U' AND NOT t.is_ms_shipped));
+
+query II
+SELECT count(*), sum(differ) FROM query(getvariable('cmp'));
+----
+14	0
+
+endloop
+
+endloop
+
+# The administrator's settings, kept through every step (the source renamed b to a)
+query II
+SELECT partitioning, (SELECT value FROM ducklake_options('lake') WHERE scope = 'TABLE' AND scope_entry = 'crm.dbo.ev' AND option_name = 'target_file_size') IS NOT NULL FROM mssql_backup_import_status('lake', parent_schema := 'crm') WHERE table_name = 'ev';
+----
+bucket(4, a)	true
+
+# What tells the two dbo apart in a listing: the schema's oid
+query II
+SELECT p.schema_name, count(*) FROM duckdb_tables() t JOIN duckdb_schemas() s ON s.oid = t.schema_oid AND s.database_name = t.database_name
+LEFT JOIN duckdb_schemas() p ON p.oid = s.parent_schema_oid AND p.database_name = s.database_name
+WHERE t.database_name = 'lake' AND t.table_name = 'ev' GROUP BY ALL ORDER BY ALL NULLS LAST;
+----
+crm	2
+NULL	1
+
+# A write into an imported table is found under its parent, and named by its path
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ps_foreign.ducklake' AS fo (DATA_PATH '{TEST_DIR}/ps_foreign/');
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'fo', parent_schema := 'P q', until := getvariable('v1'));
+----
+1
+
+statement ok
+DELETE FROM fo."P q".dbo.kt;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'fo', parent_schema := 'P q', until := getvariable('v2'));
+----
+dbo.kt
+
+query I
+SELECT len(foreign_snapshots) FROM mssql_backup_apply('src', 'fo', parent_schema := 'P q', until := getvariable('v2'), foreign_writes := 'ignore');
+----
+1
+
+# Refused by name
+foreach fn mssql_backup_apply('src','lake', mssql_backup_import_status('lake', mssql_backup_lake_snapshot('lake',TIMESTAMP'2030-01-01',
+
+statement error
+SELECT * FROM {fn} parent_schema := '');
+----
+parent_schema is empty
+
+statement error
+SELECT * FROM {fn} parent_schema := '__mssql_backup');
+----
+the name of an import's own registry
+
+endloop
+
+statement error
+SELECT * FROM mssql_backup_import_status('lake', parent_schema := 'nope');
+----
+holds no registry of mssql_backup_apply (schema nope.__mssql_backup)
+
+# The lake must be of DuckLake's format 1.1 or later, with a parent_schema or not
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ps_old.ducklake' AS old (DATA_PATH '{TEST_DIR}/ps_old/', ducklake_version '1.0');
+
+foreach call mssql_backup_apply('li','old') mssql_backup_apply_plan('li','old',parent_schema:='crm') mssql_backup_import_status('old')
+
+statement error
+SELECT * FROM {call};
+----
+the DuckLake old is of format 1.0; the import needs 1.1 or later
+
+endloop
+
+# Attached as the message says, it is taken
+statement ok
+DETACH old;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ps_old.ducklake' AS old (DATA_PATH '{TEST_DIR}/ps_old/', AUTOMATIC_MIGRATION true);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('li', 'old', parent_schema := 'crm');
+----
+4
+
+# Names are compared as DuckDB's catalog does, ASCII letters alone whatever their case: two parents here
+statement ok
+CREATE SCHEMA fo."ä";
+
+statement ok
+SET VARIABLE li2 = (SELECT backup_set_guid FROM mssql_backup_snapshots('li') WHERE snapshot_id = 2);
+
+query I
+SELECT count(*) FROM mssql_backup_apply('li', 'fo', parent_schema := 'Ä', step := 'latest', until := getvariable('li2'));
+----
+1
+
+statement ok
+CREATE SCHEMA fo."ä".__mssql_backup;
+
+query II
+SELECT count(*), sum(len(foreign_snapshots)) FROM mssql_backup_apply('li', 'fo', parent_schema := 'Ä');
+----
+2	0

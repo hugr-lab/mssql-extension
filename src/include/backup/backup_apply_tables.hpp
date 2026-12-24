@@ -255,7 +255,8 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 										  const TableScope &scope, bool json_variant, bool as_read, bool log_version);
 
 //! The registry's `tables` rows (live and dropped), with their `columns`; the layout of each is the lake's.
-std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const std::string &lake);
+//! `layouts` false: without the sort, partitions and options the lake has, which are queries of its metadata.
+std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const LakeTarget &lake, bool layouts = true);
 
 //! The names (`schema.table`, lower case) of the source's user tables at `version` in `scope`.
 std::set<std::string> SourceTableNames(ApplySession &session, const std::string &source, int64_t version,
@@ -298,26 +299,26 @@ struct SourceView {
 std::vector<SourceView> ReadSourceViews(ApplySession &session, const std::string &source, int64_t version,
 										const TableScope &scope);
 //! The registry's `views` rows, by object id.
-std::vector<SourceView> ReadRegisteredViews(ApplySession &session, const std::string &lake);
+std::vector<SourceView> ReadRegisteredViews(ApplySession &session, const LakeTarget &lake);
 //! The registry's `views` made `now` from `was`: the rows that differ, none when nothing does.
-std::vector<std::string> ViewsSql(const std::string &lake, const std::vector<SourceView> &was,
+std::vector<std::string> ViewsSql(const LakeTarget &lake, const std::vector<SourceView> &was,
 								  const std::vector<SourceView> &now);
 
 //! `lake`.`schema`.`table`, quoted.
-std::string LakeTableName(const std::string &lake, const std::string &schema, const std::string &table);
+std::string LakeTableName(const LakeTarget &lake, const std::string &schema, const std::string &table);
 
 //! The statements that make a table's lake table, empty: its schema, columns, options and layout.
-std::vector<std::string> CreateSql(const std::string &lake, const SourceTable &table);
+std::vector<std::string> CreateSql(const LakeTarget &lake, const SourceTable &table);
 //! The source's rows at `version` into the empty lake table `name`.
 std::string LoadSql(const std::string &name, const std::string &source, int64_t version, const SourceTable &table);
 //! A table made in the lake and loaded from the source at `version` (D11): its schema, the table with the profile's
 //! types (and `_mssql_rid` when keyless), D12's sort, the rows.
-std::vector<std::string> CreateAndLoadSql(const std::string &lake, const std::string &source, int64_t version,
+std::vector<std::string> CreateAndLoadSql(const LakeTarget &lake, const std::string &source, int64_t version,
 										  const SourceTable &table);
 
 //! The lake table's rows replaced by the source's at `version`: what CompareSql (D7) does where the lake holds no value
 //! to tell a row by. In an archive mode every live row is archived and Q's are inserted, those that did not change too.
-std::vector<std::string> ReloadSql(const std::string &lake, const std::string &source, int64_t version,
+std::vector<std::string> ReloadSql(const LakeTarget &lake, const std::string &source, int64_t version,
 								   const SourceTable &table, const RegisteredTable &registered,
 								   const HistoryLog *log = nullptr);
 
@@ -325,7 +326,7 @@ std::vector<std::string> ReloadSql(const std::string &lake, const std::string &s
 //! SWITCH OUT removed deleted first, then the deletes, then one MERGE of the updates and inserts -- by D4's key, or by
 //! `_mssql_rid` / `_mssql_old_rid` for a keyless table. `from` / `to`: the versions. `log`: the
 //! table's history, given the changes first.
-std::vector<std::string> RowChangesSql(const std::string &lake, const std::string &source, int64_t from, int64_t to,
+std::vector<std::string> RowChangesSql(const LakeTarget &lake, const std::string &source, int64_t from, int64_t to,
 									   const SourceTable &table, const RegisteredTable &registered,
 									   const HistoryLog *log = nullptr);
 
@@ -355,12 +356,12 @@ std::string ColumnDescription(const SourceColumn &column);
 
 //! The registry rows of a table made or made again at `backup_set` (empty: it moves with the head): its `tables` row
 //! and its `columns`, replacing any of its object id.
-std::vector<std::string> RegisterTableSql(const std::string &lake, const SourceTable &table,
+std::vector<std::string> RegisterTableSql(const LakeTarget &lake, const SourceTable &table,
 										  const std::string &backup_set, const std::string &lake_schema,
 										  const std::string &lake_table);
 
 //! A table's `tables` row: the version it holds (empty: the head's), its status.
-std::string SetTableStateSql(const std::string &lake, int32_t object_id, const std::string &backup_set,
+std::string SetTableStateSql(const LakeTarget &lake, int32_t object_id, const std::string &backup_set,
 							 const std::string &status);
 
 }  // namespace backup

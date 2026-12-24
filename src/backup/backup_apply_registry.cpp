@@ -28,9 +28,8 @@ int64_t BigintOr(const Value &v, int64_t otherwise) {
 
 }  // namespace
 
-std::string RegistryTable(const std::string &lake, const std::string &table) {
-	return SQLIdentifier::ToString(lake) + "." + SQLIdentifier::ToString(REGISTRY_SCHEMA) + "." +
-		   SQLIdentifier::ToString(table);
+std::string RegistryTable(const LakeTarget &lake, const std::string &table) {
+	return lake.Schema(REGISTRY_SCHEMA) + "." + SQLIdentifier::ToString(table);
 }
 
 const std::vector<std::string> &SnapshotColumns() {
@@ -171,10 +170,12 @@ const std::vector<RegistryColumns> &RegistryLayout() {
 	return layout;
 }
 
-std::vector<std::string> RegistryDdl(const std::string &lake) {
+std::vector<std::string> RegistryDdl(const LakeTarget &lake) {
 	std::vector<std::string> ddl;
-	ddl.push_back("CREATE SCHEMA IF NOT EXISTS " + SQLIdentifier::ToString(lake) + "." +
-				  SQLIdentifier::ToString(REGISTRY_SCHEMA));
+	if (!lake.parent.empty()) {
+		ddl.push_back("CREATE SCHEMA IF NOT EXISTS " + LakeTarget(lake.catalog).Schema(lake.parent));
+	}
+	ddl.push_back("CREATE SCHEMA IF NOT EXISTS " + lake.Schema(REGISTRY_SCHEMA));
 	for (const auto &table : RegistryLayout()) {
 		std::string sql = "CREATE TABLE IF NOT EXISTS " + RegistryTable(lake, table.table) + " (";
 		for (size_t i = 0; i < table.columns.size(); i++) {
@@ -202,7 +203,7 @@ ModeRequest ModeRequest::FromText(const std::string &text) {
 	return request;
 }
 
-std::vector<std::string> ModeRulesSql(const std::string &lake, const std::map<std::string, ModeRequest> &recorded,
+std::vector<std::string> ModeRulesSql(const LakeTarget &lake, const std::map<std::string, ModeRequest> &recorded,
 									  const std::map<std::string, ModeRequest> &rules) {
 	std::vector<std::string> sql;
 	for (const auto &rule : rules) {
@@ -220,7 +221,7 @@ std::vector<std::string> ModeRulesSql(const std::string &lake, const std::map<st
 	return sql;
 }
 
-std::vector<std::string> HistoryNamesSql(const std::string &lake, const std::set<std::string> &recorded,
+std::vector<std::string> HistoryNamesSql(const LakeTarget &lake, const std::set<std::string> &recorded,
 										 const std::set<std::string> &names) {
 	std::vector<std::string> sql;
 	for (const auto &name : names) {
@@ -238,15 +239,15 @@ std::vector<std::string> HistoryNamesSql(const std::string &lake, const std::set
 	return sql;
 }
 
-RegistryState ReadRegistry(ApplySession &session, const std::string &lake) {
+RegistryState ReadRegistry(ApplySession &session, const LakeTarget &lake) {
 	RegistryState state;
-	// duckdb_tables() takes these filters into its scan: only the lake's schema is listed.
-	const auto found = session.Query(
-		"SELECT count(*) FILTER (WHERE table_name = 'config'), count(*) FROM duckdb_tables() WHERE database_name = " +
-		SQLString::ToString(lake) + " AND schema_name = " + SQLString::ToString(REGISTRY_SCHEMA) +
-		" AND table_name IN ('imports', 'config', 'tables', 'columns', 'history_columns', 'views')");
-	state.exists = found.size() == 1 && found[0][0].GetValue<int64_t>() > 0;
-	state.complete = found.size() == 1 && found[0][1].GetValue<int64_t>() == int64_t(RegistryLayout().size());
+	const auto held = session.LakeNames(lake, false, REGISTRY_SCHEMA);
+	state.complete = true;
+	for (const auto &table : RegistryLayout()) {
+		const bool there = held.count({REGISTRY_SCHEMA, table.table}) > 0;
+		state.exists = state.exists || (there && table.table == "config");
+		state.complete = state.complete && there;
+	}
 	if (!state.complete) {
 		return state;
 	}
@@ -301,15 +302,14 @@ RegistryState ReadRegistry(ApplySession &session, const std::string &lake) {
 	return state;
 }
 
-int64_t LatestSnapshot(ApplySession &session, const std::string &lake) {
-	const auto rows =
-		session.Query("SELECT max(snapshot_id) FROM ducklake_snapshots(" + SQLString::ToString(lake) + ")");
+int64_t LatestSnapshot(ApplySession &session, const LakeTarget &lake) {
+	const auto rows = session.Query("SELECT max(snapshot_id) FROM ducklake_snapshots(" + lake.Literal() + ")");
 	return BigintOr(rows[0][0], -1);
 }
 
-bool HasApplierSnapshots(ApplySession &session, const std::string &lake) {
-	const auto rows = session.Query("SELECT count(*) FROM ducklake_snapshots(" + SQLString::ToString(lake) +
-									") WHERE author = " + SQLString::ToString(APPLY_AUTHOR));
+bool HasApplierSnapshots(ApplySession &session, const LakeTarget &lake) {
+	const auto rows =
+		session.Query("SELECT count(*) FROM ducklake_snapshots(" + lake.Literal() + ") WHERE " + lake.IsOwnCommit());
 	return rows[0][0].GetValue<int64_t>() > 0;
 }
 
@@ -351,7 +351,7 @@ std::vector<SourceVersion> ReadVersions(ApplySession &session, const std::string
 	return versions;
 }
 
-std::string InsertImportsSql(const std::string &lake, const std::vector<const std::vector<Value> *> &rows,
+std::string InsertImportsSql(const LakeTarget &lake, const std::vector<const std::vector<Value> *> &rows,
 							 const std::string &role, const std::string &applied_from, const std::string &transition,
 							 const std::vector<int64_t> &foreign_snapshots, int64_t checked_through,
 							 const StepReadings &readings) {
@@ -392,7 +392,7 @@ std::string InsertImportsSql(const std::string &lake, const std::vector<const st
 	return sql;
 }
 
-std::string HeadSql(const std::string &lake, const std::string &backup_set, bool first) {
+std::string HeadSql(const LakeTarget &lake, const std::string &backup_set, bool first) {
 	const auto value = backup_set.empty() ? std::string("NULL") : SQLString::ToString(backup_set);
 	if (first) {
 		return "INSERT INTO " + RegistryTable(lake, "config") + " (key, value, commits) VALUES ('head', " + value +
@@ -403,7 +403,7 @@ std::string HeadSql(const std::string &lake, const std::string &backup_set, bool
 		   "commits = commits + 1 WHERE key = 'head'";
 }
 
-std::string ConfigStartSql(const std::string &lake, const SourceVersion &first, const TableScope &scope,
+std::string ConfigStartSql(const LakeTarget &lake, const SourceVersion &first, const TableScope &scope,
 						   const std::string &json_type) {
 	return "INSERT INTO " + RegistryTable(lake, "config") + " (key, value, commits) VALUES ('registry_version', '" +
 		   std::to_string(REGISTRY_VERSION) + "', NULL), ('source_family', " + SQLString::ToString(first.family) +
@@ -413,7 +413,7 @@ std::string ConfigStartSql(const std::string &lake, const SourceVersion &first, 
 		   SQLString::ToString(json_type) + ", NULL)";
 }
 
-std::string DropLoadingSql(const std::string &lake, const std::string &backup_set) {
+std::string DropLoadingSql(const LakeTarget &lake, const std::string &backup_set) {
 	return "DELETE FROM " + RegistryTable(lake, "imports") +
 		   " WHERE role = 'loading' AND backup_set_guid = " + SQLString::ToString(backup_set) + "::UUID";
 }
