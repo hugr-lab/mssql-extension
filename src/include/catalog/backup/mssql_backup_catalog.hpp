@@ -251,6 +251,9 @@ private:
 	std::shared_ptr<State> DefaultState() const;
 
 	std::string name_;
+	//! dbo, as SQL Server resolves a one-part name; the first schema the filters kept at the ATTACH where they hid
+	//! it. Fixed: DuckDB asks for it with no context, so another transaction's check must not change it.
+	std::string default_schema_ = "dbo";
 	std::string fuzzy_;
 	bool recovery_ = false;
 	bool strict_layout_ = false;
@@ -272,7 +275,8 @@ private:
 	//! latest version not read.
 	std::string failed_check_;
 	std::string unread_latest_;
-	//! Checks until a latest version that did not read is tried again (0: it read), and the gap to double.
+	//! Checks until a latest version that did not read (or a read none of whose versions was) is tried again (0: it
+	//! read), and the gap to double.
 	int64_t unread_checks_ = 0;
 	int64_t unread_gap_ = 1;
 	bool pinned_lost_ = false;

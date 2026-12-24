@@ -973,8 +973,8 @@ set back in is ambiguous. Two versions can be read in one query. A version this 
 the `search_path`. A version's catalog is built at its first read and kept while the history has the
 version (a refresh that no longer finds its files lets it go, once no transaction reading it is open);
 while the opened-file cache keeps it, the full a day's differentials lie over is indexed once for all of
-them. A name with no schema (`b.orders`) is looked up in the default version's default schema, `dbo`
-unless the filters hid it, whatever `AT` names.
+them. A name with no schema (`b.orders`) is looked up in `dbo`, or, where the filters hid it, in the first schema
+they kept when the backup was attached (`dbo` where they kept none), whatever `AT` names.
 
 The file functions are the catalog's own too, as a DuckLake's: `b.snapshots()`, `b.refresh()`, and
 `b.info()`, `b.schemas()`, `b.tables()`, `b.views()` (the views' T-SQL definitions) and `b.columns()`,
@@ -1063,6 +1063,12 @@ SELECT count(*) FROM b.dbo.orders;   -- the latest state, at most a minute behin
 - **A backup that lists but does not read** (damaged, or copied with a hole) is a version refused when it is named. The
   newest version that reads becomes the one read without `AT`, with a WARNING, at the `ATTACH` too; the other new files are taken. The latest is
   tried again at later checks.
+- **A version's number can change at a check.** It is the version's place among the files there now, so when a retention
+  job deletes the oldest backup, or an older one arrives late, `AT (VERSION => 5)` names another backup in the next
+  transaction. The check says so in a WARNING, with the old and the new numbers. `AT (TIMESTAMP => t)` does not depend on the
+  numbers: it is the same state while the backups it is read from are there, and none finished between it and `t` arrives
+  late. Or find a version's number by its `backup_set_guid` in `b.snapshots()` within the same transaction, or set
+  `cache_ttl 0`.
 - **A file removed** takes its versions away at the next check. A transaction still open keeps them listed, but reading
   one needs its file.
 - **A folder that cannot be listed** (a share offline) keeps the versions listed before, with a WARNING;

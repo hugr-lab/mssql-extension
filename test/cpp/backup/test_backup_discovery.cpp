@@ -2,6 +2,7 @@
 // and gone files on its own, at a transaction's first touch once cache_ttl seconds passed since it last did. Which
 // files such a check takes, what it warns of, and what a transaction reads across one.
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -80,6 +81,18 @@ void WriteOverHead(const std::string &from, const fs::path &to, size_t length) {
 		out.write(head.data(), static_cast<std::streamsize>(length));
 	}
 	fs::last_write_time(to, time);
+}
+
+//! The middle half of `path` zeros, as a copy written out of order leaves it: it lists, and does not read.
+void Hollow(const fs::path &path) {
+	const auto size = fs::file_size(path);
+	const std::vector<char> zeros(size / 2, 0);
+	{
+		std::fstream out(path, std::ios::binary | std::ios::in | std::ios::out);
+		out.seekp(static_cast<std::streamoff>(size / 4));
+		out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+	}
+	Aged(path, 1800);
 }
 
 struct Folder {
@@ -415,9 +428,10 @@ int main() {
 		con.Query("DETACH b");
 
 		// Several connections past the TTL at once.
-		attach(folder, "p", ", cache_ttl 1");
+		attach(folder, "p", ", cache_ttl 3");
 		CopyOld(DIR + "diff.bak", folder.path / "b_diff.bak");
-		PassTtl();
+		con.Query("CALL truncate_duckdb_logs()");
+		std::this_thread::sleep_for(std::chrono::milliseconds(3100));
 		std::vector<std::thread> threads;
 		std::vector<int64_t> read(8, -1);
 		for (size_t i = 0; i < read.size(); i++) {
@@ -434,7 +448,117 @@ int main() {
 			either = either && (n == 2000 || n == 2500);
 		}
 		Check(either, "eight connections at a check: each reads the versions before it or after");
+		Check(logged("INFO", "the check for new backups: p%") == 1, "one of them made the check");
 		con.Query("DETACH p");
+
+		// A check under way in some connections while another detaches the catalog.
+		bool sound = true;
+		std::atomic<int> answered{0};
+		for (int round = 0; round < 3; round++) {
+			fs::remove(folder.path / "b_diff.bak");
+			attach(folder, "d", ", cache_ttl 1");
+			CopyOld(DIR + "diff.bak", folder.path / "b_diff.bak");
+			PassTtl();
+			std::vector<std::thread> readers;
+			std::vector<std::string> wrong(4);
+			std::atomic<int> started{0};
+			std::atomic<int> done{0};
+			for (size_t i = 0; i < wrong.size(); i++) {
+				readers.emplace_back([&, i]() {
+					Connection mine(db);
+					started++;
+					for (int n = 0; n < 20; n++) {
+						auto result = mine.Query("SELECT count(*) FROM d.items");
+						if (result->HasError()) {
+							// Detached: the name is unknown from here on.
+							if (result->GetError().find("does not exist") == std::string::npos) {
+								wrong[i] = result->GetError();
+							}
+							break;
+						}
+						const auto count = result->Fetch()->GetValue(0, 0).GetValue<int64_t>();
+						if (count != 2000 && count != 2500) {
+							wrong[i] = std::to_string(count) + " rows";
+						}
+						answered++;
+					}
+					done++;
+				});
+			}
+			// As the check begins, and in the last round once one of them has read.
+			const int before = answered;
+			while (started < static_cast<int>(wrong.size()) || (round == 2 && answered == before)) {
+				if (done == static_cast<int>(wrong.size())) {
+					break;	// each failed: told below
+				}
+				std::this_thread::yield();
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(round * 3));
+			sound = !other.Query("DETACH d")->HasError() && sound;
+			for (auto &t : readers) {
+				t.join();
+			}
+			for (const auto &w : wrong) {
+				if (!w.empty()) {
+					std::cout << "  " << w << std::endl;
+					sound = false;
+				}
+			}
+		}
+		Check(sound && answered > 0, "a DETACH beside a check: whole answers, then an unknown name");
+	}
+
+	std::cout << "numbers that move" << std::endl;
+	{
+		const std::string fulls = DIR + "chain_fulls/";
+		Folder folder(db, "moved_");
+		for (const char *f : {"cf_full2.bak", "cf_log3.trn", "cf_diff2.bak"}) {
+			CopyOld(fulls + f, folder.path / f);
+		}
+		attach(folder, "b", ", recovery true, cache_ttl 1");
+		Check(versions(con, "b") == 3, "a full, a log backup and a differential");
+		con.Query("CALL truncate_duckdb_logs()");
+		CopyOld(fulls + "cf_log4.trn", folder.path / "cf_log4.trn");
+		PassTtl();
+		Check(versions(con, "b") == 4 && logged("WARNING", "%other numbers%") == 0, "a newer one moves no number");
+		CopyOld(fulls + "cf_full1.bak", folder.path / "cf_full1.bak");
+		PassTtl();
+		Check(versions(con, "b") == 5 && logged("WARNING", "%other numbers: 1-4 are now 2-5.%") == 1,
+			  "an older full arrives: a WARNING says how the numbers moved");
+		PassTtl();
+		Check(versions(con, "b") == 5 && logged("WARNING", "%other numbers%") == 1, "said once");
+		fs::remove(folder.path / "cf_full1.bak");
+		PassTtl();
+		Check(versions(con, "b") == 4 && logged("WARNING", "%other numbers: 2-5 are now 1-4.%") == 1,
+			  "the oldest full deleted: and back");
+		con.Query("DETACH b");
+	}
+
+	std::cout << "none of the new files' versions read" << std::endl;
+	{
+		// Its only full written over by a damaged one: header and trailer whole, the pages between zeros.
+		Folder folder(db, "none_");
+		CopyOld(DIR + "full.bak", folder.path / "a_full.bak");
+		attach(folder, "b", ", cache_ttl 1");
+		const auto rows = ScalarInt(con, "SELECT count(*) FROM b.items");
+		con.Query("CALL truncate_duckdb_logs()");
+		Hollow(folder.path / "a_full.bak");
+		int failed = 0;
+		// Tried at checks 1, 2 and 4; between them its files are not opened again.
+		for (int check = 1; check <= 4; check++) {
+			PassTtl();
+			versions(con, "b");
+			failed = static_cast<int>(logged("INFO", "%none of its versions is read%"));
+			const int tries[] = {1, 2, 2, 3};
+			Check(failed == tries[check - 1],
+				  "check " + std::to_string(check) + ": tried " + std::to_string(failed) + " times");
+		}
+		Check(logged("WARNING", "%could not be checked for new backups%") == 1, "one WARNING over them");
+		CopyOld(DIR + "full.bak", folder.path / "a_full.bak");
+		Aged(folder.path / "a_full.bak", 7200);
+		PassTtl();
+		Check(ScalarInt(con, "SELECT count(*) FROM b.items") == rows, "written anew: read at the next check");
+		con.Query("DETACH b");
 	}
 
 	std::cout << "a folder that is not there" << std::endl;

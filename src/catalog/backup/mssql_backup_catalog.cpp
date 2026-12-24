@@ -133,7 +133,11 @@ MSSQLBackupCatalog::MSSQLBackupCatalog(AttachedDatabase &db, std::string name,
 			pinned_point_ = chosen;
 		}
 	}
-	states_[StateKey(*versions->history, chosen)] = std::shared_ptr<State>(MakeState(std::move(default_backup)));
+	std::shared_ptr<State> state(MakeState(std::move(default_backup)));
+	if (!state->schemas.empty() && !state->schemas.count("dbo")) {
+		default_schema_ = state->schemas.begin()->first;
+	}
+	states_[StateKey(*versions->history, chosen)] = std::move(state);
 	versions_ = std::move(versions);
 }
 
@@ -562,7 +566,6 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::Refresh(ClientContext &context
 		VersionsOf(context);
 		std::lock_guard<std::mutex> one_at_a_time(refresh_lock_);
 		counts = ReadAgain(context, false);
-		failed_check_.clear();
 	}
 	if (auto transaction = TransactionOf(context)) {
 		std::lock_guard<std::recursive_mutex> guard(transaction->lock);
@@ -580,6 +583,41 @@ static bool SameFiles(const BackupHistory &a, const BackupHistory &b) {
 								 x.version_tag == y.version_tag &&
 								 x.set.backup_set_guid.bytes == y.set.backup_set_guid.bytes;
 					  });
+}
+
+//! The versions of `before` that `after` holds under other numbers, a run of one shift at a time ("2-30 are now 1-29"),
+//! the first few runs; empty when none moved.
+static std::string MovedNumbers(const BackupHistory &before, const BackupHistory &after) {
+	std::map<std::string, uint64_t> now;
+	for (const auto &v : after.versions) {
+		now.emplace(MSSQLBackupCatalog::Identity(after, v), v.number);
+	}
+	struct Run {
+		uint64_t from, to, count;
+	};
+	std::vector<Run> runs;
+	for (const auto &v : before.versions) {
+		auto it = now.find(MSSQLBackupCatalog::Identity(before, v));
+		if (it == now.end() || it->second == v.number) {
+			continue;
+		}
+		if (!runs.empty() && runs.back().from + runs.back().count == v.number &&
+			runs.back().to + runs.back().count == it->second) {
+			runs.back().count++;
+		} else {
+			runs.push_back({v.number, it->second, 1});
+		}
+	}
+	auto range = [](uint64_t first, uint64_t count) {
+		return std::to_string(first) + (count > 1 ? "-" + std::to_string(first + count - 1) : std::string());
+	};
+	constexpr size_t NAMED = 3;
+	std::string text;
+	for (size_t i = 0; i < runs.size() && i < NAMED; i++) {
+		text += (i ? ", " : "") + range(runs[i].from, runs[i].count) + (runs[i].count > 1 ? " are now " : " is now ") +
+				range(runs[i].to, runs[i].count);
+	}
+	return text + (runs.size() > NAMED ? ", and others" : "");
 }
 
 bool MSSQLBackupCatalog::CheckDue(int64_t ttl) const {
@@ -603,7 +641,6 @@ void MSSQLBackupCatalog::CheckIfDue(ClientContext &context) {
 	}
 	try {
 		ReadAgain(context, true);
-		failed_check_.clear();
 	} catch (std::exception &e) {
 		const ErrorData error(e);
 		if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::INTERNAL ||
@@ -649,14 +686,24 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::ReadAgain(ClientContext &conte
 	// The latest version did not read last time: tried again though no file changed -- a key's secret may be back, a
 	// store reached --, at fewer and fewer checks, as a damaged log is recovered up to its damage each time.
 	const bool again = unread_checks_ > 0 && --unread_checks_ == 0;
-	if (automatic && !again && SameFiles(*refreshed->history, *before->history)) {
+	const bool unchanged = SameFiles(*refreshed->history, *before->history);
+	// The files of the last read, none of whose versions was: not opened again at every check either.
+	const bool failed = !unchanged && unread_checks_ > 0 && last_read_ && SameFiles(*refreshed->history, *last_read_);
+	if (automatic && !again && (unchanged || failed)) {
 		last_read_ = refreshed->history;
+		if (unchanged) {
+			failed_check_.clear();
+		}
+		DUCKDB_LOG_INFO(context, "%s: %s: %s", act, name_,
+						unchanged ? "nothing changed" : "its files are those that did not read, tried again later");
 		std::lock_guard<std::mutex> guard(lock_);
 		checked_ = std::chrono::steady_clock::now();
 		return {before->history->versions.size(), before->history->versions.size()};
 	}
 	// Kept also when what follows fails: its sightings, and what it named as left out, are the next check's.
 	last_read_ = refreshed->history;
+	// An interrupt, or a store that fails for now, says nothing of the files: tried again at the next check.
+	unread_checks_ = 1;
 	const auto &versions = refreshed->history->versions;
 	refreshed->default_version = refreshed->history->Latest().number;
 	refreshed->default_state = refreshed->history->Latest();
@@ -719,6 +766,9 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::ReadAgain(ClientContext &conte
 	try {
 		default_state = StateOf(&context, *refreshed, refreshed->default_state);
 	} catch (InvalidInputException &e) {
+		constexpr int64_t MAX_GAP = 16;
+		const bool keyless = dynamic_cast<mssql::backup::MissingBackupKey *>(&e) != nullptr;  // told at its open
+		unread_gap_ = keyless || !again ? 1 : std::min(unread_gap_ * 2, MAX_GAP);
 		if (chosen) {
 			throw;
 		}
@@ -727,6 +777,12 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::ReadAgain(ClientContext &conte
 		const uint64_t latest = refreshed->default_version;
 		default_state = NewestReadable(context, *refreshed, *before);
 		if (!default_state) {
+			unread_checks_ = unread_gap_;
+			DUCKDB_LOG_INFO(context,
+							"%s: %s: none of its versions is read: its files as they are now are tried again %s", act,
+							name_,
+							unread_checks_ > 1 ? "in " + std::to_string(unread_checks_) + " checks"
+											   : std::string("at the next check"));
 			throw;
 		}
 		const std::string message = StringUtil::Format(
@@ -737,9 +793,6 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::ReadAgain(ClientContext &conte
 			DUCKDB_LOG_WARNING(context, "%s: %s", act, message);
 		}
 		unread_latest_ = message;
-		const bool keyless = dynamic_cast<mssql::backup::MissingBackupKey *>(&e) != nullptr;  // told at its open
-		constexpr int64_t MAX_GAP = 16;
-		unread_gap_ = keyless || !again ? 1 : std::min(unread_gap_ * 2, MAX_GAP);
 		next_try = unread_gap_;
 	}
 	const std::string default_key = StateKey(*refreshed->history, refreshed->default_state);
@@ -767,6 +820,20 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::ReadAgain(ClientContext &conte
 		}
 	}
 	unread_checks_ = next_try;
+	failed_check_.clear();
+	if (automatic) {
+		DUCKDB_LOG_INFO(context, "%s: %s has %llu versions now, %llu before", act, name_,
+						(unsigned long long)versions.size(), (unsigned long long)before->history->versions.size());
+		const std::string moved = MovedNumbers(*before->history, *refreshed->history);
+		if (!moved.empty()) {
+			DUCKDB_LOG_WARNING(
+				context,
+				"%s: %s's files changed, and versions it kept have other numbers: %s. A number is a "
+				"version's place among the files there now: AT (TIMESTAMP => ...) does not depend on it, "
+				"and snapshots() lists each version's backup_set_guid",
+				act, name_, moved);
+		}
+	}
 	if (settled) {
 		pinned_time_ = Value();
 		pinned_ = Identity(*refreshed->history, refreshed->default_state);
@@ -778,13 +845,7 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::ReadAgain(ClientContext &conte
 }
 
 optional<Identifier> MSSQLBackupCatalog::GetDefaultSchema() const {
-	// dbo, as SQL Server resolves a one-part name; the first schema the filter kept when it hid dbo.
-	const auto state = DefaultState();
-	const auto &schemas = state->schemas;
-	if (schemas.empty() || schemas.count("dbo")) {
-		return Identifier("dbo");
-	}
-	return Identifier(schemas.begin()->first);
+	return Identifier(default_schema_);
 }
 
 //! The entry of `name` in `entries`: the one spelled so, else the one name that differs only in case

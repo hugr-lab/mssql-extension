@@ -740,6 +740,10 @@ log backups (R§8 phase 4 stays out).
         WARNING, at an ATTACH too (until now its latest full or differential, C2a); the latest is tried again at
         later checks, fewer and fewer of them (a secret back, a store reached). A log backup after a damaged full has that full as its base, so it is not read either until the file
         is replaced or gone.
+      - A check that gives versions it kept other numbers says so in a WARNING, run by run (review of #909).
+      - None of the new files' versions reads: the versions before stay, and those files are tried again at fewer and
+        fewer checks too, not opened at each.
+      - The schema of a one-part name is fixed at the ATTACH (DuckDB asks for it with no transaction to ask of).
       - One query checks (the refresh's lock, tried); the others read the versions before it.
       - Not seen: a hole left by a copy written out of order and older than 60 s, as before.
     - On S3 a check is one LIST: the listing's size and ETag go into the open in place of a HEAD per file, and a

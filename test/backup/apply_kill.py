@@ -12,6 +12,9 @@ accumulate with its history. Checked:
   - after every kill the lake opens, holds every commit it held before, and its versions are the reference's first ones,
     none twice; those the killed run committed equal the reference's, tables, histories and rows;
   - at the end every version's snapshot equals the reference's, and the registry's tables too;
+  - with --late: files of an older part of the history put into its folder while an apply runs, the ATTACH checking it
+    by itself (spec 090 C6), so the source's version numbers move under the steps: the versions applied are the
+    reference's ones from the first on that was there, each equal to it;
   - the kills fell inside the work: runs killed after a commit of theirs and before the last version, and under
     `per_table` one between two loads. Where a kill falls is chance, so runs past --kills are killed until they did, up to
     six times --kills; still missed, it is a warning on GitHub's runners and a failure elsewhere. (Whether a kill hit a
@@ -20,6 +23,8 @@ A kill comes between half the time a run with nothing to apply takes and two com
 so a slower machine kills at like places; --seed repeats the delays, not where they fall.
 """
 import argparse
+import concurrent.futures
+import glob
 import json
 import os
 import random
@@ -50,7 +55,7 @@ class Run:
         options = f"DATA_PATH {sql_string(path + '_files/')}, DATA_INLINING_ROW_LIMIT {self.limit}"
         return f"ATTACH {sql_string('ducklake:' + path + '.ducklake')} AS {alias} ({options}{', READ_ONLY' if read_only else ''});\n"
 
-    def command(self, name, until=None, kept=None):
+    def command(self, name, until=None, kept=None, log=None):
         more = f", until := {sql_string(until)}" if until else ""
         kept = self.kept if kept is None else kept
         if kept:
@@ -58,13 +63,16 @@ class Run:
             more += (f", modes := map_from_entries(list_transform({names}, lambda n: {{'k': n, 'v': 'accumulate'}})), "
                      f"keep_history := {names}")
         sql = (f"SET memory_limit = '4GB'; SET threads = 4;\n{self.attach(name, 'lake', False)}"
-               f"ATTACH {sql_string(self.args.source)} AS src (TYPE mssql_backup, history true, recovery true);\n"
+               + ("SET logging_storage = 'memory'; CALL enable_logging(level := 'warning');\n" if log else "") +
+               f"ATTACH {sql_string(self.args.source)} AS src (TYPE mssql_backup, history true, recovery true"
+               f"{', cache_ttl 1' if log else ''});\n"
                f"COPY (SELECT version, retries FROM mssql_backup_apply('src', 'lake', initial_load := {sql_string(self.load)}"
-               f"{more})) TO {sql_string(os.path.join(self.directory, 'applied.json'))} (FORMAT json, ARRAY true);\n")
+               f"{more})) TO {sql_string(os.path.join(self.directory, name + '_applied.json'))} (FORMAT json, ARRAY true);\n"
+               + (f"COPY (SELECT message FROM duckdb_logs) TO {sql_string(log)} (FORMAT csv);\n" if log else ""))
         return [self.args.duckdb, "-no-init", "-bail", "-batch", "-c", sql]
 
-    def start(self, name, until=None, kept=None):
-        return subprocess.Popen(self.command(name, until, kept), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    def start(self, name, until=None, kept=None, log=None):
+        return subprocess.Popen(self.command(name, until, kept, log), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                                 start_new_session=True)
 
     def query(self, sql, *attached):
@@ -248,20 +256,119 @@ def one_way(args, load, limit, kept, rng):
     return len(failures), names
 
 
+def late_files(args):
+    """An apply stopped (SIGSTOP) after one ninth of its data files, two, ..., past cache_ttl, while older
+    files arrive."""
+    late = [f for f in sorted(glob.glob(args.late)) if os.path.basename(f) in args.late_names.split(",")]
+    first = [f for f in sorted(glob.glob(args.late)) if f not in late]
+    long_ago = time.time() - 7200  # a check takes a file nothing modified for a while
+    parts = 8
+
+    def lake_of(directory, name):
+        folder = os.path.join(directory, name + "_source")
+        os.mkdir(folder)
+        source = os.path.join(folder, "*.[bt][ar][kn]")
+        return folder, Run(argparse.Namespace(duckdb=args.duckdb, source=source), directory, "per_table", 0, [])
+
+    def put(files, folder):
+        for f in files:
+            to = os.path.join(folder, os.path.basename(f))
+            shutil.copyfile(f, to + ".part")
+            os.utime(to + ".part", (long_ago, long_ago))
+            os.rename(to + ".part", to)
+
+    def data_files(directory, name):
+        return len(glob.glob(os.path.join(directory, name + "_files", "**", "*.parquet"), recursive=True))
+
+    def tell(p, what):
+        if p.returncode is None:
+            try:
+                os.killpg(p.pid, what)
+            except (ProcessLookupError, PermissionError):
+                pass  # it ended just now
+
+    with tempfile.TemporaryDirectory(prefix="apply_late.") as directory:
+        folder, run = lake_of(directory, "few")
+        put(first, folder)
+        undisturbed(run, "few")
+        whole = data_files(directory, "few")
+        few = [s for _, s, _ in run.commits("few") if s]
+        folder, run = lake_of(directory, "whole")
+        put(first + late, folder)
+        undisturbed(run, "whole")
+        versions = [s for _, s, _ in run.commits("whole") if s]
+        if versions[-len(few):] != few or len(versions) == len(few):
+            print(f"  FAIL late: the late files are not an older part of the history: {few} of {versions}")
+            return 1
+
+        def one(part):
+            """One apply stopped at `part`: its failures, whether it saw the numbers move, the tables compared."""
+            name = f"late{part}"
+            folder, run = lake_of(directory, name)
+            put(first, folder)
+            log = os.path.join(directory, name + ".log")
+            p = run.start(name, log=log)
+            # Once so many data files are there: it has read the versions, and further on committed some.
+            while p.poll() is None and data_files(directory, name) < max(1, whole * part // (parts + 1)):
+                time.sleep(0.002)
+            tell(p, signal.SIGSTOP)
+            try:
+                put(late, folder)
+                time.sleep(1.2)
+            finally:
+                tell(p, signal.SIGCONT)
+            err = p.communicate()[1]
+            if p.returncode:
+                return [f"stopped at {part}/9: the apply failed: {err.strip()[-400:]}"], False, 0
+            with open(log, encoding="utf-8") as f:
+                told = "other numbers" in f.read()
+            # All of them when the files came before its first version's commit, else those it began with.
+            applied = [s for _, s, _ in run.commits(name) if s]
+            moved = told and applied == few  # between its versions
+            problems, n = compare(run, name, "whole")
+            if applied not in (few, versions):
+                problems.append(f"stopped at {part}/9: versions {applied} applied, of {versions}")
+            return problems, moved, n
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(one, range(1, parts + 1)))
+    failures = [f for r in results for f in r[0]]
+    moved = sum(r[1] for r in results)
+    if not moved:
+        # A slow stop can miss the last ones: chance, as where a kill falls.
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print("::warning::apply_kill late: no apply saw the numbers move between its versions")
+        else:
+            failures.append("no apply saw the numbers move between its versions")
+    for f in failures:
+        print(f"  FAIL late: {f}")
+    print(f"apply_kill: late files: {moved} of {parts} applies saw the numbers move between their versions, "
+          f"{sum(r[2] for r in results)} tables of versions compared, {len(failures)} failures", flush=True)
+    return len(failures)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--duckdb", required=True)
-    parser.add_argument("--source", required=True, help="a history's files, a glob")
+    parser.add_argument("--source", help="a history's files, a glob: the kills")
     parser.add_argument("--kills", type=int, default=12)
+    parser.add_argument("--late", help="another history's files, a glob: the check of files that arrive under an apply")
+    parser.add_argument("--late-names", default="", help="those of --late that arrive late, by name, comma-separated")
     parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
+    if not args.source and not args.late:
+        parser.error("--source, --late or both")
     if args.kills < 6:
         parser.error("--kills must be at least 6: fewer do not reach every part of a history")
     seed = args.seed if args.seed is not None else random.SystemRandom().randrange(1 << 30)
     print(f"apply_kill: seed {seed}")
     rng = random.Random(seed)
-    failures, names = one_way(args, "per_table", 0, [], rng)
-    failures += one_way(args, "atomic", 1000, names, rng)[0]
+    failures = 0
+    if args.source:
+        failures, names = one_way(args, "per_table", 0, [], rng)
+        failures += one_way(args, "atomic", 1000, names, rng)[0]
+    if args.late:
+        failures += late_files(args)
     sys.exit(1 if failures else 0)
 
 
