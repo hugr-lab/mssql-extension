@@ -537,9 +537,9 @@ fi
 # Spec 090 C5: chains read at times inside their log backups too (chain:times), against RESTORE ... WITH STOPAT: the times
 # compare_chain.py times takes from the logs, each restored along the path it names -- every log backup WITH RECOVERY,
 # STOPAT until the database is online -- and read as_of := the time. A time RESTORE refuses must be refused here for the
-# same: 4341, a log backup with bulk-logged changes (bulk_logged). 4335, a time before the end of the path's data backup
-# (its last log records are written before it finishes), is passed over; a chain with fewer times checked than
-# asked for fails, and so does one named here and not compared, unless RECOVERY_CHAIN was given.
+# same: 4341, a log backup with bulk-logged changes (bulk_logged). Any other refusal fails, 4335 too: a time before the
+# end of the path's data backup, which compare_chain.py leaves out. A chain with fewer times checked than asked for
+# fails, and so does one named here and not compared, unless RECOVERY_CHAIN was given.
 STOPAT_CHAIN="${STOPAT_CHAIN-chain:3 chain_fulls:3 chain_shapes:3 bulk_rows:3 versioned_chain:3 bulk_logged:3 chain_savepoint:6}"
 if [ -n "${RECOVERY_CHAIN_DEFAULT}" ]; then
 	for at in ${STOPAT_CHAIN}; do
@@ -590,7 +590,9 @@ compare_stopat() {
 			[ "${online}" != ONLINE ] || break
 		done
 		if [ "${refused}" = 4335 ]; then
-			echo "   before the end of the path's data backup (4335), passed over"
+			points=$((points + 1))
+			echo "ERROR: ${want} at ${at}: before the end of the path's data backup (4335), a time compare_chain.py times must not pick" >&2
+			failed=$((failed + 1))
 		elif [ "${refused}" = 4341 ]; then
 			points=$((points + 1))
 			if listed="$("${DUCKDB}" -no-agent -bail -c "SELECT count(*) FROM mssql_backup_tables(string_split('${chain_files}', ','), as_of := TIMESTAMP '${at}', recovery := true)" 2>&1)" ||

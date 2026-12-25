@@ -14,10 +14,12 @@ members (a set left out of it, or one read twice), or a file of a path is no mem
 times: times inside the history's log backups for RESTORE ... WITH STOPAT (spec 090 C5), one line each,
 `time|k|set:kind,...` -- the path of version k, whose log backup holds the time (the paths above). Up to `--count` of
 them, the same for the same files: from the log backups in turn, commits of the users' own transactions spread over
-each, and of every three times the commit's own, 1/300 s before it and 1/300 s after. Only commits past the LastLSN of
-the path's data backup (RESTORE refuses a STOPAT before its end: 4335) and with a transaction's begin or end later in the
-same log backup (so the log backup holds the stop). A transaction's name is its BEGIN's, whichever log backup holds
-that. Exits 1 when there are none, and says how many there were to choose from.
+each, and of every three times the commit's own, 1/300 s before it and 1/300 s after. Only commits past the LastLSN
+of the path's data backup, 1/300 s or more after the log backup's first transaction begun or ended past it (RESTORE
+refuses a STOPAT before the data backup's end, 4335, which is up to some 1/300 s after its last log records' times:
+measured on 2017, 2022 and 2025), and with a transaction's begin or end later in the same log backup (so the log backup
+holds the stop). A transaction's name is its BEGIN's, whichever log backup holds that. Exits 1 when there are none, and
+says how many there were to choose from.
 
 warm: every version of the files read twice -- each in a DuckDB of its own (cold: built from its base), then all
 of them in order in one DuckDB (warm: a log version whose path holds a log backup before its own built over that
@@ -181,17 +183,19 @@ def times(args):
         if not ok:
             sys.exit(f"compare_chain: the transactions of {v['path'][-1][0]}:\n{rows}")
         base = max(last_lsn[m] for m, kind in v["path"] if kind != "log")
-        ends, commits = [], set()
+        ends, past, commits = [], [], set()  # every begin and end, those past the data backup, the users' commits
         for r in rows[0]:
             ticks, days = struct.unpack_from("<Ii", bytes.fromhex(r["record"]), TIME_AT[r["op"]])
             ends.append(days * DAY + ticks)
+            if int(r["lsn"]) > base:
+                past.append(ends[-1])
             # The server's own transactions are named in camel case (SplitPage, Backup:CommitLogArchivePoint).
             if r["name"]:
                 names[r["id"]] = r["name"]
             name = names.get(r["id"])
             if r["op"] == "LOP_COMMIT_XACT" and int(r["lsn"]) > base and name and not re.match(r"[A-Z]+[a-z]", name):
                 commits.add(ends[-1])
-        commits = sorted(t for t in commits if t + 1 <= max(ends))
+        commits = sorted(t for t in commits if t - 1 >= min(past) and t + 1 <= max(ends))
         if commits:
             held.append((v, commits))
     if not held:
