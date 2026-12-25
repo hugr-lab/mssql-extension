@@ -366,7 +366,8 @@ public:
 	//! backups over them (a BULK_LOGGED window's extents) -- and its allocation as they are: set by OpenBackupPages
 	//! before the store is shared. Those sections can carry allocation pages (PFS, GAM: extent 0) newer than a data
 	//! page's copy, so a live page whose copy is a zero unit, a pad or none is one a log backup of the path laid out,
-	//! which only recovery holds: Pending here, never a ZeroCopyError. Over recovered pages (a recovered store, made
+	//! which only recovery holds: Pending here, never a ZeroCopyError. So the base of one some of whose files are of
+	//! other times (spec 101 E15). Over recovered pages (a recovered store, made
 	//! without it) such a page is checked as any other.
 	void MarkLogVersionCopy() {
 		log_version_copy_ = true;

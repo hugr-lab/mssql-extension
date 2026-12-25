@@ -90,6 +90,13 @@ t_a,t_b,t_heap,t_main,t_part
 
 endloop
 
+# With no start_version a full is the older state: the primary file's backup is none here.
+statement error
+SELECT count(*) FROM mssql_backup_changed_tables([fd('fd_full.bak'), fd('fd_a_base.bak'), fd('fd_b_base.bak'),
+    fd('fd_main_base.bak'), fd('fd_diff_5.bak')]);
+----
+give start_version
+
 # A PRIMARY filegroup of two files, each backed up by itself: the catalog's pages are in both, so neither base holds it
 # alone; with the full of the whole database among the files and without, the cache off too.
 foreach cache true false
@@ -192,11 +199,11 @@ CREATE SECRET file_diff_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backu
 statement ok
 CREATE MACRO ft(f) AS 'test/data/backup/file_diff_tde/ft_small_' || f || '.bak';
 
-# The base's entry in the cache is both versions', each reading it under its own DEK, in either order; then with none kept.
-foreach c true false
+# Each version reads the base under the DEK the base's own log names, whichever is read first, from the cache too.
+foreach cache false true
 
 statement ok
-SET mssql_backup_cache = {c};
+SET mssql_backup_cache = {cache};
 
 foreach n 1,0 2,20 1,0
 
@@ -215,6 +222,3 @@ endloop
 endloop
 
 endloop
-
-statement ok
-SET mssql_backup_cache = true;

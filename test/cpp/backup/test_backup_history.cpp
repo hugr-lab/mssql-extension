@@ -353,6 +353,107 @@ int main() {
 			  "a log version has its base's");
 	}
 	{
+		// Spec 101 E15: files backed up at different times, brought to the end of a log backup.
+		auto of = [](HistoryFamily b, std::vector<uint32_t> present, uint8_t first) {
+			b.set.type_letter = present.size() == 3 ? 'D' : 'F';
+			for (uint32_t id : {1, 3, 4}) {
+				DatabaseFile f;
+				f.type = 'D';
+				f.file_id = id;
+				f.logical_name = "f" + std::to_string(id);
+				f.unique_id.bytes[0] = static_cast<uint8_t>(id);
+				f.present = std::find(present.begin(), present.end(), id) != present.end();
+				b.set.files.push_back(f);
+			}
+			b.set.first_lsn = L(first);
+			return b;
+		};
+		const auto a = of(Backup("a.bak", BackupKind::Full, 10, At(1), 12), {3}, 11);
+		const auto main = of(Backup("main.bak", BackupKind::Full, 11, At(3), 32), {1}, 31);
+		const auto b = of(Backup("b.bak", BackupKind::Full, 12, At(4), 35), {4}, 34);
+		const auto log1 = Log("log1.trn", 21, At(2), 5, 20), log2 = Log("log2.trn", 22, At(5), 20, 40),
+				   log3 = Log("log3.trn", 23, At(7), 40, 60);
+		auto h = BuildHistory({a, main, b, log1, log2, log3});
+		Check(
+			h.versions.size() == 3 && h.versions[0].parts.empty() && h.versions[1].parts.size() == 2 &&
+				h.versions[1].parts[0].brought &&
+				PathOf(h, h.versions[1]) == std::vector<std::string>({"log1.trn", "log2.trn"}) &&
+				PathOf(h, h.versions[2]) == std::vector<std::string>({"log1.trn", "log2.trn", "log3.trn"}),
+			"a log version reads each file from its own backup, its path from the log that holds the oldest one's end");
+		// RESTORE's rule: the log backup that holds a file backup's LastLSN is the first; its own tail has the rest.
+		h = BuildHistory({a, main, b, log2, log3});
+		Check(h.versions.size() == 3 && h.versions[1].parts.size() == 1 &&
+				  h.versions[1].parts[0].full->paths.front() == "b.bak" &&
+				  PathOf(h, h.versions[1]) == std::vector<std::string>{"log2.trn"} && !Reason(h, "a.bak").empty(),
+			  "one no log backup continues is left out, the others are read");
+		// One transaction open over both: their tails start together, and the path is from the one that ends first all
+		// the same, for a bulk-logged log backup's extents are in it alone.
+		const auto long_open = of(Backup("main.bak", BackupKind::Full, 11, At(3), 32), {1}, 11);
+		h = BuildHistory({a, long_open, b, log1, log2});
+		Check(h.versions.size() == 2 && h.versions[1].parts.size() == 2 &&
+				  PathOf(h, h.versions[1]) == std::vector<std::string>({"log1.trn", "log2.trn"}),
+			  "the path starts from the backup that ends first, whichever tail starts first");
+		h = BuildHistory({a, long_open, b, log2});
+		Check(h.versions.size() == 2 && h.versions[1].parts.size() == 1 && !Reason(h, "a.bak").empty(),
+			  "and one RESTORE would want another log backup for is left out");
+		// The newest backup of a file that ends by the version's end.
+		const auto a2 = of(Backup("a2.bak", BackupKind::Full, 13, At(6), 50), {3}, 49);
+		h = BuildHistory({a, a2, main, b, log1, log2, log3});
+		Check(h.versions.size() == 3 && h.versions[1].parts[0].full->paths.front() == "a.bak" &&
+				  h.versions[2].parts[1].full->paths.front() == "a2.bak" &&
+				  PathOf(h, h.versions[2]) == std::vector<std::string>({"log2.trn", "log3.trn"}),
+			  "the newest backup of a file by the version's end");
+		// Past a full whose log has a hole: the files' backups, no version of their own there.
+		const auto full = of(Backup("full.bak", BackupKind::Full, 9, At(0), 2), {1, 3, 4}, 1);
+		h = BuildHistory({full, a, main, b, log1, log2, log3});
+		Check(h.versions.size() == 3 && h.backups[h.versions[1].full].paths.front() == "main.bak" &&
+				  h.versions[1].parts.size() == 2 && h.versions[1].IsLog() && h.skipped.size() == 1 &&
+				  !Reason(h, "log1.trn").empty(),
+			  "a log backup past a hole is reached from the files' backups");
+		Check(BuildHistory({full, a, main, log1, log2, log3}).versions.size() == 1,
+			  "not when one of the files has none: no state of the whole database");
+		// Points in time: the files by the stop, which none of them may end past.
+		auto stop_at = [](uint8_t lsn) {
+			return [lsn](const HistoryBackup &log, const Lsn &, Lsn &stop) {
+				if (log.set.last_lsn <= L(lsn)) {
+					return false;
+				}
+				stop = L(lsn);
+				return true;
+			};
+		};
+		auto all = BuildHistory({full, a, a2, main, b, log1, log2, log3});
+		auto p = PointAt(all, At(5, 30), stop_at(45));
+		Check(p.state.IsPoint() && p.inexact.empty() && p.state.parts.size() == 2 &&
+				  p.state.parts[0].full->paths.front() == "a.bak" &&
+				  PathOf(all, p.state) == std::vector<std::string>({"log1.trn", "log2.trn", "log3.trn"}),
+			  "a point before a newer backup of a file is over the older one");
+		HistoryVersion carried;
+		Check(CarryPoint(all, p.state, BuildHistory({full, a, main, b, log1, log2, log3}), carried) &&
+				  carried.parts.size() == 2 && carried.logs.size() == 3 &&
+				  !CarryPoint(all, p.state, BuildHistory({full, a2, main, b, log1, log2, log3}), carried),
+			  "carried while a backup of each file by it is there");
+		// Not with another file's backup in place of one that is gone.
+		HistoryVersion part = p.state;
+		part.parts.pop_back();
+		Check(!CarryPoint(all, part, BuildHistory({full, a2, main, b, log1, log2, log3}), carried),
+			  "nor carried with another file in place of the one it had");
+		// Between two backups of the primary file, the later one every log backup's base.
+		const auto main2 = of(Backup("main2.bak", BackupKind::Full, 14, At(6, 30), 55), {1}, 54);
+		auto two = BuildHistory({full, a, main, b, main2, log1, Log("long.trn", 24, At(7), 20, 60)});
+		p = PointAt(two, At(5, 30), stop_at(45));
+		Check(p.state.IsPoint() && p.inexact.empty() && p.state.parts.size() == 2 &&
+				  two.backups[p.state.full].paths.front() == "main.bak",
+			  "a point over a primary file's backup no log version is over");
+		// A differential of the primary file as the base, used and not named as left out.
+		auto main_diff = of(Backup("main_diff.bak", BackupKind::Differential, 15, At(6, 40), 56, 11), {1}, 55);
+		main_diff.set.files[0].differential_base_guid = G(11);
+		h = BuildHistory({full, a, main, b, main_diff, log1, log2, log3});
+		Check(h.versions.back().IsDifferential() && h.versions.back().IsLog() && h.versions.back().parts.size() == 2 &&
+				  Reason(h, "main_diff.bak").empty(),
+			  "a version over the primary file's differential, which is not left out");
+	}
+	{
 		// A differential whose files have different bases names none (spec 101 E12): left out, and a log backup after
 		// it has the full for its base, when the log runs from there.
 		const auto full = Backup("full.bak", BackupKind::Full, 10, At(0), 1);

@@ -928,6 +928,16 @@ std::shared_ptr<const OpenedHeaders::LogKeys> OpenedHeaders::HeldLogKeys() const
 	return std::atomic_load(&log_keys_);
 }
 
+std::shared_ptr<const ContentKey> OpenedHeaders::LatestLogKey() const {
+	const auto keys = HeldLogKeys();
+	const std::vector<LogDek> deks = LogDeks();
+	if (!keys || deks.empty()) {
+		return nullptr;
+	}
+	auto it = keys->by_vlf.find(deks.back().vlf);
+	return it == keys->by_vlf.end() ? nullptr : it->second;
+}
+
 std::shared_ptr<const ContentKey> OpenedHeaders::HeldLogKey(const std::vector<uint8_t> &wrapped) const {
 	const auto keys = HeldLogKeys();
 	if (keys) {
@@ -1202,12 +1212,12 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	std::vector<uint16_t> marked_removed;
 	std::map<uint16_t, AllocationMap::LeftOutFile> left_out;
 	// Spec 101 E12: the files of `options.parts`, each read through the backup that supplies it.
-	std::map<uint32_t, const OpenedPages *> supplied;
+	std::map<uint32_t, const SuppliedFiles *> supplied;
 	std::map<uint16_t, PageIndex::Part> index_parts;
-	std::map<uint16_t, const PageIndex *> file_bases;  // E13: a differential's file, carried, with a base of its own
+	std::map<uint16_t, PageIndex::Part> file_bases;	 // E13: a differential's file, carried, with a base of its own
 	for (const auto &part : options.parts) {
 		for (uint32_t file : part.files) {
-			supplied[file] = part.pages;
+			supplied[file] = &part;
 		}
 		pages->files.AddPart(&part.pages->files);
 	}
@@ -1255,14 +1265,17 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 									? options.base_allocation->LeftOut(static_cast<uint16_t>(file.file_id))
 									: nullptr;
 			PageIndex::Part part;
-			part.index = &supplied[file.file_id]->index;
+			part.index = &supplied[file.file_id]->pages->index;
+			part.keys = supplied[file.file_id]->keys;
 			part.changed = !below || !(below->read_only_lsn <= file.read_only_lsn) ||
 						   !(file.read_only_lsn <= below->read_only_lsn);
 			index_parts[static_cast<uint16_t>(file.file_id)] = part;
 			continue;
 		}
 		if (file.present && options.base && !log_extents && supplied.count(file.file_id)) {
-			file_bases[static_cast<uint16_t>(file.file_id)] = &supplied[file.file_id]->index;
+			auto &base = file_bases[static_cast<uint16_t>(file.file_id)];
+			base.index = &supplied[file.file_id]->pages->index;
+			base.keys = supplied[file.file_id]->keys;
 		}
 		if (!file.marked_removed && file_out[at]) {
 			auto &out = left_out[static_cast<uint16_t>(file.file_id)];
@@ -1311,9 +1324,9 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 		pages->index.SetFileBases(std::move(file_bases));
 		if (primary) {
 			// Not asked of a backup without the primary file, a supplier (E12): an expected page that is not there maps
-			// every searched pass, a compressed backup read whole for it. Its DEK is its version's (SetParts). A
-			// read-only file has no page under an earlier one (33118); a read-write file's base (E13) taken while the
-			// server re-encrypts may, and such a page fails its checksum.
+			// every searched pass, a compressed backup read whole for it. Its DEK is its log's or its version's
+			// (SetParts). A read-only file has no page under an earlier one (33118); a read-write file's base (E13)
+			// taken while the server re-encrypts may, and such a page fails its checksum.
 			ApplyTde(pages->index, options, first);
 			pages->index.FindKeyFlag();
 			ApplyEarlierDek(pages->index, log_extents ? options.base : nullptr);
@@ -1368,8 +1381,9 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 		throw FormatError("backup file \"" + first + "\": " + e.what());
 	}
 	pages->store.reset(new PageStore(pages->index, *pages->allocation));
-	if (log_extents) {
-		pages->store->MarkLogVersionCopy();	 // spec 090 C2a: its allocation may be newer than its copies
+	if (log_extents || options.brought) {
+		// Spec 090 C2a: its allocation may be newer than its copies; E15: its files' copies are of different times.
+		pages->store->MarkLogVersionCopy();
 	}
 	return pages;
 }
@@ -1479,6 +1493,29 @@ void OpenedBackup::TakeAborted(ClientContext &context, PageStore &store) const {
 	}
 }
 
+std::shared_ptr<const PageKeys> OpenedBackup::OwnPageKeys(ClientContext &context) const {
+	auto keys = std::make_shared<PageKeys>();
+	if (base_) {
+		keys->base = base_->OwnPageKeys(context);
+	}
+	for (const auto &c : pages_->containers) {
+		if (c.keys.dek) {
+			return keys;  // compressed in clear and the container encrypted (2019 on): no page needs one
+		}
+	}
+	if (pages_->index.Encrypted()) {
+		return keys;  // its boot page or its SFIN names it
+	}
+	try {
+		RequireLogKey(context);
+		keys->key = headers_->LatestLogKey();
+	} catch (MissingBackupKey &) {
+		// Its log's DEK is wrapped by a certificate no secret has: the version's then, the same one when only the
+		// certificate was changed.
+	}
+	return keys;
+}
+
 bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep, bool pages_only) {
 	std::unique_lock<std::mutex> guard(lock_);
 	while (building_) {
@@ -1542,7 +1579,9 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep, bool pages_o
 			SuppliedFiles supplied;
 			supplied.pages = &part.backup->Pages();
 			supplied.files = part.files;
+			supplied.keys = part.backup->OwnPageKeys(context);
 			options.parts.push_back(std::move(supplied));
+			options.brought = options.brought || part.brought;
 		}
 		// The DEK kept for this build, published with its stages when the build succeeds (review of #692: a build that
 		// failed after the unwrap left its origin behind, and a rebuild freed the key a concurrent check read).
@@ -1653,12 +1692,51 @@ uint64_t RecoveryInput::ChangedPages(uint64_t unit) const {
 	return std::min<uint64_t>(pages.Estimate(), row_changes);
 }
 
+const OpenedBackup &OpenedBackup::TailSource() const {
+	const OpenedBackup *source = this;
+	for (const auto &part : parts_) {
+		if (!part.brought) {
+			continue;
+		}
+		const auto &set = part.backup->Headers().Set();
+		const auto &first = source->Headers().Set();
+		// Of two that start together -- one transaction open over both -- the one that ends first, the path's own.
+		if (Less(set.first_lsn, first.first_lsn) ||
+			(set.first_lsn <= first.first_lsn && Less(set.last_lsn, first.last_lsn))) {
+			source = part.backup.get();
+		}
+	}
+	return *source;
+}
+
+const OpenedBackup &OpenedBackup::EndsFirst() const {
+	const OpenedBackup *ends = this;
+	for (const auto &part : parts_) {
+		if (part.brought && Less(part.backup->Headers().Set().last_lsn, ends->Headers().Set().last_lsn)) {
+			ends = part.backup.get();
+		}
+	}
+	return *ends;
+}
+
+//! The LSN each file of a path is read from: up to where those before it hold the log. The first's tail may end past
+//! the log backup after it (spec 101 E15: file backups that ran side by side).
+static std::vector<Lsn> PathFrom(const std::vector<const OpenedBackup *> &path) {
+	std::vector<Lsn> from(1);
+	for (size_t i = 1; i < path.size(); i++) {
+		const Lsn &last = path[i - 1]->Headers().Set().last_lsn;
+		from.push_back(Less(last, from.back()) ? from.back() : last);
+	}
+	return from;
+}
+
 //! An entry's path (spec 090 C2a): the data version first (a full, or a differential: its own tail over its overlay,
-//! PR 3), then each log backup in path order, `e` last; `e` alone for a data version.
-static std::vector<const OpenedBackup *> PathOf(const OpenedBackup *e) {
+//! PR 3; spec 101 E15: or the backup of some of its files whose tail starts first), then each log backup in path order,
+//! `e` last; `e` alone for a data version.
+static std::vector<const OpenedBackup *> PathOf(const OpenedBackup *last) {
 	std::vector<const OpenedBackup *> path;
-	for (;; e = e->Base().get()) {
-		path.push_back(e);
+	for (const OpenedBackup *e = last;; e = e->Base().get()) {
+		path.push_back(e->IsLogVersion() || e == last ? e : &e->TailSource());
 		if (!e->IsLogVersion()) {
 			break;
 		}
@@ -1698,6 +1776,7 @@ std::shared_ptr<const SpilledBytes> OpenedBackup::RedoStage() const {
 
 RecoveryInput OpenedBackup::RecoveryInputOf(ClientContext &context) const {
 	const std::vector<const OpenedBackup *> path = PathOf(this);
+	const std::vector<Lsn> from = PathFrom(path);
 	RecoveryInput input;
 	for (size_t i = 0; i < path.size(); i++) {
 		const OpenedBackup &e = *path[i];
@@ -1712,7 +1791,7 @@ RecoveryInput OpenedBackup::RecoveryInputOf(ClientContext &context) const {
 		if (path.size() > 1) {
 			// D12, *One record stream*: a log backup from the file before it's LastLSN (the first overlaps its base's
 			// tail), each file to its own LastLSN.
-			f.from = i == 0 ? Lsn() : path[i - 1]->headers_->Set().last_lsn;
+			f.from = from[i];
 			f.until = set.last_lsn;
 		}
 		input.files.push_back(f);
@@ -1761,10 +1840,9 @@ const LogMap &OpenedBackup::ChainMap(ClientContext &context, const std::vector<c
 		}
 	}
 	std::vector<const LogMap *> maps;
-	std::vector<Lsn> from;
+	const std::vector<Lsn> from = PathFrom(path);
 	for (size_t i = 0; i < path.size(); i++) {
 		maps.push_back(&path[i]->TailMap(context));
-		from.push_back(i == 0 ? Lsn() : path[i - 1]->headers_->Set().last_lsn);
 	}
 	std::unique_ptr<LogMap> merged(new LogMap(MergeChainMaps(maps, from)));
 	std::unordered_map<uint64_t, std::pair<uint64_t, Lsn>> carried;	 // page -> the unit and m_lsn its copy says
@@ -2249,11 +2327,27 @@ static InMemoryLog InMemoryLogOf(const OpenedHeaders &headers, const Lsn &from) 
 	return log;
 }
 
+//! Up to where the memory-optimized tables of `below` hold the log: its LastLSN; spec 101 E15: its data version's when
+//! that is past it, a log backup before the primary file's on the path.
+static Lsn InMemoryFrom(const OpenedBackup &below) {
+	const OpenedBackup *data = &below;
+	while (data->IsLogVersion()) {
+		data = data->Base().get();
+	}
+	const Lsn &from = below.Headers().Set().last_lsn;
+	const Lsn &held = data->Headers().Set().last_lsn;
+	return Less(from, held) ? held : from;
+}
+
 std::vector<InMemoryLog> OpenedBackup::InMemoryLogs() const {
 	std::vector<InMemoryLog> logs;
-	for (const OpenedBackup *e : PathOf(this)) {
-		logs.push_back(InMemoryLogOf(e->Headers(), logs.empty() ? Lsn() : logs.back().last));
+	for (const OpenedBackup *e = this;; e = e->Base().get()) {
+		logs.push_back(InMemoryLogOf(e->Headers(), e->IsLogVersion() ? InMemoryFrom(*e->Base()) : Lsn()));
+		if (!e->IsLogVersion()) {
+			break;
+		}
 	}
+	std::reverse(logs.begin(), logs.end());
 	return logs;
 }
 
@@ -2401,8 +2495,7 @@ std::shared_ptr<const InMemoryTables> OpenedBackup::InMemory(ClientContext &cont
 									if (below) {
 										try {
 											return std::make_shared<const InMemoryTables>(
-												*below, InMemoryLogOf(*headers_, base_->Headers().Set().last_lsn),
-												poll);
+												*below, InMemoryLogOf(*headers_, InMemoryFrom(*base_)), poll);
 										} catch (FileChangedError &) {
 											throw;
 										} catch (FormatError &e) {
@@ -3238,6 +3331,19 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			auto final_model = std::make_shared<CatalogModel>(BuildCatalogModel(
 				over_catalog, *out->tables,
 				[](const SqlVariant &v, const std::string &what) { (void)SqlVariantValue(v, what); }, CatalogScope()));
+			for (const auto &t : final_model->tables) {
+				// Whatever the backup, the plan is of the copies' catalog. Spec 101 E15: where a PRIMARY filegroup's
+				// files are of different times a row a page split moved may be in neither copy: a base table so missed
+				// is one read as copied.
+				for (const auto &u : t.units) {
+					if (t.type == "S" && u.index_id <= 1 && u.unit.type == 1 &&
+						!catalog_plan.units.count(u.unit.auid) && !catalog_plan.guarded.count(u.unit.auid)) {
+						throw FormatError(
+							"backup: the catalog's " + t.name +
+							" is in none of the copies recovery starts from, so its rows are not recovered");
+					}
+				}
+			}
 			out->model = final_model;
 			held = out->MemoryBytes();	// the rendered pages and the final catalog, its tables and model
 			memory->Hold(LOG_CURSOR_BYTES + held);
@@ -3289,12 +3395,12 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			out->undone = catalog.undone;
 			// Spec 089 D2: W, below every transaction recovery undid -- and, for one open with no BEGIN in the tail,
 			// below the tail's start. Spec 090 C2a: a log version's over its path's merged map, its LastLSN its own and
-			// the tail its base's (a transaction open with no BEGIN on the path began before the base's tail).
+			// the tail its path's first (a transaction open with no BEGIN on the path began before that tail).
 			const OpenedBackup *data_version = this;
 			while (data_version->IsLogVersion()) {
 				data_version = data_version->base_.get();
 			}
-			const Lsn tail_start = data_version->headers_->Set().TailStart();
+			const Lsn tail_start = data_version->TailSource().headers_->Set().TailStart();
 			out->watermark = set.last_lsn;
 			for (const auto &t : map.transactions) {
 				if (!t.second.Open()) {
@@ -4007,6 +4113,7 @@ BackupParts PartsOf(const HistoryVersion &version) {
 			part.diff_position = p.diff->position;
 		}
 		part.files = p.files;
+		part.brought = p.brought;
 		parts.push_back(std::move(part));
 	}
 	return parts;
@@ -4194,6 +4301,7 @@ void OpenedBackup::RequirePathLogKeys(ClientContext &context) const {
 	for (const OpenedBackup *e = this;; e = e->base_.get()) {
 		e->RequireLogKey(context);
 		if (!e->IsLogVersion()) {
+			e->TailSource().RequireLogKey(context);
 			break;
 		}
 	}
@@ -4308,8 +4416,8 @@ void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
 	if (base_) {
 		base_->RequireKeysHeld(context);
 	}
-	// A part's own keys; the pages of one that knows none are read under this version's (PageIndex::SetParts), asked
-	// for below.
+	// A part's own keys, its log's among them; the pages of one that names none are read under this version's
+	// (PageIndex::SetParts), asked for below.
 	for (const auto &part : parts_) {
 		part.backup->RequireKeysHeld(context);
 	}
@@ -4390,7 +4498,11 @@ static std::string KeyWithParts(std::string key, const std::vector<std::unique_p
 		if (opened[i]->cache_key.empty()) {
 			return std::string();
 		}
-		key += "\x1dpart:" + opened[i]->cache_key;
+		key += (parts[i].brought ? "\x1d"
+								   "brought:"
+								 : "\x1d"
+								   "part:") +
+			   opened[i]->cache_key;
 		for (uint32_t file : parts[i].files) {
 			key += '\x1f' + std::to_string(file);
 		}
@@ -4405,6 +4517,7 @@ static std::vector<OpenedBackup::Part> PartEntries(const std::vector<std::unique
 		OpenedBackup::Part part;
 		part.backup = opened[i]->backup;
 		part.files = parts[i].files;
+		part.brought = parts[i].brought;
 		entries.push_back(std::move(part));
 	}
 	return entries;
@@ -4518,7 +4631,7 @@ static OpenedForStatement OpenLogOver(ClientContext &context, OpenedForStatement
 				family->set.last_lsn = log.stop;
 			}
 		}
-		CheckLogOver(below.backup->Headers(), *headers);
+		CheckLogOver((below.backup->IsLogVersion() ? *below.backup : below.backup->EndsFirst()).Headers(), *headers);
 		opened.backup = make_shared_ptr<OpenedBackup>(std::move(headers), below.backup, strict);
 		if (!opened.cache_key.empty()) {
 			opened.backup->Reweigh();

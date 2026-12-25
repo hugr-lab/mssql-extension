@@ -385,7 +385,10 @@ struct BootstrapTables {
 	//! table's column (number 0) by colid, a rowset's physical column by rscolid, two in-row units of
 	//! one rowset. Call it again after changing a vector's membership; positions are indexed, so an
 	//! element changed in place is seen.
-	void BuildIndexes();
+	//! `copies` (PageStore::LogVersionCopy): the rows are of pages copied at different times, so one a page split
+	//! moved between two copies is in both: one of each is kept, for the database recovered over them is what is
+	//! read, and checked. Two in-row units of one rowset are of two times too: the first is its unit.
+	void BuildIndexes(bool copies = false);
 
 	//! The allocation unit `auid`, or null.
 	const SysAllocUnit *AllocationUnit(uint64_t auid) const;

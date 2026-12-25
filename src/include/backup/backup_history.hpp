@@ -76,6 +76,13 @@ struct HistoryPart {
 	std::shared_ptr<const HistoryBackup> full;
 	std::shared_ptr<const HistoryBackup> diff;	// null: `full` alone
 	std::vector<uint32_t> files;				// their ids, ascending
+	//! Spec 101 E15: the files as at this backup's own time, not the version's base's: a log version's, whose log
+	//! backups bring them all to its end.
+	bool brought = false;
+
+	const HistoryBackup &Last() const {
+		return diff ? *diff : *full;
+	}
 };
 
 //! A state of the database: a full backup, or a differential over it, or (spec 090 D12) a log backup's end
@@ -90,7 +97,7 @@ struct HistoryVersion {
 	//! full or a differential.
 	std::vector<size_t> logs;
 	//! Spec 101 E12: the files its full (its differential, when it is one) leaves out that other backups supply; a log
-	//! version's, its base's.
+	//! version's, its base's, and those its log backups bring to its end (E15).
 	std::vector<HistoryPart> parts;
 	//! The state's recovery fork, or its database (family GUID: recreated under its name), is not the
 	//! previous one's: the database was restored or recreated meanwhile, and the two compare only as a
@@ -138,6 +145,8 @@ struct BackupHistory {
 	Guid family_guid;
 	std::string database_name;
 	std::vector<HistoryBackup> backups;
+	//! Spec 101 E12, E15: backups of its database that are no states of their own, whose files a version may read.
+	std::vector<HistoryBackup> aside;
 	std::vector<HistoryVersion> versions;
 	std::vector<HistorySkipped> skipped;
 	std::vector<HistorySighting> sighted;

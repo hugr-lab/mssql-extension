@@ -458,6 +458,13 @@ struct IndexedPass {
 	}
 };
 
+//! Spec 101 E12 / E15: the DEKs a supplier's pages are read under where the supplier knows none of its own: `key` for
+//! those it carries, `base`'s for those of its full when it is a differential (null: `key` for them too).
+struct PageKeys {
+	std::shared_ptr<const ContentKey> key;
+	std::shared_ptr<const PageKeys> base;
+};
+
 class PageIndex {
 public:
 	PageIndex();
@@ -485,16 +492,16 @@ public:
 	bool InLogExtents(uint16_t file, uint32_t page, const PageIndex *last = nullptr) const;
 	//! The 8 KB at `page`'s location into `out`: false when no pass carries it (`expected` as for
 	//! Locate). Its header is the caller's to check (a ranked pass may locate a zero unit, E12).
-	//! `given`: the DEK of the version this backup supplies the page to (spec 101 E12), used where the backup knows
+	//! `given`: the DEKs of the version this backup supplies the page to (spec 101 E12), used where the backup knows
 	//! none of its own and never kept: the index is shared by versions whose secrets, and keys, are each its own.
 	bool ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out, bool expected = false,
-				  const ContentKey *given = nullptr) const;
+				  const PageKeys *given = nullptr) const;
 	//! Spec 097 D8: the extent holding `page`, its eight units from one read of its copy (a family file's 64 KB, a
 	//! container block's group decoded once, a strict stream's 64 KB) into `out`; false when no pass carries it
 	//! (`expected` as for Locate). Each unit is the bytes ReadPage gives its page (one group per extent in every
 	//! pass, E12), checked by the caller (PageStore).
 	bool ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool expected = false,
-					const ContentKey *given = nullptr) const;
+					const PageKeys *given = nullptr) const;
 	//! Spec 097 task 4 part 2 (the scan's read-ahead): the bytes ReadExtent reads for the extent holding `page`, read
 	//! through the file layer and not decoded, so that a ReadExtent of it reads them from the file layer's cache.
 	//! Located as ReadExtent locates it: the chain's block after `cursor`'s when that is sure to be its latest copy and
@@ -552,8 +559,8 @@ public:
 		}
 		std::set<const PageIndex *> counted;
 		for (const auto &file : file_bases_) {
-			if (counted.insert(file.second).second) {
-				pages += file.second->PageCapacity();
+			if (counted.insert(file.second.index).second) {
+				pages += file.second.index->PageCapacity();
 			}
 		}
 		for (const auto &p : passes_) {
@@ -571,11 +578,6 @@ public:
 	const PageIndex *Base() const {
 		return base_;
 	}
-	//! Spec 101 E13: the bases of a differential's files that are not SetBase's: a file or filegroup backup taken since
-	//! it, not copy-only. Must outlive this index.
-	void SetFileBases(std::map<uint16_t, const PageIndex *> bases) {
-		file_bases_ = std::move(bases);
-	}
 	//! Whether a live page may differ from SetBase's: one its own passes carry (LocateOwn), or any of a file with a
 	//! base of its own, taken since.
 	bool MayDifferFromBase(uint16_t file, uint32_t page) const {
@@ -589,12 +591,23 @@ public:
 	struct Part {
 		const PageIndex *index = nullptr;
 		bool changed = false;
+		std::shared_ptr<const PageKeys> keys;  // those its own log names (E15); one it has not is SetParts' `key`
 	};
-	//! `key`: the database's DEK, null for none, for the pages of a part that knows none of its own: a backup without
-	//! the primary file carries no boot page, which alone names it in a compressed backup of encrypted pages (2017).
+	//! Spec 101 E13: the bases of a differential's files that are not SetBase's: a file or filegroup backup taken since
+	//! it, not copy-only. Must outlive this index. Before SetParts, which gives them its key.
+	void SetFileBases(std::map<uint16_t, Part> bases) {
+		file_bases_ = std::move(bases);
+	}
+	//! `key`: the database's DEK, null for none, for the pages of a part (or a file's base) that knows none of its own:
+	//! a backup without the primary file carries no boot page, which alone names it in a compressed backup of encrypted
+	//! pages (2017), and its log may name none.
 	void SetParts(std::map<uint16_t, Part> parts, std::shared_ptr<const ContentKey> key) {
 		parts_ = std::move(parts);
-		part_key_ = std::move(key);
+		for (auto *all : {&parts_, &file_bases_}) {
+			for (auto &part : *all) {
+				part.second.keys = WithKey(part.second.keys, key);
+			}
+		}
 	}
 	//! The index that supplies file `file`, or null: this backup's own passes, over its base's.
 	const PageIndex *PartOf(uint16_t file) const {
@@ -672,7 +685,7 @@ private:
 	//! ReadExtent's decryption of `out`'s units (TDE), each unit's failure kept for its page; with `verify`, each unit
 	//! first checked against its checksum as ReadPage checks a page read through a container under strict_layout
 	//! (review of #699: the scan reads through ReadExtent).
-	void DecryptUnits(ExtentCopy &out, bool verify, uint32_t family, const ContentKey *given) const;
+	void DecryptUnits(ExtentCopy &out, bool verify, uint32_t family, const PageKeys *given) const;
 
 	//! The groups ReadPage decoded last, by their blocks (up to 4 MiB, made as they are read): the pages of an extent
 	//! read one at a time -- a recovery's copies, a change listing's, a value's fragments -- decode its block once.
@@ -724,7 +737,7 @@ private:
 	//! its header then the server's for a page in clear (E4c). A PageVerifyError names (`file`:`id`), the page
 	//! asked for, not the header's claim in the bytes that failed.
 	//! First, encrypted or not, the bits TORN_PAGE_DETECTION replaced are put back.
-	void DecryptPage(uint8_t *page, uint16_t file, uint32_t id, const ContentKey *given) const;
+	void DecryptPage(uint8_t *page, uint16_t file, uint32_t id, const PageKeys *given) const;
 	//! PageIndexOptions::verify_checksums: `page` (`file`:`id` asked for, PAGE_SIZE bytes), read from family `family`,
 	//! checked against its checksum when it is a page that says it has one (not a pad); a PageVerifyError naming it
 	//! when it does not verify -- an unreadable page, passed over with a WARNING as a TDE page that does not decrypt
@@ -737,21 +750,37 @@ private:
 	bool verify_checksums_ = false;
 	bool log_extents_ = false;	// a log backup's data section (InLogExtents)
 	const PageIndex *base_ = nullptr;
-	std::map<uint16_t, const PageIndex *> file_bases_;
+	std::map<uint16_t, Part> file_bases_;
 	//! What a page of `file` this index's passes do not carry is read from; null for a full's.
 	const PageIndex *BaseOf(uint16_t file) const {
 		if (!file_bases_.empty()) {
 			auto base = file_bases_.find(file);
 			if (base != file_bases_.end()) {
-				return base->second;
+				return base->second.index;
 			}
 		}
 		return base_;
 	}
-	//! The DEK such a page is read under where its backup knows none: `given`'s, else this backup's own for a file's
-	//! base (E13), which may be a filegroup's backup with no boot page, as a part's (SetParts).
-	const ContentKey *KeyForBase(uint16_t file, const ContentKey *given) const {
-		return !given && file_bases_.count(file) ? part_key_.get() : given;
+	//! The DEKs such a page is read under where its backup knows none: a file base's own (E13), which may be a
+	//! filegroup's backup with no boot page, as a part's; else, this backup a supplier itself, `given`'s for its full.
+	const PageKeys *KeysForBase(uint16_t file, const PageKeys *given) const {
+		if (!file_bases_.empty()) {
+			auto base = file_bases_.find(file);
+			if (base != file_bases_.end()) {
+				return base->second.keys.get();
+			}
+		}
+		return given && given->base ? given->base.get() : given;
+	}
+	//! `keys`, and those below them, `key` where one is missing.
+	static std::shared_ptr<const PageKeys> WithKey(const std::shared_ptr<const PageKeys> &keys,
+												   const std::shared_ptr<const ContentKey> &key) {
+		auto filled = std::make_shared<PageKeys>();
+		filled->key = keys && keys->key ? keys->key : key;
+		if (keys && keys->base) {
+			filled->base = WithKey(keys->base, key);
+		}
+		return filled;
 	}
 	const Part *FindPart(uint16_t file) const {
 		if (parts_.empty()) {
@@ -761,7 +790,6 @@ private:
 		return part == parts_.end() ? nullptr : &part->second;
 	}
 	std::map<uint16_t, Part> parts_;
-	std::shared_ptr<const ContentKey> part_key_;
 };
 
 //! Spec 097 task 6: the DuckDB layer's automatic sweep of `index`'s sweepable passes that SweepWanted(`wanted`), where

@@ -89,7 +89,7 @@ Each of these is refused by name, before any value is returned:
   the file list (a full-text catalog made before SQL Server 2008): refused naming the file id.
 - **A file or filegroup backup without the primary data file** (`BACKUP DATABASE … FILEGROUP = 'fg_archive'`), for
   reading alone: the catalog of the database's tables is in the primary file. `mssql_backup_info` reads it, and in a
-  history it can supply its read-only files to a partial backup. One with the
+  history it supplies its files to a partial backup or to a log backup's version. One with the
   primary file, and a partial backup, are read for the tables they carry
   ([below](#backups-that-leave-data-files-out)).
 - **A differential of the whole database taken after a filegroup or file backup** that was not `COPY_ONLY`, over the
@@ -924,12 +924,20 @@ the whole database after it lies over several backups: its full and each of thos
 `part_files` lists the others. While one of them is missing the differential is left out with a WARNING that names the
 file whose base it is.
 
-One case needs a setting: a TDE database on SQL Server 2017 or earlier whose encryption key was regenerated between two
-such differentials. If reading the second is refused with a message about another version's key, run
-`SET mssql_backup_cache = false`.
+Files or filegroups backed up one by one (`FILEGROUP = …` in turn, a night each) are brought to one point by the log
+backups, as `RESTORE` brings them. Give them and the log backups as a history: each log backup's version reads the primary
+data file from its newest backup and every other file from the newest of its own that ends by that version's end, a file's
+differential over its base included, and applies the log to each from where its backup ended. `part_files` lists them:
 
-Read-write filegroups backed up one by one (`FILEGROUP = …` in turn, brought to one point by the log backups) are not
-put together yet.
+```sql
+SELECT snapshot_id, full_files, part_files, log_files FROM mssql_backup_snapshots('/backups/sales/*');
+```
+
+The log backups must run without a hole from the one that holds the end of the oldest of these backups. A file whose
+backups the log does not reach is left out, its tables named as above; a later backup of it, or the missing log backup,
+joins at the next refresh. The primary data file's backup by itself is a version with only its own files. A point in time
+(`snapshot_time`, `as_of`) takes the backups that end by it. The change functions want `start_version` for a version whose
+full is a backup of the primary data file alone and is no version itself.
 
 ## Attaching a backup
 

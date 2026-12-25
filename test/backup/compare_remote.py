@@ -165,7 +165,7 @@ def statements(local):
     for sub in dirs:
         sets = read_sets(os.path.join(local, sub, "sets.txt"))
         positions = read_positions(os.path.join(local, sub, "positions.txt"))
-        fulls, diffs, by_file = [], [], False
+        fulls, diffs, by_file, files_alone = [], [], False, False
         for name, files in sets:
             listed = "[" + ", ".join(sql_string("{P}/" + sub + f) for f in files) + "]"
             position = positions.get(name, 1)
@@ -178,6 +178,8 @@ def statements(local):
                 fulls.append((name, listed, at_set))
             elif kind in ("differential", "partial differential") and info[0]["base"] is None:
                 by_file = True  # its files have different bases: read over all of them, as a history (spec 101 E13)
+            elif kind == "file":
+                files_alone = True  # versions the logs bring several of them to (spec 101 E15), when there are any
             elif kind in ("differential", "partial differential"):
                 diffs.append((name, listed, f", diff_position := {position}" if position != 1 else ""))
             elif kind is None:
@@ -195,12 +197,12 @@ def statements(local):
                     bases += 1
             if bases == 0:
                 problems.append(f"{sub}{d[0]}: a differential over none of the fulls beside it")
-        if by_file:
+        if by_file or files_alone:
             every = "[" + ", ".join(sql_string("{P}/" + sub + f) for _, files in sets for f in files) + "]"
             out.append((f"snapshots {sub}", f"SELECT * FROM mssql_backup_snapshots({every}) ORDER BY snapshot_id"))
             versions = db.query(at(f"SELECT snapshot_id AS v FROM mssql_backup_snapshots({every}) "
                                    f"WHERE part_files IS NOT NULL ORDER BY 1", local))
-            if not isinstance(versions, list) or not versions:
+            if by_file and (not isinstance(versions, list) or not versions):
                 problems.append(f"snapshots {sub}: no version read over several backups ({versions})")
             for v in versions if isinstance(versions, list) else []:
                 over = f", version := {v['v']}, recovery := true"

@@ -1534,10 +1534,11 @@ the full.
   (`MayDifferFromBase`), for the differential lists no change between the full and that base.
 - Of its full only the pages are read, not the catalog: a PRIMARY filegroup of several files may have each backed up by
   itself, and then none holds the catalog alone (`bak_filediff_p`).
-- TDE: a base that names no DEK is read under its version's, passed with each read (E12), unless its container was
-  encrypted over pages in clear (2019 on), which need none. One base may be of two differentials with the DEK changed
-  between them: each reads it under its own, the cache or not. Backups that hold encrypted pages and name no DEK are
-  2017's compressed ones at a MAXTRANSFERSIZE up to 64 KB, its default.
+- TDE: a base that names no DEK is read under the one its own log's last VLF names (E15), else its version's, passed
+  with each read (E12), unless its container was encrypted over pages in clear (2019 on), which need none. One base may
+  be of two differentials with the DEK changed between them: each reads it under the right one, the cache or not.
+  Backups that hold encrypted pages and name no DEK are 2017's compressed ones at a MAXTRANSFERSIZE up to 64 KB, its
+  default.
 - A file marked removed that the backup carries all the same, with a base other than the primary data file's, is refused:
   no sample has one.
 - By hand (`diff :=`) it is refused, with the advice to give the files as a history.
@@ -1548,7 +1549,7 @@ five states equal to those between the whole backups, with and without recovery.
 
 A TDE database's (`file_diff_tde`, 2017 and 2022; not run by default, the lane holds no key): two differentials over one
 filegroup's backup, the DEK changed between them, uncompressed and compressed at 64 and 128 KB, equal to the whole
-backups in either order, but for the refusal above.
+backups in either order, from the cache too.
 
 **Not measured:** one WITH ENCRYPTION, a FILESTREAM or memory-optimized container with a base of its own,
 `RESTORE` of the same sequence. Not read: such a differential as the supplier of a read-only file to a partial backup (E12).
@@ -1597,6 +1598,46 @@ run by default (the lane holds no key).
 
 **Not measured:** FILESTREAM and memory-optimized filegroups in this form; 2016's other backups of it (a seek index whose
 first entry for a block lies inside it would be taken for the block's start, and the read refused).
+
+## E15 -- file and filegroup backups of different times, brought to one point by the logs, as built (2026-12-25)
+
+**Measured** (2017, 2019, 2022, 2025; fixture `file_logs`): every file or filegroup backup carries its own log tail,
+`first_lsn` the oldest transaction open or the checkpoint, `last_lsn` its end. A transaction open over several of them
+gives them one `first_lsn`. `RESTORE`'s rule for the first log backup is the one that holds a file backup's `last_lsn`.
+
+**A log version L** (`BringParts`): the base is the primary data file's backup; every file its set leaves out that no
+read-only supplier gives (E12) comes from the newest backup of it, a full or a full with its file differential, that ends
+by L's end, of the same family and fork. They are `HistoryPart`s with `brought` set.
+
+- **Path** (`LogPaths`): the log backups from the one that holds the `last_lsn` of the backup that ends first, with no hole,
+  though a later backup's tail may hold the same records: under BULK_LOGGED the extents a log backup carries are in it
+  alone. Before them one log tail, that with the least `first_lsn` (`OpenedBackup::TailSource`). Redo skips a record by
+  its page's LSN, as over any fuzzy backup, so each file takes the records after its own copy.
+- A backup the log does not reach is dropped and its files stay left out (E11). The base alone is a version, of its files.
+- **Past a hole** after a full, or with no full, a version is built from the files' backups alone (`AddFromFiles`), and
+  only when every file is there: with less the log backup is left out with its WARNING, as before.
+- **A point in time**: the backups that end by the stop. Carried to the files read again at a refresh while each file still
+  has a backup by it (`CarryPoint`).
+- **TDE**: each brought backup's pages are under the DEK its own log's last VLF names (`LatestLogKey`), which may be
+  another than the version's: `REGENERATE` between two of them. One wrapped by a certificate no secret has: the version's
+  DEK, for a rotated certificate leaves the DEK as it was. Were the DEK changed as well, the page checksums fail, not the
+  key by name.
+- **Changes with no `start_version`** want the end version's full as the older state. Past a hole, and for a differential
+  over the primary file's own backup (E13), that is no version: refused, asking for `start_version`.
+- **The catalog's copies.** Where PRIMARY has several files, their copies are of different times, and a row a page split
+  moved is in both. The copies are no state (`PageStore::LogVersionCopy`): they give recovery's first pass its plan, and the
+  final catalog is read over recovered pages, with every check. So one of each repeated row is kept there. A row in neither
+  copy is possible too; a base table missed so is refused by name, never read as copied. No sample gave it.
+
+**Compared** on the four versions: every version whose files are all there equal to a whole backup at its end (10 tables:
+an open transaction undone, a table dropped and one created between the files' backups, an index moved between filegroups,
+a file added), over the first backups, a file differential, a second filegroup backup, and past a hole; points in time
+against a whole backup and its logs, and the row changes between versions against those between whole backups (2017 and
+2025); strict layout (2017). Under TDE, compressed at the default size, with `REGENERATE` between two of them too (2017 and
+2022). A two-file PRIMARY's 420 tables and their columns.
+
+**Not measured:** `RESTORE` of the same sequences (the whole backups stand for it), FILESTREAM containers. A
+memory-optimized filegroup is never backed up without PRIMARY (41347).
 
 ## E16 -- files added since the base, as built (2026-12-25, SQL Server 2017, 2019, 2022, 2025)
 
@@ -1668,7 +1709,7 @@ Asked by the owner: every format and kind of backup read to the maximum. Sizes: 
 | 3a | a partial backup alone | -- | **done, E11** (its differential and logs too) | M |
 | 3b | a partial backup with the read-only filegroups' | -- | **done, E12** | M |
 | 3c-1 | a differential whose files have different bases | -- | **done, E13** | M |
-| 3c-2 | file / filegroup backups and their differentials in a history | left out with a WARNING beside a full; without the primary file refused | brought to one point by the logs | L |
+| 3c-2 | file / filegroup backups and their differentials in a history | left out with a WARNING beside a full; without the primary file refused | **done, E15** | L |
 | 4 | a columnstore's log versions under ADR | -- | **done** (spec 090, *Clustered columnstores along a chain*) | M |
 
 **Stage 2 -- proposed:**

@@ -2403,13 +2403,13 @@ uint64_t PageIndex::PageGroupsDecoded() const {
 }
 
 bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out, bool expected,
-						 const ContentKey *given) const {
+						 const PageKeys *given) const {
 	if (const PageIndex *part = PartOf(file)) {
-		return part->ReadPage(file, page, out, expected, part_key_.get());
+		return part->ReadPage(file, page, out, expected, FindPart(file)->keys.get());
 	}
 	PageLocation at;
 	if (base_ && !LocateOverlaid(file, page, at, expected)) {
-		return BaseOf(file)->ReadPage(file, page, out, expected, KeyForBase(file, given));
+		return BaseOf(file)->ReadPage(file, page, out, expected, KeysForBase(file, given));
 	}
 	if (!base_ && !Locate(file, page, at, expected)) {
 		return false;
@@ -2715,10 +2715,9 @@ void PageIndex::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cur
 	}
 }
 
-bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool expected,
-						   const ContentKey *given) const {
+bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool expected, const PageKeys *given) const {
 	if (const PageIndex *part = PartOf(file)) {
-		return part->ReadExtent(file, page, out, expected, part_key_.get());
+		return part->ReadExtent(file, page, out, expected, FindPart(file)->keys.get());
 	}
 	const uint32_t first = page - page % PAGES_PER_EXTENT;
 	out.copied = false;	 // until its units are whole: a throw below leaves no extent taken for read
@@ -2732,7 +2731,7 @@ bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool e
 	if (base_ && !LocateOverlaid(file, first, at, expected)) {
 		// The base's copy, the differential carrying none: `out` as it is, so the base takes the next extent of the
 		// chain it read the last from (review of #702: cleared here first, a scan of a differential took none).
-		return BaseOf(file)->ReadExtent(file, first, out, expected, KeyForBase(file, given));
+		return BaseOf(file)->ReadExtent(file, first, out, expected, KeysForBase(file, given));
 	}
 	out.file = file;
 	out.first = first;
@@ -2766,7 +2765,7 @@ bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool e
 	return true;
 }
 
-void PageIndex::DecryptUnits(ExtentCopy &out, bool verify, uint32_t family, const ContentKey *given) const {
+void PageIndex::DecryptUnits(ExtentCopy &out, bool verify, uint32_t family, const PageKeys *given) const {
 	// Each unit decrypted as ReadPage decrypts its page; one that fails is said for that page alone, when it is read
 	// (a page that is not live never is, as ReadPage never decrypted one): a PageVerifyError as an unreadable page,
 	// any other (a page encrypted and no DEK found) as the FormatError it is.
@@ -2860,14 +2859,14 @@ void PageIndex::TakeEarlierPageKeyOf(const PageIndex &base) {
 	}
 }
 
-void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id, const ContentKey *given) const {
+void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id, const PageKeys *given) const {
 	PutBackTornBits(page);
 	// The 96-byte header stays in clear: version 1, its flag saying the rest is encrypted; a zero unit
 	// (version 0) is no page.
 	if (page[0] != PAGE_HEADER_VERSION || !(page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH)) {
 		return;
 	}
-	const ContentKey *key = page_key_ ? page_key_.get() : given;
+	const ContentKey *key = page_key_ ? page_key_.get() : given ? given->key.get() : nullptr;
 	if (!key) {
 		// Review of 087: never ciphertext read as a page -- a TDE backup whose DEK the reader did not find (its
 		// SFIN and boot page in a layout it does not know, another version's) is refused by name.

@@ -1,0 +1,205 @@
+# name: test/sql/backup/mssql_backup_file_logs.test
+# description: File and filegroup backups at different times, brought to one point by the logs (spec 101 E15)
+# group: [mssql]
+#
+# test/data/backup/file_logs (test/backup/gen/file_logs.sql, SQL Server 2017): the files of a database backed up in turn,
+# the log backups between, and a whole backup at the end of the last three to compare with. No SQL Server is needed.
+
+require mssql
+
+statement ok
+CREATE MACRO fl(l) AS list_transform(string_split(l, ' '), lambda x: 'test/data/backup/file_logs/fl_' || x);
+
+# The newest backup of each file that ends by the version's end; the path from the log backup that holds the oldest one's
+# end. The base is the primary data file's, with only its own files a version itself.
+query IIIIII
+SELECT snapshot_id, backup_type, parse_filename(full_files[1]), list_transform(part_files, lambda x: parse_filename(x)),
+       len(log_files), parse_filename(log_files[1])
+FROM mssql_backup_snapshots(fl('a.bak main.bak b.bak a_diff.bak a_2.bak log_2.trn log_3.trn log_4.trn log_5.trn')) ORDER BY 1;
+----
+1	full	fl_main.bak	NULL	NULL	NULL
+2	log	fl_main.bak	[fl_a.bak, fl_b.bak]	2	fl_log_2.trn
+3	log	fl_main.bak	[fl_b.bak, fl_a.bak, fl_a_diff.bak]	2	fl_log_3.trn
+4	log	fl_main.bak	[fl_b.bak, fl_a_2.bak]	3	fl_log_3.trn
+
+# Every version equal to the whole backup at its end: an open transaction undone, an index moved to another filegroup, a
+# table dropped and one created between the files' backups, a file added.
+foreach strict false true
+
+foreach v 2:whole_3 3:whole_4 4:whole_5
+
+foreach f a.bak a.bak,a_diff.bak,a_2.bak full.bak,a.bak
+
+foreach t t_main t_a t_b t_heap t_part t_moved t_new
+
+query II
+WITH a AS (FROM mssql_backup_scan(fl(replace('{f}', ',', ' ') || ' main.bak b.bak log_2.trn log_3.trn log_4.trn log_5.trn'),
+                                  'dbo', '{t}', version := split_part('{v}', ':', 1)::INT, recovery := true,
+                                  strict_layout := {strict})),
+     b AS (FROM mssql_backup_scan(fl(split_part('{v}', ':', 2) || '.bak'), 'dbo', '{t}', recovery := true))
+SELECT (SELECT count(*) FROM a) > 0,
+       (SELECT count(*) FROM ((FROM a EXCEPT ALL FROM b) UNION ALL (FROM b EXCEPT ALL FROM a)));
+----
+true	0
+
+endloop
+
+endloop
+
+query I
+SELECT count(*) FROM ((SELECT table_name, row_count, decodable
+                       FROM mssql_backup_tables(fl('a.bak main.bak b.bak log_2.trn log_3.trn log_4.trn log_5.trn'),
+                                                version := split_part('{v}', ':', 1)::INT, recovery := true) WHERE type = 'U')
+                      EXCEPT SELECT table_name, row_count, decodable
+                      FROM mssql_backup_tables(fl(split_part('{v}', ':', 2) || '.bak'), recovery := true));
+----
+0
+
+endloop
+
+endloop
+
+# The changes between two of them, their files from other backups on each side: as between the whole backups.
+foreach s 2,3,whole_3.bak,whole_4.bak 3,4,whole_4.bak,whole_5.bak 2,4,whole_3.bak,whole_5.bak
+
+foreach t t_main t_a t_b t_heap t_part
+
+query II
+WITH a AS (SELECT change_type, id, v FROM mssql_backup_table_changes(
+               fl('a.bak main.bak b.bak a_diff.bak a_2.bak log_2.trn log_3.trn log_4.trn log_5.trn'), 'dbo', '{t}',
+               start_version := split_part('{s}', ',', 1)::INT, end_version := split_part('{s}', ',', 2)::INT,
+               recovery := true)),
+     b AS (SELECT change_type, id, v FROM mssql_backup_table_changes(
+               fl(split_part('{s}', ',', 3) || ' ' || split_part('{s}', ',', 4)), 'dbo', '{t}', start_version := 1,
+               end_version := 2, recovery := true))
+SELECT (SELECT count(*) FROM a) > 0,
+       (SELECT count(*) FROM ((FROM a EXCEPT ALL FROM b) UNION ALL (FROM b EXCEPT ALL FROM a)));
+----
+true	0
+
+endloop
+
+endloop
+
+# With no start_version a full is the older state: past a hole the primary file's backup is none.
+statement error
+SELECT count(*) FROM mssql_backup_table_changes(fl('full.bak a.bak main.bak b.bak log_2.trn log_3.trn'), 'dbo', 't_a',
+                                                recovery := true);
+----
+give start_version
+
+statement error
+SELECT count(*) FROM mssql_backup_changed_tables(fl('full.bak a.bak main.bak b.bak log_2.trn log_3.trn'), recovery := true);
+----
+give start_version
+
+# A point in time inside a log backup, as over the whole backup before it: the files from backups that end by it; with a
+# full past a hole among the files (fl_log_1 is not here) too, no version then lying over the primary file's backup alone.
+foreach p 02 05 08 10
+
+foreach f a.bak full.bak,a.bak,a_diff.bak,a_2.bak
+
+foreach t t_a t_b t_part
+
+query II
+WITH a AS (FROM mssql_backup_scan(fl(replace('{f}', ',', ' ') || ' main.bak b.bak log_2.trn log_3.trn log_4.trn log_5.trn'),
+                                  'dbo', '{t}', as_of := TIMESTAMP '2026-12-25 08:10:{p}', recovery := true)),
+     b AS (FROM mssql_backup_scan(fl('whole_3.bak log_4.trn log_5.trn'), 'dbo', '{t}',
+                                  as_of := TIMESTAMP '2026-12-25 08:10:{p}', recovery := true))
+SELECT (SELECT count(*) FROM a) > 0,
+       (SELECT count(*) FROM ((FROM a EXCEPT ALL FROM b) UNION ALL (FROM b EXCEPT ALL FROM a)));
+----
+true	0
+
+endloop
+
+endloop
+
+endloop
+
+# A filegroup whose only backup ends after the version: its tables are not read there, the others are.
+query IT
+SELECT table_name, decodable FROM mssql_backup_tables(fl('main.bak b.bak a_2.bak log_3.trn log_4.trn log_5.trn'), version := 3,
+                                                      recovery := true) WHERE type = 'U' AND NOT decodable ORDER BY 1;
+----
+t_a	false
+t_heap	false
+t_new	false
+
+# A history without the log backup that holds the filegroup backup's end does not take it, nor one with no path at all.
+query II
+SELECT snapshot_id, part_files IS NULL OR len(part_files) = 1
+FROM mssql_backup_snapshots(fl('a.bak main.bak b.bak log_3.trn')) ORDER BY 1;
+----
+1	true
+2	true
+
+query I
+SELECT count(*) FROM mssql_backup_snapshots(fl('full.bak a.bak main.bak b.bak log_3.trn'));
+----
+1
+
+# A PRIMARY filegroup of two files, each backed up by itself, tables created and one dropped between: the catalog's rows
+# are in copies of two times, those a page split moved in both.
+foreach strict false true
+
+query III
+WITH a AS (SELECT table_name, row_count, decodable FROM mssql_backup_tables(fl('p_1.bak p_2.bak p_log.trn'), version := 2,
+                                                             recovery := true, strict_layout := {strict}) WHERE type = 'U'),
+     b AS (SELECT table_name, row_count, decodable FROM mssql_backup_tables(fl('p_whole.bak')) WHERE type = 'U')
+SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b), (SELECT count(*) FROM (FROM a EXCEPT FROM b));
+----
+420	420	0
+
+query II
+WITH a AS (FROM mssql_backup_scan(fl('p_1.bak p_2.bak p_log.trn'), 'dbo', 't_p', version := 2, recovery := true,
+                                  strict_layout := {strict}))
+SELECT count(*), (SELECT count(*) FROM (FROM a EXCEPT ALL FROM mssql_backup_scan(fl('p_whole.bak'), 'dbo', 't_p'))) FROM a;
+----
+3000	0
+
+endloop
+
+# Attached, a point chosen and the files that supply it joined by newer ones at a refresh: the same state.
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/file_logs/fl_a.bak')) TO '{TEST_DIR}/fl_h_a.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/file_logs/fl_main.bak')) TO '{TEST_DIR}/fl_h_main.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/file_logs/fl_b.bak')) TO '{TEST_DIR}/fl_h_b.bak' (FORMAT blob);
+
+foreach l 2 3 4 5
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/file_logs/fl_log_{l}.trn')) TO '{TEST_DIR}/fl_h_{l}.trn' (FORMAT blob);
+
+endloop
+
+statement ok
+ATTACH '{TEST_DIR}/fl_h_*' AS h (TYPE mssql_backup, history true, recovery true, snapshot_time '2026-12-25 08:10:10');
+
+query I
+SELECT count(*) FROM ((FROM h.dbo.t_part EXCEPT ALL
+    FROM mssql_backup_scan(fl('whole_3.bak log_4.trn log_5.trn'), 'dbo', 't_part', as_of := TIMESTAMP '2026-12-25 08:10:10',
+                           recovery := true)));
+----
+0
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/file_logs/fl_a_diff.bak')) TO '{TEST_DIR}/fl_h_c.bak' (FORMAT blob);
+
+statement ok
+FROM mssql_backup_refresh('h');
+
+query II
+SELECT (SELECT count(*) FROM h.dbo.t_a),
+       (SELECT count(*) FROM ((FROM h.dbo.t_a EXCEPT ALL
+    FROM mssql_backup_scan(fl('whole_3.bak log_4.trn log_5.trn'), 'dbo', 't_a', as_of := TIMESTAMP '2026-12-25 08:10:10',
+                           recovery := true))));
+----
+2973	0
+
+statement ok
+DETACH h;

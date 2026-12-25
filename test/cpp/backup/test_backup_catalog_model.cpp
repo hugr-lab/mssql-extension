@@ -807,6 +807,28 @@ int main() {
 		why = reason_after([&](BootstrapTables &t) { stored(t, "code").status |= 0x200; });
 		Check(has(why, "column code was added with a default the catalog does not hold"),
 			  "a column added with a default the catalog does not hold: " + why);
+		{
+			// Spec 101 E15: copies of different times hold a row a page split moved twice: one of each is kept, where
+			// the copies of one time are refused.
+			BootstrapTables t = clean;
+			const size_t sizes[] = {t.allocation_units.size(), t.objects.size(), t.rowsets.size(), t.columns.size(),
+									t.rscols.size()};
+			t.allocation_units.push_back(t.allocation_units.front());
+			t.objects.push_back(t.objects.back());
+			t.rowsets.push_back(t.rowsets.front());
+			t.columns.push_back(t.columns.front());
+			t.rscols.push_back(t.rscols.front());
+			bool refused = false;
+			try {
+				BootstrapTables(t).BuildIndexes();
+			} catch (FormatError &) {
+				refused = true;
+			}
+			t.BuildIndexes(true);
+			Check(refused && t.allocation_units.size() == sizes[0] && t.objects.size() == sizes[1] &&
+					  t.rowsets.size() == sizes[2] && t.columns.size() == sizes[3] && t.rscols.size() == sizes[4],
+				  "a row twice in copies of different times is one");
+		}
 	}
 
 	std::cout << (failures ? "FAILED" : "PASSED") << " (" << failures << " failure(s))" << std::endl;

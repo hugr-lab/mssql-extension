@@ -139,6 +139,9 @@ struct OpenedHeaders {
 	//! Spec 101 part 5 (E3): the DEKs its VLFs' MSTL blocks name, one a VLF (the first family's: every family lists
 	//! the same); none for a backup whose log is all in clear.
 	std::vector<LogDek> LogDeks() const;
+	//! The DEK the last VLF of its log names, once RequireLogKey gave it: its database's as the backup ended. Null when
+	//! none is named.
+	std::shared_ptr<const ContentKey> LatestLogKey() const;
 	//! Spec 101 part 4: the stream its log is read through, in log order -- the first family's for a set of one
 	//! family, the families' units dealt back (StripedLog, from their MSTL blocks, made at the first call) for a
 	//! striped one -- and, for a TDE database's or one whose VLFs name a DEK (part 5), a TdeLog over it decrypting each
@@ -212,6 +215,7 @@ std::vector<CarriedPage> CarriedPagesOf(const OpenedHeaders &headers, const std:
 struct SuppliedFiles {
 	const OpenedPages *pages = nullptr;
 	std::vector<uint32_t> files;
+	std::shared_ptr<const PageKeys> keys;  // OpenedBackup::OwnPageKeys
 };
 
 struct OpenPagesOptions {
@@ -238,6 +242,9 @@ struct OpenPagesOptions {
 	const BackupSetHeader *base_set = nullptr;
 	//! Spec 101 E12: the files the backup leaves out that others supply. Must outlive the pages.
 	std::vector<SuppliedFiles> parts;
+	//! Spec 101 E15: some of them are of another time than the backup, for a log version to bring to one: its copies
+	//! are no state (PageStore::LogVersionCopy).
+	bool brought = false;
 	//! Spec 101 E12: the backup is opened to supply files to another, so it may be one without the primary file.
 	bool as_part = false;
 	//! Spec 090 C2a: a log backup's data section over `base` -- the version before it on a log version's path --, as
@@ -413,9 +420,15 @@ public:
 	struct Part {
 		shared_ptr<OpenedBackup> backup;
 		std::vector<uint32_t> files;
+		bool brought = false;  // spec 101 E15 (HistoryPart)
 	};
 	explicit OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base = nullptr,
 						  bool strict_layout = false, std::vector<Part> parts = std::vector<Part>());
+	//! Spec 101 E15: the backup whose own log tail a log version's path starts with: a data version's own, or its
+	//! part's `brought` whose tail starts first, before it. Every record from there on is then on the path once.
+	const OpenedBackup &TailSource() const;
+	//! And of those the one that ends first: the path's log backups continue it.
+	const OpenedBackup &EndsFirst() const;
 	//! Spec 097 D2: how its containers' passes are found (part of its ObjectCache key).
 	bool StrictLayout() const {
 		return strict_layout_;
@@ -433,6 +446,11 @@ public:
 	//! Spec 101 E12: `pages_only`, for a backup that supplies files to another: its pages alone (Pages, not Tables),
 	//! which a backup without the primary data file has too.
 	bool EnsureTables(ClientContext &context, bool sweep = false, bool pages_only = false);
+	//! Spec 101 E15: the DEKs of its pages, its full's below it, where the backup itself names none -- a compressed
+	//! backup of encrypted pages (2017) names it in the boot page, which one without the primary file has not --: those
+	//! its own logs' last VLFs name, null where none does or no secret has it (the version's then,
+	//! PageIndex::SetParts). Its pages are open.
+	std::shared_ptr<const PageKeys> OwnPageKeys(ClientContext &context) const;
 	//! Measures what the entry holds now (the searches' samples, the GAM intervals and PFS pages grow
 	//! as statements read) and keeps it for GetEstimatedCacheMemory; true when it changed. Never called
 	//! under the ObjectCache's lock: the measures take the index's and the searches' locks, and a
@@ -852,6 +870,7 @@ struct BackupPart {
 	std::vector<std::string> diff;
 	uint32_t diff_position = 1;
 	std::vector<uint32_t> files;
+	bool brought = false;  // spec 101 E15 (HistoryPart)
 };
 using BackupParts = std::vector<BackupPart>;
 
