@@ -991,7 +991,9 @@ OpenedForStatement OpenBackup(ClientContext &context, const std::vector<std::str
 
 //! D12's chain: `diff` is a differential whose base is `full`'s backup set, of the same database, and
 //! `full` a full backup. A FormatError naming both files otherwise.
-void CheckDifferentialBase(const OpenedHeaders &full, const OpenedHeaders &diff);
+//! Spec 101 E13: a differential whose files have different bases, over `full` and the others, its `parts`.
+void CheckDifferentialBase(const OpenedHeaders &full, const OpenedHeaders &diff,
+						   const std::vector<OpenedBackup::Part> &parts = std::vector<OpenedBackup::Part>());
 
 //! Stages 1-4 of an opened backup for one statement: the shared stages (OpenBackup, EnsureTables)
 //! and the catalog model, the statement's own (its scope is the statement's), or an attached backup's.

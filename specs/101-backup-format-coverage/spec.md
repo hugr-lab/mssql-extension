@@ -1483,8 +1483,8 @@ that needs the logs (3c).
 - **A differential's files may have different bases** (measured on 2017 and 2022). A filegroup backup that is not
   copy-only becomes its files' differential base; each file's is in its SFIN at **+170** (FILELISTONLY's
   DifferentialBaseGUID), and the set then names none (SCIN +260 and +272 are zero). `RESTORE` refuses such a differential over the full
-  alone. It supplies a file only when that full is the base of every file in it (one with several is not read yet, below); else
-  the partial backup has the file left out.
+  alone. It supplies a file only when that full is the base of every file in it; else the partial backup has the file left
+  out. (As a version of its own: E13.)
 - **TDE.** A filegroup's backup has no boot page, where a compressed backup of encrypted pages keeps the database's DEK
   (2017; from 2019 on such a backup is decrypted before it is compressed, whatever its MAXTRANSFERSIZE, measured on
   15.0.4500.2). The supplier takes the DEK of the version it completes. The two are one: the server changes no DEK
@@ -1501,19 +1501,63 @@ filegroup made read-write and read-only again (the older supplier not taken), a 
 version over the parts. Fixture `partial_parts_tde`: a TDE database's supplier and partial, each uncompressed and
 compressed at 64 and 128 KB, in every pair.
 
-**Not read yet (3c):** a differential whose files have different bases, as a version of its own. Its SCIN has no base LSN
-(+260 zero; HEADERONLY's DifferentialBaseLSN and GUID are NULL, and so are `mssql_backup_info`'s now), and its MSDA block
-has a data stream for each base. A history leaves it out with a WARNING; over a full it is refused by name.
-
 **Not measured:** a FILESTREAM container supplied by another backup (built; tested on copies of a full with their trailers
 changed, a filegroup backup of the container alone among them: whether the server writes a ReadOnlyLSN for a container is
 not seen, and with none it is not supplied); a supplier or a partial WITH ENCRYPTION.
+
+## E13 -- a differential whose files have different bases, as built (2026-12-25, SQL Server 2017, 2019, 2022, 2025)
+
+The first part of the plan's 3c. A file or filegroup backup that is not `COPY_ONLY` is its files' differential base from
+then on. The next differential of the whole database holds the changes of those files since it, and of the others since
+the full.
+
+**Measured** (fixture `file_diff`, `test/backup/gen/file_diff.sql`; the same on the four versions unless said):
+
+- The set names no base: SCIN +260 and +272 are zero (HEADERONLY's DifferentialBaseLSN and GUID are NULL). Each file's is
+  in its SFIN at +170. A file added since the last full has none (zero): the differential carries it whole.
+- A pass may lie in **several data streams** of one MSDA block (MQDA, with APAD between them), two or three here. They are
+  not one per base: with two bases the pass was one stream, and on 2017 a file's extents lay in two. No extent was in
+  two of them.
+- Every base may be a file or filegroup backup, that of the primary data file too: no full of the whole database is then
+  needed.
+
+**Decisions.**
+
+- Such a differential is a version of a history when all its bases are among the files. Its full is the base of the
+  primary data file; the others are its `parts` (E12's `HistoryPart`), shown in `part_files`. A file backup that is a
+  version's full only so is no version itself. With a base missing it is left out with a WARNING that names the file.
+- The page index has a base for each file (`PageIndex::SetFileBases`): a page the differential does not carry is read
+  from its file's.
+- A pass in several streams is mapped by its pages' headers, so it is read whole when opened: neither the rank from the
+  DCM nor the search goes over several runs. An extent in two streams is refused.
+- Changes: against a state over the same full, a page of a file with a base of its own may have changed whenever it is live
+  (`MayDifferFromBase`), for the differential lists no change between the full and that base.
+- Of its full only the pages are read, not the catalog: a PRIMARY filegroup of several files may have each backed up by
+  itself, and then none holds the catalog alone (`bak_filediff_p`).
+- TDE: a base that names no DEK is read under its version's, passed with each read (E12), unless its container was
+  encrypted over pages in clear (2019 on), which need none. One base may be of two differentials with the DEK changed
+  between them: each reads it under its own, the cache or not. Backups that hold encrypted pages and name no DEK are
+  2017's compressed ones at a MAXTRANSFERSIZE up to 64 KB, its default.
+- A file marked removed that the backup carries all the same, with a base other than the primary data file's, is refused:
+  no sample has one.
+- By hand (`diff :=`) it is refused, with the advice to give the files as a history.
+
+**Compared** on the four versions: five states (two and three bases, compressed and striped, the log over it, every base a
+file backup) equal to the whole backups at the same points, under both layouts; the row changes between every two of
+five states equal to those between the whole backups, with and without recovery.
+
+A TDE database's (`file_diff_tde`, 2017 and 2022; not run by default, the lane holds no key): two differentials over one
+filegroup's backup, the DEK changed between them, uncompressed and compressed at 64 and 128 KB, equal to the whole
+backups in either order, but for the refusal above.
+
+**Not measured:** one WITH ENCRYPTION, a FILESTREAM or memory-optimized container with a base of its own,
+`RESTORE` of the same sequence. Not read: such a differential as the supplier of a read-only file to a partial backup (E12).
 
 ## E14 -- a TDE database's compressed backup of SQL Server 2017 and 2016, as built (2026-12-24)
 
 With MAXTRANSFERSIZE above 64 KB these versions compress a TDE database's pages in clear and encrypt the blocks, as 2019
 does at any size (087 E4c), in a container that was refused by its flags word: **0x1B**, **0x1F** WITH ENCRYPTION (bit
-0x10 where 2019 has 0x20). Up to 64 KB 2017 writes 0x3: the encrypted pages, compressed. (E13 is kept for 3c.)
+0x10 where 2019 has 0x20). Up to 64 KB 2017 writes 0x3: the encrypted pages, compressed.
 
 **Measured** on 2017 (14.0), a throwaway container, beside the same script on 2019: a full, one WITH ENCRYPTION, one of
 64 KB blocks, one striped over two files, CHECKSUM and MAXTRANSFERSIZE 4 MB, a differential, a log backup, files of up
@@ -1623,7 +1667,8 @@ Asked by the owner: every format and kind of backup read to the maximum. Sizes: 
 | 2a | a compressed TDE backup of 2017 with MAXTRANSFERSIZE above 64 KB (2016 the same, by its samples) | *built 2026-12-24*: flags word `0x1B` (E14) | | M |
 | 3a | a partial backup alone | -- | **done, E11** (its differential and logs too) | M |
 | 3b | a partial backup with the read-only filegroups' | -- | **done, E12** | M |
-| 3c | file / filegroup backups and their differentials in a history | left out with a WARNING beside a full; without the primary file refused | over a full, brought to one point by the logs | L |
+| 3c-1 | a differential whose files have different bases | -- | **done, E13** | M |
+| 3c-2 | file / filegroup backups and their differentials in a history | left out with a WARNING beside a full; without the primary file refused | brought to one point by the logs | L |
 | 4 | a columnstore's log versions under ADR | -- | **done** (spec 090, *Clustered columnstores along a chain*) | M |
 
 **Stage 2 -- proposed:**

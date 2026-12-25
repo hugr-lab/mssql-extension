@@ -331,7 +331,7 @@ private:
 			}
 			// A differential's file only over the backup its changes are since: a filegroup backup between the two, not
 			// copy-only, is that one's base from then on, and the pages it holds are not in the differential. Nor when
-			// another of its files has another base: such a set is not read yet (spec 101 3c).
+			// another of its files has another base: such a set supplies none (spec 101 E13).
 			return !diff || (Carries(*full, file, false) &&
 							 std::all_of(diff->set.files.begin(), diff->set.files.end(), [&](const DatabaseFile &f) {
 								 return f.type != 'D' || !f.present || f.marked_removed ||
@@ -378,6 +378,67 @@ static void LeavePartialsOut(BackupHistory &history, const PartsFinder &finder, 
 	history.backups = std::move(kept);
 }
 
+//! Spec 101 E13: the bases of a differential whose files have different ones into `v`: the primary data file's is its
+//! full, each other a part of the files it is the base of. "" or why it is not read. A base that is no state of its own
+//! (in `aside`) comes into `history.backups` when it is the full.
+static std::string TakeFileBases(BackupHistory &history, const std::vector<HistoryBackup> &aside, HistoryVersion &v) {
+	std::map<SetGuid, std::vector<const DatabaseFile *>> by_base;
+	SetGuid primary{};
+	const BackupSetHeader set = history.backups[v.diff].set;
+	for (const auto &f : set.files) {
+		if (f.type == 'L' || !f.present || f.marked_removed || f.differential_base_guid.IsZero()) {
+			continue;  // with no base, a file added since the last of them: the differential carries it whole
+		}
+		by_base[f.differential_base_guid.bytes].push_back(&f);
+		if (f.type == 'D' && f.file_id == 1) {
+			primary = f.differential_base_guid.bytes;
+		}
+	}
+	if (!by_base.count(primary)) {
+		return "a differential whose files have different bases, and its primary data file none";
+	}
+	for (const auto &base : by_base) {
+		std::shared_ptr<const HistoryBackup> found;
+		size_t at = HistoryVersion::NONE;
+		for (size_t i = 0; i < history.backups.size(); i++) {
+			if (history.backups[i].set.backup_set_guid.bytes == base.first) {
+				at = i;
+			}
+		}
+		if (at != HistoryVersion::NONE) {
+			found = std::make_shared<const HistoryBackup>(history.backups[at]);
+		}
+		for (size_t i = 0; i < aside.size() && !found; i++) {
+			if (aside[i].set.backup_set_guid.bytes == base.first) {
+				found = std::make_shared<const HistoryBackup>(aside[i]);
+			}
+		}
+		if (!found || found->set.kind != BackupKind::Full) {
+			return "a differential whose files have different bases: that of data file " +
+				   base.second.front()->logical_name + " (backup set " +
+				   base.second.front()->differential_base_guid.ToString() + ") is not among the files";
+		}
+		if (base.first == primary) {
+			if (at == HistoryVersion::NONE) {
+				at = history.backups.size();
+				history.backups.push_back(*found);
+			}
+			v.full = at;
+			continue;
+		}
+		HistoryPart part;
+		part.full = std::move(found);
+		for (const auto *f : base.second) {
+			part.files.push_back(f->file_id);
+		}
+		std::sort(part.files.begin(), part.files.end());
+		v.parts.push_back(std::move(part));
+	}
+	std::sort(v.parts.begin(), v.parts.end(),
+			  [](const HistoryPart &a, const HistoryPart &b) { return a.files.front() < b.files.front(); });
+	return std::string();
+}
+
 //! Each full is a state; a differential is one over its base, when the base is among the files.
 static void AddVersions(BackupHistory &history, const PartsFinder &finder, const std::vector<HistoryBackup> &aside) {
 	bool whole = false;
@@ -391,15 +452,22 @@ static void AddVersions(BackupHistory &history, const PartsFinder &finder, const
 			history.versions.push_back(v);
 		}
 	}
-	for (size_t i = 0; i < history.backups.size(); i++) {
-		const auto &set = history.backups[i].set;
+	const size_t states = history.backups.size();  // TakeFileBases adds bases, no states of their own
+	for (size_t i = 0; i < states; i++) {
+		const BackupSetHeader set = history.backups[i].set;
 		if (set.kind != BackupKind::Differential) {
 			continue;
 		}
 		if (set.differential_base_guid.IsZero()) {
-			history.skipped.push_back({history.backups[i].Name(),
-									   "a differential whose files have different bases (a file or filegroup backup, "
-									   "not copy-only, was taken since the full): it is not read yet"});
+			HistoryVersion v;
+			v.diff = i;
+			v.parts = finder.Of(set, whole);
+			const std::string why = TakeFileBases(history, aside, v);
+			if (why.empty()) {
+				history.versions.push_back(std::move(v));
+			} else {
+				history.skipped.push_back({history.backups[i].Name(), why});
+			}
 			continue;
 		}
 		auto base = fulls.find(set.differential_base_guid.bytes);
@@ -425,6 +493,7 @@ static void AddVersions(BackupHistory &history, const PartsFinder &finder, const
 static void SkipUnused(BackupHistory &history, const PartsFinder &finder, const std::vector<HistoryBackup> &aside) {
 	std::set<SetGuid> used;
 	for (const auto &v : history.versions) {
+		used.insert(history.backups[v.full].set.backup_set_guid.bytes);
 		for (const auto &p : v.parts) {
 			used.insert(p.full->set.backup_set_guid.bytes);
 			if (p.diff) {
@@ -748,10 +817,15 @@ bool CarryPoint(const BackupHistory &before, const HistoryVersion &point, const 
 		out.logs.push_back(to);
 	}
 	// Its files from other backups: as the base it starts from has them in `after`.
+	bool based = false;
 	for (const auto &v : after.versions) {
 		if (!v.IsLog() && v.full == out.full && v.diff == out.diff) {
 			out.parts = v.parts;
+			based = true;
 		}
+	}
+	if (!based) {
+		return false;  // a base of one of its files is gone (E13)
 	}
 	// The version it was numbered by, wherever it is now; one gone leaves the point's own log backup's.
 	const auto &by = before.Last(before.versions[point.number - 1]).set.backup_set_guid;

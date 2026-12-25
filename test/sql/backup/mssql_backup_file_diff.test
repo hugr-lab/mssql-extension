@@ -1,0 +1,220 @@
+# name: test/sql/backup/mssql_backup_file_diff.test
+# description: Differentials whose files have different bases, read over all of them (spec 101 E13)
+# group: [mssql]
+#
+# test/data/backup/file_diff (test/backup/gen/file_diff.sql, SQL Server 2017): file and filegroup backups that are not
+# copy-only between a full and its differentials, and a whole backup at each point to compare with. file_diff_tde
+# (file_diff_tde.sql, SQL Server 2017): such a database under TDE. No SQL Server is needed.
+
+require mssql
+
+statement ok
+CREATE MACRO fd(f) AS 'test/data/backup/file_diff/' || f;
+
+# The primary data file's base is the version's full, the others' its parts; the last one's bases are no full among them.
+query IIII
+SELECT snapshot_id, backup_type, parse_filename(full_files[1]), list_transform(part_files, lambda x: parse_filename(x))
+FROM mssql_backup_snapshots([fd('fd_full.bak'), fd('fd_a_base.bak'), fd('fd_diff_2.bak'), fd('fd_b_base.bak'),
+                             fd('fd_diff_3s_1.bak'), fd('fd_diff_3s_2.bak'), fd('fd_log.trn'), fd('fd_main_base.bak'),
+                             fd('fd_diff_5.bak')]) ORDER BY 1;
+----
+1	full	fd_full.bak	NULL
+2	differential	fd_full.bak	[fd_a_base.bak]
+3	differential	fd_full.bak	[fd_a_base.bak, fd_b_base.bak]
+4	log	fd_full.bak	[fd_a_base.bak, fd_b_base.bak]
+5	differential	fd_main_base.bak	[fd_a_base.bak, fd_b_base.bak]
+
+# Every state equal to the whole backup's at its point: compressed and striped, under both layouts, the log over it.
+foreach strict false true
+
+foreach d fd_diff_3.bak fd_diff_3s_*.bak
+
+foreach v 2:fd_whole_2 3:fd_whole_3 4:fd_whole_4 5:fd_whole_5
+
+foreach t t_main t_a t_b t_heap t_part
+
+query II
+WITH a AS (FROM mssql_backup_scan([fd('fd_full.bak'), fd('fd_a_base.bak'), fd('fd_diff_2.bak'), fd('fd_b_base.bak'),
+                                   fd('{d}'), fd('fd_log.trn'), fd('fd_main_base.bak'), fd('fd_diff_5.bak')], 'dbo', '{t}',
+                                  version := split_part('{v}', ':', 1)::INT, recovery := true,
+                                  strict_layout := {strict})),
+     b AS (FROM mssql_backup_scan(fd(split_part('{v}', ':', 2) || '.bak'), 'dbo', '{t}'))
+SELECT (SELECT count(*) FROM a) > 0,
+       (SELECT count(*) FROM ((FROM a EXCEPT ALL FROM b) UNION ALL (FROM b EXCEPT ALL FROM a)));
+----
+true	0
+
+endloop
+
+endloop
+
+endloop
+
+endloop
+
+# The last without a full of the whole database.
+query I
+SELECT count(*) FROM mssql_backup_scan([fd('fd_main_base.bak'), fd('fd_b_base.bak'), fd('fd_a_base.bak'),
+                                        fd('fd_diff_5.bak')], 'dbo', 't_part', version := 2);
+----
+2982
+
+# The changes between two states, over the same full and over another: as between the whole backups.
+foreach r true false
+
+foreach s 1,2,fd_full,fd_whole_2 1,3,fd_full,fd_whole_3 2,3,fd_whole_2,fd_whole_3 3,5,fd_whole_3,fd_whole_5
+
+foreach t t_main t_a t_b t_heap t_part
+
+query II
+WITH a AS (SELECT change_type, id, v FROM mssql_backup_table_changes([fd('fd_full.bak'), fd('fd_a_base.bak'),
+               fd('fd_diff_2.bak'), fd('fd_b_base.bak'), fd('fd_diff_3.bak'), fd('fd_log.trn'), fd('fd_main_base.bak'),
+               fd('fd_diff_5.bak')], 'dbo', '{t}', start_version := split_part('{s}', ',', 1)::INT,
+               end_version := split_part('{s}', ',', 2)::INT, recovery := {r})),
+     b AS (SELECT change_type, id, v FROM mssql_backup_table_changes([fd(split_part('{s}', ',', 3) || '.bak'),
+               fd(split_part('{s}', ',', 4) || '.bak')], 'dbo', '{t}', start_version := 1, end_version := 2))
+SELECT (SELECT count(*) FROM a) > 0,
+       (SELECT count(*) FROM ((FROM a EXCEPT ALL FROM b) UNION ALL (FROM b EXCEPT ALL FROM a)));
+----
+true	0
+
+endloop
+
+endloop
+
+query I
+SELECT string_agg(name, ',' ORDER BY name) FROM mssql_backup_changed_tables([fd('fd_full.bak'), fd('fd_a_base.bak'),
+    fd('fd_diff_2.bak')], start_version := 1, end_version := 2, recovery := {r}) WHERE schema_name = 'dbo' AND row_changes;
+----
+t_a,t_b,t_heap,t_main,t_part
+
+endloop
+
+# A PRIMARY filegroup of two files, each backed up by itself: the catalog's pages are in both, so neither base holds it
+# alone; with the full of the whole database among the files and without, the cache off too.
+foreach cache true false
+
+statement ok
+SET mssql_backup_cache = {cache};
+
+query III
+WITH a AS (FROM mssql_backup_scan([fd('fp_1.bak'), fd('fp_2.bak'), fd('fp_diff.bak')], 'dbo', 't_p', version := 2)),
+     f AS (FROM mssql_backup_scan([fd('fp_full.bak'), fd('fp_1.bak'), fd('fp_2.bak'), fd('fp_diff.bak')], 'dbo', 't_p',
+                                  version := 2)),
+     b AS (FROM mssql_backup_scan(fd('fp_whole.bak'), 'dbo', 't_p'))
+SELECT (SELECT count(*) FROM a),
+       (SELECT count(*) FROM ((FROM a EXCEPT ALL FROM b) UNION ALL (FROM b EXCEPT ALL FROM a))),
+       (SELECT count(*) FROM ((FROM f EXCEPT ALL FROM b) UNION ALL (FROM b EXCEPT ALL FROM f)));
+----
+3000	0	0
+
+query I
+SELECT count(*) FROM ((SELECT schema_name, table_name, row_count
+                       FROM mssql_backup_tables([fd('fp_1.bak'), fd('fp_2.bak'), fd('fp_diff.bak')], version := 2)
+                       WHERE type = 'U' AND decodable)
+                      INTERSECT SELECT schema_name, table_name, row_count FROM mssql_backup_tables(fd('fp_whole.bak')));
+----
+151
+
+endloop
+
+statement ok
+RESET mssql_backup_cache;
+
+# A base that is not among the files: no version, and the WARNING names it; with it there at a refresh, one.
+statement ok
+CALL enable_logging(level := 'warning', storage := 'memory');
+
+query I
+SELECT count(*) FROM mssql_backup_snapshots([fd('fd_full.bak'), fd('fd_a_base.bak'), fd('fd_diff_3.bak')]);
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%fd_diff_3.bak%different bases: that of data file fd_b (backup set %';
+----
+1
+
+statement ok
+CALL disable_logging();
+
+statement ok
+COPY (SELECT content FROM read_blob(fd('fd_full.bak'))) TO '{TEST_DIR}/fd_h_1.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content FROM read_blob(fd('fd_diff_2.bak'))) TO '{TEST_DIR}/fd_h_3.bak' (FORMAT blob);
+
+statement ok
+ATTACH '{TEST_DIR}/fd_h_*.bak' AS h (TYPE mssql_backup, history true);
+
+query I
+SELECT count(*) FROM h.dbo.t_a WHERE v = 'step 2';
+----
+0
+
+statement ok
+COPY (SELECT content FROM read_blob(fd('fd_a_base.bak'))) TO '{TEST_DIR}/fd_h_2.bak' (FORMAT blob);
+
+statement ok
+FROM mssql_backup_refresh('h');
+
+query II
+SELECT (SELECT count(*) FROM h.dbo.t_a WHERE v = 'step 2'), (SELECT count(*) FROM h.dbo.t_a WHERE v = 'step 1');
+----
+30	30
+
+statement ok
+DETACH h;
+
+# Not read over one of them alone, whichever, nor once the files were read together.
+foreach f fd_full fd_main_base fd_whole_2
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(fd('{f}.bak'), 'dbo', 't_main', diff := fd('fd_diff_5.bak'));
+----
+give it and all of them as one list of files
+
+endloop
+
+# The filegroup's backup is refused by itself, as before, after it was a base.
+statement error
+SELECT count(*) FROM mssql_backup_scan(fd('fd_a_base.bak'), 'dbo', 't_a');
+----
+without the primary data file it holds no catalog of its tables
+
+# --- TDE, the DEK changed between two differentials over one base, which names none ---
+
+statement ok
+CREATE SECRET file_diff_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/file_diff_tde/');
+
+statement ok
+CREATE MACRO ft(f) AS 'test/data/backup/file_diff_tde/ft_small_' || f || '.bak';
+
+# The base's entry in the cache is both versions', each reading it under its own DEK, in either order; then with none kept.
+foreach c true false
+
+statement ok
+SET mssql_backup_cache = {c};
+
+foreach n 1,0 2,20 1,0
+
+foreach t t_main t_a
+
+query IIII
+SELECT count(*), count(*) FILTER (v = 'small 1'), count(*) FILTER (v = 'small 2'),
+       count(*) FILTER (v = 'small 3') = split_part('{n}', ',', 2)::INT
+FROM mssql_backup_scan([ft('full'), ft('base'), ft('diff_1'), ft('diff_2')], 'dbo', '{t}',
+                       version := split_part('{n}', ',', 1)::INT + 1);
+----
+2000	20	20	true
+
+endloop
+
+endloop
+
+endloop
+
+statement ok
+SET mssql_backup_cache = true;

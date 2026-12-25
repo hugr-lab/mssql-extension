@@ -2163,7 +2163,7 @@ bool PageIndex::Locate(uint16_t file, uint32_t page, PageLocation &location, boo
 	if (base_) {
 		// A differential's passes (its pass 1 ranked from its DCM, the others by their headers): what they lack is
 		// the base's.
-		return LocateOverlaid(file, page, location, expected) || base_->Locate(file, page, location, expected);
+		return LocateOverlaid(file, page, location, expected) || BaseOf(file)->Locate(file, page, location, expected);
 	}
 	return LocateOwn(file, page, location, expected);
 }
@@ -2409,7 +2409,7 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 	}
 	PageLocation at;
 	if (base_ && !LocateOverlaid(file, page, at, expected)) {
-		return base_->ReadPage(file, page, out, expected, given);
+		return BaseOf(file)->ReadPage(file, page, out, expected, KeyForBase(file, given));
 	}
 	if (!base_ && !Locate(file, page, at, expected)) {
 		return false;
@@ -2677,7 +2677,7 @@ void PageIndex::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cur
 	}
 	PageLocation at;
 	if (base_ && !LocateOnce(file, first, at)) {
-		base_->PrefetchExtent(file, first, cursor);	 // the base's copy, as ReadExtent reads it
+		BaseOf(file)->PrefetchExtent(file, first, cursor);	// the base's copy, as ReadExtent reads it
 		return;
 	}
 	cursor.index = id_;
@@ -2732,7 +2732,7 @@ bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool e
 	if (base_ && !LocateOverlaid(file, first, at, expected)) {
 		// The base's copy, the differential carrying none: `out` as it is, so the base takes the next extent of the
 		// chain it read the last from (review of #702: cleared here first, a scan of a differential took none).
-		return base_->ReadExtent(file, first, out, expected, given);
+		return BaseOf(file)->ReadExtent(file, first, out, expected, KeyForBase(file, given));
 	}
 	out.file = file;
 	out.first = first;
@@ -3050,9 +3050,10 @@ static std::unique_ptr<PassSearch> SearchFor(const FamilyStream &family, const M
 }
 
 //! The data streams of an MSDA block (MQDA, with bytes), none when it has none; an encrypted one is refused by name.
-//! One pass is one stream, but in a differential of a database whose data file was added since its base (measured on
-//! 2022, spec 101 E16): its pass 1 is then a run of streams, each shorter than the one before it, the extents dealt
-//! over them nearly in order, one met here and there after its place.
+//! One pass is one stream, but in two kinds of differential it is a run of several, no extent in two: of a database
+//! whose data file was added since its base (measured on 2022, spec 101 E16), each stream shorter than the one before
+//! it, the extents dealt over them nearly in order, one met here and there after its place; and one whose files have
+//! different bases (E13), a file's extents in more than one of them.
 static std::vector<const MtfStream *> DataStreamsOf(const RandomAccess &stream, const MtfBlock &block) {
 	std::vector<const MtfStream *> data;
 	for (const auto &s : block.streams) {

@@ -92,9 +92,10 @@ Each of these is refused by name, before any value is returned:
   history it can supply its read-only files to a partial backup. One with the
   primary file, and a partial backup, are read for the tables they carry
   ([below](#backups-that-leave-data-files-out)).
-- **A differential of the whole database taken after a filegroup or file backup** that was not `COPY_ONLY`: that backup
-  becomes the base of its files' changes, and a differential over two bases is refused; a history leaves it out with a WARNING. `RESTORE`
-  too refuses it over the full alone. Take such filegroup backups `WITH COPY_ONLY`.
+- **A differential of the whole database taken after a filegroup or file backup** that was not `COPY_ONLY`, over the
+  full alone (`diff :=`): that backup became the base of its files' changes, so `RESTORE` refuses it too. In a history
+  that has every one of its bases it is a version like any other
+  ([below](#backups-that-leave-data-files-out)).
 - **A file that is not a well-formed backup.** The headers the reader uses are checked (their
   checksums, lengths and offsets), and one that does not fit is an error naming the file, not a
   guess.
@@ -917,6 +918,15 @@ A row that an UPDATE of its partitioning column moved between a partition one of
 cannot be told from a deleted or an inserted one, and is listed so: the WARNING says it, under `fuzzy := 'ignore'` too, and
 `mssql_backup_changed_tables` gives such a table the `status` `unknown` (under `recovery := true`) and the `reason`.
 `mssql_backup_apply` skips a table with `rows_left_out`, naming it, and keeps the rows the lake has.
+
+A file or filegroup backup that is not `COPY_ONLY` becomes the base of its files' later changes, so a differential of
+the whole database after it lies over several backups: its full and each of those. Give them all as a history;
+`part_files` lists the others. While one of them is missing the differential is left out with a WARNING that names the
+file whose base it is.
+
+One case needs a setting: a TDE database on SQL Server 2017 or earlier whose encryption key was regenerated between two
+such differentials. If reading the second is refused with a message about another version's key, run
+`SET mssql_backup_cache = false`.
 
 Read-write filegroups backed up one by one (`FILEGROUP = …` in turn, brought to one point by the log backups) are not
 put together yet.

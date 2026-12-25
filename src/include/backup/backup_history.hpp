@@ -70,7 +70,8 @@ struct HistoryBackup {
 
 //! Spec 101 E12: data files (and FILESTREAM containers) a version's own backup leaves out, read from another backup of
 //! the history that carries them as they are: the same file (its GUID), read-only since the same LSN. A full, a partial
-//! or a filegroup backup, or a differential over one.
+//! or a filegroup backup, or a differential over one. E13: or files a differential carries whose base is this backup,
+//! not the version's full (a file or filegroup backup, not copy-only, taken since it).
 struct HistoryPart {
 	std::shared_ptr<const HistoryBackup> full;
 	std::shared_ptr<const HistoryBackup> diff;	// null: `full` alone

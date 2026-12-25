@@ -365,6 +365,51 @@ int main() {
 		h = BuildHistory({full, bases, Log("log.trn", 40, At(20), 4, 8)});
 		Check(h.versions.size() == 1 && !Reason(h, "log.trn").empty(),
 			  "and left out when its log begins after the full's, for that differential is no base");
+		// E13: read when every base is there: the primary file's the version's full, the others' parts of it.
+		auto file = [](uint16_t id, uint8_t base) {
+			DatabaseFile f;
+			f.type = 'D';
+			f.file_id = id;
+			f.present = true;
+			f.logical_name = "f" + std::to_string(id);
+			f.differential_base_guid = G(base);
+			return f;
+		};
+		auto whole = full;
+		whole.set.files = {file(1, 0), file(3, 0), file(4, 0)};
+		auto fg = Backup("fg.bak", BackupKind::Full, 20, At(5), 3);
+		fg.set.type_letter = 'F';
+		fg.set.files = {file(1, 10), file(3, 10), file(4, 10)};
+		fg.set.files[0].present = fg.set.files[2].present = false;
+		auto over = bases;
+		over.set.files = {file(1, 10), file(3, 20), file(4, 10), file(5, 0)};  // 5: added since, no base
+		h = BuildHistory({whole, over, fg, Log("log.trn", 40, At(20), 4, 8)});
+		Check(h.versions.size() == 3 && h.versions[1].IsDifferential() && h.versions[1].parts.size() == 1 &&
+				  h.backups[h.versions[1].full].paths.front() == "full.bak" &&
+				  h.versions[1].parts[0].full->paths.front() == "fg.bak" &&
+				  h.versions[1].parts[0].files == std::vector<uint32_t>{3} && h.versions[2].parts.size() == 1 &&
+				  h.skipped.empty(),
+			  "a differential whose files have different bases is read over them, and the log after it");
+		// A point in time over it: carried to the files read again with its parts, not once a base is gone.
+		auto point = h.versions[2];
+		point.stop = L(12);
+		HistoryVersion out;
+		Check(CarryPoint(h, point, h, out) && out.parts.size() == 1 &&
+				  !CarryPoint(h, point, BuildHistory({whole, over, Log("log.trn", 40, At(20), 4, 8)}), out),
+			  "a point over it is not carried without the base of one of its files");
+		h = BuildHistory({whole, over});
+		Check(h.versions.size() == 1 && Reason(h, "bases.bak").find("that of data file f3") != std::string::npos,
+			  "left out, the file named, while one of its bases is not among the files");
+		// The primary file's base is a file backup, no state after the full: the full of this version alone.
+		auto primary = Backup("primary.bak", BackupKind::Full, 25, At(7), 4);
+		primary.set.type_letter = 'F';
+		primary.set.files = {file(1, 10), file(3, 20), file(4, 10)};
+		primary.set.files[1].present = primary.set.files[2].present = false;
+		over.set.files[0].differential_base_guid = G(25);
+		h = BuildHistory({whole, fg, primary, over});
+		Check(h.versions.size() == 2 && h.backups[h.versions[1].full].paths.front() == "primary.bak" &&
+				  h.versions[1].parts.size() == 2 && h.skipped.empty(),
+			  "the primary file's base may be a file backup, which stays no version of its own");
 	}
 	{
 		// Two databases among the files: the newest full's is the history's; a refresh keeps it when a full of

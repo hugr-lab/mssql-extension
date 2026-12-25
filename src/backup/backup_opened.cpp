@@ -1204,6 +1204,7 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	// Spec 101 E12: the files of `options.parts`, each read through the backup that supplies it.
 	std::map<uint32_t, const OpenedPages *> supplied;
 	std::map<uint16_t, PageIndex::Part> index_parts;
+	std::map<uint16_t, const PageIndex *> file_bases;  // E13: a differential's file, carried, with a base of its own
 	for (const auto &part : options.parts) {
 		for (uint32_t file : part.files) {
 			supplied[file] = part.pages;
@@ -1260,6 +1261,9 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 			index_parts[static_cast<uint16_t>(file.file_id)] = part;
 			continue;
 		}
+		if (file.present && options.base && !log_extents && supplied.count(file.file_id)) {
+			file_bases[static_cast<uint16_t>(file.file_id)] = &supplied[file.file_id]->index;
+		}
 		if (!file.marked_removed && file_out[at]) {
 			auto &out = left_out[static_cast<uint16_t>(file.file_id)];
 			out.name = "data file " + file.logical_name + " (filegroup " +
@@ -1304,10 +1308,12 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 		// allocation pages' (the map below reads them through the index), never the full's alone -- a
 		// naive overlay doubled every row after a shrink (E2 apply_diff).
 		pages->index.SetBase(options.base);
+		pages->index.SetFileBases(std::move(file_bases));
 		if (primary) {
 			// Not asked of a backup without the primary file, a supplier (E12): an expected page that is not there maps
-			// every searched pass, a compressed backup read whole for it. Its DEK is its version's (SetParts), and a
-			// file read-only has no page under an earlier one (33118).
+			// every searched pass, a compressed backup read whole for it. Its DEK is its version's (SetParts). A
+			// read-only file has no page under an earlier one (33118); a read-write file's base (E13) taken while the
+			// server re-encrypts may, and such a page fails its checksum.
 			ApplyTde(pages->index, options, first);
 			pages->index.FindKeyFlag();
 			ApplyEarlierDek(pages->index, log_extents ? options.base : nullptr);
@@ -1323,6 +1329,18 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 			PageLocation at;
 			// This backup's own passes: under an overlay, the full's page 0 of a file removed since says nothing.
 			if (pages->index.LocateOwn(id, 0, at, true)) {
+				const Guid *base = nullptr, *primary_base = nullptr;
+				for (const auto &file : set.files) {
+					base = file.type == 'D' && file.file_id == id ? &file.differential_base_guid : base;
+					primary_base = file.type == 'D' && file.file_id == 1 ? &file.differential_base_guid : primary_base;
+				}
+				if (set.kind == BackupKind::Differential && set.differential_base_guid.IsZero() && base &&
+					!base->IsZero() && primary_base && base->bytes != primary_base->bytes) {
+					// Spec 101 E13: its base was not looked for (TakeFileBases), and the full's pages are older.
+					throw FormatError("data file " + std::to_string(id) +
+									  " is marked removed, yet the backup carries it, and its differential base is not "
+									  "the primary data file's: not read");
+				}
 				data_files.push_back(id);
 			}
 		}
@@ -1507,7 +1525,10 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep, bool pages_o
 		if (base_) {
 			// A differential: its full's stages first (the statement's binding names both backups). Spec 090 C2a: a log
 			// version's, the version before it on its path; its data section over its base's pages.
-			base_->EnsureTables(context, sweep, pages_only);
+			// Its full's pages alone where its files have different bases (spec 101 E13): that may be a backup of the
+			// primary data file only, some of the catalog's pages in another file of its filegroup.
+			const bool by_file = !IsLogVersion() && headers_->Set().differential_base_guid.IsZero();
+			base_->EnsureTables(context, sweep, pages_only || by_file);
 			options.base = &base_->Pages().index;
 			options.base_files = &base_->Pages().files;
 			options.base_allocation = base_->Pages().allocation.get();
@@ -3630,7 +3651,29 @@ static void CheckLogOver(const OpenedHeaders &below, const OpenedHeaders &log) {
 	}
 }
 
-void CheckDifferentialBase(const OpenedHeaders &full, const OpenedHeaders &diff) {
+//! Spec 101 E13: whether each file the differential carries has its base among `full` and `parts`: the full's for one
+//! that no part gives.
+static bool BasesGiven(const BackupSetHeader &full, const BackupSetHeader &diff,
+					   const std::vector<OpenedBackup::Part> &parts) {
+	for (const auto &file : diff.files) {
+		if (file.type == 'L' || !file.present || file.marked_removed || file.differential_base_guid.IsZero()) {
+			continue;  // a file with no base was added since: the differential carries it whole
+		}
+		const BackupSetHeader *base = &full;
+		for (const auto &part : parts) {
+			if (std::find(part.files.begin(), part.files.end(), file.file_id) != part.files.end()) {
+				base = &part.backup->Headers().Set();
+			}
+		}
+		if (base->kind != BackupKind::Full || base->backup_set_guid.bytes != file.differential_base_guid.bytes) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void CheckDifferentialBase(const OpenedHeaders &full, const OpenedHeaders &diff,
+						   const std::vector<OpenedBackup::Part> &parts) {
 	const auto &f = full.Set();
 	const auto &d = diff.Set();
 	const std::string full_name = "\"" + BackupSetName(full.Path(full.families.front()->file), full.position) + "\"";
@@ -3650,10 +3693,12 @@ void CheckDifferentialBase(const OpenedHeaders &full, const OpenedHeaders &diff)
 						  " (family GUID " + d.family_guid.ToString() + ", not " + f.family_guid.ToString() + ")");
 	}
 	if (d.differential_base_guid.IsZero()) {
-		throw FormatError(
-			"the differential " + diff_name +
-			" has files with different bases (a file or filegroup backup, not copy-only, was taken since the "
-			"full): it is not read yet");
+		if (BasesGiven(f, d, parts)) {
+			return;
+		}
+		throw FormatError("the differential " + diff_name +
+						  " has files with different bases (a file or filegroup backup, not copy-only, was taken since "
+						  "the full): give it and all of them as one list of files, a history");
 	}
 	if (d.differential_base_guid.bytes != f.backup_set_guid.bytes) {
 		// E1 rule 1: a differential over another full than its base corrupted the tables it changed.
@@ -4401,9 +4446,9 @@ static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement
 		AdoptParts(cache, opened.parts, *opened.backup);
 	} else {
 		auto headers = ReadBackupHeaders(*opened.files, diff_position);
-		CheckDifferentialBase(full.backup->Headers(), *headers);
-		opened.backup =
-			make_shared_ptr<OpenedBackup>(std::move(headers), full.backup, strict, PartEntries(opened.parts, parts));
+		auto entries = PartEntries(opened.parts, parts);
+		CheckDifferentialBase(full.backup->Headers(), *headers, entries);
+		opened.backup = make_shared_ptr<OpenedBackup>(std::move(headers), full.backup, strict, std::move(entries));
 		if (!opened.cache_key.empty()) {
 			opened.backup->Reweigh();
 			PutInCache(cache, opened.cache_key, opened.backup);

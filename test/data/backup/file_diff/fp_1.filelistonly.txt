@@ -1,0 +1,5 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+fp1|/var/opt/mssql/data/bak_filediff_p1.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|CA8DB373-DD4B-4FC8-8D1D-E41192F49B98|0|0|8388608|4096|1|NULL|40000000144000108|CC598230-CAEB-4C65-8EB1-B7CF41B209FC|0|1|NULL|NULL
+fp2|/var/opt/mssql/data/bak_filediff_p2.ndf|D|PRIMARY|8388608|35184372080640|3|39000000012000001|0|92EA488A-682E-4E3E-B473-2D2C96503015|0|0|0|4096|1|NULL|40000000144000108|CC598230-CAEB-4C65-8EB1-B7CF41B209FC|0|0|NULL|NULL
+fp_log|/var/opt/mssql/data/bak_filediff_p_log.ldf|L|NULL|8388608|2199023255552|2|0|0|7BC3D715-A3C8-4407-81E2-47E6EFAF5AEC|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

@@ -1,0 +1,4 @@
+ft_small_full|ft_small_full.bak
+ft_small_base|ft_small_base.bak
+ft_small_diff_1|ft_small_diff_1.bak
+ft_small_diff_2|ft_small_diff_2.bak

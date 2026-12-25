@@ -550,6 +550,12 @@ public:
 		for (const auto &part : parts_) {
 			pages += part.second.index->PageCapacity();
 		}
+		std::set<const PageIndex *> counted;
+		for (const auto &file : file_bases_) {
+			if (counted.insert(file.second).second) {
+				pages += file.second->PageCapacity();
+			}
+		}
 		for (const auto &p : passes_) {
 			pages += p.data_length / 8192;
 		}
@@ -564,6 +570,17 @@ public:
 	}
 	const PageIndex *Base() const {
 		return base_;
+	}
+	//! Spec 101 E13: the bases of a differential's files that are not SetBase's: a file or filegroup backup taken since
+	//! it, not copy-only. Must outlive this index.
+	void SetFileBases(std::map<uint16_t, const PageIndex *> bases) {
+		file_bases_ = std::move(bases);
+	}
+	//! Whether a live page may differ from SetBase's: one its own passes carry (LocateOwn), or any of a file with a
+	//! base of its own, taken since.
+	bool MayDifferFromBase(uint16_t file, uint32_t page) const {
+		PageLocation location;
+		return file_bases_.count(file) || LocateOwn(file, page, location);
 	}
 	//! Spec 101 E12: a data file this backup leaves out, whose pages another backup supplies: every page of it is read
 	//! through that one's index (its own keys and passes), none through this one's or its base's. `changed`: the base
@@ -586,11 +603,11 @@ public:
 	}
 	//! Whether this index or one under it reads a file through another backup's.
 	bool HasParts() const {
-		return !parts_.empty() || (base_ && base_->HasParts());
+		return !parts_.empty() || !file_bases_.empty() || (base_ && base_->HasParts());
 	}
 	//! PartOf, down the bases a page not carried is read from.
 	bool Supplied(uint16_t file) const {
-		return PartOf(file) || (base_ && base_->Supplied(file));
+		return PartOf(file) || file_bases_.count(file) || (base_ && base_->Supplied(file));
 	}
 	//! This index's own passes (not its base's). Its `map` is the pass's only while it is not
 	//! Searched(): a search that gives up replaces it.
@@ -720,6 +737,22 @@ private:
 	bool verify_checksums_ = false;
 	bool log_extents_ = false;	// a log backup's data section (InLogExtents)
 	const PageIndex *base_ = nullptr;
+	std::map<uint16_t, const PageIndex *> file_bases_;
+	//! What a page of `file` this index's passes do not carry is read from; null for a full's.
+	const PageIndex *BaseOf(uint16_t file) const {
+		if (!file_bases_.empty()) {
+			auto base = file_bases_.find(file);
+			if (base != file_bases_.end()) {
+				return base->second;
+			}
+		}
+		return base_;
+	}
+	//! The DEK such a page is read under where its backup knows none: `given`'s, else this backup's own for a file's
+	//! base (E13), which may be a filegroup's backup with no boot page, as a part's (SetParts).
+	const ContentKey *KeyForBase(uint16_t file, const ContentKey *given) const {
+		return !given && file_bases_.count(file) ? part_key_.get() : given;
+	}
 	const Part *FindPart(uint16_t file) const {
 		if (parts_.empty()) {
 			return nullptr;
