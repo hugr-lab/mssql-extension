@@ -54,6 +54,8 @@ struct ModeRequest {
 
 	//! As `config` records it: the mode, retain's as `retain older than <age> by <column>`.
 	std::string Text() const;
+	//! The same mode and rule, the column in whatever case.
+	bool IsSame(const ModeRequest &other) const;
 	static ModeRequest FromText(const std::string &text);
 };
 

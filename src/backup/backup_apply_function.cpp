@@ -919,6 +919,9 @@ struct RuleOfTable {
 	bool by_pattern = false;
 	//! Whether it makes the table keep less than it did.
 	bool keeps_less = false;
+	//! The table is one loaded ahead of the step with no row kept yet: its row may hold what a call cut short gave and
+	//! did not record, so the entry is followed as for a table made now.
+	bool anew = false;
 	//! The entries that would keep less of the table than the mode it has, not followed and not said by an earlier
 	//! step.
 	struct Unfollowed {
@@ -930,8 +933,11 @@ struct RuleOfTable {
 	};
 	std::vector<Unfollowed> unfollowed;
 	//! A pattern this call newly gives that would keep more of the table than the entry recorded before for the name it
-	//! has, which is closer to it and goes before: the pattern's key and mode, and that entry's key.
-	std::string passed_over, passed_mode, closer;
+	//! has, which is closer to it and goes before, or another retain rule than that: the pattern's key and entry, and
+	//! that entry's key.
+	std::string passed_over;
+	const ModeRequest *passed = nullptr;
+	std::string closer;
 };
 
 //! A table the registry follows, at a step to Q: its source table there, the version it moves from, and what stops it.
@@ -1674,7 +1680,7 @@ bool KeepsLess(const ModeRequest &entry, bool news, const RegisteredTable &row, 
 //! before unless a call newly says so for the name it already has: else the mode its row holds stays, as with no entry.
 template <class COLUMN>
 RuleOfTable RuleOf(const ApplyBindData &bind, const ApplyState &state, const std::string &name,
-				   const RegisteredTable *row, const std::vector<COLUMN> &columns) {
+				   const RegisteredTable *row, const std::vector<COLUMN> &columns, bool anew = false) {
 	const auto at_q = StringUtil::Lower(name);
 	const auto before = row ? StringUtil::Lower(QualifiedName(row->schema_name, row->table_name)) : at_q;
 	auto rule_of = [&](const std::string &of) {
@@ -1687,28 +1693,32 @@ RuleOfTable RuleOf(const ApplyBindData &bind, const ApplyState &state, const std
 			rule.key = found->first;
 			rule.by_pattern = found->first != of;
 			rule.given = bind.modes.count(rule.key) > 0;
-			rule.news = rule.given &&
-						(recorded == state.registry.rules.end() || recorded->second.Text() != found->second.Text());
+			rule.news =
+				rule.given && (recorded == state.registry.rules.end() || !recorded->second.IsSame(found->second));
 		}
 		return rule;
 	};
 	auto rule = rule_of(at_q);
-	std::string passed_over, passed_mode, closer;
+	std::string passed_over, closer;
+	const ModeRequest *passed = nullptr;
 	if (rule.entry && !rule.given) {
 		for (const auto &m : bind.modes) {
 			auto recorded = state.registry.rules.find(m.first);
-			const bool news = recorded == state.registry.rules.end() || recorded->second.Text() != m.second.Text();
-			if (news && MatchesName(m.first, at_q) && Strength(m.second.mode) > Strength(rule.entry->mode) &&
-				(passed_mode.empty() || Strength(m.second.mode) > Strength(passed_mode))) {
+			const bool news = recorded == state.registry.rules.end() || !recorded->second.IsSame(m.second);
+			const bool other_rule =
+				m.second.mode == "retain" && rule.entry->mode == "retain" && !m.second.IsSame(*rule.entry);
+			if (news && MatchesName(m.first, at_q) &&
+				(Strength(m.second.mode) > Strength(rule.entry->mode) || other_rule) &&
+				(!passed || Strength(m.second.mode) > Strength(passed->mode))) {
 				passed_over = m.first;
-				passed_mode = m.second.mode;
+				passed = &m.second;
 				closer = rule.key;
 			}
 		}
 	}
 	auto with_passed = [&](RuleOfTable of) {
 		of.passed_over = passed_over;
-		of.passed_mode = passed_mode;
+		of.passed = passed;
 		of.closer = closer;
 		return of;
 	};
@@ -1738,7 +1748,8 @@ RuleOfTable RuleOf(const ApplyBindData &bind, const ApplyState &state, const std
 		}
 	};
 	const auto kept = KeepsLess(*rule.entry, rule.news, *row, columns);
-	if (kept && !(rule.news && rule.name == before)) {
+	rule.anew = anew;
+	if (kept && !anew && !(rule.news && rule.name == before)) {
 		if (rule.news || at_q != before) {
 			leave(rule);
 		}
@@ -1754,16 +1765,25 @@ RuleOfTable RuleOf(const ApplyBindData &bind, const ApplyState &state, const std
 	return with_passed(std::move(rule));
 }
 
-//! Said when the step gives a table a name whose entry it does not follow, or a call newly gives such an entry.
-void WarnUnfollowed(const RuleOfTable &rule, const std::string &name, const TableMode &mode,
+//! Said when a call newly gives a pattern that a closer entry recorded before keeps a table from: the pattern is
+//! recorded with the call's commit, so no later one says it.
+void WarnPassedOver(const RuleOfTable &rule, const std::string &name, const TableMode &mode,
 					std::vector<std::string> &warnings) {
-	if (Strength(rule.passed_mode) > Strength(mode.mode)) {
+	if (rule.passed && (Strength(rule.passed->mode) > Strength(mode.mode) ||
+						(rule.passed->mode == "retain" && mode.mode == "retain"))) {
+		const auto text = rule.passed->Text();
 		warnings.push_back(StringUtil::Format(
 			"%s: table %s is in mode '%s': modes / retain has an entry for %s from an earlier call, closer to its name "
 			"than the pattern %s given now with the mode '%s'; to have it for the table, give %s that mode (spec 089 "
 			"D10)",
-			APPLY, name, mode.mode, rule.closer, rule.passed_over, rule.passed_mode, rule.closer));
+			APPLY, name, mode.mode, rule.closer, rule.passed_over, text, rule.closer));
 	}
+}
+
+//! Said when the step gives a table a name whose entry it does not follow, or a call newly gives such an entry.
+void WarnUnfollowed(const RuleOfTable &rule, const std::string &name, const TableMode &mode,
+					std::vector<std::string> &warnings) {
+	WarnPassedOver(rule, name, mode, warnings);
 	for (const auto &u : rule.unfollowed) {
 		const auto text = u.entry->Text();
 		warnings.push_back(
@@ -1831,9 +1851,26 @@ const COLUMN *RetainColumnAt(const RuleOfTable &rule, const RegisteredTable *row
 		const auto *named = by_name(given);
 		return named || !was || !StringUtil::CIEquals(was->duckdb_name, given) ? named : by_id();
 	}
+	if (rule.anew && !given.empty()) {
+		return by_name(given);	// the row's own may be of a rule never recorded
+	}
 	const auto *found = by_id();
 	found = found ? found : by_name(given);
 	return found || !last ? found : by_name(last->duckdb_name);
+}
+
+//! Whether a call's new retain rule names a column the table has not as a date, where its row records another, which
+//! must judge its deletes no more (SettleRetain): with none it keeps every row.
+template <class COLUMN>
+bool LosesRetainColumn(const RuleOfTable &rule, const RegisteredTable &row, const TableMode &after,
+					   const std::vector<COLUMN> &columns) {
+	if (after.mode != "retain" || !(rule.news || rule.anew) || rule.entry->column.empty() ||
+		row.mode.retain_column.empty()) {
+		return false;
+	}
+	const auto *column = RetainColumnAt(rule, &row, columns);
+	const auto *was = RetainedColumn(&row, true);
+	return !(column && HoldsDates(column->lake_type)) && !(column && was && column->column_id == was->column_id);
 }
 
 //! Whether `after`, a registered table's mode under `rule`, is not what its row holds: another mode, age or column.
@@ -1845,7 +1882,8 @@ bool ModeChanges(const RuleOfTable &rule, const RegisteredTable &row, const Tabl
 	}
 	const auto *column = after.mode == "retain" ? RetainColumnAt(rule, &row, columns) : nullptr;
 	const auto *was = RetainedColumn(&row, false);
-	return column && HoldsDates(column->lake_type) && (!was || was->column_id != column->column_id);
+	return (column && HoldsDates(column->lake_type) && (!was || was->column_id != column->column_id)) ||
+		   LosesRetainColumn(rule, row, after, columns);
 }
 
 std::string NoRetainColumn(const std::string &name, const std::string &column, const std::string &type) {
@@ -1890,7 +1928,7 @@ void SettleRetain(const RuleOfTable &rule, const RegisteredTable *row, SourceTab
 	table.keeps_all = true;
 	if (column) {
 		table.mode.retain_column = column->lake_name;
-	} else if (rule.news && !rule.entry->column.empty()) {
+	} else if ((rule.news || rule.anew) && !rule.entry->column.empty()) {
 		// The column of the rule before it is not this one's: with it, the next step would judge by it.
 		table.mode.retain_column.clear();
 	}
@@ -1954,8 +1992,7 @@ void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplySt
 			const auto &rule = rules.at(m.first);
 			auto recorded = state.registry.rules.find(m.first);
 			if (!IsNamePattern(m.first) || rule.mode != "retain" ||
-				(recorded != state.registry.rules.end() &&
-				 StringUtil::CIEquals(recorded->second.Text(), rule.Text()))) {
+				(recorded != state.registry.rules.end() && recorded->second.IsSame(rule))) {
 				continue;
 			}
 			const auto column = StringUtil::Lower(rule.column);
@@ -2077,7 +2114,7 @@ void RequireModesApplied(ApplySession &session, const ApplyBindData &bind, Apply
 		// less of it.
 		auto recorded = RuleFor(state.registry.rules, lower);
 		if (!r.applied_backup_set.empty() && recorded != state.registry.rules.end() &&
-			recorded->second.Text() == rule.entry->Text() &&
+			recorded->second.IsSame(*rule.entry) &&
 			(recorded->first == lower || !KeepsLess(recorded->second, false, r, r.columns))) {
 			continue;
 		}
@@ -2100,8 +2137,7 @@ void RequireModesApplied(ApplySession &session, const ApplyBindData &bind, Apply
 	};
 	for (const auto &m : bind.modes) {
 		auto recorded = state.registry.rules.find(m.first);
-		if (recorded == state.registry.rules.end() ||
-			!StringUtil::CIEquals(recorded->second.Text(), state.rules[m.first].Text())) {
+		if (recorded == state.registry.rules.end() || !recorded->second.IsSame(state.rules[m.first])) {
 			refuse(m.first);
 		}
 	}
@@ -2527,7 +2563,8 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		const bool ahead_of_q = loaded != version_of.end() && loaded->second >= step.q;
 		const auto name_at_q = m.at_q ? QualifiedName(m.at_q->schema_name, m.at_q->table_name)
 									  : QualifiedName(r.schema_name, r.table_name);
-		m.rule = m.at_q ? RuleOf(bind, state, name_at_q, &m.registered, m.at_q->columns)
+		m.rule = m.at_q ? RuleOf(bind, state, name_at_q, &m.registered, m.at_q->columns,
+								 ahead_of_q && !HoldsArchive(session, bind.lake, r))
 						: RuleOf(bind, state, name_at_q, &r, r.columns);
 		if (m.rule.keeps_less) {
 			work.rules_not_loaded.insert(m.rule.key);
@@ -2904,6 +2941,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		}
 		followed.insert(m.at_q->object_id);
 		if (m.holds_q) {
+			WarnPassedOver(m.rule, name, m.mode, work.warnings);
 			work.resets_loaded = true;
 			note_as_read(*m.at_q);
 			auto loaded = r;
@@ -2913,6 +2951,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		}
 		if (!m.stays.empty()) {
 			skip(name, m.stays, m.unrecoverable);
+			WarnPassedOver(m.rule, name, m.mode, work.warnings);
 			if (r.as_read && m.lagging && m.own == step.q) {
 				// Loaded ahead of this step as the backup copied it, by a call under 'as_read': Q's copy is what the
 				// lake holds.
@@ -2929,7 +2968,53 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 			if (lags.applied_backup_set.empty() && !lags.IsEmpty()) {
 				lags.applied_backup_set = step.p_backup_set;
 			}
-			if (m.rule.keeps_less) {
+			auto has_dates = [&](const std::string &name) {
+				bool dates = false;
+				for (const auto &c : m.registered.columns) {
+					dates = dates || (StringUtil::CIEquals(c.duckdb_name, name) && HoldsDates(c.lake_type));
+				}
+				for (const auto &c : m.at_q->columns) {
+					dates = dates || (StringUtil::CIEquals(c.duckdb_name, name) && HoldsDates(c.lake_type));
+				}
+				return dates;
+			};
+			if (m.rule.news && !m.rule.by_pattern && m.mode.mode == "retain" && !m.rule.entry->column.empty() &&
+				!has_dates(m.rule.entry->column)) {
+				// Mistyped, as SettleRetain refuses it with the version that moves the table: not recorded, else it
+				// were no news then. A row a call cut short gave its rule judges by none meanwhile.
+				work.rules_not_applied.insert(m.rule.key);
+				if (m.rule.anew && r.mode.mode == "retain") {
+					lags.mode.retain_column.clear();
+					body.push_back({SetModeSql(bind.lake, m.registry_id, lags.mode), ""});
+				}
+				work.skipped.back().second +=
+					"; it has no date column " + m.rule.entry->column + " for retain: the rule given is not recorded";
+			} else if (m.rule.by_pattern && LosesRetainColumn(m.rule, m.registered, m.mode, m.at_q->columns) &&
+					   (m.at_q->unreadable.empty() ||
+						LosesRetainColumn(m.rule, m.registered, m.mode, m.registered.columns))) {
+				// The pattern is recorded now, no news to the step that moves the table: the column it judged by goes
+				// from its row here, else that step would purge by it.
+				lags.mode = m.mode;
+				lags.mode.retain_column.clear();
+				body.push_back({SetModeSql(bind.lake, m.registry_id, lags.mode), ""});
+				work.skipped.back().second += "; it has no date column " + m.rule.entry->column +
+											  " for retain: every row deleted is kept with the version that moves it";
+			} else if (m.rule.anew && m.rule.entry && m.mode_changed && m.mode.Archives() && r.mode.Archives()) {
+				// Its row may hold what a call cut short gave: the rule followed is written now, no news to the step
+				// that moves the table. By the columns the lake has; with none of them every row is kept.
+				lags.mode = m.mode;
+				if (m.mode.mode == "retain") {
+					const auto *column = RetainColumnAt(m.rule, &m.registered, m.registered.columns);
+					lags.mode.retain_column =
+						column && HoldsDates(column->lake_type) ? column->lake_name : std::string();
+					if (!m.rule.entry->column.empty() && !has_dates(m.rule.entry->column)) {
+						work.skipped.back().second += "; it has no date column " + m.rule.entry->column +
+													  " for retain: every row deleted is kept with the version that "
+													  "moves it";
+					}
+				}
+				body.push_back({SetModeSql(bind.lake, m.registry_id, lags.mode), ""});
+			} else if (m.rule.keeps_less) {
 				// A pattern is recorded all the same: other tables, and those made later, go by it.
 				if (!m.rule.by_pattern) {
 					work.rules_not_applied.insert(m.rule.key);
@@ -3213,10 +3298,16 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		for (const auto &r : registered) {
 			before = was && r.InLake() && r.object_id == t.object_id ? &r : before;
 		}
+		// Loaded ahead, it is here to be made again: no row of it is kept. Nor is one of a table `remade`.
+		const auto loaded = before ? version_of.find(before->applied_backup_set) : version_of.end();
+		bool anew = loaded != version_of.end() && loaded->second >= step.q;
 		for (const auto &r : remade) {
-			before = was && r.object_id == t.object_id ? &r : before;
+			if (was && r.object_id == t.object_id) {
+				before = &r;
+				anew = true;
+			}
 		}
-		const auto rule = RuleOf(bind, state, name, before, t.columns);
+		const auto rule = RuleOf(bind, state, name, before, t.columns, anew);
 		SetMode(t, ModeAfter(rule, name, was ? was->mode : TableMode()), archived_at);
 		SetHistory(t, KeepsHistory(state, name, before, nullptr), TableHistory());
 		SettleLayout(bind, nullptr, t);
@@ -3650,6 +3741,18 @@ SchemaWork PlanSchema(ApplySession &session, const ApplyBindData &bind, ApplySta
 	taken.insert(followed_names.begin(), followed_names.end());
 	for (const auto &t : tables) {
 		taken.insert(lower_name(t.schema_name, t.table_name));
+	}
+	for (const auto &t : tables) {
+		// The tables it leaves alone too: the call's patterns are recorded, news to no later step.
+		const RegisteredTable *row = nullptr;
+		for (const auto &r : registered) {
+			row = r.InLake() && r.object_id == t.object_id ? &r : row;
+		}
+		const auto name = QualifiedName(t.schema_name, t.table_name);
+		const auto rule = RuleOf(bind, state, name, row, t.columns);
+		if (rule.passed) {
+			WarnPassedOver(rule, name, ModeAfter(rule, name, row ? row->mode : TableMode()), work.warnings);
+		}
 	}
 	for (auto &t : tables) {
 		if (followed.count(t.object_id)) {

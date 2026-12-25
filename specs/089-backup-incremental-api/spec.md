@@ -988,10 +988,15 @@ beforehand, and its deleted rows are lost without a word. A computed column that
 - A pattern newly given that keeps less is followed, for a table renamed in the step too when it covers both names. A table
   that lags does not wait for it: the pattern is recorded for the others, and the skipped row says to give the mode by name.
 - `retain` by a pattern: a table with no such date column keeps every row, with a WARNING; one given by name is refused.
-  Its registry row then names no column, the one of a rule before it included. A pattern none of whose tables has the
+  Its registry row then names no column, the one of a rule before it included. So does one loaded ahead of the step
+  that records the rule, and one that lags there, from that step on. A pattern none of whose tables has the
   column as a date or a time stamp at a version the call applies is refused as mistyped, and one given `retain` with no rule at once.
-- An entry recorded before that is closer to a table's name goes before a wider pattern given now. When it keeps less, a
-  WARNING names both. A class (`[abc]`) counts as no character.
+- An entry recorded before that is closer to a table's name goes before a wider pattern given now. When it keeps less, or
+  both are `retain` rules that differ, a WARNING names both, in the call that records the pattern (`schema_only` too).
+  A class (`[abc]`) counts as no character.
+- A table loaded ahead of its step holds no kept row, so it goes by the rule of the call that applies the step: one a call
+  cut short gave, and did not record, is not carried on. Where it lags at that step, the
+  rule is written to its row then.
 - `sorting` and `partitioning` take names alone: a layout names a table's columns.
 - The 58 schema changes are the fixture `lake_changes` (`LAKE_CHAIN`), not committed. Each version equals RESTORE but for
   `c05.x`, the computed column (`compare_apply.py`'s `NOT_STORED`).

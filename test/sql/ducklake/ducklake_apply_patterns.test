@@ -237,6 +237,241 @@ SELECT count(*) FROM mssql_backup_apply('src', 'rule', retain := MAP {'dbo.*': {
 ----
 0
 
+# ... nor those of a table loaded ahead of the step that records the rule, by a call cut short: as such a call leaves the
+# lake, version 1 applied and the tables loaded at version 2
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_held.ducklake' AS held (DATA_PATH '{TEST_DIR}/pt_held/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'held', tables := ['dbo.ages', 'dbo.acc'], until := getvariable('v1'), retain := MAP {'dbo.*': {'column': 'at', 'older_than': INTERVAL 1 YEAR}});
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'held', until := getvariable('v2'));
+
+statement ok
+UPDATE held.__mssql_backup.tables SET applied_backup_set = getvariable('v2')::UUID;
+
+statement ok
+UPDATE held.__mssql_backup.config SET value = getvariable('v1')::VARCHAR WHERE key = 'head';
+
+statement ok
+UPDATE held.__mssql_backup.imports SET role = 'loading' WHERE backup_set_guid = getvariable('v2')::UUID;
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'held', foreign_writes := 'ignore', until := getvariable('v2'), retain := MAP {'dbo.*': {'column': 'created', 'older_than': INTERVAL 1 YEAR}});
+----
+1
+
+query III
+SELECT table_name, retain_column, applied_backup_set FROM held.__mssql_backup.tables ORDER BY 1;
+----
+acc	created	NULL
+ages	NULL	NULL
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'held');
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT id FROM src.dbo.ages AT (VERSION => 2) UNION SELECT id FROM src.dbo.ages AT (VERSION => 3)) WHERE id NOT IN (SELECT id FROM held.dbo.ages);
+----
+0
+
+# ... nor those of a table that lags at the version that records the rule: loaded ahead by a call cut short, as above, then
+# unrecoverable. A record of dbo.k_date is damaged in a copy of the backup (its operation, byte 22;
+# ducklake_apply_as_read.test)
+statement ok
+ATTACH 'test/data/backup/row_window/row_window_*.bak' AS rw (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+COPY (SELECT unhex(replace(h, rec, rec[1:44] || '7F' || rec[47:])) AS content
+FROM (SELECT upper(hex(content)) AS h FROM read_blob('test/data/backup/row_window/row_window_full.bak')), (SELECT upper(hex(record)) AS rec FROM mssql_backup_transaction_records('test/data/backup/row_window/row_window_full.bak') WHERE lsn = 46000000322400003)) TO '{TEST_DIR}/pt_rw_damaged.bak' (FORMAT blob);
+
+statement ok
+ATTACH '{TEST_DIR}/pt_rw_damaged.bak' AS rw_damaged (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+SET VARIABLE w1 = (SELECT backup_set_guid FROM mssql_backup_snapshots('rw') WHERE snapshot_id = 1);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_lags.ducklake' AS lags (DATA_PATH '{TEST_DIR}/pt_lags/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('rw', 'lags', tables := ['dbo.k_date', 'dbo.k_mixed'], until := getvariable('w1'), retain := MAP {'dbo.k_*': {'column': 'k', 'older_than': INTERVAL 1 YEAR}});
+
+statement ok
+UPDATE lags.__mssql_backup.tables SET applied_backup_set = getvariable('w1')::UUID;
+
+statement ok
+UPDATE lags.__mssql_backup.config SET value = NULL WHERE key = 'head';
+
+statement ok
+UPDATE lags.__mssql_backup.imports SET role = 'loading';
+
+query II
+SELECT tables_skipped[1].table_name, tables_skipped[1].reason LIKE '%it has no date column d for retain: every row deleted is kept%' FROM mssql_backup_apply('rw_damaged', 'lags', foreign_writes := 'ignore', retain := MAP {'dbo.k_*': {'column': 'd', 'older_than': INTERVAL 1 DAY}});
+----
+dbo.k_date	true
+
+query IIII
+SELECT table_name, retain_column, retain_older_than, applied_backup_set IS NULL FROM lags.__mssql_backup.tables ORDER BY 1;
+----
+k_date	NULL	1 day	false
+k_mixed	d	1 day	true
+
+# The version that moves it goes by the rule recorded
+query I
+SELECT count(*) FROM mssql_backup_apply('rw', 'lags');
+----
+1
+
+query IIII
+SELECT table_name, mode, retain_column, applied_backup_set IS NULL FROM lags.__mssql_backup.tables ORDER BY 1;
+----
+k_date	retain	NULL	true
+k_mixed	retain	d	true
+
+# A rule a call cut short gave, which it did not record, is not the table's it loaded: the call after goes by the rule
+# recorded, given again or not. As such a call leaves the lake: dbo.ages loaded at version 1 under the other rule
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_cut1.ducklake' AS cut1 (DATA_PATH '{TEST_DIR}/pt_cut1/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'cut1', tables := ['dbo.ages', 'dbo.acc'], until := getvariable('v1'), retain := MAP {'dbo.*': {'column': 'at', 'older_than': INTERVAL 100 YEAR}});
+
+statement ok
+UPDATE cut1.__mssql_backup.tables SET applied_backup_set = getvariable('v1')::UUID;
+
+statement ok
+UPDATE cut1.__mssql_backup.config SET value = NULL WHERE key = 'head';
+
+statement ok
+UPDATE cut1.__mssql_backup.config SET value = replace(value, '100 years', '1 day') WHERE key = 'mode:dbo.*';
+
+statement ok
+UPDATE cut1.__mssql_backup.imports SET role = 'loading';
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'cut1', foreign_writes := 'ignore', until := getvariable('v2'));
+----
+2
+
+query III
+SELECT retain_column, retain_older_than, applied_backup_set IS NULL FROM cut1.__mssql_backup.tables WHERE table_name = 'ages';
+----
+at	1 day	true
+
+query I
+SELECT count(*) FROM cut1.dbo.ages WHERE id = 1 AND _mssql_deleted_at IS NOT NULL;
+----
+1
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_cut2.ducklake' AS cut2 (DATA_PATH '{TEST_DIR}/pt_cut2/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'cut2', tables := ['dbo.ages', 'dbo.acc'], until := getvariable('v1'), retain := MAP {'dbo.*': {'column': 'at', 'older_than': INTERVAL 100 YEAR}});
+
+statement ok
+UPDATE cut2.__mssql_backup.tables SET applied_backup_set = getvariable('v1')::UUID;
+
+statement ok
+UPDATE cut2.__mssql_backup.config SET value = NULL WHERE key = 'head';
+
+statement ok
+UPDATE cut2.__mssql_backup.config SET value = replace(value, '100 years', '1 day') WHERE key = 'mode:dbo.*';
+
+statement ok
+UPDATE cut2.__mssql_backup.imports SET role = 'loading';
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'cut2', foreign_writes := 'ignore', until := getvariable('v2'), retain := MAP {'dbo.*': {'column': 'at', 'older_than': INTERVAL 1 DAY}});
+----
+2
+
+query III
+SELECT retain_column, retain_older_than, applied_backup_set IS NULL FROM cut2.__mssql_backup.tables WHERE table_name = 'ages';
+----
+at	1 day	true
+
+query I
+SELECT count(*) FROM cut2.dbo.ages WHERE id = 1 AND _mssql_deleted_at IS NOT NULL;
+----
+1
+
+# ... nor where the table lags at the step after the call cut short: the rule recorded is its row's from there on
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_cut3.ducklake' AS cut3 (DATA_PATH '{TEST_DIR}/pt_cut3/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('rw', 'cut3', tables := ['dbo.k_date'], until := getvariable('w1'), retain := MAP {'dbo.k_date': {'column': 'k', 'older_than': INTERVAL 100 YEAR}});
+
+statement ok
+UPDATE cut3.__mssql_backup.tables SET applied_backup_set = getvariable('w1')::UUID;
+
+statement ok
+UPDATE cut3.__mssql_backup.config SET value = NULL WHERE key = 'head';
+
+statement ok
+UPDATE cut3.__mssql_backup.config SET value = replace(value, '100 years', '1 day') WHERE key = 'mode:dbo.k_date';
+
+statement ok
+UPDATE cut3.__mssql_backup.imports SET role = 'loading';
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_cut4.ducklake' AS cut4 (DATA_PATH '{TEST_DIR}/pt_cut4/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('rw', 'cut4', tables := ['dbo.k_date'], until := getvariable('w1'), retain := MAP {'dbo.k_date': {'column': 'k', 'older_than': INTERVAL 100 YEAR}});
+
+statement ok
+UPDATE cut4.__mssql_backup.tables SET applied_backup_set = getvariable('w1')::UUID;
+
+statement ok
+UPDATE cut4.__mssql_backup.config SET value = NULL WHERE key = 'head';
+
+statement ok
+UPDATE cut4.__mssql_backup.imports SET role = 'loading';
+
+# (a column it has not is said and not recorded, so that the version that moves the table refuses it)
+query I
+SELECT commit_index IS NOT NULL FROM mssql_backup_apply_plan('rw_damaged', 'cut3', foreign_writes := 'ignore', retain := MAP {'dbo.k_date': {'column': 'nope', 'older_than': INTERVAL 1 DAY}}) WHERE statement LIKE '%by nope%';
+----
+
+query I
+SELECT tables_skipped[1].reason LIKE '%it has no date column nope for retain: the rule given is not recorded' FROM mssql_backup_apply('rw_damaged', 'cut4', foreign_writes := 'ignore', retain := MAP {'dbo.k_date': {'column': 'nope', 'older_than': INTERVAL 1 DAY}});
+----
+true
+
+query I
+SELECT value FROM cut4.__mssql_backup.config WHERE key = 'mode:dbo.k_date';
+----
+retain older than 100 years by k
+
+statement error
+SELECT * FROM mssql_backup_apply('rw', 'cut4', retain := MAP {'dbo.k_date': {'column': 'nope', 'older_than': INTERVAL 1 DAY}});
+----
+retain judges table dbo.k_date by column nope, which it has not
+
+query I
+SELECT len(tables_skipped) FROM mssql_backup_apply('rw_damaged', 'cut3', foreign_writes := 'ignore', retain := MAP {'dbo.k_date': {'column': 'k', 'older_than': INTERVAL 1 DAY}});
+----
+1
+
+query III
+SELECT retain_column, retain_older_than, applied_backup_set IS NULL FROM cut3.__mssql_backup.tables;
+----
+k	1 day	false
+
+statement ok
+SELECT * FROM mssql_backup_apply('rw', 'cut3', retain := MAP {'dbo.k_date': {'column': 'k', 'older_than': INTERVAL 1 DAY}});
+
+query III
+SELECT retain_column, retain_older_than, applied_backup_set IS NULL FROM cut3.__mssql_backup.tables;
+----
+k	1 day	true
+
 # ... and a dropped column no rule named does not become the rule's: the same call again changes nothing
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/pt_drop.ducklake' AS dropped (DATA_PATH '{TEST_DIR}/pt_drop/');
@@ -344,6 +579,41 @@ SELECT * FROM mssql_backup_apply('src', 'txt', {arg});
 no user table of the source in the registry's scope
 
 endloop
+
+# ... and so does another retain rule, given by a version applied or by schema_only, which records it
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_other.ducklake' AS other_rule (DATA_PATH '{TEST_DIR}/pt_other/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'other_rule', tables := ['dbo.ages', 'dbo.acc'], until := getvariable('v1'), modes := MAP {'dbo.acc': 'mirror'}, retain := MAP {'dbo.ages': {'column': 'at', 'older_than': INTERVAL 100 YEAR}});
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'other_rule', until := getvariable('v2'), retain := MAP {'dbo.*': {'column': 'at', 'older_than': INTERVAL 1 DAY}});
+
+query I
+SELECT string_agg(regexp_extract(message, 'table (dbo[.][a-z]+) is in mode', 1), ' ' ORDER BY message) FROM duckdb_logs WHERE message LIKE '%from an earlier call%the pattern dbo.* given now with the mode ''retain older than 1 day by at''%';
+----
+dbo.acc dbo.ages
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'other_rule', schema_only := true, modes := MAP {'dbo.a*': 'accumulate'});
+
+query I
+SELECT string_agg(regexp_extract(message, 'table (dbo[.][a-z]+) is in mode', 1), ' ' ORDER BY message) FROM duckdb_logs WHERE message LIKE '%from an earlier call%the pattern dbo.a* given now with the mode ''accumulate''%';
+----
+dbo.acc dbo.ages
+
+statement ok
+CALL disable_logging();
 
 # With nothing to apply a name that changes no table now is refused too: it would go before a pattern given later, and
 # is not recorded. A name of no table as well

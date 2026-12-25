@@ -193,6 +193,10 @@ std::string ModeRequest::Text() const {
 	return mode + (column.empty() ? std::string() : " older than " + older_than + " by " + column);
 }
 
+bool ModeRequest::IsSame(const ModeRequest &other) const {
+	return StringUtil::CIEquals(Text(), other.Text());
+}
+
 ModeRequest ModeRequest::FromText(const std::string &text) {
 	ModeRequest request;
 	static const std::string OLDER = " older than ", BY = " by ";
