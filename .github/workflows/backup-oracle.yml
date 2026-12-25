@@ -13,14 +13,17 @@
 # changes the generator generates its own, before its test reads them; only main writes a DONE in
 # main's key, so a PR that left the generator alone and finds a version missing fails, naming it.
 #
-# Old sets are removed by the cleanup job, on a push to main whose comparisons all passed, and
+# Old sets are removed by the cleanup job, at the end of main's run (a push or a dispatch), and
 # never one a run may still read or is still writing: in main's key, a run DONE does not name
 # (an orphan of a cancelled upload included) once DONE has named another for a day and the run's
 # own newest file is a day old; any other key (main's before the generator changed, a PR's that
-# changed it) once nothing under it has been written for a week -- an open PR's next run then
-# generates its own again. DONE is read again right before each delete, a whole key or version
-# loses its DONEs before its files, and main's runs are never cancelled, so a delete cut short
-# leaves files no DONE names rather than a DONE whose files are gone.
+# changed it) once nothing under it has been written for a day, the USED object each run writes in
+# the key it is about to read included -- an open PR's next run then generates its own again (all of
+# it re-run, not its failed jobs alone: those keep the first job's answer that the sets are stored).
+# A set is about 12 GB and each change of the generator makes one: kept for a week they were 1.3 TB
+# (113 sets, 2026-12-25). DONE is read again right before each delete, a
+# whole key or version loses its DONEs before its files, and main's runs are never cancelled, so a
+# delete cut short leaves files no DONE names rather than a DONE whose files are gone.
 #
 # Uploads use the aws CLI; every read is DuckDB's. The R2 credentials are repository secrets, which
 # a pull request from a fork does not get: there the lane says so and runs nothing (and the
@@ -87,9 +90,9 @@ permissions:
 env:
   VERSIONS: '2017 2019 2022 2025'
   # cleanup: a run no DONE names goes a day after the switch and its own last write; another key a
-  # week after anything under it was last written.
+  # day after anything under it was last written.
   KEEP_SWITCHED_HOURS: '24'
-  KEEP_KEY_DAYS: '7'
+  KEEP_KEY_DAYS: '1'
 
 jobs:
   key:
@@ -164,6 +167,11 @@ jobs:
             fi
             echo "${v}: stored under ${prefix}/${run}/"
           done
+          # The key is in use from now on: cleanup counts a key's age from the newest object under it, and
+          # the comparisons may read it hours from here (measured: 11). A mark not written costs a set its
+          # protection only once it is a day old: a warning.
+          date -u +%FT%TZ | aws s3 cp --only-show-errors - "s3://${MSSQL_R2_BUCKET_NAME}/oracle/${key}/USED" \
+            || echo "::warning::oracle/${key}/USED was not written: cleanup may remove the key while this run reads it"
           # Only main writes a DONE in main's key (the key main's own generator hashes to): a pull
           # request that left the generator as it is reads main's sets and generates none -- a version
           # missing there is main's to make again (a push to main, or a dispatch on main). One that
@@ -454,7 +462,7 @@ jobs:
                  AWS_DEFAULT_REGION=auto AWS_ENDPOINT_URL="${MSSQL_R2_URL%/}"
           prefix="s3://${MSSQL_R2_BUCKET_NAME}/oracle/${{ needs.key.outputs.key }}/${{ matrix.version }}"
           run="$(aws s3 cp "${prefix}/DONE" - | tr -d '[:space:]')" || true
-          [ -n "${run}" ] || { echo "not stored: no DONE under ${prefix} (its generate leg failed or never ran)"; exit 1; }
+          [ -n "${run}" ] || { echo "not stored: no DONE under ${prefix} (its generate leg failed or never ran, or the set was removed since: Re-run all jobs generates it again)"; exit 1; }
           dir="${RUNNER_TEMP}/rows"
           mkdir -p "${dir}"
           # Every file of the run: compare_rows.sh reads the quiet sets, the overlays, the fuzzy sets (spec 085
@@ -509,15 +517,25 @@ jobs:
   cleanup:
     name: Remove sets no run reads
     needs: [key, test]
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.result == 'success' }}
+    # Whatever the comparisons said: what goes is told by DONE and by age, not by them. !cancelled() is
+    # what lets it run after a skipped generate job too: an `if` with no status function asks for the
+    # success of every job before it, so a green run of main that had nothing to generate removed nothing.
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && !inputs.pr
+          && needs.key.result == 'success' && needs.key.outputs.enabled == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     # One cleanup at a time, never cancelled by a newer one (the workflow's own group does not
     # cancel on main either): a delete cut short is what the order below is for, not a routine.
     concurrency:
       group: backup-oracle-cleanup
       cancel-in-progress: false
     steps:
+      # Main as it is now, for its key: a re-run of an older run has an older KEY.
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          sparse-checkout: test/backup/gen
       - env:
           MSSQL_R2_ACCESS_KEY: ${{ secrets.MSSQL_R2_ACCESS_KEY }}
           MSSQL_R2_ACCESS_SECRET_KEY: ${{ secrets.MSSQL_R2_ACCESS_SECRET_KEY }}
@@ -530,6 +548,8 @@ jobs:
           if [ -z "${MSSQL_R2_BUCKET_NAME}" ] || [ -z "${KEY}" ]; then
             echo "::error::the bucket name or main's key is empty: nothing to clean up against"; exit 1
           fi
+          # The key job's formula.
+          head_key=$(cd test/backup/gen && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16)
           export AWS_ACCESS_KEY_ID="${MSSQL_R2_ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${MSSQL_R2_ACCESS_SECRET_KEY}" \
                  AWS_DEFAULT_REGION=auto AWS_ENDPOINT_URL="${MSSQL_R2_URL%/}" \
                  AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
@@ -597,7 +617,7 @@ jobs:
             if [[ " ${VERSIONS} " != *" ${v} "* ]]; then
               t=$(newest "${vp}")
               if [ -n "${t}" ] && [ "$(age "${t}")" -ge "${key_grace}" ] && [ "$(newest "${vp}")" = "${t}" ]; then
-                echo "remove ${vp} (not in VERSIONS, nothing written for ${KEEP_KEY_DAYS} days)"
+                echo "remove ${vp} (not in VERSIONS, nothing written for ${KEEP_KEY_DAYS} day(s))"
                 remove_all "${vp}" "${vp}"
               fi
               continue
@@ -633,16 +653,16 @@ jobs:
           done
 
           # Other keys (main's before the generator changed, a PR's that changed it): whole, once
-          # nothing under them -- DONE or run file -- has been written for key_grace. A key whose
+          # nothing under them -- DONE, USED or run file -- has been written for key_grace. A key whose
           # upload is in progress has fresh files and stays, DONE or not.
           keys=$(children "${ROOT}/")
           for k in ${keys}; do
-            [ "${k}" != "${KEY}" ] || continue
+            if [ "${k}" = "${KEY}" ] || [ "${k}" = "${head_key}" ]; then continue; fi
             kp="${ROOT}/${k}/"
             t=$(newest "${kp}")
             if [ -z "${t}" ]; then continue; fi
             if [ "$(age "${t}")" -lt "${key_grace}" ]; then
-              echo "keep ${kp} (written within ${KEEP_KEY_DAYS} days: a PR may be generating or reading it)"; continue
+              echo "keep ${kp} (written within ${KEEP_KEY_DAYS} day(s): a PR may be generating or reading it)"; continue
             fi
             # Unchanged right before the delete: anything written since keeps the key.
             if [ "$(newest "${kp}")" != "${t}" ]; then
@@ -651,6 +671,6 @@ jobs:
             kv=$(children "${kp}")
             prefixes=()
             for v in ${kv}; do prefixes+=("${kp}${v}/"); done
-            echo "remove ${kp} (nothing written for ${KEEP_KEY_DAYS} days)"
+            echo "remove ${kp} (nothing written for ${KEEP_KEY_DAYS} day(s))"
             remove_all "${kp}" "${prefixes[@]+"${prefixes[@]}"}"
           done
