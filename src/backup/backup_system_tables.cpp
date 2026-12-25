@@ -1638,6 +1638,10 @@ BootstrapTables ReadBootstrapTables(const PageStore &store, const BootPage &boot
 		out = ReadBootstrapTablesThroughLiterals(store, boot, self_au);
 		CheckBootstrapLayouts(out);
 		CheckBootstrapUnits(out, self_au);
+	} catch (LeftOutPageError &) {
+		throw;	// a file of the primary filegroup the backup leaves out: no layout is in doubt
+	} catch (FileChangedError &) {
+		throw;
 	} catch (FormatError &e) {
 		const bool measured = boot.version == 869 || boot.version == 904 || boot.version == 957 || boot.version == 998;
 		throw FormatError(std::string(e.what()) +

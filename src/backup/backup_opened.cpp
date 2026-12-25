@@ -1433,6 +1433,19 @@ static std::string WithoutPrefix(const FormatError &e) {
 	return why;
 }
 
+//! `e` again, `prefix` naming the backup, its kind kept where a caller asks for it: a file changed under the read, or a
+//! page of a file the backup leaves out (with no store: the one it was met through may go with the build that failed).
+[[noreturn]] static void ThrowNamed(const FormatError &e, const std::string &prefix) {
+	const std::string message = prefix + WithoutPrefix(e);
+	if (dynamic_cast<const FileChangedError *>(&e)) {
+		throw FileChangedError(message);
+	}
+	if (dynamic_cast<const LeftOutPageError *>(&e)) {
+		throw LeftOutPageError(message, nullptr);
+	}
+	throw FormatError(message);
+}
+
 OpenedBackup::OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base, bool strict_layout,
 						   std::vector<Part> parts)
 	: headers_(std::move(headers)), base_(std::move(base)), parts_(std::move(parts)), strict_layout_(strict_layout) {}
@@ -1642,8 +1655,7 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep, bool pages_o
 				}
 				*tables = ReadBootstrapTables(*built->store, boot);
 			} catch (FormatError &e) {
-				throw FormatError("backup file \"" + headers_->Path(headers_->families.front()->file) +
-								  "\": " + WithoutPrefix(e));
+				ThrowNamed(e, "backup file \"" + headers_->Path(headers_->families.front()->file) + "\": ");
 			}
 	} catch (...) {
 		guard.lock();
@@ -3436,7 +3448,9 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			// of its own, or one that does not verify or decrypt, is not kept (as Columnstore() keeps none):
 			// RecoverTail's CopyOf takes them as pages with no base, so one reaching here is thrown as it is, the next
 			// statement trying again.
-			if (dynamic_cast<PendingPageError *>(&e) || dynamic_cast<ZeroCopyError *>(&e)) {
+			// A page of a file the backup leaves out is kept: the next statement would meet it again.
+			if ((dynamic_cast<PendingPageError *>(&e) && !dynamic_cast<LeftOutPageError *>(&e)) ||
+				dynamic_cast<ZeroCopyError *>(&e)) {
 				throw;
 			}
 			const std::string why = "backup file \"" + path + "\": its recovery: " + WithoutPrefix(e);
@@ -4756,8 +4770,19 @@ static void TakeStages(ClientContext &context, OpenedCatalog &catalog) {
 	BindFiles bound(opened.binding);
 	// Spec 097 task 6: an attached backup as its ATTACH said; a call's under the setting, where the opened-file cache
 	// keeps what the sweep placed (a backup opened anew each call would be read whole each call).
-	opened.backup->EnsureTables(
-		context, opened.sweep >= 0 ? opened.sweep > 0 : !opened.cache_key.empty() && SweepSetting(context));
+	try {
+		opened.backup->EnsureTables(
+			context, opened.sweep >= 0 ? opened.sweep > 0 : !opened.cache_key.empty() && SweepSetting(context));
+	} catch (LeftOutPageError &) {
+		// The statement may go on without the catalog (a log's listing): a tail's summary read on the way (row
+		// versions) is the cache's reservation from here, as StatementTail's. Its base's too, built first.
+		for (const OpenedForStatement *level = &opened; level; level = level->base.get()) {
+			if (!level->cache_key.empty() && level->backup->HoldsReservations()) {
+				PutInCache(ObjectCache::GetObjectCache(context), level->cache_key, level->backup);
+			}
+		}
+		throw;
+	}
 	// What it holds grows as statements read it (the stages just built, the searches' samples, GAM
 	// intervals, the units' page lists): measured at every open, outside the cache's lock, and put
 	// again when it changed, the reservation being taken at a Put.
@@ -4882,9 +4907,9 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 				*catalog->pages->store, *catalog->tables,
 				[](const SqlVariant &v, const std::string &what) { (void)SqlVariantValue(v, what); }, scope);
 		} catch (FormatError &e) {
-			throw FormatError("backup file \"" + paths.front() + "\"" +
+			ThrowNamed(e, "backup file \"" + paths.front() + "\"" +
 							  (diff.empty() ? std::string() : " with the differential \"" + diff.front() + "\"") +
-							  ": " + WithoutPrefix(e));
+							  ": ");
 		}
 	}
 	SayUnresolved(context, *catalog, fuzzy);

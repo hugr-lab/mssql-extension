@@ -24,6 +24,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -518,12 +519,17 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		const bool has_catalog = state->opened.backup->Headers().Set().NoCatalog().empty();
 		if (has_catalog &&
 			(kind == BackupKind::Full || (kind == BackupKind::Differential && state->opened.backup->Base()))) {
-			state->catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), diff, data.at);
-			state->headers = state->catalog->headers;
-			state->owners = OwnersOf(state->catalog->Model());
-		} else {
-			state->headers = &state->opened.backup->Headers();
+			try {
+				state->catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), diff, data.at);
+				state->owners = OwnersOf(state->catalog->Model());
+			} catch (LeftOutPageError &e) {
+				// Nor one of some of the primary filegroup's files (spec 101 E15), its system tables partly in the
+				// others. Any other error is the backup's, and refused.
+				DUCKDB_LOG_WARNING(context, "%s: read with no table names: %s", function, e.what());
+				state->catalog.reset();
+			}
 		}
+		state->headers = state->catalog ? state->catalog->headers : &state->opened.backup->Headers();
 		BindFiles bound(state->Binding());
 		state->last = state->headers->Set().last_lsn;
 		if (data.records) {

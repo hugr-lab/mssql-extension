@@ -203,3 +203,51 @@ SELECT (SELECT count(*) FROM h.dbo.t_a),
 
 statement ok
 DETACH h;
+
+# A backup of one of the primary filegroup's two files: its system tables are partly in the other, so its log is read
+# with no table names (the pages and allocation units as they are).
+foreach f file_logs/fl_p_1 file_diff/fp_1
+
+query IIII
+SELECT count(*) > 30, count(table_name), count(page) > 30, count(allocation_unit) > 30
+FROM mssql_backup_transaction_records('test/data/backup/{f}.bak');
+----
+true	0	true	true
+
+# Nothing ran while it was taken: no transaction, and no error.
+query I
+SELECT count(*) FROM mssql_backup_transactions('test/data/backup/{f}.bak');
+----
+0
+
+endloop
+
+# Said once a statement; and a damaged one of this kind is refused as any: 64 bytes of its catalog's block.
+statement ok
+SET enable_logging = true;
+
+statement ok
+FROM mssql_backup_transactions('test/data/backup/file_logs/fl_p_1.bak');
+
+query I
+SELECT count(*) FROM duckdb_logs
+WHERE log_level = 'WARNING' AND message LIKE '%read with no table names%data file p2 (filegroup PRIMARY)%';
+----
+1
+
+statement ok
+SET enable_logging = false;
+
+statement ok
+COPY (SELECT unhex(left(h, 2 * 9748) || repeat('A5', 64) || substr(h, 2 * (9748 + 64) + 1)) AS content
+      FROM (SELECT hex(content) AS h FROM read_blob('test/data/backup/file_logs/fl_p_1.bak')))
+TO '{TEST_DIR}/fl_p_1_damaged.bak' (FORMAT blob);
+
+foreach fn mssql_backup_transactions mssql_backup_transaction_records
+
+statement error
+FROM {fn}('{TEST_DIR}/fl_p_1_damaged.bak');
+----
+MS_XPRESS block
+
+endloop
