@@ -232,7 +232,10 @@ std::map<std::string, ModeRequest>::const_iterator RuleFor(const std::map<std::s
 		int64_t literal = 0;
 		for (size_t i = 0; i < rule.first.size(); i++) {
 			const auto c = rule.first[i];
-			if (c == '[') {
+			if (c == '\\') {
+				i++;  // an escaped character is a literal one, a wildcard's too
+				literal++;
+			} else if (c == '[') {
 				// A class is a wildcard, whatever it lists; a ']' right after its '[' or '[!' is of the list.
 				const size_t first = i + (i + 1 < rule.first.size() && rule.first[i + 1] == '!' ? 2 : 1);
 				const auto end = rule.first.find(']', first + 1);
@@ -261,7 +264,7 @@ std::vector<std::string> ModeRulesSql(const LakeTarget &lake, const std::map<std
 	std::vector<std::string> sql;
 	for (const auto &rule : rules) {
 		auto was = recorded.find(rule.first);
-		if (was != recorded.end() && was->second.Text() == rule.second.Text()) {
+		if (was != recorded.end() && was->second.IsSame(rule.second)) {
 			continue;
 		}
 		const auto key = SQLString::ToString(MODE_KEY + rule.first);
