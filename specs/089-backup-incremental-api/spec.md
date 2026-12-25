@@ -979,7 +979,10 @@ beforehand, and its deleted rows are lost without a word. A computed column that
 
 **As built (PR 6, 2026-12-24):**
 - A key with one of `*?[` is a GLOB over `schema.table`, whatever its case. A table goes by its own name's entry, else by
-  the pattern with the most characters that are no wildcard, of two alike by the one that keeps more (`RuleFor`).
+  the pattern with the most characters that are no wildcard, of two alike by the one that keeps more, and of two alike in
+  that too (two `retain` rules) by the one that sorts first by its bytes, `*` before letters (`RuleFor`).
+- A table whose own name holds `*`, `?` or `[` has a pattern for its key, which other tables may match too. A backslash
+  before the character makes it a letter (`dbo.t\[1]`), and counts as none itself.
 - `config` records a pattern as it records a name (`mode:dbo.*`), so a later call that gives no modes follows it for tables
   made since. `keep_history`'s list is still the whole of it: a pattern left out of a new list ends its histories.
 - A pattern no table's name matches is refused, as a name is. With nothing to apply, a key the
@@ -1000,7 +1003,9 @@ beforehand, and its deleted rows are lost without a word. A computed column that
 - A `retain` rule by name whose column its table has as a date neither in the lake nor at a version the call goes over is
   refused before anything is applied: a step that skips the table, or has it not yet, would record the rule, no news then
   to the version that moves or loads it.
-- `sorting` and `partitioning` take names alone: a layout names a table's columns.
+- `sorting` and `partitioning` take names alone: a layout names a table's columns. A pattern no table is named as is
+  refused.
+- Not done: a recorded pattern cannot be withdrawn, only given another mode, which every table that goes by it follows.
 - The 58 schema changes are the fixture `lake_changes` (`LAKE_CHAIN`), not committed. Each version equals RESTORE but for
   `c05.x`, the computed column (`compare_apply.py`'s `NOT_STORED`).
 

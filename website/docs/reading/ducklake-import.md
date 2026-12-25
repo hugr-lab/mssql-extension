@@ -232,10 +232,14 @@ FROM mssql_backup_apply('bk', 'lake',
     keep_history := ['sales.*']);
 ```
 
-A table's own name goes before a pattern, and a pattern with more letters before one with fewer. The settings are
-remembered, so later calls need not repeat them, and a table made at the source later takes its pattern's. A name or a
-pattern that fits no table is refused, so a typing mistake does not pass unseen. A new setting takes effect with the next
-version applied: a call with nothing to apply refuses it.
+A table's own name goes before a pattern, and a pattern with more letters before one with fewer. Of two with as many, the
+one that keeps more is taken, and of two `retain` rules the one that sorts first (`dbo.*a` before `dbo.a*`). In a table
+name that holds `*`, `?` or `[` itself, put a backslash before that character: `'dbo.t\[1]'`. `sorting` and `partitioning`
+take names only, and refuse a pattern; a name that fits no table is passed over there.
+
+The settings are remembered, so later calls need not repeat them, and a table made at the source later takes its
+pattern's. In `modes`, `retain` and `keep_history` a name or a pattern that fits no table is refused, so a typing mistake
+does not pass unseen. A new setting takes effect with the next version applied: a call with nothing to apply refuses it.
 
 With `retain` given by a pattern, a table that has no such date column keeps every row, and a warning names it. A pattern
 none of whose tables has it at a version applied is refused.

@@ -1961,6 +1961,27 @@ std::string ModeWarning(const std::string &name, const TableMode &mode, bool eac
 		APPLY, name, mode.mode, name, each ? "" : ", and step := 'each' applies every version");
 }
 
+//! The key of `sorting` / `partitioning` that is a pattern and no name of `named`: they take names alone, a layout
+//! being of one table's columns, and would pass it over without a word. Null when there is none.
+template <class NAMED>
+const std::string *LayoutPattern(const ApplyBindData &bind, const NAMED &named) {
+	for (const auto *layouts : {&bind.sorting, &bind.partitioning}) {
+		for (const auto &layout : *layouts) {
+			if (IsNamePattern(layout.first) && !named.count(layout.first)) {
+				return &layout.first;
+			}
+		}
+	}
+	return nullptr;
+}
+
+void RefuseLayoutPattern(const std::string &key) {
+	throw InvalidInputException(
+		"%s: sorting / partitioning take names of tables (schema.table), not patterns, and no table is named %s: give "
+		"each table its own",
+		APPLY, key);
+}
+
 //! A name in `modes` / `retain` that is no table's, or a pattern no table's name matches, is refused: mistyped, its
 //! table would mirror the deletes. So is a pattern's new `retain` rule by a column no table it matches has as a date:
 //! every one would keep all its rows. And so is a name's, by a column its table has as a date neither in the lake nor
@@ -1971,7 +1992,9 @@ std::string ModeWarning(const std::string &name, const TableMode &mode, bool eac
 void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplyState &state,
 					   const std::vector<PlannedStep> &steps, const TableScope &scope,
 					   const std::vector<RegisteredTable> &registered, const SourceVersion *held = nullptr) {
-	if (state.modes_checked || (bind.modes.empty() && bind.histories.empty()) || (steps.empty() && !held)) {
+	const bool names_none =
+		bind.modes.empty() && bind.histories.empty() && !LayoutPattern(bind, std::set<std::string>());
+	if (state.modes_checked || names_none || (steps.empty() && !held)) {
 		return;
 	}
 	// Each table's name, and its columns that hold dates at a version the call applies: one the source has dropped, or
@@ -2054,7 +2077,7 @@ void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplySt
 				return &h;
 			}
 		}
-		return nullptr;
+		return LayoutPattern(bind, tables);
 	};
 	// The versions, and whether the call applies each.
 	std::vector<std::pair<int64_t, bool>> versions;
@@ -2085,6 +2108,9 @@ void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplySt
 		}
 	}
 	const auto *unknown = check();
+	if (unknown && unknown == LayoutPattern(bind, tables)) {
+		RefuseLayoutPattern(*unknown);
+	}
 	if (unknown) {
 		throw InvalidInputException(
 			"%s: modes / retain / keep_history name %s, no user table of the source in the registry's scope "
@@ -2110,8 +2136,20 @@ void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplySt
 //! `schema_only` applies none either, and gives them to the empty tables itself (PlanSchema).
 void RequireModesApplied(ApplySession &session, const ApplyBindData &bind, ApplyState &state) {
 	const std::string why = bind.schema_only ? "schema_only applies none" : "the lake holds the newest";
-	if ((bind.modes.empty() && !bind.histories_given) || state.applied > 0 || !state.registry.complete) {
+	const bool layout_pattern = LayoutPattern(bind, std::set<std::string>()) != nullptr;
+	if ((bind.modes.empty() && !bind.histories_given && !layout_pattern) || state.applied > 0 ||
+		!state.registry.complete) {
 		return;
+	}
+	if (layout_pattern && !bind.schema_only) {
+		std::set<std::string> named;
+		for (const auto &r : ReadRegisteredTables(session, bind.lake, false)) {
+			named.insert(StringUtil::Lower(QualifiedName(r.schema_name, r.table_name)));
+		}
+		const auto *pattern = LayoutPattern(bind, named);
+		if (pattern) {
+			RefuseLayoutPattern(*pattern);
+		}
 	}
 	state.rules = RulesOf(bind, state.registry);
 	state.histories = HistoriesOf(bind, state.registry);

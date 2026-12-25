@@ -664,6 +664,48 @@ dbo.acc dbo.ages
 statement ok
 CALL disable_logging();
 
+# Of two patterns with as many letters the one that keeps more is taken, whichever sorts first; of two retain rules the one
+# that sorts first. An escaped character is one letter: dbo.\a* has as many as dbo.*s
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_tie.ducklake' AS tie (DATA_PATH '{TEST_DIR}/pt_tie/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'tie', parent_schema := 'more_last', schema_only := true, tables := ['dbo.ages'], until := getvariable('v1'), modes := MAP {'dbo.*s': 'mirror', 'dbo.a*': 'accumulate'});
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'tie', parent_schema := 'more_first', schema_only := true, tables := ['dbo.ages'], until := getvariable('v1'), modes := MAP {'dbo.*s': 'accumulate', 'dbo.a*': 'mirror'});
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'tie', parent_schema := 'rules', schema_only := true, tables := ['dbo.ages'], until := getvariable('v1'), retain := MAP {'dbo.a*': {'column': 'at', 'older_than': INTERVAL 2 YEAR}, 'dbo.*s': {'column': 'at', 'older_than': INTERVAL 1 YEAR}});
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'tie', parent_schema := 'escaped', schema_only := true, tables := ['dbo.ages'], until := getvariable('v1'), modes := MAP {'dbo.*s': 'accumulate', 'dbo.\a*': 'mirror'});
+
+query III
+SELECT 'more_last', mode, retain_older_than FROM tie.more_last.__mssql_backup.tables UNION ALL
+SELECT 'more_first', mode, retain_older_than FROM tie.more_first.__mssql_backup.tables UNION ALL
+SELECT 'rules', mode, retain_older_than FROM tie.rules.__mssql_backup.tables UNION ALL
+SELECT 'escaped', mode, retain_older_than FROM tie.escaped.__mssql_backup.tables ORDER BY 1;
+----
+escaped	accumulate	NULL
+more_first	accumulate	NULL
+more_last	accumulate	NULL
+rules	retain	1 year
+
+# sorting and partitioning take names alone: a pattern is refused, with nothing to apply too
+foreach layout sorting partitioning
+
+foreach call 'tie',tables:=['dbo.ages'] 'tie',tables:=['dbo.ages'],schema_only:=true 'closer' 'closer',schema_only:=true
+
+statement error
+SELECT * FROM mssql_backup_apply('src', {call}, {layout} := MAP {'dbo.a*': 'id'});
+----
+sorting / partitioning take names of tables (schema.table), not patterns, and no table is named dbo.a*
+
+endloop
+
+endloop
+
 # With nothing to apply a name that changes no table now is refused too: it would go before a pattern given later, and
 # is not recorded. A name of no table as well
 foreach arg modes:=MAP{'dbo.acc':'mirror'} modes:=MAP{'dbo.nope':'mirror'} keep_history:=['dbo.*','dbo.acc'] keep_history:=['dbo.*','dbo.nope']
