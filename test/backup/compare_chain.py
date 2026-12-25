@@ -212,6 +212,9 @@ def times(args):
             if sum(share) < args.count and share[i] < len(commits):
                 share[i] += 1
     picked = [(v, commits[(2 * i + 1) * len(commits) // (2 * n)]) for (v, commits), n in zip(held, share) for i in range(n)]
+    # Fewer commits than times (chain_fulls on a fast server: 2): the same ones again, a tick before and a tick after.
+    every = [(v, t) for v, commits in held for t in commits]
+    picked += (every * 2)[:args.count - len(picked)]
     printed = set()
     for i, (v, t) in enumerate(picked):
         offset = (0, -1, 1)[i % 3]
