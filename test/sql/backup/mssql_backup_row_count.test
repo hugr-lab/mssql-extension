@@ -213,15 +213,61 @@ statement ok
 DETACH ch
 
 # Two rowgroups merged into a third: their deleted rows are in the delete bitmap until the server drops the tombstones,
-# and its count does not say whose they are, so the table's rows are not known, as copied or under recovery;
-# a scan is still planned with an estimate, the live rowgroups' rows.
-query II
+# so the listing counts the live rowgroups' tuples in it (LiveDeletedRows), as copied and under recovery; a scan is
+# planned with an estimate, the live rowgroups' rows.
+query III
 SELECT (SELECT row_count FROM mssql_backup_tables('test/data/backup/moves/moves_full.bak', diff := 'test/data/backup/moves/moves_diff.bak') WHERE table_name = 'n_merge'),
-       (SELECT row_count FROM mssql_backup_tables('test/data/backup/moves/moves_full.bak', diff := 'test/data/backup/moves/moves_diff.bak', recovery := true) WHERE table_name = 'n_merge');
+       (SELECT row_count FROM mssql_backup_tables('test/data/backup/moves/moves_full.bak', diff := 'test/data/backup/moves/moves_diff.bak', recovery := true) WHERE table_name = 'n_merge'),
+       (SELECT count(*) FROM mssql_backup_scan('test/data/backup/moves/moves_full.bak', 'dbo', 'n_merge', diff := 'test/data/backup/moves/moves_diff.bak'));
 ----
-NULL	NULL
+1333	1333	1333
 
 query II
 EXPLAIN SELECT id FROM mssql_backup_scan('test/data/backup/moves/moves_full.bak', 'dbo', 'n_merge', diff := 'test/data/backup/moves/moves_diff.bak');
 ----
 physical_plan	<REGEX>:.*1,?333 rows.*
+
+# chain_tombstones (SQL Server 2017; the review of #922): rowgroups merged by a REORGANIZE, at version 2 their tombstones
+# there, at version 3 dropped. t_live: the bitmap holds a live rowgroup's 10 tuples and none of the replaced ones'. t_both:
+# 400 of a replaced rowgroup's, 7 of a live one's. t_neg: at version 3 the count of its bitmap the log last set, 1000, is
+# above the 500 rows left (the deletes of those tuples logged after it), so the catalog's sum is below 0.
+statement ok
+ATTACH 'test/data/backup/chain_tombstones/ct_*.[bt][ar][kn]' AS ct (TYPE mssql_backup, history true, recovery true);
+
+foreach v 1 2 3 4
+
+foreach t t_live t_both t_neg
+
+query I
+SELECT (SELECT count(*) FROM ct.dbo.{t} AT (VERSION => {v})) = (SELECT row_count FROM ct.tables(version := {v}) WHERE table_name = '{t}');
+----
+true
+
+endloop
+
+endloop
+
+query TI
+SELECT table_name, row_count FROM ct.tables(version := 2) WHERE type = 'U' ORDER BY 1;
+----
+t_both	4593
+t_live	4990
+t_neg	500
+
+query TI
+SELECT table_name, row_count FROM ct.tables(version := 3) WHERE type = 'U' ORDER BY 1;
+----
+t_both	4593
+t_live	4990
+t_neg	500
+
+statement ok
+DETACH ct
+
+# The differential's own, without recovery: no tombstone left.
+query TI
+SELECT table_name, row_count FROM mssql_backup_tables('test/data/backup/chain_tombstones/ct_full.bak', diff := 'test/data/backup/chain_tombstones/ct_diff.bak') WHERE type = 'U' ORDER BY 1;
+----
+t_both	4593
+t_live	4990
+t_neg	500

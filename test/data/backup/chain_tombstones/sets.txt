@@ -1,0 +1,4 @@
+ct_full|ct_full.bak
+ct_log1|ct_log1.trn
+ct_log2|ct_log2.trn
+ct_diff|ct_diff.bak

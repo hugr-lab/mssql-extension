@@ -1723,15 +1723,17 @@ void ModelBuilder::ColumnstoreRowCount(CatalogTable &t) const {
 		}
 		auto deleted = rcrows.find(p.delete_bitmap);
 		if (merged && deleted != rcrows.end() && deleted->second != 0) {
-			// Tuples of a rowgroup REORGANIZE replaced are in it until the server drops the tombstone, and only the
-			// bitmap's rows say how many (5200 listed for 5600, 2017 and 2025): an estimate, none taken off.
+			// Tuples of a rowgroup REORGANIZE replaced may be in it until the server drops the tombstone, and only the
+			// bitmap's rows say how many (5200 listed for 5600, 2017 and 2025): an estimate, none taken off; a listing
+			// reads them (LiveDeletedRows).
 			t.row_count_exact = false;
 			continue;
 		}
 		add(deleted == rcrows.end() ? -1 : deleted->second, -1);
 	}
 	t.row_count_known = known && rows >= 0;
-	t.row_count = t.row_count_known ? rows : 0;
+	t.row_count =
+		known ? rows : 0;  // below 0, not known: a bitmap's count older than the rowgroups (RecoveredRowCount)
 }
 
 void ModelBuilder::DeltaStoreLayouts(CatalogTable &t) {

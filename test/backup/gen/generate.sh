@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -206,6 +206,9 @@
 # automatic checkpoint between (trace flag 3505, this container's), so a version read over the redo stage of the one
 # before it decides the counts that transaction set again; every version; committed under
 # test/data/backup/chain_open_ddl;
+# chain_tombstones.sql, clustered columnstores whose rowgroups a REORGANIZE merges in a log chain (spec 090 row counts, the
+# review of #922): their tombstones there at one log backup, dropped by the next, under the same trace flag; every
+# version; 2017's, whose log sets no later count of the delete bitmap, committed under test/data/backup/chain_tombstones;
 # bulk_rows.sql + bulk_rows_t.sql + bulk_rows_l1.sql + bulk_rows_l2.sql, loads whose rows the log both holds one by one
 # and counts in a LOP_HOBT_DELTA (spec 090 row counts): committed, rolled back whole and to a savepoint, failed, open
 # across a log backup, with and without a checkpoint after them; every version; committed under
@@ -243,7 +246,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -768,6 +771,13 @@ for fixture in ${FIXTURES}; do
 		run_sql chain_open_ddl_l2.sql || cod_failed "cod_log2"
 		sets+=("cod_full|cod_full.bak" "cod_log1|cod_log1.trn" "cod_log2|cod_log2.trn")
 		chains+=("chain_open_ddl|cod_full,cod_log1,cod_log2")
+		;;
+	chain_tombstones)
+		# Spec 090 (row counts): a columnstore's merged rowgroups, their tombstones and what the delete bitmap keeps of them
+		# (chain_tombstones.sql; committed under test/data/backup/chain_tombstones; run by default).
+		run_sql chain_tombstones.sql
+		sets+=("ct_full|ct_full.bak" "ct_log1|ct_log1.trn" "ct_log2|ct_log2.trn" "ct_diff|ct_diff.bak")
+		chains+=("chain_tombstones|ct_full,ct_log1,ct_log2,ct_diff")
 		;;
 	bulk_rows)
 		# Spec 090 (row counts): INSERT ... SELECTs counted by their LOP_HOBT_DELTA, one transaction's open across br_log1

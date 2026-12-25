@@ -686,8 +686,9 @@ struct CatalogListState : public GlobalTableFunctionState {
 	bool wants_tail = true;
 	bool wants_status = true;
 	bool wants_counts = true;  // open_transactions / stale_transactions
-	//! Spec 090 (row counts): row_count asked for under recovery: each table recovered to count its rows
-	//! (RecoveredRowCount), as fuzzy_status recovers it.
+	//! Spec 090 (row counts): row_count asked for: under recovery each table recovered to count its rows
+	//! (RecoveredRowCount), as fuzzy_status recovers it; else a columnstore's delete bitmap read where the catalog does
+	//! not say whose its tuples are (LiveDeletedRows).
 	bool wants_rows = true;
 };
 
@@ -1114,8 +1115,9 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 				? ViewRow(state.stage ? *state.stage->store : *state.catalog->pages->store, model,
 						  model.views[state.next], state.off_row_bytes)
 				: SchemaRow(model, model.schemas[state.next]);
-		if (data.listing == Listing::Tables && state.stage && state.wants_rows) {
-			// Spec 090 (row counts): under recovery a recovered table's rows as RESTORE counts them.
+		if (data.listing == Listing::Tables && state.wants_rows) {
+			// Spec 090 (row counts): under recovery a recovered table's rows as RESTORE counts them; without it the
+			// catalog's, but a clustered columnstore's whose delete bitmap has to be read for them.
 			static const idx_t ROW_COUNT = [] {
 				const auto columns = TableColumns();
 				for (idx_t i = 0; i < columns.size(); i++) {
@@ -1127,9 +1129,19 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 			}();
 			int64_t rows = 0;
 			bool exact = true;
-			if (ROW_COUNT < row.size() &&
-				RecoveredRowCount(context, state.catalog->opened, state.stage, model.tables[state.next], rows, exact)) {
-				row[ROW_COUNT] = exact ? Value::BIGINT(rows) : Value(LogicalType::BIGINT);
+			const CatalogTable &t = model.tables[state.next];
+			try {
+				if (ROW_COUNT < row.size() && state.stage) {
+					if (RecoveredRowCount(context, state.catalog->opened, state.stage, t, rows, exact)) {
+						row[ROW_COUNT] = exact ? Value::BIGINT(rows) : Value(LogicalType::BIGINT);
+					}
+				} else if (ROW_COUNT < row.size() && t.row_count_known && !t.row_count_exact &&
+						   LiveDeletedRows(*state.catalog->pages->store, *state.catalog->tables, t, rows) &&
+						   rows <= t.row_count) {
+					row[ROW_COUNT] = Value::BIGINT(t.row_count - rows);
+				}
+			} catch (FileChangedError &e) {
+				throw InvalidInputException("%s: %s", FunctionName(data.listing), e.what());
 			}
 		}
 		EmitRow(output, count, state.column_ids, row);

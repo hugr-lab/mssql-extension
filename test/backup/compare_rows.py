@@ -294,7 +294,6 @@ def main():
     ok, tables = session.query(
         f"SELECT schema_name, table_name, is_ms_shipped, shape, decodable, reason, fuzzy_status, open_transactions, "
         f"stale_transactions, row_count, is_memory_optimized, "
-        f"len([1 FOR g IN flatten([p.rowgroups FOR p IN partitions]) IF g.state = 'tombstone']) AS tombstones, "
         f"to_json([{{'name': c.name, 'decodable': c.decodable, 'reason': c.reason, 'system_type_id': c.system_type_id, "
         f"'duckdb_type': c.duckdb_type}} "
         f"FOR c IN columns]) AS columns "
@@ -452,11 +451,7 @@ def main():
                                  "FROM sys.dm_db_column_store_row_group_physical_stats "
                                  f"WHERE object_id = OBJECT_ID(N'{object_name}') AND index_id = 1 AND state IN (1, 2, 3)")
                 ok, counted = session.query(f"SELECT n FROM mssql_scan('srv', {sql_string(count_sql)})")
-                if ok and t["row_count"] is None and int(t["tombstones"] or 0) > 0:
-                    # Not known where a delete bitmap holds tuples of rowgroups REORGANIZE replaced
-                    # (CatalogRowgroup::Replaced), which are tombstones.
-                    print(f"  note    {where}: row_count not known here, {counted[0]['n']} on the server")
-                elif ok and t["row_count"] is not None and args.row_counts_approximate:
+                if ok and t["row_count"] is not None and args.row_counts_approximate:
                     if int(counted[0]["n"]) != int(t["row_count"]):
                         print(f"  note    {where}: row_count {t['row_count']} here, {counted[0]['n']} on the server")
                 elif not ok or t["row_count"] is None or int(counted[0]["n"]) != int(t["row_count"]):

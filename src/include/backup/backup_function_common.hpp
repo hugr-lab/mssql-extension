@@ -163,13 +163,19 @@ bool RecoveryStatusIsSet(const RecoveredBackup &stage, const CatalogTable &t);
 //! rcrows, `t.row_count`), the rows a LOP_HOBT_DELTA logged after that, and the rows the table's records inserted and
 //! deleted after it, undone ones taken back -- `t` recovered alone to count them (RecoveredTableOf). A clustered
 //! columnstore's: its rowgroups' count, the rows its OPEN / CLOSED delta stores gained since, less those its delete
-//! bitmaps did; `exact` false when such a bitmap has replaced rowgroups' tuples too (CatalogRowgroup::Replaced). Under
+//! bitmaps did; a bitmap that may have replaced rowgroups' tuples too (CatalogRowgroup::Replaced) read recovered
+//! (LiveDeletedRows), `exact` false when it cannot be. Under
 //! accelerated database recovery the counts are the server's own, aborted transactions' rows among them. False when
 //! recovery does not cover the table (its status not "recovered"), or when its count is not known: the catalog's count
 //! then stands.
 bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,
 					   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, int64_t &rows,
 					   bool &exact);
+//! The tuples of clustered columnstore `t`'s live compressed rowgroups in the delete bitmaps of its partitions with
+//! replaced rowgroups (CatalogTable::row_count_exact), counted from the bitmaps' records in `store`, into `deleted`.
+//! Without recovery approximate for a backup taken under writes, as every count then (DeleteBitmap::ForEach). False
+//! when a page of one cannot be read; a file that changed is thrown (FileChangedError).
+bool LiveDeletedRows(const PageStore &store, const BootstrapTables &tables, const CatalogTable &t, int64_t &deleted);
 //! The status, in the backup whose log tail is `tail` and pages `pages`, of the table whose rows are in
 //! `units` (BaseUnitsOf the table: a user table's or a system one's, all described by the model), acted
 //! on as `mode` says: one that is not consistent gets one WARNING in duckdb_logs (warn) or is refused by

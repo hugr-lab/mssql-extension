@@ -5,6 +5,7 @@
 #include "backup/backup_files.hpp"
 #include "backup/backup_key_secret.hpp"
 #include "backup/columnstore/cs_catalog.hpp"
+#include "backup/columnstore/cs_rowgroup.hpp"
 #include "catalog/mssql_column_info.hpp"
 #include "codec/code_page/code_page.hpp"
 #include "codec/day_ticks.hpp"
@@ -323,10 +324,59 @@ std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &ope
 	return coverage.Covered() ? "recovered" : std::string();
 }
 
+bool LiveDeletedRows(const PageStore &store, const BootstrapTables &tables, const CatalogTable &t, int64_t &deleted) {
+	const std::string name = t.schema_name + "." + t.name;
+	const std::string what = name + "'s delete bitmap";
+	// As the scan reads it: a recovered page the log last laid out for no rows (a split root's interior page) is none
+	// of its data.
+	const columnstore::DeleteBitmap::PageReader read = [&](const SysAllocUnit &unit, const PagePointer &at, Page &out) {
+		const auto rowless = [&] {
+			return store.Recovered() &&
+				   store.Recovered()->Meta().rowless.count(RecoveredPages::Key(at.file, at.page)) != 0;
+		};
+		try {
+			return ReadUnitDataPage(store, unit, at, what, out);
+		} catch (ZeroCopyError &) {	 // its copy zeros: taken into use after it was copied
+			if (!rowless()) {
+				throw;
+			}
+		} catch (PendingPageError &e) {
+			if (dynamic_cast<UnreadablePageError *>(&e) || !rowless()) {
+				throw;
+			}
+		}
+		return false;
+	};
+	deleted = 0;
+	try {
+		for (const auto &p : t.partitions) {
+			bool replaced = false;
+			std::unordered_set<int32_t> live;
+			for (const auto &g : p.rowgroups) {
+				replaced = replaced || g.Replaced();
+				if (static_cast<columnstore::RowgroupState>(g.state) == columnstore::RowgroupState::Compressed) {
+					live.insert(g.id);
+				}
+			}
+			if (replaced) {
+				columnstore::DeleteBitmap::ForEach(
+					store, tables, t.object_id, p.delete_bitmap, name, read,
+					[&](int32_t rowgroup, uint32_t) { deleted += static_cast<int64_t>(live.count(rowgroup)); });
+			}
+		}
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &) {
+		return false;
+	}
+	return true;
+}
+
 bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,
 					   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, int64_t &rows,
 					   bool &exact) {
-	if (!t.row_count_known || !stage->rows || !stage->row_counts) {
+	// A sum below 0 is one of counts of different times, the changes below among them (ColumnstoreRowCount).
+	if ((!t.row_count_known && t.row_count >= 0) || !stage->rows || !stage->row_counts) {
 		return false;
 	}
 	const auto table = StatementRecoveredTable(context, opened, stage, t, false);
@@ -375,13 +425,21 @@ bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,
 		const int64_t row_delta = d == table->row_delta.end() ? 0 : d->second;
 		const int64_t rows_logged = logged == stage->rows_logged.end() ? 0 : logged->second;
 		if ((row_delta != 0 || rows_logged != 0) && replaced.count(u.unit.owner_id)) {
-			exact = false;	// tuples of the replaced rowgroups, or of live ones: only the bitmap's rows say
+			exact = false;	// tuples of the replaced rowgroups, or of live ones: only the bitmap's records say
 			continue;
 		}
 		sum += sign * (row_delta + rows_logged);
 	}
+	int64_t deleted = 0;
+	if (!exact && stage->tables) {
+		const auto pages = StatementRecoveredTable(context, opened, stage, t);
+		if (pages && pages->store && LiveDeletedRows(*pages->store, *stage->tables, t, deleted)) {
+			sum -= deleted;
+			exact = true;
+		}
+	}
 	rows = sum;
-	return true;
+	return sum >= 0;
 }
 
 bool RecoveryStatusIsSet(const RecoveredBackup &s, const CatalogTable &t) {

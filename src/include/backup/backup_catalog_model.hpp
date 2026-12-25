@@ -297,10 +297,13 @@ struct CatalogTable {
 	//! Its base index's data space is a partition scheme; `partitioning` then describes it.
 	bool partitioned = false;
 	CatalogPartitioning partitioning;
-	int64_t row_count = 0;		  // the partitions' rows summed (CatalogPartition::rows: tombstones too)
-	bool row_count_known = true;  // false: a count negative, or the sum past int64
+	int64_t row_count = 0;	// the partitions' rows summed (CatalogPartition::rows: tombstones too)
+	//! False: a count negative, or the sum past int64 (row_count is 0); or a clustered columnstore's sum below 0 (kept
+	//! in row_count), its counts of different times, which the log's changes after them settle (RecoveredRowCount).
+	bool row_count_known = true;
 	//! False: row_count is an estimate (a scan's cardinality), not a count to list -- a clustered columnstore's delete
-	//! bitmap has tuples of rowgroups a REORGANIZE replaced (CatalogRowgroup::Replaced).
+	//! bitmap may have tuples of rowgroups a REORGANIZE replaced (CatalogRowgroup::Replaced), none of its tuples taken
+	//! off: LiveDeletedRows counts those to take.
 	bool row_count_exact = true;
 	std::vector<CatalogColumn> columns;	 // by column id
 	//! A graph table's: the database's nodes and edges by object id, shared by its graph tables; else null.

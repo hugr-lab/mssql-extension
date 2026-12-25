@@ -185,8 +185,11 @@ log backups (R§8 phase 4 stays out).
   - the listing's `row_count` is the final catalog's rcrows plus both (`RecoveredRowCount`), for a table recovery
     covers; a clustered columnstore's its rowgroups', the rows its OPEN / CLOSED delta stores gained since added and
     its delete bitmaps' new tuples taken off, one a record (2026-12-24: 800 listed for 1,000, 102,400 for 101,376).
-    Not known (NULL) while a delete bitmap holds tuples of rowgroups a REORGANIZE replaced: they stay in its
-    count until the server drops the tombstones (5,200 for 5,600, 2017 and 2025). Compared with the live rowgroups'
+    A delete bitmap keeps the tuples of rowgroups a REORGANIZE replaced, and counts them, until the server drops the
+    tombstones (5,200 for 5,600, 2017 and 2025): with such rowgroups in a partition its bitmap's records are read, the
+    live rowgroups' tuples counted (`LiveDeletedRows`; the review of #922). 2017 logs no count of the bitmap when it
+    deletes the dropped rowgroups' tuples, so the catalog's sum can be below 0 until those deletes are added (500 rows
+    less 1,000): only the sum after them is judged. Fixture `chain_tombstones`. Compared with the live rowgroups'
     `total_rows - deleted_rows`, not sys.partitions, which counts tombstones up to 2022 and, after a RESTORE, on 2025
     (9,980 for 4,990). Pass 1's bases and logged rows are in the redo stage (C2b),
     and so is a base set by a transaction open at the stage's LastLSN, decided again at each later LastLSN: a later
