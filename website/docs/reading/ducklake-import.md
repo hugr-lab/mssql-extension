@@ -67,6 +67,7 @@ and only the differences are written.
 | `initial_load` | `'per_table'` | A new table is loaded in a commit of its own before its version's; `'atomic'` loads it in the version's commit |
 | `parent_schema` | the lake's root | Import into schemas under this one: see [below](#several-databases-in-one-lake) |
 | `schema_only` | `false` | Make the lake's tables and load nothing: see [below](#setting-up-the-tables-before-the-first-load) |
+| `repair` | | Apply nothing, put these tables back to the version they hold: see [below](#a-table-another-writer-changed) |
 | `dry_run` | `false` | Return the statements instead of running them, as `mssql_backup_apply_plan('bk', 'lake')` does |
 
 ## What a table looks like in the lake
@@ -345,12 +346,44 @@ FROM mssql_backup_import_status('lake');
   flushed), is tried again, `conflict_retries := 3` times by default.
 - **A call cut short loses nothing committed.** The next one goes on from the last version applied.
 - **The applied tables belong to `mssql_backup_apply`.** Rows or columns another writer changed in them stop the next
-  call, which names the table. `foreign_writes := 'ignore'` accepts such changes and goes on. Tables of your own in
-  the same lake are not touched, and neither compaction nor inlined-data flushes count as a change.
+  call, which names the table. [`repair`](#a-table-another-writer-changed) puts it back; `foreign_writes := 'ignore'`
+  goes on and leaves it as it is. Tables of your own in the same lake are not touched, and neither compaction nor
+  inlined-data flushes count as a change.
 - **The registry** is the schema `__mssql_backup` of the lake: the versions applied (`imports`), the tables and their
   columns with their SQL Server types, and the views' T-SQL definitions, which the lake cannot run. Do not change it: a
   lake that lost it is refused rather than loaded again.
 - **Old snapshots** are removed with DuckLake's own functions. `mssql_backup_apply` expires none.
+
+### A table another writer changed
+
+Each version moves only the rows the source changed, so a row deleted by hand in the lake stays missing until the source
+changes it. `repair` compares tables with the backup and writes what differs:
+
+```sql
+FROM mssql_backup_apply('bk', 'lake', repair := ['dbo.orders']);
+FROM mssql_backup_apply('bk', 'lake', repair := 'sales.*');      -- a pattern; '*' is every table
+```
+
+It applies no version. The tables are put back to the version they hold, all in one snapshot. The result is one row;
+its `tables_repaired` has the rows added, updated and deleted per table, and `tables_skipped` the tables a pattern named
+that cannot be compared, with the reason. When there is nothing to repair or to skip there is no row and no snapshot.
+`dry_run := true` returns the statements.
+
+- Each table named is read whole, from the backup and from the lake. The backup files of the version it holds must still
+  be there.
+- A row the backup does not have is deleted, in `accumulate` and `retain` too: it was never the source's.
+- Rows kept in `_mssql_deleted_at` are left alone, as no backup has them. The same goes for the values of columns the
+  source has dropped: a row put back has `NULL` there. A row someone marked as deleted by hand is added again, and the
+  marked one stays.
+- The table's `__history` is not written: it tells the source's changes. What a repair did is in the lake's snapshot.
+- A table that was dropped is made and loaded again, with the sort and partitions the import recorded. The deleted rows it
+  kept are lost, and so are its other table options; a warning says so about the rows.
+- A `mirror` table with other columns than the import gave it is made again too. In `accumulate` and `retain` that is
+  refused: a new table would lose the rows it keeps. Put its columns back first.
+- If other tables, a `__history` or the registry were changed as well, the call is refused and names them: repair those
+  tables in the same call, or accept the changes with `foreign_writes := 'ignore'`.
+
+Only `refresh`, `conflict_retries`, `foreign_writes`, `parent_schema` and `dry_run` can be given with it.
 
 ### Deleting backup files the lake no longer needs
 

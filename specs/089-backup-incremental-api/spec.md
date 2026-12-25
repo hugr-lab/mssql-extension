@@ -915,12 +915,96 @@ those of a lake applied with every file.
   another lake. (7 since spec 101 E12: `imports.part_files`.) `mssql_backup_import_status` leaves `oldest_file_needed` NULL for a later layout.
 
 **Operations missing, after PR 3** (in this order; each its own PR):
-1. reload one table from the backup: a table another writer changed can today only be put right in a new lake
-   (`foreign_writes := 'ignore'` goes on, the difference may stay);
+1. put a table another writer changed back to what the backup has: built, `repair` below;
 2. change the list of tables after the first call (`tables`, `schemas` are fixed there);
 3. remove what the source no longer has: a table gone at the source, archived rows of `accumulate` / `retain`,
    an old part of a `__history` (today each is a foreign write, or a table the applier misses);
 4. compare the lake with the backup: the tables that differ, and by how many rows.
+
+## `repair`: a table put back to what the backup has (owner, 2026-12-25)
+
+**Why.**
+
+A step moves only what changed between two versions, so it relies on a table being exactly at the version it holds. When
+another writer changed a table, `mssql_backup_apply` stops (D13), for every table. `foreign_writes := 'ignore'` goes on
+and leaves the difference: a row deleted by hand is missing until the source changes it. Until this, only a new lake put
+it right.
+
+**Surface.**
+
+```sql
+FROM mssql_backup_apply('bk', 'lake', repair := ['dbo.orders']);
+FROM mssql_backup_apply('bk', 'lake', repair := 'sales.*');   -- names or patterns, as in keep_history; '*': all
+```
+
+A mode of the call, as `schema_only` is: it applies no version. It returns one row: the counts of rows added, updated and
+deleted, and a new column `tables_repaired`, a list of (table, rows added, updated, deleted). `dry_run := true` gives the
+statements, as it does today. A call with nothing to repair commits nothing and returns no row (one with no
+snapshot when a pattern passed over tables, `tables_skipped`); a table written and put
+back by its writer is committed with counts of zero, or the next step would refuse that write.
+
+Refused beside every option but `refresh`, `conflict_retries`, `foreign_writes`, `parent_schema` and `dry_run`: a repair
+changes no choice made before, and applies no version for them to take effect at.
+
+**Decisions.**
+
+- **R1 -- at the version the table holds.** The head's, or a lagging table's own (D8); the next step goes on from there.
+  The version must be in the attached history: `mssql_backup_cleanup_old_files` keeps its files. When it is not, the call
+  is refused; the next `mssql_backup_apply` with `foreign_writes := 'ignore'` compares the table anyway (D7, a lost P).
+- **R2 -- every difference is another writer's.** At the version held the live rows of the lake are that version's rows.
+  So a live row the backup lacks is **deleted**, in `accumulate` and `retain` too: it was never the source's. D7 archives
+  such rows, because it compares with a later version, where the source may have deleted them.
+- **R3 -- archived rows are not touched.** No backup has them, so one changed or deleted by hand cannot be put back; the
+  lake's older snapshots may still have it. One made live again by hand (`_mssql_deleted_at` set to NULL) looks like an
+  added row and is deleted. A live row archived by hand is added again, and the marked one stays beside it: nothing tells
+  it from a row the source deleted. No backup has the values of columns the source dropped (`kept`) either: a row added
+  back has NULL there.
+- **R4 -- only what differs is written.** D7's comparison (`CompareSql`) with no evolution, by the key, or by values and
+  `_mssql_rid` where there is none. One thing it does not do: with a key it deletes rows whose key the backup lacks and
+  updates the matched ones, so a **second row of the same key**, which only another writer can make, would stay. Repair
+  keeps the row of a key with the lowest `rowid` (DuckLake keeps a row's when it changes) and deletes the rest first. Done
+  in `CompareSql` itself, unlogged (but for a table read as it is, whose own loads may hold two), so a step's comparison
+  (D7) gains it too.
+- **R5 -- the history is not written.** `<table>__history` tells the source's changes, and the other writer's were never
+  in it. The repaired table is again what the history says; repair rows would make a replay of it wrong. What a repair did
+  is in the lake's snapshot (`ducklake_table_changes`), under a commit message of its own. *Not repaired*: old values that
+  steps taken under `'ignore'` logged from a changed row, and a history another writer wrote into.
+- **R6 -- other tables' foreign writes stay seen.** One number, `checked_through`, says up to which snapshot the lake was
+  checked. A repair moves it, so it first looks at every imported table: a write to one not named in `repair` is refused,
+  with all such tables named, unless `foreign_writes := 'ignore'`. Else repairing one table would hide the
+  others'. The same goes for a write to a `__history` or to the registry, which no repair puts back. `checked_through` is
+  moved in the head's `imports` row, and the snapshots accepted are added to its `foreign_snapshots`.
+- **R7 -- a table whose columns were changed, or that was dropped.**
+  - Dropped: made and loaded again at the version held, with the sort and partitions the registry has; its options are
+    gone with it. Refused by name when another table or view holds its name now. A table repair cannot make again (R9),
+    or one not named, does not stop the repair of others: the next step looks for it again.
+    Archived rows are gone with it; a WARNING says so.
+  - Columns added, dropped, renamed or of another type, in `mirror`: made anew and loaded, in the same transaction.
+  - The same in `accumulate` / `retain`: refused, as a new table would lose the archived rows.
+- **R8 -- one transaction, one snapshot** for all the tables named, with D13's retries. No row in `imports`; the head's
+  count goes up, so an applier running beside it conflicts and starts its step again.
+- **R9 -- not for every table.** One read as copied (`as_read`) is refused: the next version that recovers it compares it
+  as a whole (D7). One never loaded (`schema_only`), or dropped at the source, has no version to compare with: a pattern
+  passes over it, its name is refused.
+
+**Cost.**
+
+Each table is read whole, from the backup and from the lake; the writes are the difference alone. R7 rewrites the table.
+
+**Tests.**
+
+- Per mode (`mirror`, `accumulate`, `retain`), with a key and without: rows deleted, changed, added, a key changed, a
+  second row of a key; then the table equal to the source's version, and the next step equal to a lake never touched.
+- Values that differ in no way (VARIANT, floats, padded and folded keys): a repair of an untouched table writes nothing.
+- R3's cases; a lagging table; a version no longer in the history; a history that replays to the live rows.
+- Two tables written, one named: refused. A write that commits during the repair: seen by it or by the next call.
+- R7's three cases; `parent_schema`; a repair killed and run again (`apply_kill.py`).
+
+Later, apart: comparing without writing (operation 4 above) is the same comparison with the counts alone.
+
+**Measured (2026-12-25)**, 28 histories of `test/data/backup` in `mirror` and in `accumulate`: `repair := '*'` after every
+version found nothing in a lake nobody else wrote; with a third of each table's rows deleted and another third doubled it
+made every table what it was, but for the values of columns the source had dropped (R3).
 
 ## The lake's own settings and place (PR 4 - 6; owner, 2026-12-24)
 

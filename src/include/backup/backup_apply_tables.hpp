@@ -121,6 +121,14 @@ struct SourceTable {
 	std::string table_name;
 	//! The lake table it is made as, empty: under its own name (an archive table may hold that, SettleLakeNames).
 	std::string lake_table;
+	//! The lake schema it is made in, empty: the source's.
+	std::string lake_schema;
+	const std::string &LakeSchema() const {
+		return lake_schema.empty() ? schema_name : lake_schema;
+	}
+	const std::string &LakeTable() const {
+		return lake_table.empty() ? table_name : lake_table;
+	}
 	std::vector<SourceColumn> columns;
 	//! Columns the scan does not read (a column set): not in the lake, recorded in the registry.
 	std::vector<SourceColumn> omitted;

@@ -17,6 +17,8 @@ accumulate with its history. Checked:
     reference's ones from the first on that was there, each equal to it;
   - with --late too: mssql_backup_cleanup_old_files with one file it may not delete (here for the file permissions, which
     no SQL test can set): the others go, it is named, and the call fails once nothing else is left;
+  - with --late too: a repair of every table (`repair := '*'`) killed: the lake is as another writer left it, or
+    repaired, never in between;
   - the kills fell inside the work: runs killed after a commit of theirs and before the last version, and under
     `per_table` one between two loads. Where a kill falls is chance, so runs past --kills are killed until they did, up to
     six times --kills; still missed, it is a warning on GitHub's runners and a failure elsewhere. (Whether a kill hit a
@@ -57,9 +59,11 @@ class Run:
         options = f"DATA_PATH {sql_string(path + '_files/')}, DATA_INLINING_ROW_LIMIT {self.limit}"
         return f"ATTACH {sql_string('ducklake:' + path + '.ducklake')} AS {alias} ({options}{', READ_ONLY' if read_only else ''});\n"
 
-    def command(self, name, until=None, kept=None, log=None):
+    def command(self, name, until=None, kept=None, log=None, repair=False):
         more = f", until := {sql_string(until)}" if until else ""
         kept = self.kept if kept is None else kept
+        if repair:
+            more, kept = ", repair := '*'", []
         if kept:
             names = "[" + ", ".join(sql_string(n) for n in kept) + "]"
             more += (f", modes := map_from_entries(list_transform({names}, lambda n: {{'k': n, 'v': 'accumulate'}})), "
@@ -68,13 +72,13 @@ class Run:
                + ("SET logging_storage = 'memory'; CALL enable_logging(level := 'warning');\n" if log else "") +
                f"ATTACH {sql_string(self.args.source)} AS src (TYPE mssql_backup, history true, recovery true"
                f"{', cache_ttl 1' if log else ''});\n"
-               f"COPY (SELECT version, retries FROM mssql_backup_apply('src', 'lake', initial_load := {sql_string(self.load)}"
+               f"COPY (SELECT version, retries FROM mssql_backup_apply('src', 'lake'{'' if repair else ', initial_load := ' + sql_string(self.load)}"
                f"{more})) TO {sql_string(os.path.join(self.directory, name + '_applied.json'))} (FORMAT json, ARRAY true);\n"
                + (f"COPY (SELECT message FROM duckdb_logs) TO {sql_string(log)} (FORMAT csv);\n" if log else ""))
         return [self.args.duckdb, "-no-init", "-bail", "-batch", "-c", sql]
 
-    def start(self, name, until=None, kept=None, log=None):
-        return subprocess.Popen(self.command(name, until, kept, log), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    def start(self, name, until=None, kept=None, log=None, repair=False):
+        return subprocess.Popen(self.command(name, until, kept, log, repair), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                                 start_new_session=True)
 
     def query(self, sql, *attached):
@@ -349,6 +353,83 @@ def late_files(args):
     return len(failures)
 
 
+def killed_repairs(args, rng):
+    """Every live table loses and doubles rows by another writer's hand, then `repair := '*'` is killed: the lake is as
+    it was written, or repaired, whole; at last a repair left alone makes it what it was."""
+    failures, whole_after, killed, attempts = [], 0, 0, 0
+    with tempfile.TemporaryDirectory(prefix="apply_repair.") as directory:
+        run = Run(args, directory, "per_table", 0, [])
+        undisturbed(run, "lake")
+        good = int(run.query("SELECT max(snapshot_id) AS m FROM ducklake_snapshots('lake')", ("lake", "lake"))[0]["m"])
+        tables = [f"lake.{ident(t['s'])}.{ident(t['t'])}" for t in run.query(
+            "SELECT lake_schema AS s, lake_table AS t FROM lake.__mssql_backup.tables WHERE status = 'live' ORDER BY ALL",
+            ("lake", "lake"))]
+
+        def write():
+            script = "SET memory_limit = '4GB';\n" + run.attach("lake", "lake", False) + "".join(
+                f"DELETE FROM {t} WHERE rowid % 3 = 0; INSERT INTO {t} SELECT * FROM {t} WHERE rowid % 3 = 1;\n" for t in tables)
+            done = subprocess.run([args.duckdb, "-no-init", "-bail", "-batch"], input=script, capture_output=True, text=True)
+            if done.returncode:
+                raise RuntimeError(done.stderr.strip()[-600:])
+
+        def differing():
+            """The tables that are not what they were before another writer came."""
+            sql = " UNION ALL ".join(
+                f"SELECT {sql_string(t)} AS t, (SELECT count(*) FROM (FROM {t} EXCEPT ALL FROM {t} AT (VERSION => {good}))) + "
+                f"(SELECT count(*) FROM (FROM {t} AT (VERSION => {good}) EXCEPT ALL FROM {t})) AS n" for t in tables)
+            return {r["t"] for r in run.query(f"SELECT t FROM ({sql}) WHERE n > 0", ("lake", "lake"))}
+
+        def repaired():
+            started = time.monotonic()
+            p = run.start("lake", repair=True)
+            err = p.communicate()[1]
+            if p.returncode:
+                raise RuntimeError(f"a repair: {err.strip()[-600:]}")
+            return time.monotonic() - started
+
+        write()
+        written = differing()
+        took = repaired()
+        if not written or differing():
+            failures.append(f"an undisturbed repair: {len(written)} tables written, {len(differing())} still differ")
+        idle = repaired()  # everything compared, nothing written
+        write()
+        written = differing()
+        while killed < args.kills // 2 and attempts < args.kills * 3 and not failures:
+            attempts += 1
+            p = run.start("lake", repair=True)
+            try:
+                p.wait(timeout=idle * 0.3 + rng.random() * max(took - idle * 0.3, 0.05))
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass  # it ended just now
+            err = p.communicate()[1]
+            if p.returncode not in (0, -signal.SIGKILL):
+                failures.append(f"repair {attempts} failed: {err.strip()[-400:]}")
+                break
+            killed += p.returncode != 0
+            now = differing()
+            if now and now != written:
+                failures.append(f"after kill {killed}: {len(now)} of {len(written)} written tables still differ")
+            elif not now:
+                whole_after += p.returncode != 0
+                write()
+                written = differing()
+        if not failures:
+            repaired()
+            if differing():
+                failures.append("the last repair left differences")
+        if killed < args.kills // 2:
+            failures.append(f"only {killed} repairs killed")
+    for f in failures:
+        print(f"  FAIL repair: {f}")
+    print(f"apply_kill: {killed} repairs killed ({whole_after} once committed), {len(tables)} tables compared after each, "
+          f"{len(failures)} failures", flush=True)
+    return len(failures)
+
+
 def undeletable_file(args):
     """mssql_backup_cleanup_old_files over a file whose directory is read-only."""
     if os.name == "nt" or os.geteuid() == 0:
@@ -424,6 +505,7 @@ def main():
         failures += one_way(args, "atomic", 1000, names, rng)[0]
     if args.late:
         failures += late_files(args)
+        failures += killed_repairs(argparse.Namespace(duckdb=args.duckdb, source=args.late, kills=args.kills), rng)
         failures += undeletable_file(args)
     sys.exit(1 if failures else 0)
 

@@ -849,9 +849,8 @@ std::string LakeTableName(const LakeTarget &lake, const std::string &schema, con
 
 std::vector<std::string> CreateSql(const LakeTarget &lake, const SourceTable &table) {
 	std::vector<std::string> sql;
-	const auto name =
-		LakeTableName(lake, table.schema_name, table.lake_table.empty() ? table.table_name : table.lake_table);
-	sql.push_back("CREATE SCHEMA IF NOT EXISTS " + lake.Schema(table.schema_name));
+	const auto name = LakeTableName(lake, table.LakeSchema(), table.LakeTable());
+	sql.push_back("CREATE SCHEMA IF NOT EXISTS " + lake.Schema(table.LakeSchema()));
 	std::string create = "CREATE TABLE " + name + " (";
 	for (size_t i = 0; i < table.columns.size(); i++) {
 		create += (i ? ", " : "") + Id(table.columns[i].lake_name) + " " + table.columns[i].lake_type;
@@ -888,9 +887,7 @@ std::string LoadSql(const std::string &name, const std::string &source, int64_t 
 std::vector<std::string> CreateAndLoadSql(const LakeTarget &lake, const std::string &source, int64_t version,
 										  const SourceTable &table) {
 	auto sql = CreateSql(lake, table);
-	sql.push_back(
-		LoadSql(LakeTableName(lake, table.schema_name, table.lake_table.empty() ? table.table_name : table.lake_table),
-				source, version, table));
+	sql.push_back(LoadSql(LakeTableName(lake, table.LakeSchema(), table.LakeTable()), source, version, table));
 	return sql;
 }
 
