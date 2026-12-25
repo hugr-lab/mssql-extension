@@ -483,6 +483,24 @@ SELECT count(*) FROM mssql_backup_tables(['test/data/backup/partial/pa_partial.b
 ----
 0
 
+# Read by itself after it served as a supplier, the opened-file cache holding its pages: refused as before (oluies's review
+# of #926).
+statement error
+FROM mssql_backup_tables('test/data/backup/partial/pa_fg_ro.bak');
+----
+without the primary data file it holds no catalog of its tables
+
+statement error
+FROM mssql_backup_scan('test/data/backup/partial/pa_fg_ro.bak', 'dbo', 't_ro');
+----
+without the primary data file it holds no catalog of its tables
+
+query I
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/partial/pa_partial.bak', 'test/data/backup/partial/pa_fg_ro.bak'],
+                                       'dbo', 't_ro', version := 1);
+----
+3000
+
 # The changes: those of every partition; none of the tables in the supplied file.
 query II
 SELECT name, row_changes FROM mssql_backup_changed_tables(['test/data/backup/partial/pa_partial.bak',

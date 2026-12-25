@@ -1089,6 +1089,15 @@ static void ApplyEarlierDek(PageIndex &index, const PageIndex *log_base) {
 	}
 }
 
+//! Spec 101 E11: a backup that leaves data files out is read for what it carries (the model says which tables' rows are
+//! not in it), but not without the primary file's catalog.
+static void RequireCatalog(const OpenedHeaders &headers) {
+	const std::string no_catalog = headers.Set().NoCatalog();
+	if (!no_catalog.empty()) {
+		throw FormatError("backup file \"" + headers.Path(headers.families.front()->file) + "\" is " + no_catalog);
+	}
+}
+
 std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const OpenPagesOptions &options) {
 	const auto &set = headers.Set();
 	const std::string &first = headers.Path(headers.families.front()->file);
@@ -1096,13 +1105,10 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	if (set.kind == BackupKind::Log && !log_extents) {
 		throw FormatError("backup file \"" + first + "\" is a log backup: it holds no data pages to read");
 	}
-	// Spec 101 E11: a backup that leaves data files out is read for what it carries (the model says which tables' rows
-	// are not in it), but not without the primary file's catalog.
-	const std::string no_catalog = set.NoCatalog();
-	const bool primary = no_catalog.empty();
-	if (!primary && !options.as_part) {
-		throw FormatError("backup file \"" + first + "\" is " + no_catalog);
+	if (!options.as_part) {
+		RequireCatalog(headers);
 	}
+	const bool primary = set.NoCatalog().empty();
 	if (set.kind == BackupKind::Differential && !options.base) {
 		// It lacks every page that did not change since its base, the catalog's among them (089 D5).
 		throw FormatError("backup file \"" + first +
@@ -1511,6 +1517,8 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep, bool pages_o
 		if (!built) {
 			pages = OpenBackupPages(*headers_, options);
 			built = pages.get();
+		} else if (!pages_only) {
+			RequireCatalog(*headers_);	// built as a supplier's (E12), which needs none
 		}
 		if (sweep) {
 			// Before the boot page: the catalog's reads then find every block placed, and fetched.
