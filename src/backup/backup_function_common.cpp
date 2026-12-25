@@ -439,7 +439,30 @@ bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,
 		}
 	}
 	rows = sum;
+	if (sum < 0 && !t.row_count_exact) {
+		exact = false;	// counts that do not agree: none is listed
+		return true;
+	}
 	return sum >= 0;
+}
+
+bool LiveDeletedRowsUnderRecovery(ClientContext &context, const OpenedForStatement &opened,
+								  const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t,
+								  int64_t &deleted) {
+	if (!stage->store || !stage->tables) {
+		return false;
+	}
+	try {
+		const auto table = StatementRecoveredTable(context, opened, stage, t);
+		if (table && table->store && CoverageOf(*stage, table.get(), t).Covered()) {
+			return LiveDeletedRows(*table->store, *stage->tables, t, deleted);
+		}
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &) {
+		return false;  // no count, the listing goes on
+	}
+	return !opened.backup->IsLogVersion() && LiveDeletedRows(*stage->store, *stage->tables, t, deleted);
 }
 
 bool RecoveryStatusIsSet(const RecoveredBackup &s, const CatalogTable &t) {

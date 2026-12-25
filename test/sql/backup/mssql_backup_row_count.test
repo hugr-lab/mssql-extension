@@ -271,3 +271,16 @@ SELECT table_name, row_count FROM mssql_backup_tables('test/data/backup/chain_to
 t_both	4593
 t_live	4990
 t_neg	500
+
+# A table recovery does not cover: a backup of some of a filegroup's files (partial's pa_merged), cs_4's rowset beginning in
+# the file left out and its delete bitmap in the one that is there, 400 tuples of replaced rowgroups in it and 7 of the
+# live one. Under recovery too the bitmap is read and the count listed (the review of #922); cs_1's bitmap is left out.
+query TTII
+SELECT r.table_name, r.fuzzy_status, r.row_count, c.row_count
+FROM mssql_backup_tables('test/data/backup/partial/pa_merged.bak', recovery := true) r
+JOIN mssql_backup_tables('test/data/backup/partial/pa_merged.bak') c USING (schema_name, table_name)
+WHERE r.table_name IN ('cs_1', 'cs_4', 'cs_5') ORDER BY 1;
+----
+cs_1	consistent	NULL	NULL
+cs_4	consistent	4593	4593
+cs_5	recovered	4593	4593

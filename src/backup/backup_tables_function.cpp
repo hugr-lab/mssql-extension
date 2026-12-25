@@ -1134,6 +1134,10 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 				if (ROW_COUNT < row.size() && state.stage) {
 					if (RecoveredRowCount(context, state.catalog->opened, state.stage, t, rows, exact)) {
 						row[ROW_COUNT] = exact ? Value::BIGINT(rows) : Value(LogicalType::BIGINT);
+					} else if (t.row_count_known && !t.row_count_exact &&
+							   LiveDeletedRowsUnderRecovery(context, state.catalog->opened, state.stage, t, rows) &&
+							   rows <= t.row_count) {
+						row[ROW_COUNT] = Value::BIGINT(t.row_count - rows);
 					}
 				} else if (ROW_COUNT < row.size() && t.row_count_known && !t.row_count_exact &&
 						   LiveDeletedRows(*state.catalog->pages->store, *state.catalog->tables, t, rows) &&

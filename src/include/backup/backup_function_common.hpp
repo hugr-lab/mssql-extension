@@ -167,7 +167,8 @@ bool RecoveryStatusIsSet(const RecoveredBackup &stage, const CatalogTable &t);
 //! (LiveDeletedRows), `exact` false when it cannot be. Under
 //! accelerated database recovery the counts are the server's own, aborted transactions' rows among them. False when
 //! recovery does not cover the table (its status not "recovered"), or when its count is not known: the catalog's count
-//! then stands.
+//! then stands. A sum below 0 where the bitmap had to be read (CatalogTable::row_count_exact) is no count: `exact`
+//! false.
 bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,
 					   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, int64_t &rows,
 					   bool &exact);
@@ -176,6 +177,13 @@ bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,
 //! Without recovery approximate for a backup taken under writes, as every count then (DeleteBitmap::ForEach). False
 //! when a page of one cannot be read; a file that changed is thrown (FileChangedError).
 bool LiveDeletedRows(const PageStore &store, const BootstrapTables &tables, const CatalogTable &t, int64_t &deleted);
+//! LiveDeletedRows under recovery where RecoveredRowCount gives no count and the catalog's stands (the review of #922):
+//! `t`'s own recovered pages where recovery covers it, else its pages as the backup copied them, read over `stage`:
+//! approximate then for a backup taken under writes, as without recovery.
+//! False too for a table of a log version that recovery does not cover: its copy is its base's, of another time.
+bool LiveDeletedRowsUnderRecovery(ClientContext &context, const OpenedForStatement &opened,
+								  const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t,
+								  int64_t &deleted);
 //! The status, in the backup whose log tail is `tail` and pages `pages`, of the table whose rows are in
 //! `units` (BaseUnitsOf the table: a user table's or a system one's, all described by the model), acted
 //! on as `mode` says: one that is not consistent gets one WARNING in duckdb_logs (warn) or is refused by
