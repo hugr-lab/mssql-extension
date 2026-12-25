@@ -4,9 +4,9 @@
 // undone whole; bit 1: transaction 2's nested ids 1 to 9 are; bit 2: the record's place is given), then up to two
 // pages, padded with zeros to 8 KB: page 1:1, whose every slot is resolved, and page 1:2, the version store's (or a
 // moved row's first one). Every other page is not in the backup. Each slot goes through VersionResolver::Resolve and
-// the page through PageHolds; a rebuilt record's bytes are read, and read again as a record of its form. Every
-// malformed input must end in a FormatError or a NotFound; any sanitizer report, trap, signal, hang or other exception
-// is a real bug.
+// the page through PageHolds; the first slots of both pages go through Left. A rebuilt record's bytes are read, and read
+// again as a record of its form. Every malformed input must end in a FormatError or a NotFound; any sanitizer report,
+// trap, signal, hang or other exception is a real bug.
 
 #include <algorithm>
 #include <cstddef>
@@ -68,6 +68,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 	try {
 		g_sink += resolver.PageHolds(page, form, "fuzz");
 	} catch (const FormatError &) {
+	}
+	// A moved row's copy: the first slots of each page as the row's first place, the other's as the copy's.
+	for (uint16_t s = 0; form != TaggedForm::Lob && s < 8; s++) {
+		for (uint32_t p = 1; p <= 2; p++) {
+			RecordPlace home, place;
+			home.file = place.file = 1;
+			home.page = p;
+			home.slot = s;
+			place.page = 3 - p;
+			place.slot = 7;
+			g_sink += resolver.Left(home, place, form);
+		}
 	}
 	const size_t slots = static_cast<size_t>(page[22] | (page[23] << 8));
 	if (96 + 2 * slots > PAGE_SIZE) {

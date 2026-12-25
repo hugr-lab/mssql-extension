@@ -2439,8 +2439,7 @@ bool ReadScanRow(const ScanBindData &data, ScanLocalState &local, const RowsetLa
 		record_end = cd.end;
 		if (cd.kind == CdRecord::Kind::Forwarded) {
 			cd.BackPointer(at.page.page, at.page.file, at.slot);
-			if (((cd.header >> 2) & 7) == CD_TYPE_FORWARDED &&
-				LeftByItsRow(data, local, slot, TaggedForm::Compressed, at)) {
+			if (LeftByItsRow(data, local, slot, TaggedForm::Compressed, at)) {
 				return false;
 			}
 		}

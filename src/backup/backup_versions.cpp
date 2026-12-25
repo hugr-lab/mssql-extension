@@ -349,7 +349,8 @@ bool VersionResolver::Left(const RecordPlace &home, const RecordPlace &place, Ta
 	}
 	RecordPlace back;
 	try {
-		const size_t limit = static_cast<size_t>(kept_.front().second.data() + PAGE_SIZE - record);
+		const uint8_t *page = kept_.front().second.data();	// RecordAt's: the record ends before its slot array
+		const size_t limit = static_cast<size_t>(page + PAGE_SIZE - 2 * ReadPageHeader(page).slot_count - record);
 		if (form == TaggedForm::Compressed) {
 			ReadCdBytes(record, limit, "a moved row's record", cd_);
 			if (cd_.kind != CdRecord::Kind::Forwarded && ((cd_.header >> 2) & 7) != CD_TYPE_GHOST_FORWARDED) {

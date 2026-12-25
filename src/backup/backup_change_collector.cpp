@@ -1782,12 +1782,17 @@ public:
 		}
 	}
 
+	//! Whether the step's moved rows are noted (NoteMoves): a heap's, of a database that keeps row versions.
+	bool MovesNoted() const {
+		return now_.data.entry->shape == TableShape::Heap && !digests_ &&
+			   (new_store_.RowVersions() || old_store_->RowVersions());
+	}
+
 	//! Accelerated database recovery: the stubs of a heap's page (`older`, `newer`: its versions, null for none) that
 	//! the two states have otherwise, into task.moves. A move writes its row's first place, not always the record it
 	//! leaves (VersionResolver::Left).
 	void NoteMoves(CollectTask &task, const Page *older, bool older_cd, const Page *newer, bool newer_cd) const {
-		if (now_.data.entry->shape != TableShape::Heap || digests_ ||
-			!(new_store_.RowVersions() || old_store_->RowVersions())) {
+		if (!MovesNoted()) {
 			return;
 		}
 		const size_t slots =
@@ -2359,11 +2364,17 @@ private:
 	//! passed over, as the recovered scan passes it over, not refused as a page whose rows are in the tail only.
 	bool ReadSidePage(const ChangeSide &side, size_t partition, const PagePointer &p, Page &out) const {
 		const PageStore &store = side.data.Store();
-		const KeptVersions versions(*this, &side != &now_);
 		try {
 			try {
-				return ReadUnitDataPage(store, *side.cursors[partition].unit, p, name_, out) &&
-					   PutInState(store, *versions, out, side.cursors[partition].layout->compression, name_);
+				if (!ReadUnitDataPage(store, *side.cursors[partition].unit, p, name_, out)) {
+					return false;
+				}
+				out.moved.clear();
+				if (!store.RowVersions()) {
+					return true;  // no version to look for, so none of the kept pages
+				}
+				const KeptVersions versions(*this, &side != &now_);
+				return PutInState(store, *versions, out, side.cursors[partition].layout->compression, name_);
 			} catch (ZeroCopyError &e) {
 				if (!side.data.recovered) {
 					throw;	// ThrowChangesError asks the tail about it
@@ -2588,7 +2599,7 @@ private:
 				continue;
 			}
 			const auto older = HashesOf(true, owner_partition, w.page, r.slot);
-			if (older == r.hashes || (older.empty() && (new_store_.RowVersions() || old_store_->RowVersions()))) {
+			if (older == r.hashes || (older.empty() && MovesNoted())) {
 				continue;  // the same values, or a row elsewhere in the older state (KeepUnwrittenPlaces)
 			}
 			if (rid_moves_) {
