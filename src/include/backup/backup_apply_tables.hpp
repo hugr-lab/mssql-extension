@@ -124,6 +124,8 @@ struct SourceTable {
 	std::vector<SourceColumn> columns;
 	//! Columns the scan does not read (a column set): not in the lake, recorded in the registry.
 	std::vector<SourceColumn> omitted;
+	//! Those of them computed and not persisted, of which a backup holds no value: id and name.
+	std::vector<std::pair<int32_t, std::string>> not_stored;
 	//! D4's pick at Q (is_row_key); empty: keyless, matched by `_mssql_rid` (D4 (c)).
 	std::vector<KeyColumn> key;
 	//! Under recovery the table is unrecoverable at Q (mssql_backup_tables' fuzzy_status), and why.
@@ -211,6 +213,8 @@ struct RegisteredTable {
 	//! among them, in column order: a change of one -- a widened varchar, its nullability, collation -- rewrites
 	//! `columns` (D5).
 	std::vector<std::string> described;
+	//! The ids of the source's columns the lake has none of (SourceTable::omitted).
+	std::set<int32_t> omitted;
 	//! D12's layout at its creation, and why (a call's `sorting` / `partitioning` kept when the table is made again).
 	std::string sorting;
 	std::string partitioning;
@@ -258,9 +262,19 @@ std::vector<SourceTable> ReadSourceTables(ApplySession &session, const std::stri
 //! `layouts` false: without the sort, partitions and options the lake has, which are queries of its metadata.
 std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const LakeTarget &lake, bool layouts = true);
 
-//! The names (`schema.table`, lower case) of the source's user tables at `version` in `scope`.
-std::set<std::string> SourceTableNames(ApplySession &session, const std::string &source, int64_t version,
-									   const TableScope &scope);
+//! Whether a column of this type has dates `retain` can judge rows by.
+bool HoldsDates(const std::string &type);
+
+//! A table's name (`schema.table`) and columns in lower case, a column's SQL type, empty for one that holds dates.
+struct ColumnTypes {
+	int32_t object_id = 0;
+	std::string name;
+	std::map<std::string, std::string> types;
+};
+
+//! The source's user tables at `version` in `scope`.
+std::vector<ColumnTypes> SourceColumnTypes(ApplySession &session, const std::string &source, int64_t version,
+										   const TableScope &scope);
 
 //! The key's lake names, and the proposed sort's, once the columns' are settled.
 void SettleNames(SourceTable &table);

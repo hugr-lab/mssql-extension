@@ -977,6 +977,33 @@ that come from no backup (a medallion's layers).
 full name before a pattern, and a table made later takes the pattern's: today it is `mirror` unless its name was given
 beforehand, and its deleted rows are lost without a word. A computed column that is not persisted is named in a WARNING.
 
+**As built (PR 6, 2026-12-24):**
+- A key with one of `*?[` is a GLOB over `schema.table`, whatever its case. A table goes by its own name's entry, else by
+  the pattern with the most characters that are no wildcard, of two alike by the one that keeps more (`RuleFor`).
+- `config` records a pattern as it records a name (`mode:dbo.*`), so a later call that gives no modes follows it for tables
+  made since. `keep_history`'s list is still the whole of it: a pattern left out of a new list ends its histories.
+- A pattern no table's name matches is refused, as a name is. With nothing to apply, a key the
+  registry does not have as given is refused, a name as well as a pattern: it would not be recorded, and a name decides
+  what a pattern given later does to its table.
+- A pattern newly given that keeps less is followed, for a table renamed in the step too when it covers both names. A table
+  that lags does not wait for it: the pattern is recorded for the others, and the skipped row says to give the mode by name.
+- `retain` by a pattern: a table with no such date column keeps every row, with a WARNING; one given by name is refused.
+  Its registry row then names no column, the one of a rule before it included. So does one loaded ahead of the step
+  that records the rule, and one that lags there, from that step on. A pattern none of whose tables has the
+  column as a date or a time stamp at a version the call applies is refused as mistyped, and one given `retain` with no rule at once.
+- An entry recorded before that is closer to a table's name goes before a wider pattern given now. When it keeps less, or
+  both are `retain` rules that differ, a WARNING names both, in the call that records the pattern (`schema_only` too).
+  A class (`[abc]`) counts as no character.
+- A table loaded ahead of its step holds no kept row, so it goes by the rule of the call that applies the step: one a call
+  cut short gave, and did not record, is not carried on. Where it lags at that step, the
+  rule is written to its row then.
+- A `retain` rule by name whose column its table has as a date neither in the lake nor at a version the call goes over is
+  refused before anything is applied: a step that skips the table, or has it not yet, would record the rule, no news then
+  to the version that moves or loads it.
+- `sorting` and `partitioning` take names alone: a layout names a table's columns.
+- The 58 schema changes are the fixture `lake_changes` (`LAKE_CHAIN`), not committed. Each version equals RESTORE but for
+  `c05.x`, the computed column (`compare_apply.py`'s `NOT_STORED`).
+
 ## From the 2026-11-05 draft
 
 | draft part | fate |
@@ -1448,6 +1475,10 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      on under any other list, so a call repeated through a rotation is stable. `[]` turns every one off, renamed or not.
      A history turned off stays, and goes on when it is turned on again; `history_since`, the finish time
      from which it has no gap, is then that step's.
+     A name taken off the list while its table lags (D8) is recorded with the value `left_on` instead of `true`: its
+     history stays on until a step moves the table, whether that call gives the list again or none. With nothing to
+     apply, only such a name may be missing from a list given, and one listed again is refused, as is any other table
+     that would change.
    - The name is `<lake table>__history`, following the table's renames; one taken makes it `<lake table>__history__v2`, ….
      A source table of such a name keeps it when it was there first, else goes to `__v2` itself.
    - Tables with a history go where archive tables go: one moved to another schema keeps its lake table (a history cannot

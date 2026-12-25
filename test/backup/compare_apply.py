@@ -48,6 +48,10 @@ APART = {
     "lake_modes": ("dbo.rot", "dbo.rot_old", "dbo.rr", "dbo.sw"),
 }
 
+# Computed columns that are not persisted: the server computes them, a backup holds no value of them, and the lake has no
+# such column (the applier says so in a WARNING). A lake that has one fails.
+NOT_STORED = {("dbo.c05", "x")}
+
 # The lake types that are not the type TYPE mssql reads, as (server's, lake's): any other difference fails, as a value
 # cast to a narrower lake type would hide what the lake lost.
 LAKE_TYPES = {("JSON", "VARIANT")}
@@ -410,6 +414,7 @@ def version(args):
     for name in sorted(set(tables) & server):
         t = tables[name]
         ours, theirs = [c["name"] for c in t["columns"]], columns.get(name, [])
+        theirs = [(c, y) for c, y in theirs if (name, c) not in NOT_STORED]
         if ours != [c for c, _ in theirs]:
             failures.append(f"{name}: columns {ours} in the lake, {[c for c, _ in theirs]} in the RESTOREd database")
             continue

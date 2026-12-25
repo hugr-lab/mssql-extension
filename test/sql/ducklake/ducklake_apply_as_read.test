@@ -497,8 +497,8 @@ true	10
 statement ok
 DETACH lake;
 
-# A table read as it is has its copy's columns: one the tail added is not there yet, and a rule of retain on it keeps every
-# deleted row meanwhile rather than fail the step
+# A table read as it is has its copy's columns: one the tail added is not there yet. A rule of retain is checked against the
+# columns the listing has, that one among them, before anything is applied: c is an int
 
 statement ok
 COPY (FROM damaged('test/data/backup/ddl_window/ddl_window_full.bak', 70000000012000003)) TO '{TEST_DIR}/dw.bak' (FORMAT blob);
@@ -509,15 +509,20 @@ ATTACH '{TEST_DIR}/dw.bak' AS dw (TYPE mssql_backup, history true, recovery true
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/ar11.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar11/');
 
-query II
+statement error
 SELECT version, len(tables_skipped) FROM mssql_backup_apply('dw', 'lake', tables := ['dbo.added_null'], unrecoverable := 'as_read', retain := MAP {'dbo.added_null': {'column': 'c', 'older_than': INTERVAL 1 YEAR}});
+----
+retain judges table dbo.added_null by column c, which is int, not a date or a time stamp
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('dw', 'lake', tables := ['dbo.added_null'], unrecoverable := 'as_read', modes := MAP {'dbo.added_null': 'accumulate'});
 ----
 1	0
 
 query II
 SELECT as_read, mode FROM mssql_backup_import_status('lake');
 ----
-true	retain
+true	accumulate
 
 query II
 SELECT (SELECT list_transform(columns, lambda c: c.name) FROM mssql_backup_tables('dw') WHERE table_name = 'added_null'), (SELECT list(column_name ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'lake' AND table_name = 'added_null');
@@ -615,3 +620,198 @@ statement ok
 DETACH lake;
 
 endloop
+
+# A history taken off a table that lags stays on until it moves; the same call again, with nothing to apply, says nothing
+statement ok
+SET VARIABLE b1 = (SELECT backup_set_guid::VARCHAR FROM mssql_backup_snapshots('s_both') WHERE snapshot_id = 1);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar_hist.ducklake' AS hist (DATA_PATH '{TEST_DIR}/ar_hist/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_both', 'hist', keep_history := ['dbo.*'], until := getvariable('b1'));
+
+loop i 0 2
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_both', 'hist', keep_history := ['dbo.s*']);
+
+endloop
+
+query II
+SELECT table_name, keep_history FROM hist.__mssql_backup.tables ORDER BY 1;
+----
+changed	true
+control	false
+static	true
+variant_rows	false
+
+query II
+SELECT key, value FROM hist.__mssql_backup.config WHERE key LIKE 'keep_history:%' ORDER BY 1;
+----
+keep_history:dbo.changed	left_on
+keep_history:dbo.s*	true
+
+# Listed again with nothing to apply it would not be recorded: refused. schema_only records it, by a pattern too
+statement error
+SELECT * FROM mssql_backup_apply('s_both', 'hist', keep_history := ['dbo.s*', 'dbo.changed']);
+----
+table dbo.changed keeps its history only until it moves
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_both', 'hist', schema_only := true, keep_history := ['dbo.s*', 'dbo.ch*']);
+
+query II
+SELECT key, value FROM hist.__mssql_backup.config WHERE key LIKE 'keep_history:%' ORDER BY 1;
+----
+keep_history:dbo.ch*	true
+keep_history:dbo.s*	true
+
+statement error
+SELECT * FROM mssql_backup_apply('s_both', 'hist', schema_only := true, keep_history := []);
+----
+table dbo.changed keeps a history
+
+# Listed again it is the user's, and with nothing to apply not taken off without a word
+statement ok
+SELECT * FROM mssql_backup_apply('s_both', 'hist', schema_only := true, keep_history := ['dbo.s*', 'dbo.changed']);
+
+query I
+SELECT value FROM hist.__mssql_backup.config WHERE key = 'keep_history:dbo.changed';
+----
+true
+
+statement error
+SELECT * FROM mssql_backup_apply('s_both', 'hist', keep_history := ['dbo.s*']);
+----
+table dbo.changed keeps a history
+
+# One named that lags: the list that takes it off is refused with nothing to apply; given with a version it leaves it on
+statement ok
+SET VARIABLE b2 = (SELECT backup_set_guid::VARCHAR FROM mssql_backup_snapshots('s_both') WHERE snapshot_id = 2);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar_named.ducklake' AS hnamed (DATA_PATH '{TEST_DIR}/ar_named/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_both', 'hnamed', keep_history := ['dbo.changed'], until := getvariable('b2'));
+
+statement error
+SELECT * FROM mssql_backup_apply('s_both', 'hnamed', keep_history := [], until := getvariable('b2'));
+----
+table dbo.changed keeps a history
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_both', 'hnamed', keep_history := []);
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_both', 'hnamed', keep_history := []);
+
+query II
+SELECT (SELECT value FROM hnamed.__mssql_backup.config WHERE key = 'keep_history:dbo.changed'), keep_history FROM hnamed.__mssql_backup.tables WHERE table_name = 'changed';
+----
+left_on	true
+
+# While it lags a call that gives no list leaves it on, and the version that moves the table turns it off, whether the
+# call gives the list again or none
+statement ok
+SET VARIABLE f1 = (SELECT backup_set_guid::VARCHAR FROM mssql_backup_snapshots('s_full') WHERE snapshot_id = 1);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar_hoff.ducklake' AS hoff (DATA_PATH '{TEST_DIR}/ar_hoff/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_full', 'hoff', keep_history := ['dbo.changed'], until := getvariable('f1'));
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_full', 'hoff', keep_history := [], until := getvariable('v2'));
+
+query II
+SELECT (SELECT value FROM hoff.__mssql_backup.config WHERE key = 'keep_history:dbo.changed'), keep_history FROM hoff.__mssql_backup.tables WHERE table_name = 'changed';
+----
+left_on	true
+
+query I
+SELECT count(*) FROM mssql_backup_apply('s_full', 'hoff');
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM hoff.__mssql_backup.config WHERE key LIKE 'keep_history:%'), keep_history FROM hoff.__mssql_backup.tables WHERE table_name = 'changed';
+----
+0	false
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar_hoff2.ducklake' AS hoff2 (DATA_PATH '{TEST_DIR}/ar_hoff2/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_full', 'hoff2', keep_history := ['dbo.changed'], until := getvariable('f1'));
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_full', 'hoff2', keep_history := [], until := getvariable('v2'));
+
+query II
+SELECT (SELECT value FROM hoff2.__mssql_backup.config WHERE key = 'keep_history:dbo.changed'), keep_history FROM hoff2.__mssql_backup.tables WHERE table_name = 'changed';
+----
+left_on	true
+
+query I
+SELECT count(*) FROM mssql_backup_apply('s_full', 'hoff2', keep_history := []);
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM hoff2.__mssql_backup.config WHERE key LIKE 'keep_history:%'), keep_history FROM hoff2.__mssql_backup.tables WHERE table_name = 'changed';
+----
+0	false
+
+# ... and one that lags through a step whose call gives no list stays left on
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar_hon.ducklake' AS hon (DATA_PATH '{TEST_DIR}/ar_hon/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_both', 'hon', keep_history := ['dbo.changed'], until := getvariable('b1'));
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_both', 'hon', keep_history := [], until := getvariable('b2'));
+
+query I
+SELECT count(*) FROM mssql_backup_apply('s_both', 'hon');
+----
+1
+
+query II
+SELECT (SELECT value FROM hon.__mssql_backup.config WHERE key = 'keep_history:dbo.changed'), keep_history FROM hon.__mssql_backup.tables WHERE table_name = 'changed';
+----
+left_on	true
+
+# A pattern that keeps less is recorded, and a table that lags does not follow it: given by its name with nothing to
+# apply it is refused, as it would be lost; the pattern again is not
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ar_less.ducklake' AS less (DATA_PATH '{TEST_DIR}/ar_less/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('s_both', 'less', modes := MAP {'dbo.*': 'accumulate'}, until := getvariable('b1'));
+
+query I
+SELECT count(*) FROM (SELECT unnest(tables_skipped)::VARCHAR AS s FROM mssql_backup_apply('s_both', 'less', modes := MAP {'dbo.*': 'mirror'}, step := 'latest')) WHERE s LIKE '%needs a call that gives it to the table by its name%';
+----
+1
+
+query II
+SELECT table_name, mode FROM less.__mssql_backup.tables ORDER BY 1;
+----
+changed	accumulate
+control	mirror
+static	mirror
+variant_rows	mirror
+
+query I
+SELECT count(*) FROM mssql_backup_apply('s_both', 'less', modes := MAP {'dbo.*': 'mirror'});
+----
+0
+
+statement error
+SELECT * FROM mssql_backup_apply('s_both', 'less', modes := MAP {'dbo.changed': 'mirror'});
+----
+the mode given to dbo.changed takes effect at a version applied

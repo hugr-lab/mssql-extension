@@ -430,7 +430,8 @@ static std::vector<SourceTable> ReadTables(ApplySession &session, const std::str
 		"{'column_id': c.column_id, 'name': c.name, 'duckdb_name': c.duckdb_name, 'sql_type': c.sql_type, "
 		"'max_length': c.max_length, 'precision': c.precision, 'scale': c.scale, 'collation': c.collation, "
 		"'code_page': c.code_page, 'is_nullable': c.is_nullable, 'is_identity': c.is_identity, 'is_computed': "
-		"c.is_computed, 'duckdb_type': c.duckdb_type, 'decodable': c.decodable}), row_count, "
+		"c.is_computed, 'duckdb_type': c.duckdb_type, 'decodable': c.decodable, "
+		"'not_stored': c.is_computed AND NOT c.decodable AND contains(c.reason, 'not persisted')}), row_count, "
 		"partitioning.column_id, partitioning.parameter_type, partitioning.range_right, partitioning.reason, "
 		// The boundaries counted in BoundaryUnitOf's units; one TRY_CAST cannot read is NULL.
 		"list_transform(partitioning.boundaries, lambda b: CASE WHEN partitioning.parameter_type = 'date' THEN "
@@ -490,6 +491,9 @@ static std::vector<SourceTable> ReadTables(ApplySession &session, const std::str
 			if (!Bool(f[13])) {
 				// A column the scan does not read (a column set, computed from the sparse columns): not in the
 				// table's catalog entry, nor in the lake; the registry records it with no lake type.
+				if (Bool(f[14])) {
+					t.not_stored.emplace_back(c.column_id, c.name);
+				}
 				t.omitted.push_back(std::move(c));
 				continue;
 			}
@@ -677,7 +681,9 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const L
 		c.is_identity = Bool(row[12]);
 		c.is_computed = Bool(row[13]);
 		c.crs = Text(row[14]);
-		if (!row[4].IsNull()) {
+		if (row[4].IsNull()) {
+			t.omitted.insert(c.column_id);
+		} else {
 			auto &columns_of = Bool(row[17]) ? t.kept : t.columns;
 			columns_of.push_back(
 				{c.column_id, c.duckdb_name, c.duckdb_type, Text(row[4]), Text(row[15]), c.sql_type, Text(row[16])});
@@ -710,16 +716,31 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const L
 	return tables;
 }
 
-std::set<std::string> SourceTableNames(ApplySession &session, const std::string &source, int64_t version,
-									   const TableScope &scope) {
-	std::set<std::string> names;
-	for (const auto &row :
-		 session.Query("SELECT schema_name || '.' || table_name FROM mssql_backup_tables(" + Str(source) +
-					   ", version := " + std::to_string(version) +
-					   ", recovery := true) WHERE type = 'U' AND NOT is_ms_shipped AND " + ScopeFilter(scope))) {
-		names.insert(StringUtil::Lower(Text(row[0])));
+bool HoldsDates(const std::string &type) {
+	return type == "DATE" || StringUtil::StartsWith(type, "TIMESTAMP");
+}
+
+std::vector<ColumnTypes> SourceColumnTypes(ApplySession &session, const std::string &source, int64_t version,
+										   const TableScope &scope) {
+	std::vector<ColumnTypes> tables;
+	for (const auto &row : session.Query(
+			 "SELECT object_id, schema_name || '.' || table_name, list_transform(list_filter(columns, lambda c: "
+			 "c.decodable), lambda c: [c.duckdb_name, c.duckdb_type, c.sql_type]) FROM mssql_backup_tables(" +
+			 Str(source) + ", version := " + std::to_string(version) +
+			 ", recovery := true) WHERE type = 'U' AND NOT is_ms_shipped AND " + ScopeFilter(scope))) {
+		ColumnTypes table;
+		table.object_id = Int(row[0]);
+		table.name = StringUtil::Lower(Text(row[1]));
+		if (!row[2].IsNull()) {
+			for (const auto &c : ListValue::GetChildren(row[2])) {
+				const auto &column = ListValue::GetChildren(c);
+				table.types[StringUtil::Lower(Text(column[0]))] =
+					HoldsDates(Text(column[1])) ? std::string() : Text(column[2]);
+			}
+		}
+		tables.push_back(std::move(table));
 	}
-	return names;
+	return tables;
 }
 
 std::map<int32_t, ChangedTable> ReadChangedTables(ApplySession &session, const std::string &source, int64_t from,

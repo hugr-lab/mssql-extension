@@ -743,14 +743,20 @@ SELECT count(*), bool_and(contains(message, 'step := ''each'' applies every vers
 statement ok
 CALL disable_logging();
 
-# No version left to apply: another mode is refused, the registry's own is not
+# No version left to apply: another mode is refused, and so is one the table has that no call gave it (it would not be
+# recorded); those recorded are not
 statement error
 FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.trunc': 'accumulate'});
 ----
 the mode given to dbo.trunc takes effect at a version applied
 
+statement error
+FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.acc': 'accumulate', 'dbo.trunc': 'mirror'});
+----
+the name dbo.trunc in modes / retain / keep_history is recorded with a version applied
+
 query I
-SELECT count(*) FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.acc': 'accumulate', 'dbo.trunc': 'mirror'});
+SELECT count(*) FROM mssql_backup_apply('src', 'lake', modes := MAP {'dbo.acc': 'accumulate', 'dbo.named': 'mirror'});
 ----
 0
 

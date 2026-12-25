@@ -76,6 +76,8 @@ A lake table has its source's schema, name and column names. The types are those
 
 - a `vector` is a `LIST`;
 - a `geography` is a `GEOMETRY` without its CRS, which the registry keeps;
+- a computed column that is not `PERSISTED` is not there: a backup holds no value of it. A warning names it; compute it in
+  a view over the lake table;
 - a `json` column is a `VARIANT`, or its text as `VARCHAR` when its documents hold more than 1000 distinct keys at the
   time the column is made in the lake. `json_type := 'varchar'` makes every one text.
 
@@ -222,8 +224,21 @@ SELECT * FROM lake.dbo.orders;                                   -- and what it 
   lost. [`keep_history`](#every-change-of-a-table) keeps them, and the values an update replaced: use it as well where
   that matters.
 
-`modes`, `retain` and `keep_history` take the full names of tables (in any case), not patterns, and are remembered, so later calls need
-not repeat them. A new setting takes effect with the next version applied: a call with nothing to apply refuses it.
+`modes`, `retain` and `keep_history` take names of tables (`schema.table`, in any case) or patterns of them:
+
+```sql
+FROM mssql_backup_apply('bk', 'lake',
+    modes := MAP {'dbo.*': 'accumulate', 'dbo.log_*': 'mirror', 'dbo.log_audit': 'accumulate'},
+    keep_history := ['sales.*']);
+```
+
+A table's own name goes before a pattern, and a pattern with more letters before one with fewer. The settings are
+remembered, so later calls need not repeat them, and a table made at the source later takes its pattern's. A name or a
+pattern that fits no table is refused, so a typing mistake does not pass unseen. A new setting takes effect with the next
+version applied: a call with nothing to apply refuses it.
+
+With `retain` given by a pattern, a table that has no such date column keeps every row, and a warning names it. A pattern
+none of whose tables has it at a version applied is refused.
 
 :::warning
 Setting a table back to `mirror` deletes its kept rows and the columns only they had, and drops the lake table of a table

@@ -11,6 +11,9 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/function/scalar/string_common.hpp"
+
+#include <algorithm>
 
 namespace duckdb {
 namespace mssql {
@@ -190,6 +193,10 @@ std::string ModeRequest::Text() const {
 	return mode + (column.empty() ? std::string() : " older than " + older_than + " by " + column);
 }
 
+bool ModeRequest::IsSame(const ModeRequest &other) const {
+	return StringUtil::CIEquals(Text(), other.Text());
+}
+
 ModeRequest ModeRequest::FromText(const std::string &text) {
 	ModeRequest request;
 	static const std::string OLDER = " older than ", BY = " by ";
@@ -201,6 +208,52 @@ ModeRequest ModeRequest::FromText(const std::string &text) {
 		request.column = text.substr(by + BY.size());
 	}
 	return request;
+}
+
+bool IsNamePattern(const std::string &key) {
+	return key.find_first_of("*?[") != std::string::npos;
+}
+
+bool MatchesName(const std::string &key, const std::string &name) {
+	return key == name || (IsNamePattern(key) && Glob(name.data(), name.size(), key.data(), key.size()));
+}
+
+int Strength(const std::string &mode) {
+	return mode == "accumulate" ? 2 : mode == "retain" ? 1 : 0;
+}
+
+std::map<std::string, ModeRequest>::const_iterator RuleFor(const std::map<std::string, ModeRequest> &rules,
+														   const std::string &name) {
+	auto found = rules.find(name);
+	if (found != rules.end()) {
+		return found;
+	}
+	auto rank = [](const std::pair<const std::string, ModeRequest> &rule) {
+		int64_t literal = 0;
+		for (size_t i = 0; i < rule.first.size(); i++) {
+			const auto c = rule.first[i];
+			if (c == '[') {
+				// A class is a wildcard, whatever it lists; a ']' right after its '[' or '[!' is of the list.
+				const size_t first = i + (i + 1 < rule.first.size() && rule.first[i + 1] == '!' ? 2 : 1);
+				const auto end = rule.first.find(']', first + 1);
+				i = end == std::string::npos ? rule.first.size() : end;
+			} else if (c != '*' && c != '?') {
+				literal++;
+			}
+		}
+		return std::make_pair(literal, Strength(rule.second.mode));
+	};
+	for (auto it = rules.begin(); it != rules.end(); ++it) {
+		if (MatchesName(it->first, name) && (found == rules.end() || rank(*found) < rank(*it))) {
+			found = it;
+		}
+	}
+	return found;
+}
+
+bool IsListed(const std::set<std::string> &keys, const std::string &name) {
+	return keys.count(name) > 0 ||
+		   std::any_of(keys.begin(), keys.end(), [&](const std::string &key) { return MatchesName(key, name); });
 }
 
 std::vector<std::string> ModeRulesSql(const LakeTarget &lake, const std::map<std::string, ModeRequest> &recorded,
@@ -221,19 +274,22 @@ std::vector<std::string> ModeRulesSql(const LakeTarget &lake, const std::map<std
 	return sql;
 }
 
-std::vector<std::string> HistoryNamesSql(const LakeTarget &lake, const std::set<std::string> &recorded,
-										 const std::set<std::string> &names) {
+std::vector<std::string> HistoryNamesSql(const LakeTarget &lake, const RegistryState &registry,
+										 const std::set<std::string> &names, const std::set<std::string> &left_on) {
 	std::vector<std::string> sql;
+	const auto config = RegistryTable(lake, "config");
 	for (const auto &name : names) {
-		if (!recorded.count(name)) {
-			sql.push_back("INSERT INTO " + RegistryTable(lake, "config") + " (key, value, commits) VALUES (" +
-						  SQLString::ToString(HISTORY_KEY + name) + ", 'true', NULL)");
+		const auto key = SQLString::ToString(HISTORY_KEY + name);
+		const auto value = SQLString::ToString(left_on.count(name) ? HISTORY_LEFT_ON : "true");
+		if (!registry.histories.count(name)) {
+			sql.push_back("INSERT INTO " + config + " (key, value, commits) VALUES (" + key + ", " + value + ", NULL)");
+		} else if (registry.histories_left_on.count(name) != left_on.count(name)) {
+			sql.push_back("UPDATE " + config + " SET value = " + value + " WHERE key = " + key);
 		}
 	}
-	for (const auto &name : recorded) {
+	for (const auto &name : registry.histories) {
 		if (!names.count(name)) {
-			sql.push_back("DELETE FROM " + RegistryTable(lake, "config") +
-						  " WHERE key = " + SQLString::ToString(HISTORY_KEY + name));
+			sql.push_back("DELETE FROM " + config + " WHERE key = " + SQLString::ToString(HISTORY_KEY + name));
 		}
 	}
 	return sql;
@@ -276,7 +332,11 @@ RegistryState ReadRegistry(ApplySession &session, const LakeTarget &lake) {
 		} else if (StringUtil::StartsWith(key, MODE_KEY)) {
 			state.rules[key.substr(std::string(MODE_KEY).size())] = ModeRequest::FromText(Text(config[i][1]));
 		} else if (StringUtil::StartsWith(key, HISTORY_KEY)) {
-			state.histories.insert(key.substr(std::string(HISTORY_KEY).size()));
+			const auto name = key.substr(std::string(HISTORY_KEY).size());
+			state.histories.insert(name);
+			if (Text(config[i][1]) == HISTORY_LEFT_ON) {
+				state.histories_left_on.insert(name);
+			}
 		} else if (key == "json_type") {
 			state.json_type = Text(config[i][1]);
 		} else if (key == "source_family") {
