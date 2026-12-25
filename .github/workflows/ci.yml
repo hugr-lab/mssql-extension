@@ -104,7 +104,9 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Main's runs queue (GitHub keeps the newest waiting one): the next merge cancelled 43 of main's last 60 runs
+  # (2026-12-25), and a run cancelled in its build saves none of the caches every pull request restores.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   # SQL Server test environment
@@ -525,7 +527,7 @@ jobs:
 
     env:
       # Send vcpkg's binary cache to a directory actions/cache persists (see
-      # the "Cache vcpkg binary packages" step). Without this, vcpkg falls back
+      # the "Restore vcpkg binary packages" step). Without this, vcpkg falls back
       # to its default files provider under $HOME/.cache/vcpkg/archives, which
       # nothing caches -- so every run rebuilt OpenSSL from source.
       VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/vcpkg_bincache,readwrite'
@@ -577,9 +579,12 @@ jobs:
             sudo apt-get install -y ninja-build ccache libkrb5-dev
           fi
 
-      # Cache ccache to speed up compilation
-      - name: Cache ccache
-        uses: actions/cache@v6
+      # Restored here, saved right after the build (below): actions/cache saves at the job's end and only when the job
+      # succeeds, so a build cut off by a later step's failure or by the job's timeout left no cache, and the next
+      # one was cold again (2026-12-25: main's and three pull requests' builds, 40-70 minutes each).
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@v6
         with:
           path: ~/.ccache
           key: ccache-${{ matrix.platform.id }}-${{ steps.duckdb.outputs.commit }}-${{ github.sha }}
@@ -633,26 +638,17 @@ jobs:
       # what actually elides the rebuild. Archives are keyed by vcpkg's ABI
       # hash, so a stale restore can't produce a wrong binary -- vcpkg simply
       # misses and rebuilds. That makes the prefix restore-key safe.
-      - name: Cache vcpkg binary packages
-        uses: actions/cache@v6
+      - name: Restore vcpkg binary packages
+        id: vcpkg_cache
+        uses: actions/cache/restore@v6
         with:
           path: vcpkg_bincache
-          # The primary key MUST be unique per run. actions/cache skips the
-          # post-run save on an exact primary-key hit (saveImpl.ts: "Cache hit
-          # occurred on the primary key ..., not saving cache."). With a stable
-          # key the cache would freeze after the first save: once the ABI hash
-          # drifts -- a runner-image compiler bump, or vcpkg master churn, since
-          # the clone above is unpinned -- vcpkg would rebuild every run and the
-          # fresh archives would never be persisted. That is the same silent
-          # no-op this whole change exists to kill.
-          #
-          # hashFiles('vcpkg.json') is kept only as a readable namespace marker;
-          # it is NOT sufficient on its own, because vcpkg.json's `version` is
-          # the extension's own version (rotates for the wrong reason) and it
-          # says nothing about compiler/triplet/vcpkg-tool (fails to rotate for
-          # the right one). The prefix restore-key below is what actually seeds
-          # each run, and it matches across hashes.
-          key: vcpkg-bincache-${{ matrix.platform.vcpkg_triplet }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
+          # Always seeded by the prefix restore-key; no entry is saved under this primary key. An entry's key
+          # ends in a hash of its archives (the save, below), so it changes when they do: a stable key would
+          # freeze the cache after its first save, and one a run (github.run_id, until 2026-12-25) stored the
+          # same 260 MB again every time. hashFiles('vcpkg.json') is only a namespace marker: vcpkg.json says
+          # nothing about the compiler, the triplet or the vcpkg tool.
+          key: vcpkg-bincache-${{ matrix.platform.vcpkg_triplet }}-${{ hashFiles('vcpkg.json') }}-none
           restore-keys: |
             vcpkg-bincache-${{ matrix.platform.vcpkg_triplet }}-
 
@@ -700,22 +696,48 @@ jobs:
             ../../duckdb
           cmake --build . --config Release
 
-      # actions/cache restores the previous generation's archives and vcpkg
-      # only ever adds to them, so without pruning this dir grows monotonically:
-      # ABI-named archives from superseded compilers / vcpkg baselines are never
-      # evicted, and each run's save carries the whole pile forward. Left alone
-      # it eats GitHub's 10 GB per-repo cache budget, at which point LRU starts
-      # silently dropping *other* caches (ccache, DuckDB). Runs before the
-      # post-job save; always() so a failed build still saves a pruned dir.
+      # The restore brings the previous generation's archives and vcpkg only ever adds to them, so without
+      # pruning this dir grows monotonically: ABI-named archives from superseded compilers / vcpkg baselines
+      # are never evicted, and each save carries the whole pile forward. Only past 600 MB (one set is under 300):
+      # an archive's time is when it was built, not last used, so by age alone the set in use went too, every 14 days.
       - name: Prune stale vcpkg binary archives
-        if: always()
         shell: bash
         run: |
           [ -d vcpkg_bincache ] || exit 0
           echo "before: $(du -sh vcpkg_bincache | cut -f1)"
-          find vcpkg_bincache -type f -mtime +14 -delete
-          find vcpkg_bincache -mindepth 1 -type d -empty -delete
+          if [ "$(du -sm vcpkg_bincache | cut -f1)" -gt 600 ]; then
+            find vcpkg_bincache -type f -mtime +14 -delete
+            find vcpkg_bincache -mindepth 1 -type d -empty -delete
+          fi
           echo "after:  $(du -sh vcpkg_bincache | cut -f1)"
+
+      # Each save carries the restored entries on, so main's would grow to max_size a merge at a time: what no build
+      # used in a day goes (a hit renews an entry's time).
+      - name: Drop ccache entries no recent build used
+        run: ccache --evict-older-than 1d
+
+      # Saved once the build succeeded, whatever the tests below do, and on main: every pull request may restore main's
+      # entry, while one it saves is its own alone, ~660 MB of the repository's 10 GB with the archives. An entry a
+      # push from each open pull request pushed main's out (2026-12-25: 11.1 GB, none of main's Linux entries left),
+      # and then every new pull request built cold. A pull request saves its own only where the restore found nothing
+      # for this DuckDB commit (a pin bump, or main's entry gone), or the build added archives to those restored.
+      - name: Save ccache
+        if: >-
+          ${{ github.ref == 'refs/heads/main'
+              || !contains(steps.ccache.outputs.cache-matched-key, steps.duckdb.outputs.commit) }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.ccache
+          key: ccache-${{ matrix.platform.id }}-${{ steps.duckdb.outputs.commit }}-${{ github.sha }}
+
+      - name: Save vcpkg binary packages
+        if: >-
+          ${{ github.ref == 'refs/heads/main'
+              || !endsWith(steps.vcpkg_cache.outputs.cache-matched-key, hashFiles('vcpkg_bincache/**')) }}
+        uses: actions/cache/save@v6
+        with:
+          path: vcpkg_bincache
+          key: vcpkg-bincache-${{ matrix.platform.vcpkg_triplet }}-${{ hashFiles('vcpkg.json') }}-${{ hashFiles('vcpkg_bincache/**') }}
 
       - name: Show ccache stats
         run: ccache -s
@@ -950,6 +972,37 @@ jobs:
             build/release/src/libduckdb.so
             build/release/src/libduckdb.dylib
           if-no-files-found: warn
+
+  # ============================================================================
+  # Main's older cache entries, deleted: each run saves ~400 MB (Linux) and ~520 MB (macOS) under a key of its own.
+  # A job apart, so the one that may delete caches runs none of the build. The newest two of each stay: a pull request
+  # may be restoring the one before the last.
+  # ============================================================================
+  trim-caches:
+    name: Trim main's caches
+    needs: build
+    # Also after a build whose tests failed or ran out of time: its caches were saved by then.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Keep the newest two entries of each
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for prefix in ccache-linux_amd64- ccache-osx_arm64- ccache-backup-oracle- \
+            vcpkg-bincache-x64-linux- vcpkg-bincache-arm64-osx- vcpkg-bincache-backup-oracle- \
+            vcpkg-bincache-codeql-x64-linux-; do
+            gh cache list --repo "$GITHUB_REPOSITORY" --ref refs/heads/main --key "$prefix" \
+              --sort created_at --order desc --limit 100 --json id,key --jq '.[2:][] | "\(.id) \(.key)"' |
+              while read -r id key; do
+                echo "deleting $key"
+                gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || echo "::warning::$key was not deleted"
+              done
+          done
 
   # ============================================================================
   # Smoke Test Job - Load-only test on all platforms
@@ -1420,7 +1473,8 @@ jobs:
       # does that, release.yml's MSVC job rebuilds OpenSSL from scratch on
       # every tag. Adding `|| github.event_name == 'schedule'` here would fix
       # that at the cost of two Windows builds per week on main.
-      # See the linux/macos job for why the primary key carries github.run_id.
+      # The primary key carries github.run_id: actions/cache skips the save on an exact hit, so a stable key would
+      # freeze the cache at its first save.
       - name: Cache vcpkg binary packages
         uses: actions/cache@v6
         with:

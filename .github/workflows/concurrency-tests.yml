@@ -228,14 +228,14 @@ jobs:
       # Caches vcpkg's binary cache (archives), not the install tree -- see
       # ci.yml for why the old vcpkg/installed + vcpkg/packages +
       # vcpkg/buildtrees paths restored cleanly and rebuilt anyway.
-      # Reads the triplet namespace (x64-linux) shared with ci.yml/codeql.yml
+      # Reads the triplet namespace (x64-linux) of ci.yml
       # rather than one scoped to this workflow. A cache written from
       # refs/pull/N/merge can only be restored by re-runs of that same PR; since
       # 2026-12-02 this workflow also runs on a push to main, which writes this
       # namespace on the default branch for every PR to restore. Reading the
-      # triplet namespace as well lets codeql.yml's push-to-main run seed it.
+      # triplet namespace as well lets ci.yml's push-to-main run seed it.
       #
-      # This job runs on ubuntu-latest while ci.yml/codeql.yml pin ubuntu-22.04,
+      # This job runs on ubuntu-latest while ci.yml pins ubuntu-22.04,
       # so its compiler differs and the archives it builds carry a different
       # vcpkg ABI hash. Reading the shared namespace is still worth it (a hit
       # elides the build; a miss just rebuilds -- archives are ABI-named, so a

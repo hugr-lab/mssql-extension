@@ -206,7 +206,7 @@ jobs:
         with:
           path: vcpkg_bincache
           # Triplet-namespaced (shared with ci.yml) + run_id-unique primary key.
-          # See ci.yml's build job for the full reasoning on both.
+          # actions/cache skips the save on an exact hit, so a stable key would freeze the cache at its first save.
           key: vcpkg-bincache-${{ matrix.platform.vcpkg_triplet }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
           restore-keys: |
             vcpkg-bincache-${{ matrix.platform.vcpkg_triplet }}-
