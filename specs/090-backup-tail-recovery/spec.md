@@ -1611,6 +1611,25 @@ log backups (R§8 phase 4 stays out).
     WARNING), refused under `fuzzy := 'error'`, and makes `fuzzy_status` 'unknown' in place of 'recovered', as `mssql_backup_changed_tables`' status.
     Under recovery the recovered state's own doubt decides, not the copy's. *Open:* a doubt met after the open (an index
     listing's, a view definition's rows) is said by the next statement over the cached backup, not by the one that met it.
+  - *Clustered columnstores along a chain* (2026-12-25, with 097; `adr_columnstore_chain`, a table per case, and
+    `adr_columnstore_bulk`, the setting turned on, off and on and loads under BULK_LOGGED): delta stores, delete bitmaps,
+    compressed loads, DDL, the tuple mover and the version cleaner over aborted rows. Two rules came out of it, each a
+    named error before (2022), neither of the columnstore alone. **A LOB page's slots do not move:** a REVERT_ROW with no
+    record empties a LOB fragment's slot as it does a heap's (slots 0, 1, 2 by three records, in that order), where a
+    clustered row's slot goes with it. **An aborted transaction the cleaner has finished with is forgotten:**
+    LOP_FORGET_XACT in context LCX_CTR_XACT_CLEANUP, logged after the records that put its rows back, takes it out of
+    the transactions the recovered state is without. A row still tagged with it is committed (the transaction was rolled
+    back to a savepoint, then committed), and the version store's page its earlier version was on may be gone. A copy
+    read without recovery keeps it, for a page copied before the cleaner came by.
+  - *What the fresh review found* (2026-12-25; `adr_forget`, on 2019, 2022 and 2025): a transaction that ended before
+    the full, its FORGET_XACT the only record the log after it holds, was taken for one open at the log's end and undone
+    whole (a transaction the logs hold nothing but FORGETs of is not open, `LogTransaction::Open`); and with no
+    transaction left to name, the change functions compared a heap's rows by their records again, so rows an aborted
+    transaction had moved, put back in another form, were listed as updates with equal values: by value now wherever the
+    database keeps row versions (`PageStore::RowVersions`). A system table left as copied beside a forgotten transaction
+    is a doubt, said as the others are.
+  - *Checked.* Both columnstore chains and `adr_forget`, every version against `RESTORE` and every pair by
+    `compare_feed.py`, on 2019, 2022 and 2025.
 
   - *A row read twice* (2026-12-25, found by the oracle lane on 2019: `adr_chain`'s `dbo.hr`, 1,262 rows for 1,260 at
     versions 7 and 8). A copy a moved row had left was read beside the row: 085's `research/adr/README.md`, *A live

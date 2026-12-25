@@ -2805,15 +2805,18 @@ private:
 			// The row's committed version, whole; none: the row removed (an aborted insert's).
 			need(!els.empty(), "a row put back with no record");
 			need(els[0].length <= MAX_RECORD_BYTES, "a record longer than a page");
-			if (els[0].length && p.slots.size() <= s && u.kind == RecoveryUnit::Kind::Heap && s < RECOVERED_MAX_SLOTS) {
-				p.slots.resize(s + 1);	// a heap's slot past the page's last one
+			// A heap's and a LOB unit's slot numbers are their rows' places (a LOB fragment is pointed at by its slot):
+			// none moves. Measured on 2022 for the LOB pages: slots 0, 1, 2 emptied by one record each, in that order.
+			const bool places = u.kind != RecoveryUnit::Kind::Clustered;
+			if (els[0].length && p.slots.size() <= s && places && s < RECOVERED_MAX_SLOTS) {
+				p.slots.resize(s + 1);	// a slot past the page's last one
 			}
 			need(s < p.slots.size(), "a row put back past the page's slots");
 			// A PAGE rowset's in ROW form (byte 61 zero, as an insert's says), which its state is held in (D8).
 			need(!u.paged || (r.fixed_length >= 62 && r.bytes[61] == 0), "a row put back in a form not known");
 			if (els[0].length) {
 				p.slots[s] = Bytes(els[0]);
-			} else if (u.kind == RecoveryUnit::Kind::Heap) {
+			} else if (places) {
 				p.slots[s].clear();
 			} else {
 				p.slots.erase(p.slots.begin() + static_cast<std::ptrdiff_t>(s));  // its slot with it (097, 2022)
@@ -2824,7 +2827,7 @@ private:
 			// Measured on 2019, 2022 and 2025 over uncompressed, ROW and PAGE rows, delete bitmaps and delta stores:
 			// one element, or five, whose first three are bitmaps of slots as they were before the record -- rows whose
 			// versions are dropped, ghosts of aborted deletes made rows again, rows of aborted inserts removed with
-			// their slots (never met on a heap, where whether the slot's two bytes count is not known).
+			// their slots (never met on a heap or a LOB page, where whether the slot's two bytes count is not known).
 			need(r.fixed_length >= 56, "a cleanup of versions too short");
 			need(els.size() == 1 || els.size() == 5, "a cleanup of versions of a form not known");
 			const uint32_t freed = U32(r.bytes + 48), rows = U32(r.bytes + 52);
@@ -2857,14 +2860,15 @@ private:
 				}
 			}
 			for (size_t k = removed.size(); k-- > 0;) {
-				if (u.kind == RecoveryUnit::Kind::Heap) {
-					p.slots[removed[k]].clear();  // a heap's slot numbers are its rows' places: none moves
+				if (u.kind != RecoveryUnit::Kind::Clustered) {
+					p.slots[removed[k]].clear();  // its slot number is the row's place (REVERT_ROW): none moves
 				} else {
 					p.slots.erase(p.slots.begin() + static_cast<std::ptrdiff_t>(removed[k]));
 				}
 			}
 			// The bytes of a PAGE row are of its stored form, which is not held here (D8).
-			const bool counted = bytes + slots_freed == freed || (u.kind == RecoveryUnit::Kind::Heap && bytes == freed);
+			const bool counted =
+				bytes + slots_freed == freed || (u.kind != RecoveryUnit::Kind::Clustered && bytes == freed);
 			if (met != rows || (!counted && !(u.paged && !p.ci.empty()))) {
 				throw FormatError("a cleanup of versions off " + std::to_string(rows) + " rows, " +
 								  std::to_string(freed) + " bytes, that frees " + std::to_string(bytes + slots_freed) +

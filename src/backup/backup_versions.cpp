@@ -219,6 +219,11 @@ void UndoneTransactions::Merge(const UndoneTransactions &other) {
 	}
 }
 
+void UndoneTransactions::Forget(uint64_t transaction) {
+	whole_.erase(transaction);
+	nested_.erase(transaction);
+}
+
 bool UndoneTransactions::Undone(uint64_t transaction, uint32_t nested) const {
 	if (whole_.count(transaction)) {
 		return true;

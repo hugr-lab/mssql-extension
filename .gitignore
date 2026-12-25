@@ -44,7 +44,7 @@ Thumbs.db
 *.log
 *.bak
 # The committed backup samples (spec 085 task 10): synthetic, made on a clean instance by
-# test/data/backup/generate.sh (switch_in/, lob_changes/, open_tail/, history_break/, lake_identity/, lake_ddl/, lake_partitions/, lake_modes/, lake_history/, lake_keys/, bulk_logged/, clr/, clr_types/, sparse/, tail_window/, ddl_window/, undo_window/, columnstore_window/, variant/, datetime2/, vector/, json/, xml/, filestream/, qat/, columnstore/, undo_keys/, row_window/, page_window/, xml_window/, chain/, chain_bulk/, chain_open_ddl/, chain_tombstones/, chain_savepoint/, bulk_rows/, sets/, keys/, stripe_tail/, stripe_trunc/, init_over/, diff_base/, torn_page/, torn_page_tde/, partial/, partial_parts/, partial_parts_tde/, partial_fork/, tde_regenerate/, tde_2017/, boot_change/, added_files/, added_reused/, added_mem/, tde_tail/, moves/, chain_fulls/, chain_shapes/, chain_damaged/, versioned_chain/, iam_moves/, vardecimal/, xml_compression/, table_kinds/, adr/, adr_versions/, adr_on/, adr_moved_twice/, adr_columnstore/, always_encrypted/, in_memory/, in_memory_alter/, in_memory_cci/, in_memory_chain/ and encryption/ too, databases of their own). No other .bak
+# test/data/backup/generate.sh (switch_in/, lob_changes/, open_tail/, history_break/, lake_identity/, lake_ddl/, lake_partitions/, lake_modes/, lake_history/, lake_keys/, bulk_logged/, clr/, clr_types/, sparse/, tail_window/, ddl_window/, undo_window/, columnstore_window/, variant/, datetime2/, vector/, json/, xml/, filestream/, qat/, columnstore/, undo_keys/, row_window/, page_window/, xml_window/, chain/, chain_bulk/, chain_open_ddl/, chain_tombstones/, chain_savepoint/, bulk_rows/, sets/, keys/, stripe_tail/, stripe_trunc/, init_over/, diff_base/, torn_page/, torn_page_tde/, partial/, partial_parts/, partial_parts_tde/, partial_fork/, tde_regenerate/, tde_2017/, boot_change/, added_files/, added_reused/, added_mem/, tde_tail/, moves/, chain_fulls/, chain_shapes/, chain_damaged/, versioned_chain/, iam_moves/, vardecimal/, xml_compression/, table_kinds/, adr/, adr_versions/, adr_on/, adr_moved_twice/, adr_columnstore/, adr_columnstore_log/, adr_forget/, always_encrypted/, in_memory/, in_memory_alter/, in_memory_cci/, in_memory_chain/ and encryption/ too, databases of their own). No other .bak
 # is ever committed (spec 085 T4).
 !test/data/backup/*.bak
 !test/data/backup/switch_in/*.bak
@@ -97,6 +97,8 @@ Thumbs.db
 !test/data/backup/adr_on/*.bak
 !test/data/backup/adr_moved_twice/*.bak
 !test/data/backup/adr_columnstore/*.bak
+!test/data/backup/adr_columnstore_log/*.bak
+!test/data/backup/adr_forget/*.bak
 !test/data/backup/always_encrypted/*.bak
 !test/data/backup/always_encrypted/2017/*.bak
 !test/data/backup/always_encrypted/client/*.bak

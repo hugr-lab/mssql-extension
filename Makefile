@@ -1747,6 +1747,8 @@ test-backup-golden:
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/adr_on
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/adr_moved_twice
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/adr_columnstore
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/adr_columnstore_log
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/adr_forget
 	python3 -I $(PROJ_DIR)test/backup/compare_catalog.py --duckdb build/release/duckdb --min-fields 1000 $(PROJ_DIR)test/data/backup/adr
 	python3 -I $(PROJ_DIR)test/backup/compare_catalog.py --duckdb build/release/duckdb --min-fields 1000 $(PROJ_DIR)test/data/backup/adr_columnstore
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/always_encrypted

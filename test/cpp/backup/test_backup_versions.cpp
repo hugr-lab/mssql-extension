@@ -531,6 +531,24 @@ void Lists() {
 	Check(late.Undone().Undone(0x510, 7), "an abort left to the version store");
 	late.Take(Log(0x82, 0, 0x44b, abort));
 	Check(!late.Undone().Names(0x44b), "one undone on its pages is none");
+	Check(late.Forgotten().empty(), "none forgotten yet");
+	const auto forget = Hex("0000240000000000000000000000000010050000000085240000000000000000000000002f000000");
+	late.Take(Log(0x85, 0x25, 0x510, forget));
+	Check(late.Forgotten().empty(), "one about to be undone on its pages is not forgotten");
+	late.Take(Log(0x85, 0x24, 0x510, forget));
+	late.Take(Log(0x85, 0x24, 0x44c, forget));
+	Check(late.Forgotten().size() == 2 && late.Undone().Undone(0x510, 7) && late.Undone().Undone(0x44c, 4),
+		  "two the cleaner is done with, still named for a page copied before");
+	AbortedTransactions again;
+	again.Take(Log(0x85, 0x24, 0x44c, forget));
+	again.Take(Log(0xF4, 0, 0x44c, savepoint));
+	Check(again.Forgotten().empty() && again.Undone().Undone(0x44c, 4), "undone after it was forgotten: undone");
+	UndoneTransactions after = late.Undone();
+	after.Add(0x600);
+	for (uint64_t t : late.Forgotten()) {
+		after.Forget(t);
+	}
+	Check(!after.Names(0x510) && !after.Names(0x44c) && after.Undone(0x600, 1), "whole and nested ones forgotten");
 	AbortedTransactions bare;
 	auto cut = List(0x16, {});
 	cut.resize(24);

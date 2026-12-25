@@ -1,0 +1,70 @@
+# name: test/sql/backup/mssql_backup_adr_forget.test
+# description: a transaction the log after a full names by its LOP_FORGET_XACT alone (accelerated database recovery) is not one open at the log's end, and a heap's rows put back by the version cleaner are no change
+# group: [mssql]
+#
+# test/backup/gen/adr_forget.sql (the committed sample, SQL Server 2025), whose rows the script says; compared with
+# RESTORE version by version on 2019, 2022 and 2025 in the oracle lane. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '16GB';
+
+statement ok
+ATTACH 'test/data/backup/adr_forget/af_*.[bt][ar][kn]' AS h (TYPE mssql_backup, history true, recovery true, fuzzy 'error');
+
+query II
+SELECT snapshot_id, backup_type FROM h.snapshots() ORDER BY snapshot_id;
+----
+1	full
+2	log
+3	full
+4	log
+5	differential
+
+# The cleaner's log backup holds one record of each transaction, whose BEGIN and end are before the full
+query II
+SELECT count(DISTINCT transaction_id), count(*) FROM mssql_backup_transaction_records('test/data/backup/adr_forget/af_log2.trn') WHERE transaction_id IN (SELECT transaction_id FROM mssql_backup_transaction_records('test/data/backup/adr_forget/af_log2.trn') WHERE operation = 'LOP_FORGET_XACT');
+----
+2	2
+
+# The committed transaction's rows, its part rolled back to a savepoint not among them: before the cleaner (2, 3), after
+# it by the log alone (4) and as pages copied (5)
+query IIIII
+SELECT 1, count(*), sum(v), count(*) FILTER (s = 'kept'), count(*) FILTER (s = 'undone') FROM h.dbo.sp_com AT (VERSION => 1)
+UNION ALL
+SELECT 2, count(*), sum(v), count(*) FILTER (s = 'kept'), count(*) FILTER (s = 'undone') FROM h.dbo.sp_com AT (VERSION => 2)
+UNION ALL
+SELECT 3, count(*), sum(v), count(*) FILTER (s = 'kept'), count(*) FILTER (s = 'undone') FROM h.dbo.sp_com AT (VERSION => 3)
+UNION ALL
+SELECT 4, count(*), sum(v), count(*) FILTER (s = 'kept'), count(*) FILTER (s = 'undone') FROM h.dbo.sp_com AT (VERSION => 4)
+UNION ALL
+SELECT 5, count(*), sum(v), count(*) FILTER (s = 'kept'), count(*) FILTER (s = 'undone') FROM h.dbo.sp_com AT (VERSION => 5)
+ORDER BY 1;
+----
+1	3000	3000	0	0
+2	3500	19670	500	0
+3	3500	19670	500	0
+4	3500	19670	500	0
+5	3500	19670	500	0
+
+query IIII
+SELECT count(*), sum(v), min(length(s)), max(length(s)) FROM h.dbo.heap_mv AT (VERSION => 4);
+----
+3000	3000	200	200
+
+# The rows the aborted transaction moved are the same rows, before the cleaner and after
+query III
+SELECT (SELECT count(*) FROM mssql_backup_table_changes('h', 'dbo', 'heap_mv', start_version := 1, end_version := 2)),
+       (SELECT count(*) FROM mssql_backup_table_changes('h', 'dbo', 'heap_mv', start_version := 1, end_version := 4)),
+       (SELECT count(*) FROM mssql_backup_table_changes('h', 'dbo', 'heap_mv', start_version := 3, end_version := 5));
+----
+0	0	0
+
+query I
+SELECT count(*) FROM mssql_backup_table_changes('h', 'dbo', 'sp_com', start_version := 2, end_version := 5);
+----
+0
+
+statement ok
+DETACH h;

@@ -463,6 +463,28 @@ int main() {
 		Check(m.transactions.at(8).Open() && m.transactions.at(8).begin.block == 11, "one left open stays open");
 		Check(m.formats.at(42).unit == 200, "a page's layout is the later file's");
 
+		// A transaction the logs hold nothing but a FORGET_XACT of ended before them; one with another record is open.
+		LogMapBuilder builder(Lsn{9, 1, 1});
+		auto add = [&](uint8_t op, uint64_t transaction, uint32_t block) {
+			LogRecord r;
+			const uint8_t bytes[64] = {0};
+			r.lsn = Lsn{3, block, 1};
+			r.op = op;
+			r.transaction = transaction;
+			r.bytes = bytes;
+			r.length = sizeof(bytes);
+			r.fixed_length = 24;
+			builder.Add(r);
+		};
+		add(log_op::FORGET_XACT, 20, 1);
+		add(log_op::MODIFY_ROW, 21, 2);
+		add(log_op::FORGET_XACT, 21, 3);
+		const LogMap forgets = builder.Finish(LogRuns());
+		const LogMap twice = MergeChainMaps({&forgets, &forgets});
+		Check(!forgets.transactions.at(20).Open() && forgets.transactions.at(21).Open() &&
+				  !twice.transactions.at(20).Open() && twice.transactions.at(21).Open(),
+			  "a transaction only forgotten is not open");
+
 		// PageSketch::Merge: a union (review of #814: a page changed in several files counted once) -- exact while few,
 		// the sketch's estimate past them.
 		PageSketch small_a, small_b, large_a, large_b;
