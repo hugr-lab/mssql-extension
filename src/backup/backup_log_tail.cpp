@@ -130,6 +130,7 @@ const CodeName OPERATION_NAMES[] = {
 	{0xb0, "LOP_CREATE_ALLOCCHAIN"},
 	{0xd3, "LOP_SHRINK_NOOP"},			// met on 2017 - 2025 (backup_options: the first log backup of a new database)
 	{0xd6, "LOP_BULK_EXT_ALLOCATION"},	// met on 2017, 2022, 2025 (tail_window: rollback_grown)
+	{0xdc, "LOP_RANGE_INSERT"},			// met on 2022 (added_reused; fn_dump_dblog names it)
 	{0xdd, "LOP_INVALIDATE_CACHE"},		// met on 2025 (tail_window: DDL)
 	{0xdf, "LOP_CSI_ROWGROUP"},			// met on 2019 - 2025 (columnstore_window: a rowgroup's state changed)
 	{0xe1, "LOP_CSI_DBMP_INVALIDATION"},
@@ -237,9 +238,12 @@ bool NamesNoPage(uint8_t op) {
 	case 0x83:	// LOP_PREP_XACT
 	case 0x84:	// LOP_MARK_SAVEPOINT
 	case 0x85:	// LOP_FORGET_XACT
+	case 0x86:	// LOP_CREATE_FILE
+	case 0x87:	// LOP_DROP_FILE
 	case log_op::HOBT_DDL:
 	case 0x8c:	// LOP_HOBT_DELTA
 	case 0x8d:	// LOP_LOCK_XACT
+	case 0x8e:	// LOP_CREATE_STREAMFILE
 	case 0x92:	// LOP_MODIFY_STREAMFILE_HDR
 	case 0x95:	// LOP_COPY_VERSION_INFO
 	case 0x96:	// LOP_BEGIN_CKPT
@@ -249,6 +253,7 @@ bool NamesNoPage(uint8_t op) {
 	case 0xb0:	// LOP_CREATE_ALLOCCHAIN
 	case 0xd3:	// LOP_SHRINK_NOOP
 	case 0xd6:	// LOP_BULK_EXT_ALLOCATION
+	case 0xdc:	// LOP_RANGE_INSERT
 	case 0xdd:	// LOP_INVALIDATE_CACHE
 	case 0xdf:	// LOP_CSI_ROWGROUP
 	case 0xe1:	// LOP_CSI_DBMP_INVALIDATION
