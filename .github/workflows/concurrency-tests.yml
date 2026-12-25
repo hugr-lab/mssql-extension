@@ -43,6 +43,7 @@ on:
       - 'src/catalog/mssql_transaction.cpp'
       - 'src/include/catalog/mssql_transaction.hpp'
       - '.github/workflows/concurrency-tests.yml'
+      - 'scripts/ci/r2_cache.sh'
       # Spec 087 D11-D14: the computed-key test (test-backup-computed-key) runs in this workflow (review of #692).
       - 'src/backup/**'
       - 'src/include/backup/**'
@@ -56,9 +57,9 @@ on:
       # The debug lane's catalog files (ROWID_DEBUG_TESTS in the Makefile).
       - 'test/sql/catalog/bulk_load_keys.test'
       - 'test/sql/catalog/native_types_setting_change.test'
-  # Also on a push to main, with the same paths (owner, 2026-12-02): its ccache and vcpkg archives are then saved on
-  # the default branch, which every pull request may restore -- a cache saved by a pull request is that pull
-  # request's alone, so each one's first run built cold (measured on #709: a cold debug build 31-38 min). It also
+  # Also on a push to main, with the same paths (owner, 2026-12-02): its ccache (in R2) and its vcpkg archives (on
+  # the default branch) are then there for every pull request to restore -- without them each one's first run
+  # built cold (measured on #709: a cold debug build 31-38 min). It also
   # runs the stress suite on main after a merge. Its paths are pull_request's: keep the two lists equal.
   push:
     branches: [main]
@@ -91,6 +92,7 @@ on:
       - 'src/catalog/mssql_transaction.cpp'
       - 'src/include/catalog/mssql_transaction.hpp'
       - '.github/workflows/concurrency-tests.yml'
+      - 'scripts/ci/r2_cache.sh'
       # Spec 087 D11-D14: the computed-key test (test-backup-computed-key) runs in this workflow (review of #692).
       - 'src/backup/**'
       - 'src/include/backup/**'
@@ -116,10 +118,8 @@ jobs:
   concurrency-tests:
     name: Concurrency stress
     runs-on: ubuntu-latest
-    # actions: write -- main's run deletes its previous ccache entry after saving its own (Keep one main ccache).
     permissions:
       contents: read
-      actions: write
     # A cold debug build (no ccache hit: a new DuckDB pin, or a change to a
     # widely included header) takes 36-46 min on its own; the tests after it
     # ~20-30. At 45 the job timed out building the transaction-pin test
@@ -197,17 +197,19 @@ jobs:
           echo "After:"
           free -h
 
-      # Restored here, saved right after the build (below) rather than at the
-      # job's end: actions/cache saves only when the job succeeds, so a test
-      # failure or a timeout would throw away the build's ccache, and the next
-      # run would be cold again (#399).
+      # In R2, not in the Actions cache: ~2 GB, a fifth of the repository's 10 GB, and past them GitHub evicts what
+      # the other jobs use. Restored here, saved right after the build (below) rather than at the job's end, so a
+      # test failure or a timeout does not throw away the build's ccache (#399). A pull request from a fork gets no
+      # credentials and builds cold.
       - name: Restore ccache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.ccache
-          key: ccache-concurrency-${{ github.sha }}
-          restore-keys: |
-            ccache-concurrency-
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          MSSQL_R2_ACCESS_KEY: ${{ secrets.MSSQL_R2_ACCESS_KEY }}
+          MSSQL_R2_ACCESS_SECRET_KEY: ${{ secrets.MSSQL_R2_ACCESS_SECRET_KEY }}
+          MSSQL_R2_URL: ${{ secrets.MSSQL_R2_URL }}
+          R2_CACHE_BUCKET: mssql-extension-ci-cache
+        run: scripts/ci/r2_cache.sh restore ccache-concurrency "$HOME/.ccache"
 
       - name: Configure ccache
         run: |
@@ -262,6 +264,7 @@ jobs:
         run: make vcpkg-setup
 
       - name: Build extension (Debug — enables ASan/UBSan via DuckDB CMake)
+        id: build
         env:
           CMAKE_C_COMPILER_LAUNCHER: ccache
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
@@ -286,34 +289,26 @@ jobs:
           trap 'kill "$monitor" 2>/dev/null || true' EXIT
           make debug
 
-      # Saved on main only (review of #713): an entry is ~1.2 GB and the repository's Actions cache is about full, so
-      # one a commit would evict the vcpkg archives, the release ccaches and CodeQL's. A pull request restores main's
-      # (restore-keys above) and builds its own changes on each push.
-      - name: Save ccache
-        id: save_ccache
-        if: always() && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.ccache
-          key: ccache-concurrency-${{ github.sha }}
+      # Both after a build that went to its end, whatever the tests below do: after one that stopped early the
+      # eviction would drop what it had not come to, and the save put the rest over the whole cache.
+      # What no build used in a day goes (a hit renews an entry's time), or main's grows to max_size a merge at a time.
+      - name: Drop ccache entries no recent build used
+        continue-on-error: true
+        timeout-minutes: 10
+        if: steps.build.outcome == 'success' && github.ref == 'refs/heads/main'
+        run: ccache --evict-older-than 1d
 
-      # One entry for main: the previous ones deleted once this one is listed. actions/cache/save reports a save it
-      # could not make (the key not reserved, an upload error) as a warning and succeeds, so the step deletes nothing
-      # unless the entry it keeps is there (review of #713: else main was left with none).
-      - name: Keep one main ccache
-        if: always() && steps.save_ccache.outcome == 'success'
+      # On main only, over the one object there is: every pull request restores it and builds its own changes.
+      - name: Save ccache
+        continue-on-error: true
+        timeout-minutes: 10
+        if: steps.build.outcome == 'success' && github.ref == 'refs/heads/main'
         env:
-          GH_TOKEN: ${{ github.token }}
-          KEEP: ccache-concurrency-${{ github.sha }}
-        run: |
-          listed="$(gh cache list --repo "$GITHUB_REPOSITORY" --ref refs/heads/main --key ccache-concurrency- \
-            --limit 100 --json id,key)"
-          if ! jq -e '.[] | select(.key == env.KEEP)' <<<"$listed" >/dev/null; then
-            echo "::warning::$KEEP is not in main's cache list (not saved): no entry deleted"
-            exit 0
-          fi
-          jq -r '.[] | select(.key != env.KEEP) | .id' <<<"$listed" |
-            while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY"; done
+          MSSQL_R2_ACCESS_KEY: ${{ secrets.MSSQL_R2_ACCESS_KEY }}
+          MSSQL_R2_ACCESS_SECRET_KEY: ${{ secrets.MSSQL_R2_ACCESS_SECRET_KEY }}
+          MSSQL_R2_URL: ${{ secrets.MSSQL_R2_URL }}
+          R2_CACHE_BUCKET: mssql-extension-ci-cache
+        run: scripts/ci/r2_cache.sh save ccache-concurrency "$HOME/.ccache"
 
       # See ci.yml's build job for why the binary cache needs pruning.
       - name: Prune stale vcpkg binary archives
