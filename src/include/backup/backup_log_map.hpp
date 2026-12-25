@@ -27,7 +27,7 @@ namespace backup {
 struct LogTransaction {
 	//! Its BEGIN_XACT; zero when the tail holds none (begun before it).
 	Lsn begin;
-	//! Its COMMIT_XACT or ABORT_XACT; zero when it is open at the tail's end.
+	//! Its COMMIT_XACT or ABORT_XACT; zero when the tail holds none.
 	Lsn end;
 	bool committed = false;
 	//! A page split's system transaction (BEGIN_XACT named SplitPage): its inserts move rows.
@@ -41,9 +41,13 @@ struct LogTransaction {
 	//! Its newest record, and how many it wrote.
 	Lsn last;
 	uint64_t records = 0;
+	//! Those of them that are FORGET_XACT (accelerated database recovery).
+	uint64_t forgets = 0;
 
+	//! With no end in the tail. Not one the tail only forgets: it ended before the tail, the version cleaner done with
+	//! it since (measured on 2019, 2022, 2025: a full taken between its commit and the cleaner).
 	bool Open() const {
-		return end.IsZero();
+		return end.IsZero() && !(forgets && forgets == records);
 	}
 };
 
