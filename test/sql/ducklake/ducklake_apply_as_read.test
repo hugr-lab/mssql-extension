@@ -497,8 +497,8 @@ true	10
 statement ok
 DETACH lake;
 
-# A table read as it is has its copy's columns: one the tail added is not there yet, and a rule of retain on it keeps every
-# deleted row meanwhile rather than fail the step
+# A table read as it is has its copy's columns: one the tail added is not there yet. A rule of retain is checked against the
+# columns the listing has, that one among them, before anything is applied: c is an int
 
 statement ok
 COPY (FROM damaged('test/data/backup/ddl_window/ddl_window_full.bak', 70000000012000003)) TO '{TEST_DIR}/dw.bak' (FORMAT blob);
@@ -509,15 +509,20 @@ ATTACH '{TEST_DIR}/dw.bak' AS dw (TYPE mssql_backup, history true, recovery true
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/ar11.ducklake' AS lake (DATA_PATH '{TEST_DIR}/ar11/');
 
-query II
+statement error
 SELECT version, len(tables_skipped) FROM mssql_backup_apply('dw', 'lake', tables := ['dbo.added_null'], unrecoverable := 'as_read', retain := MAP {'dbo.added_null': {'column': 'c', 'older_than': INTERVAL 1 YEAR}});
+----
+retain judges table dbo.added_null by column c, which is int, not a date or a time stamp
+
+query II
+SELECT version, len(tables_skipped) FROM mssql_backup_apply('dw', 'lake', tables := ['dbo.added_null'], unrecoverable := 'as_read', modes := MAP {'dbo.added_null': 'accumulate'});
 ----
 1	0
 
 query II
 SELECT as_read, mode FROM mssql_backup_import_status('lake');
 ----
-true	retain
+true	accumulate
 
 query II
 SELECT (SELECT list_transform(columns, lambda c: c.name) FROM mssql_backup_tables('dw') WHERE table_name = 'added_null'), (SELECT list(column_name ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'lake' AND table_name = 'added_null');

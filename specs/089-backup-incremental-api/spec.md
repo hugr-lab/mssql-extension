@@ -997,6 +997,9 @@ beforehand, and its deleted rows are lost without a word. A computed column that
 - A table loaded ahead of its step holds no kept row, so it goes by the rule of the call that applies the step: one a call
   cut short gave, and did not record, is not carried on. Where it lags at that step, the
   rule is written to its row then.
+- A `retain` rule by name whose column its table has as a date neither in the lake nor at a version the call goes over is
+  refused before anything is applied: a step that skips the table, or has it not yet, would record the rule, no news then
+  to the version that moves or loads it.
 - `sorting` and `partitioning` take names alone: a layout names a table's columns.
 - The 58 schema changes are the fixture `lake_changes` (`LAKE_CHAIN`), not committed. Each version equals RESTORE but for
   `c05.x`, the computed column (`compare_apply.py`'s `NOT_STORED`).

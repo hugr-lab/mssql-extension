@@ -1963,9 +1963,11 @@ std::string ModeWarning(const std::string &name, const TableMode &mode, bool eac
 
 //! A name in `modes` / `retain` that is no table's, or a pattern no table's name matches, is refused: mistyped, its
 //! table would mirror the deletes. So is a pattern's new `retain` rule by a column no table it matches has as a date:
-//! every one would keep all its rows. The tables are the registry's and those of the versions the call goes over: the
-//! first and the last, then, for a key none of them fits, the ones between. `held`: with no step, the version whose
-//! tables `schema_only` makes, for it records the keys all the same.
+//! every one would keep all its rows. And so is a name's, by a column its table has as a date neither in the lake nor
+//! at a version read here, before any commit records the rule: it were no news to the step that moves or loads the
+//! table (SettleRetain), if this one skips it or the source has it only later. The tables are the registry's and those
+//! of the versions the call goes over: the first and the last, then, for a key none of them fits, the ones between.
+//! `held`: with no step, the version whose tables `schema_only` makes, for it records the keys all the same.
 void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplyState &state,
 					   const std::vector<PlannedStep> &steps, const TableScope &scope,
 					   const std::vector<RegisteredTable> &registered, const SourceVersion *held = nullptr) {
@@ -1975,10 +1977,38 @@ void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplySt
 	// Each table's name, and its columns that hold dates at a version the call applies: one the source has dropped, or
 	// a version passed over had, judges nothing.
 	std::map<std::string, std::set<std::string>> tables;
+	// The tables that had each name, and every column one has in the lake or had at a version read, whatever its name
+	// then: a rule by name follows its table through a rename (RuleOf).
+	std::map<std::string, std::set<int32_t>> named;
+	std::map<int32_t, std::map<std::string, std::string>> types;
+	auto add = [&](int32_t object_id, const std::string &column, const std::string &type) {
+		auto &was = types[object_id].emplace(column, type).first->second;
+		was = type.empty() ? type : was;
+	};
 	for (const auto &r : registered) {
-		tables[StringUtil::Lower(QualifiedName(r.schema_name, r.table_name))];
+		const auto name = StringUtil::Lower(QualifiedName(r.schema_name, r.table_name));
+		tables[name];
+		named[name].insert(r.object_id);
+		for (const auto &c : r.columns) {
+			add(r.object_id, StringUtil::Lower(c.duckdb_name), HoldsDates(c.lake_type) ? std::string() : c.sql_type);
+		}
 	}
 	using NamedTable = std::pair<const std::string, std::set<std::string>>;
+	// Of the tables of a name, the type of a column: null where none has it, empty where one has it as a date.
+	auto type_of = [&](const std::string &name, const std::string &column) {
+		const std::string *type = nullptr;
+		auto ids = named.find(name);
+		if (ids == named.end()) {
+			return type;
+		}
+		for (const auto id : ids->second) {
+			auto found = types[id].find(column);
+			if (found != types[id].end() && (!type || found->second.empty())) {
+				type = &found->second;
+			}
+		}
+		return type;
+	};
 	auto known = [&](const std::string &key) {
 		// A key recorded was some table's when it was given; it is no name a pattern may match.
 		return tables.count(key) > 0 || state.registry.rules.count(key) > 0 ||
@@ -1987,15 +2017,24 @@ void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplySt
 						   [&](const NamedTable &table) { return MatchesName(key, table.first); });
 	};
 	const auto rules = RulesOf(bind, state.registry);
-	auto undated = [&]() -> const std::string * {
+	// `all_read`: no version is left where a table of the name may be.
+	auto undated = [&](bool all_read) -> const std::string * {
 		for (const auto &m : bind.modes) {
 			const auto &rule = rules.at(m.first);
 			auto recorded = state.registry.rules.find(m.first);
-			if (!IsNamePattern(m.first) || rule.mode != "retain" ||
+			if (rule.mode != "retain" || rule.column.empty() ||
 				(recorded != state.registry.rules.end() && recorded->second.IsSame(rule))) {
 				continue;
 			}
 			const auto column = StringUtil::Lower(rule.column);
+			if (!IsNamePattern(m.first)) {
+				// A name no table has any more was some table's when it was given: it judges none.
+				const auto *type = type_of(m.first, column);
+				if ((all_read && !named.count(m.first)) || (type && type->empty())) {
+					continue;
+				}
+				return &m.first;
+			}
 			if (std::none_of(tables.begin(), tables.end(), [&](const NamedTable &table) {
 					return MatchesName(m.first, table.first) && table.second.count(column) > 0;
 				})) {
@@ -2032,11 +2071,15 @@ void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplySt
 	}
 	std::set<int64_t> read;
 	for (const auto &v : versions) {
-		if ((check() || (v.second && undated())) && read.insert(v.first).second) {
-			for (const auto &there : SourceDateColumns(session, bind.source, v.first, scope)) {
-				auto &dates = tables[there.first];
-				if (v.second) {
-					dates.insert(there.second.begin(), there.second.end());
+		if ((check() || (v.second && undated(false))) && read.insert(v.first).second) {
+			for (const auto &there : SourceColumnTypes(session, bind.source, v.first, scope)) {
+				auto &dates = tables[there.name];
+				named[there.name].insert(there.object_id);
+				for (const auto &c : there.types) {
+					add(there.object_id, c.first, c.second);
+					if (v.second && c.second.empty()) {
+						dates.insert(c.first);
+					}
 				}
 			}
 		}
@@ -2048,7 +2091,12 @@ void RequireModeTables(ApplySession &session, const ApplyBindData &bind, ApplySt
 			"(schema.table, or a pattern of such names)",
 			APPLY, *unknown);
 	}
-	const auto *no_dates = undated();
+	const auto *no_dates = undated(true);
+	if (no_dates && !IsNamePattern(*no_dates)) {
+		const auto &column = rules.at(*no_dates).column;
+		const auto *type = type_of(*no_dates, StringUtil::Lower(column));
+		throw InvalidInputException("%s: %s", APPLY, NoRetainColumn(*no_dates, column, type ? *type : std::string()));
+	}
 	if (no_dates) {
 		throw InvalidInputException(
 			"%s: retain judges the tables of the pattern %s by column %s, and none of them has a date or a time stamp "
@@ -2978,20 +3026,8 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 				}
 				return dates;
 			};
-			if (m.rule.news && !m.rule.by_pattern && m.mode.mode == "retain" && !m.rule.entry->column.empty() &&
-				!has_dates(m.rule.entry->column)) {
-				// Mistyped, as SettleRetain refuses it with the version that moves the table: not recorded, else it
-				// were no news then. A row a call cut short gave its rule judges by none meanwhile.
-				work.rules_not_applied.insert(m.rule.key);
-				if (m.rule.anew && r.mode.mode == "retain") {
-					lags.mode.retain_column.clear();
-					body.push_back({SetModeSql(bind.lake, m.registry_id, lags.mode), ""});
-				}
-				work.skipped.back().second +=
-					"; it has no date column " + m.rule.entry->column + " for retain: the rule given is not recorded";
-			} else if (m.rule.by_pattern && LosesRetainColumn(m.rule, m.registered, m.mode, m.at_q->columns) &&
-					   (m.at_q->unreadable.empty() ||
-						LosesRetainColumn(m.rule, m.registered, m.mode, m.registered.columns))) {
+			if (m.rule.by_pattern && LosesRetainColumn(m.rule, m.registered, m.mode, m.at_q->columns) &&
+				(m.at_q->unreadable.empty() || LosesRetainColumn(m.rule, m.registered, m.mode, m.registered.columns))) {
 				// The pattern is recorded now, no news to the step that moves the table: the column it judged by goes
 				// from its row here, else that step would purge by it.
 				lags.mode = m.mode;

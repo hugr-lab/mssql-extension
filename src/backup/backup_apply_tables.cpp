@@ -720,24 +720,25 @@ bool HoldsDates(const std::string &type) {
 	return type == "DATE" || StringUtil::StartsWith(type, "TIMESTAMP");
 }
 
-std::map<std::string, std::set<std::string>> SourceDateColumns(ApplySession &session, const std::string &source,
-															   int64_t version, const TableScope &scope) {
-	std::map<std::string, std::set<std::string>> tables;
-	for (const auto &row :
-		 session.Query("SELECT schema_name || '.' || table_name, list_transform(list_filter(columns, lambda c: "
-					   "c.decodable), lambda c: [c.duckdb_name, c.duckdb_type]) FROM mssql_backup_tables(" +
-					   Str(source) + ", version := " + std::to_string(version) +
-					   ", recovery := true) WHERE type = 'U' AND NOT is_ms_shipped AND " + ScopeFilter(scope))) {
-		auto &dates = tables[StringUtil::Lower(Text(row[0]))];
-		if (row[1].IsNull()) {
-			continue;
-		}
-		for (const auto &c : ListValue::GetChildren(row[1])) {
-			const auto &column = ListValue::GetChildren(c);
-			if (HoldsDates(Text(column[1]))) {
-				dates.insert(StringUtil::Lower(Text(column[0])));
+std::vector<ColumnTypes> SourceColumnTypes(ApplySession &session, const std::string &source, int64_t version,
+										   const TableScope &scope) {
+	std::vector<ColumnTypes> tables;
+	for (const auto &row : session.Query(
+			 "SELECT object_id, schema_name || '.' || table_name, list_transform(list_filter(columns, lambda c: "
+			 "c.decodable), lambda c: [c.duckdb_name, c.duckdb_type, c.sql_type]) FROM mssql_backup_tables(" +
+			 Str(source) + ", version := " + std::to_string(version) +
+			 ", recovery := true) WHERE type = 'U' AND NOT is_ms_shipped AND " + ScopeFilter(scope))) {
+		ColumnTypes table;
+		table.object_id = Int(row[0]);
+		table.name = StringUtil::Lower(Text(row[1]));
+		if (!row[2].IsNull()) {
+			for (const auto &c : ListValue::GetChildren(row[2])) {
+				const auto &column = ListValue::GetChildren(c);
+				table.types[StringUtil::Lower(Text(column[0]))] =
+					HoldsDates(Text(column[1])) ? std::string() : Text(column[2]);
 			}
 		}
+		tables.push_back(std::move(table));
 	}
 	return tables;
 }

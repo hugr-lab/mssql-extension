@@ -265,10 +265,16 @@ std::vector<RegisteredTable> ReadRegisteredTables(ApplySession &session, const L
 //! Whether a column of this type has dates `retain` can judge rows by.
 bool HoldsDates(const std::string &type);
 
-//! The source's user tables at `version` in `scope`: their names (`schema.table`) and those of their columns that hold
-//! dates, in lower case.
-std::map<std::string, std::set<std::string>> SourceDateColumns(ApplySession &session, const std::string &source,
-															   int64_t version, const TableScope &scope);
+//! A table's name (`schema.table`) and columns in lower case, a column's SQL type, empty for one that holds dates.
+struct ColumnTypes {
+	int32_t object_id = 0;
+	std::string name;
+	std::map<std::string, std::string> types;
+};
+
+//! The source's user tables at `version` in `scope`.
+std::vector<ColumnTypes> SourceColumnTypes(ApplySession &session, const std::string &source, int64_t version,
+										   const TableScope &scope);
 
 //! The key's lake names, and the proposed sort's, once the columns' are settled.
 void SettleNames(SourceTable &table);

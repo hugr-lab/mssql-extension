@@ -419,38 +419,9 @@ UPDATE cut3.__mssql_backup.config SET value = replace(value, '100 years', '1 day
 statement ok
 UPDATE cut3.__mssql_backup.imports SET role = 'loading';
 
-statement ok
-ATTACH 'ducklake:{TEST_DIR}/pt_cut4.ducklake' AS cut4 (DATA_PATH '{TEST_DIR}/pt_cut4/');
-
-statement ok
-SELECT * FROM mssql_backup_apply('rw', 'cut4', tables := ['dbo.k_date'], until := getvariable('w1'), retain := MAP {'dbo.k_date': {'column': 'k', 'older_than': INTERVAL 100 YEAR}});
-
-statement ok
-UPDATE cut4.__mssql_backup.tables SET applied_backup_set = getvariable('w1')::UUID;
-
-statement ok
-UPDATE cut4.__mssql_backup.config SET value = NULL WHERE key = 'head';
-
-statement ok
-UPDATE cut4.__mssql_backup.imports SET role = 'loading';
-
-# (a column it has not is said and not recorded, so that the version that moves the table refuses it)
-query I
-SELECT commit_index IS NOT NULL FROM mssql_backup_apply_plan('rw_damaged', 'cut3', foreign_writes := 'ignore', retain := MAP {'dbo.k_date': {'column': 'nope', 'older_than': INTERVAL 1 DAY}}) WHERE statement LIKE '%by nope%';
-----
-
-query I
-SELECT tables_skipped[1].reason LIKE '%it has no date column nope for retain: the rule given is not recorded' FROM mssql_backup_apply('rw_damaged', 'cut4', foreign_writes := 'ignore', retain := MAP {'dbo.k_date': {'column': 'nope', 'older_than': INTERVAL 1 DAY}});
-----
-true
-
-query I
-SELECT value FROM cut4.__mssql_backup.config WHERE key = 'mode:dbo.k_date';
-----
-retain older than 100 years by k
-
+# (a column it has not is refused before anything is applied, though the table lags)
 statement error
-SELECT * FROM mssql_backup_apply('rw', 'cut4', retain := MAP {'dbo.k_date': {'column': 'nope', 'older_than': INTERVAL 1 DAY}});
+SELECT * FROM mssql_backup_apply('rw_damaged', 'cut3', foreign_writes := 'ignore', retain := MAP {'dbo.k_date': {'column': 'nope', 'older_than': INTERVAL 1 DAY}});
 ----
 retain judges table dbo.k_date by column nope, which it has not
 
@@ -472,7 +443,85 @@ SELECT retain_column, retain_older_than, applied_backup_set IS NULL FROM cut3.__
 ----
 k	1 day	true
 
-# ... and a dropped column no rule named does not become the rule's: the same call again changes nothing
+# A rule by name whose column the table has not is refused before any commit records it, whatever the step would do with the
+# table. Tables schema_only made empty, given it by schema_only again or by a version, dbo.k_date unrecoverable there and
+# dbo.k_mixed loaded in a commit of its own before the step's
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_typo.ducklake' AS typo (DATA_PATH '{TEST_DIR}/pt_typo/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('rw', 'typo', tables := ['dbo.k_date', 'dbo.k_mixed'], schema_only := true);
+
+statement error
+SELECT * FROM mssql_backup_apply('rw_damaged', 'typo', schema_only := true, retain := MAP {'dbo.k_date': {'column': 'nope', 'older_than': INTERVAL 1 YEAR}});
+----
+retain judges table dbo.k_date by column nope, which it has not
+
+statement error
+SELECT * FROM mssql_backup_apply('rw_damaged', 'typo', retain := MAP {'dbo.k_date': {'column': 'nope', 'older_than': INTERVAL 1 YEAR}});
+----
+retain judges table dbo.k_date by column nope, which it has not
+
+query I
+SELECT count(*) FROM typo.__mssql_backup.config WHERE key LIKE 'mode:%';
+----
+0
+
+# ... one the lake has none of yet
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_first.ducklake' AS first_seen (DATA_PATH '{TEST_DIR}/pt_first/');
+
+foreach only false true
+
+statement error
+SELECT * FROM mssql_backup_apply('rw_damaged', 'first_seen', schema_only := {only}, tables := ['dbo.k_date', 'dbo.k_mixed'], retain := MAP {'dbo.k_date': {'column': 'nope', 'older_than': INTERVAL 1 YEAR}});
+----
+retain judges table dbo.k_date by column nope, which it has not
+
+endloop
+
+# ... one the source has only from version 2 on
+statement error
+SELECT * FROM mssql_backup_apply('src', 'first_seen', step := 'each', until := getvariable('v2'), retain := MAP {'dbo.sw_new': {'column': 'nope', 'older_than': INTERVAL 1 YEAR}});
+----
+retain judges table dbo.sw_new by column nope, which it has not
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'first_seen' AND schema_name = '__mssql_backup';
+----
+0
+
+# ... but not one of a table and a column renamed in the step, the rule under the name before with the column's name after,
+# nor one of a name recorded before, which no table has any more. dbo.nm_new is dbo.nm from version 3 on; its column
+# is under another name in the registry here
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/pt_moved.ducklake' AS moved (DATA_PATH '{TEST_DIR}/pt_moved/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'moved', tables := ['dbo.nm', 'dbo.nm_new'], until := getvariable('v2'));
+
+statement ok
+UPDATE moved.__mssql_backup.columns SET duckdb_name = 'was' WHERE duckdb_name = '_mssql_deleted_at';
+
+statement ok
+SET VARIABLE v3 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 3);
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'moved', foreign_writes := 'ignore', until := getvariable('v3'), retain := MAP {'dbo.nm_new': {'column': '_mssql_deleted_at', 'older_than': INTERVAL 1 YEAR}});
+
+query I
+SELECT value FROM moved.__mssql_backup.config WHERE key = 'mode:dbo.nm_new';
+----
+retain older than 1 year by _mssql_deleted_at
+
+# (the registry's row of the name is gone too)
+statement ok
+DELETE FROM moved.__mssql_backup.tables WHERE table_name = 'nm_new';
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'moved', foreign_writes := 'ignore', retain := MAP {'dbo.nm_new': {'column': '_mssql_deleted_at', 'older_than': INTERVAL 2 YEAR}});
+
+# A dropped column no rule named does not become the rule's: the same call again changes nothing
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/pt_drop.ducklake' AS dropped (DATA_PATH '{TEST_DIR}/pt_drop/');
 
