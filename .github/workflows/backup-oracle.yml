@@ -266,8 +266,11 @@ jobs:
         run: echo "commit=$(git -C duckdb rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Setup Ninja
         run: sudo apt-get update && sudo apt-get install -y ninja-build ccache libkrb5-dev
-      - name: Cache ccache
-        uses: actions/cache@v6
+      # Both caches restored here and saved after the build, on main (ci.yml's build says why); never by a run on
+      # `pr`, which is dispatched on main and would store what a contributor's code built as main's.
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@v6
         with:
           path: ~/.ccache
           key: ccache-backup-oracle-${{ steps.duckdb.outputs.commit }}-${{ github.sha }}
@@ -294,11 +297,12 @@ jobs:
             git -C vcpkg checkout "$BASELINE"
             ./vcpkg/bootstrap-vcpkg.sh
           fi
-      - name: Cache vcpkg binary packages
-        uses: actions/cache@v6
+      - name: Restore vcpkg binary packages
+        id: vcpkg_cache
+        uses: actions/cache/restore@v6
         with:
           path: vcpkg_bincache
-          key: vcpkg-bincache-backup-oracle-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
+          key: vcpkg-bincache-backup-oracle-${{ hashFiles('vcpkg.json') }}-none
           restore-keys: |
             vcpkg-bincache-backup-oracle-
       - name: Build
@@ -331,11 +335,31 @@ jobs:
           if [ "${linked}" != 3 ]; then echo "::error::httpfs, mssql and ducklake are not all statically linked (${linked})"; exit 1; fi
           if ldd ./duckdb | grep -E 'libcurl|libssl|libcrypto'; then echo "::error::the build links a system curl / OpenSSL"; exit 1; fi
       - name: Prune stale vcpkg binary archives
-        if: always()
         run: |
           [ -d vcpkg_bincache ] || exit 0
-          find vcpkg_bincache -type f -mtime +14 -delete
-          find vcpkg_bincache -mindepth 1 -type d -empty -delete
+          # Past 600 MB only, as in ci.yml.
+          if [ "$(du -sm vcpkg_bincache | cut -f1)" -gt 600 ]; then
+            find vcpkg_bincache -type f -mtime +14 -delete
+            find vcpkg_bincache -mindepth 1 -type d -empty -delete
+          fi
+      - name: Drop ccache entries no recent build used
+        run: ccache --evict-older-than 1d
+      - name: Save ccache
+        if: >-
+          ${{ !inputs.pr && (github.ref == 'refs/heads/main'
+              || !contains(steps.ccache.outputs.cache-matched-key, steps.duckdb.outputs.commit)) }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.ccache
+          key: ccache-backup-oracle-${{ steps.duckdb.outputs.commit }}-${{ github.sha }}
+      - name: Save vcpkg binary packages
+        if: >-
+          ${{ !inputs.pr && (github.ref == 'refs/heads/main'
+              || !endsWith(steps.vcpkg_cache.outputs.cache-matched-key, hashFiles('vcpkg_bincache/**'))) }}
+        uses: actions/cache/save@v6
+        with:
+          path: vcpkg_bincache
+          key: vcpkg-bincache-backup-oracle-${{ hashFiles('vcpkg.json') }}-${{ hashFiles('vcpkg_bincache/**') }}
       # The committed samples (test/data/backup) are compared with their golden files in ci.yml's build
       # job, on every pull request, a fork's included; here they are read through s3:// and https://
       # (the `remote` job, which holds no credential but runs behind this build's gate).

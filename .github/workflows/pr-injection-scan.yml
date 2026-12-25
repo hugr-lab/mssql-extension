@@ -33,6 +33,14 @@ on:
         description: 'PR number to scan'
         required: true
         type: string
+  # On main, to store the model where every pull request may restore it (the `model` job); daily, as GitHub drops an
+  # entry nothing read for 7 days, or when the caches are full.
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/pr-injection-scan.yml'
+  schedule:
+    - cron: '0 4 * * *'
 
 permissions:
   contents: read
@@ -40,12 +48,53 @@ permissions:
   issues: read
 
 concurrency:
-  group: pr-injection-${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+  group: pr-injection-${{ github.event.pull_request.number || github.event.inputs.pr_number || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # The model's one cache entry (675 MB), main's. Each pull request used to save its own -- a cache a pull request
+  # saves is its own alone --, six of them 4 GB of the repository's 10 on 2026-12-25, and the builds' were evicted.
+  model:
+    name: Store the scanner's model
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Look for main's entry
+        id: cached
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/huggingface
+          key: hf-prompt-injection-v2
+          lookup-only: true
+
+      - name: Setup Python
+        if: steps.cached.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      # The scan job's pins.
+      - name: Install llm-guard
+        if: steps.cached.outputs.cache-hit != 'true'
+        run: |
+          pip install --upgrade pip
+          pip install 'llm-guard==0.3.16' 'torch<2.16'
+
+      - name: Download the model
+        if: steps.cached.outputs.cache-hit != 'true'
+        run: python -c 'from llm_guard.input_scanners import PromptInjection; PromptInjection()'
+
+      - name: Save the model
+        if: steps.cached.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/huggingface
+          key: hf-prompt-injection-v2
+
   scan:
     name: Scan PR prose for prompt injection
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -75,8 +124,9 @@ jobs:
           pip install --upgrade pip
           pip install 'llm-guard==0.3.16' 'torch<2.16'
 
-      - name: Cache HuggingFace model
-        uses: actions/cache@v6
+      # Restored only: main's entry (the `model` job). Without one the scan downloads the model.
+      - name: Restore HuggingFace model
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/huggingface
           key: hf-prompt-injection-v2
