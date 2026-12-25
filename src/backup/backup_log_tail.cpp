@@ -114,9 +114,12 @@ const CodeName OPERATION_NAMES[] = {
 	{0x83, "LOP_PREP_XACT"},
 	{0x84, "LOP_MARK_SAVEPOINT"},  // met on 2025 (fixture tail_window: a SAVE TRANSACTION)
 	{0x85, "LOP_FORGET_XACT"},
-	{0x89, "LOP_HOBT_DDL"},	 // met on 2025 (tail_window: an index rebuilt, a column altered)
+	{0x86, "LOP_CREATE_FILE"},	// spec 101 E16: a data file added (fn_dump_dblog names it, 2017 - 2025: added_files)
+	{0x87, "LOP_DROP_FILE"},	// a data file removed (added_files)
+	{0x89, "LOP_HOBT_DDL"},		// met on 2025 (tail_window: an index rebuilt, a column altered)
 	{0x8c, "LOP_HOBT_DELTA"},
 	{0x8d, "LOP_LOCK_XACT"},
+	{0x8e, "LOP_CREATE_STREAMFILE"},  // a memory-optimized filegroup's container added (added_mem)
 	{0x8f, "LOP_MIGRATE_LOCKS"},
 	{0x92, "LOP_MODIFY_STREAMFILE_HDR"},  // spec 101 part 2 (E4): a memory-optimized filegroup's container
 	{0x95, "LOP_COPY_VERSION_INFO"},	  // met on 2017 - 2025 (versioned_chain; fn_dump_dblog names it, 2022)

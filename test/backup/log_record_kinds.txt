@@ -116,6 +116,9 @@ LOP_CLEAR_GAM_BITS|LCX_DIFF_MAP|ignored|the differential map cleared by a backup
 LOP_CLEAR_GAM_BITS|LCX_ML_MAP|ignored|the bulk-changed map cleared by a log backup (not read)
 LOP_FILE_HDR_MODIFY|LCX_FILE_HEADER|ignored|the file's size (D12: a lower bound liveness does not stop at)
 LOP_MODIFY_STREAMFILE_HDR|LCX_FILE_HEADER|ignored|a memory-optimized filegroup's container's header (no page of a table)
+LOP_CREATE_FILE|LCX_NULL|ignored|a data file added (spec 101 E16: the version's own file list says so, AllocationMap::AddedFiles; its pages come by their own records)
+LOP_DROP_FILE|LCX_NULL|ignored|a data file removed (the version's file list no longer lists it; no page of a table)
+LOP_CREATE_STREAMFILE|LCX_NULL|ignored|a memory-optimized filegroup's container added (added_mem; no page of a table)
 #
 # The boot page (1:9): its row redone as a heap's when pass 1 plans it (C4, #824).
 LOP_MODIFY_ROW|LCX_BOOT_PAGE on 1:9|boot page|an ALTER DATABASE's name, level or collation, a checkpoint's fields
