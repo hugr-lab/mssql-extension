@@ -13,11 +13,12 @@ members (a set left out of it, or one read twice), or a file of a path is no mem
 
 times: times inside the history's log backups for RESTORE ... WITH STOPAT (spec 090 C5), one line each,
 `time|k|set:kind,...` -- the path of version k, whose log backup holds the time (the paths above). Up to `--count` of
-them, the same for the same files: from the log backups in turn, commits of the users' own transactions spread over
-each, and of every three times the commit's own, 1/300 s before it and 1/300 s after. Only commits past the LastLSN
+them, no two the same, and the same for the same files: from the log backups in turn, commits of the users' own
+transactions spread over each, the first's own time, 1/300 s before the second's, 1/300 s after the third's, and so on
+(another commit or offset where that gives a time twice). Only commits past the LastLSN
 of the path's data backup, 1/300 s or more after the log backup's first transaction begun or ended past it (RESTORE
 refuses a STOPAT before the data backup's end, 4335, which is up to some 1/300 s after its last log records' times:
-measured on 2017, 2022 and 2025), and with a transaction's begin or end later in the same log backup (so the log backup
+measured on 2017, 2019, 2022 and 2025), and with a transaction's begin or end later in the same log backup (so the log backup
 holds the stop). A transaction's name is its BEGIN's, whichever log backup holds that. Exits 1 when there are none, and
 says how many there were to choose from.
 
@@ -211,8 +212,18 @@ def times(args):
             if sum(share) < args.count and share[i] < len(commits):
                 share[i] += 1
     picked = [(v, commits[(2 * i + 1) * len(commits) // (2 * n)]) for (v, commits), n in zip(held, share) for i in range(n)]
+    printed = set()
     for i, (v, t) in enumerate(picked):
-        print(f"{tick_text(t + (0, -1, 1)[i % 3])}|{v['snapshot_id']}|{path_text(v)}")
+        offset = (0, -1, 1)[i % 3]
+        # Two commits a tick apart give one time twice (t and t + 1 - 1): another commit of the log backup at the same
+        # offset then, one not picked before one that is, else another offset. None left: fewer times are printed, which
+        # compare_rows.sh counts.
+        taken = {c for w, c in picked if w is v and c != t}
+        others = sorted(next(c for w, c in held if w is v), key=lambda c: (c in taken, abs(c - t)))
+        at = next((c + o for o in (offset, 0, -1, 1) for c in others if c + o not in printed), None)
+        if at is not None:
+            printed.add(at)
+            print(f"{tick_text(at)}|{v['snapshot_id']}|{path_text(v)}")
     return 0
 
 

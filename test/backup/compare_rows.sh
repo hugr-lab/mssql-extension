@@ -536,8 +536,10 @@ if [ -n "${RECOVERY_CHAIN}" ] && [ "${APPLY}" != 0 ]; then
 fi
 # Spec 090 C5: chains read at times inside their log backups too (chain:times), against RESTORE ... WITH STOPAT: the times
 # compare_chain.py times takes from the logs, each restored along the path it names -- every log backup WITH RECOVERY,
-# STOPAT until the database is online -- and read as_of := the time. A time RESTORE refuses must be refused here for the
-# same: 4341, a log backup with bulk-logged changes (bulk_logged). Any other refusal fails, 4335 too: a time before the
+# STOPAT until the database is online (one with bulk-logged changes that ends before the time takes no STOPAT, 4341: it is
+# restored whole) -- and read as_of := the time. A time RESTORE refuses must be refused here for the
+# same: 4341, a log backup with bulk-logged changes -- no rows are compared then: all of bulk_logged's times, and any of
+# chain's in its BULK_LOGGED window. Any other refusal fails, 4335 too: a time before the
 # end of the path's data backup, which compare_chain.py leaves out. A chain with fewer times checked than asked for
 # fails, and so does one named here and not compared, unless RECOVERY_CHAIN was given.
 STOPAT_CHAIN="${STOPAT_CHAIN-chain:3 chain_fulls:3 chain_shapes:3 bulk_rows:3 versioned_chain:3 bulk_logged:3 chain_savepoint:6}"
@@ -553,6 +555,11 @@ fi
 drop_cmp() {
 	sql -Q "IF DB_ID('cmp') IS NOT NULL BEGIN ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp END" \
 		>/dev/null 2>&1 || sql -Q "IF DB_ID('cmp') IS NOT NULL DROP DATABASE cmp" >/dev/null 2>&1 || true
+}
+# Whether the reader refuses ${want} at time $1 as a stop inside a log backup with bulk-logged changes; its answer in listed.
+stopat_refused_here() {
+	! listed="$("${DUCKDB}" -no-agent -bail -c "SELECT count(*) FROM mssql_backup_tables(string_split('${chain_files}', ','), as_of := TIMESTAMP '$1', recovery := true)" 2>&1)" &&
+		grep -q "holds bulk-logged changes" <<<"${listed}"
 }
 # The chain ${want} (its files staged, chain, chain_files and moves set) at $1 times.
 compare_stopat() {
@@ -581,6 +588,14 @@ compare_stopat() {
 					previous=log
 					continue
 				fi
+				# A log backup with bulk-logged changes takes no STOPAT, one past its end either (4341, measured on 2019 and
+				# 2025): restored whole when the stop is in a later one of the path, as the reader says.
+				if [ "${step}" != "${path##*,}" ] && grep -q "Msg 4341," <<<"${restored}" && ! stopat_refused_here "${at}" &&
+					restored="$(sql -Q "RESTORE LOG cmp FROM $(staged_from "${step%:*}"), NORECOVERY" 2>&1)"; then
+					echo "   ${step%:*}, with bulk-logged changes, restored whole: mssql_backup_tables does not refuse the time for it"
+					previous=log
+					continue
+				fi
 				refused="$(grep -oE "Msg [0-9]+," <<<"${restored}" | head -1 | tr -dc 0-9)" || true
 				refused="${refused:-no message of the server}"
 				break
@@ -595,8 +610,7 @@ compare_stopat() {
 			failed=$((failed + 1))
 		elif [ "${refused}" = 4341 ]; then
 			points=$((points + 1))
-			if listed="$("${DUCKDB}" -no-agent -bail -c "SELECT count(*) FROM mssql_backup_tables(string_split('${chain_files}', ','), as_of := TIMESTAMP '${at}', recovery := true)" 2>&1)" ||
-				! grep -q "holds bulk-logged changes" <<<"${listed}"; then
+			if ! stopat_refused_here "${at}"; then
 				echo "ERROR: ${want} at ${at}: RESTORE refuses it (4341), mssql_backup_tables does not for that:" >&2
 				echo "${listed}" | tail -5 >&2
 				failed=$((failed + 1))
