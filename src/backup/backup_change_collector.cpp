@@ -655,10 +655,44 @@ private:
 	std::vector<size_t> order_;	 // the columns that may hold a value, by column id
 };
 
+//! The place a heap's _mssql_rid names (RowId): false for any other.
+bool HeapPlace(const std::string &rid, RecordPlace &at) {
+	if (rid.size() != 9 || rid[0] != 0) {
+		return false;
+	}
+	const auto *b = reinterpret_cast<const uint8_t *>(rid.data());
+	at.page = b[1] | (b[2] << 8) | (b[3] << 16) | (static_cast<uint32_t>(b[4]) << 24);
+	at.file = static_cast<uint16_t>(b[5] | (b[6] << 8));
+	at.slot = static_cast<uint16_t>(b[7] | (b[8] << 8));
+	return true;
+}
+
 //! Slot `slot`'s record offset on `page`.
 uint16_t SlotOffset(const Page &page, uint16_t slot) {
 	const size_t pos = page.bytes.size() - 2 - 2 * static_cast<size_t>(slot);
 	return static_cast<uint16_t>(page.bytes[pos] | (page.bytes[pos + 1] << 8));
+}
+
+//! The place the stub in `slot` of `page` names, of zeros when it holds none.
+RecordPlace StubOf(const Page &page, size_t slot, bool cd) {
+	constexpr size_t STUB_BYTES = 9;
+	RecordPlace at;
+	const size_t slots = page.header.slot_count;
+	if (slot >= slots || PAGE_HEADER_SIZE + 2 * slots > page.bytes.size()) {
+		return at;
+	}
+	const size_t offset = SlotOffset(page, static_cast<uint16_t>(slot));
+	if (offset < PAGE_HEADER_SIZE || offset + STUB_BYTES > page.bytes.size() - 2 * slots) {
+		return at;
+	}
+	const uint8_t *b = page.bytes.data() + offset;
+	if (cd ? ((*b >> 2) & 7) != CD_TYPE_STUB : ((*b >> 1) & 7) != RECORD_FORWARDING_STUB) {
+		return at;
+	}
+	at.page = b[1] | (b[2] << 8) | (b[3] << 16) | (static_cast<uint32_t>(b[4]) << 24);
+	at.file = static_cast<uint16_t>(b[5] | (b[6] << 8));
+	at.slot = static_cast<uint16_t>(b[7] | (b[8] << 8));
+	return at;
 }
 
 //! The live rows of `page` (a data page of `cursor`'s unit, read) as the scan finds them: ghosts and
@@ -1478,6 +1512,12 @@ std::string UnknownLeftOut(const PageStore &new_store, const CatalogTable &new_t
 	return older.empty() ? "" : older.begin()->second->name;  // one the newer state carries, or has no more
 }
 
+//! Where a state has a heap's row first at `home`, by the stub there, which the two states have otherwise.
+struct HeapMove {
+	RecordPlace home, at;
+	bool old_side = false;
+};
+
 //! What a task found on a unit's pages.
 struct CollectTask {
 	size_t work = 0;  // the page of the work list it reads
@@ -1490,6 +1530,8 @@ struct CollectTask {
 	std::vector<PageRow> rows, old_rows;
 	std::vector<bool> old_same, new_same;
 	LobNodePages node_pages;
+	std::vector<HeapMove> moves;					 // the page's (NoteMoves)
+	std::unordered_map<uint64_t, bool> passed_over;	 // PassedOver's answers, by PageKeyOf
 	//! Spec 089 PR 1d: a columnstore's rows staged for their digests (ColumnstoreDigests), a side each, and the
 	//! digests' buffers.
 	std::unique_ptr<RecordStager> stagers[2];
@@ -1729,11 +1771,105 @@ public:
 			InsertAll(task, w);
 		} else if (w.kind == WorkKind::DeleteAll) {
 			DeleteAll(task, w);
-		} else if (w.kind == WorkKind::OldOnly) {
-			OldOnly(task, w);
 		} else {
-			Compare(task, w);
+			task.moves.clear();
+			if (w.kind == WorkKind::OldOnly) {
+				OldOnly(task, w);
+			} else {
+				Compare(task, w);
+			}
+			KeepUnwrittenPlaces(task);
 		}
+	}
+
+	//! Accelerated database recovery: the stubs of a heap's page (`older`, `newer`: its versions, null for none) that
+	//! the two states have otherwise, into task.moves. A move writes its row's first place, not always the record it
+	//! leaves (VersionResolver::Left).
+	void NoteMoves(CollectTask &task, const Page *older, bool older_cd, const Page *newer, bool newer_cd) const {
+		if (now_.data.entry->shape != TableShape::Heap || digests_ ||
+			!(new_store_.RowVersions() || old_store_->RowVersions())) {
+			return;
+		}
+		const size_t slots =
+			std::max<size_t>(older ? older->header.slot_count : 0, newer ? newer->header.slot_count : 0);
+		for (size_t slot = 0; slot < slots; slot++) {
+			const RecordPlace was = older ? StubOf(*older, slot, older_cd) : RecordPlace();
+			const RecordPlace is = newer ? StubOf(*newer, slot, newer_cd) : RecordPlace();
+			if (was == is) {
+				continue;
+			}
+			HeapMove move;
+			const PagePointer &home = (older ? older : newer)->header.page_id;
+			move.home.file = home.file;
+			move.home.page = home.page;
+			move.home.slot = static_cast<uint16_t>(slot);
+			for (int side = 0; side < 2; side++) {
+				move.old_side = side == 1;
+				move.at = move.old_side ? was : is;
+				if (!(move.at == RecordPlace())) {
+					task.moves.push_back(move);
+				}
+			}
+		}
+	}
+
+	//! The rows of task.moves on pages Compare passes over, which no work of the step reads: kept unpaired, or a row
+	//! would be listed as inserted at its new place, or its delete would be missed.
+	void KeepUnwrittenPlaces(CollectTask &task) {
+		for (const HeapMove &move : task.moves) {
+			const PageOwnerIndex &owners = move.old_side ? old_owners_ : new_owners_;
+			PagePointer at;
+			at.file = move.at.file;
+			at.page = move.at.page;
+			const int64_t owner = owners.Find(at.file, at.page);
+			if (owner < 0 || new_owners_.Find(at.file, at.page) < 0 || !PassedOver(task, at)) {
+				continue;
+			}
+			const size_t partition = static_cast<size_t>(owner);
+			const ChangeSide &side = move.old_side ? *before_ : now_;
+			if (!ReadSidePage(side, partition, at, task.old_page)) {
+				continue;
+			}
+			OffRowCheck check = move.old_side ? MaskOnly(partition) : NewCheck(partition);
+			if (!move.old_side) {
+				check.node_pages = &task.node_pages;
+			}
+			ReadPageRows(side.data, side.cursors[partition], task.old_page, task.old_rows,
+						 off_row_table_ && !(move.old_side && rid_moves_) ? &check : nullptr, move.at.slot, nullptr,
+						 &form_);
+			RecordPlace home;
+			if (task.old_rows.size() != 1 || !HeapPlace(task.old_rows.front().rid, home) || !(home == move.home)) {
+				continue;
+			}
+			if (rid_moves_) {
+				std::vector<uint16_t> slots(1, move.at.slot);
+				KeepDigested(task, move.old_side, partition, at, task.old_page, task.old_rows, slots);
+			} else {
+				KeepLone(task, move.old_side, partition, at, task.old_rows.front());
+			}
+		}
+	}
+
+	static bool Compressed(const ChangeSide &side, size_t partition) {
+		return side.cursors[partition].layout->compression != 0;
+	}
+
+	//! Whether Compare passes over page `p` of both states: not written since the older one.
+	bool PassedOver(CollectTask &task, const PagePointer &p) {
+		if (!MayHaveChanged(p, true)) {
+			return true;
+		}
+		constexpr size_t KEPT_MOST = 4096;	// pages: the rows of one page moved from few others
+		if (task.passed_over.size() >= KEPT_MOST) {
+			task.passed_over.clear();
+		}
+		const auto known = task.passed_over.emplace(PageKeyOf(p.file, p.page), false);
+		if (known.second) {
+			const int64_t owner = new_owners_.Find(p.file, p.page);
+			known.first->second = owner >= 0 && ReadSidePage(now_, static_cast<size_t>(owner), p, task.page) &&
+								  !(watermark_ <= task.page.header.lsn);
+		}
+		return known.first->second;
 	}
 
 	//! Pages a unit takes, as the scan's.
@@ -2183,16 +2319,51 @@ private:
 		return side.recovered && RecoveredOf(side).Meta().allocated.count(key);
 	}
 
+	//! A state's PageVersions (`old_side`'s, else the newer's) for as long as it lives, given back for the next page of
+	//! whichever thread: the pages it keeps are not read again for every page (a heap's stubs, for its moved rows).
+	class KeptVersions {
+	public:
+		KeptVersions(const Impl &impl, bool old_side) : impl_(impl), side_(old_side ? 1 : 0) {
+			std::lock_guard<std::mutex> guard(impl_.versions_lock_);
+			auto &free = impl_.versions_[side_];
+			if (!free.empty()) {
+				versions_ = std::move(free.back());
+				free.pop_back();
+			}
+			if (!versions_) {
+				versions_ = make_uniq<PageVersions>();
+			}
+		}
+		~KeptVersions() {
+			std::lock_guard<std::mutex> guard(impl_.versions_lock_);
+			try {
+				impl_.versions_[side_].push_back(std::move(versions_));
+			} catch (...) {	 // no memory for the list: the pages it kept are read again
+			}
+		}
+		KeptVersions(const KeptVersions &) = delete;
+		KeptVersions &operator=(const KeptVersions &) = delete;
+		PageVersions &operator*() const {
+			return *versions_;
+		}
+
+	private:
+		const Impl &impl_;
+		const int side_;
+		unique_ptr<PageVersions> versions_;
+	};
+
 	//! Page `p` of `side`'s partition `partition` read, false when it holds none of the table's rows
 	//! (ReadUnitDataPage). Under recovery a page the backup took into use and recovery holds no state of, which the
 	//! tail last laid out for no rows (RecoveredPages::rowless: an index's interior page a split laid out), holds none:
 	//! passed over, as the recovered scan passes it over, not refused as a page whose rows are in the tail only.
 	bool ReadSidePage(const ChangeSide &side, size_t partition, const PagePointer &p, Page &out) const {
 		const PageStore &store = side.data.Store();
+		const KeptVersions versions(*this, &side != &now_);
 		try {
 			try {
 				return ReadUnitDataPage(store, *side.cursors[partition].unit, p, name_, out) &&
-					   PutInState(out, side.cursors[partition].layout->compression, name_);
+					   PutInState(store, *versions, out, side.cursors[partition].layout->compression, name_);
 			} catch (ZeroCopyError &e) {
 				if (!side.data.recovered) {
 					throw;	// ThrowChangesError asks the tail about it
@@ -2379,6 +2550,7 @@ private:
 		if (!ReadSidePage(*before_, w.partition, w.page, task.page)) {
 			return;
 		}
+		NoteMoves(task, &task.page, Compressed(*before_, w.partition), nullptr, false);
 		const OffRowCheck mask_only = MaskOnly(w.partition);
 		ReadPageRows(before_->data, before_->cursors[w.partition], task.page, task.old_rows,
 					 off_row_table_ && !rid_moves_ ? &mask_only : nullptr, -1, nullptr, &form_);
@@ -2412,8 +2584,12 @@ private:
 		ReadPageRows(now_.data, now_.cursors[w.partition], task.page, task.rows, &check, -1, nullptr, &form_);
 		std::vector<uint16_t> changed;
 		for (const auto &r : task.rows) {
-			if (!r.touches || HashesOf(true, owner_partition, w.page, r.slot) == r.hashes) {
+			if (!r.touches) {
 				continue;
+			}
+			const auto older = HashesOf(true, owner_partition, w.page, r.slot);
+			if (older == r.hashes || (older.empty() && (new_store_.RowVersions() || old_store_->RowVersions()))) {
+				continue;  // the same values, or a row elsewhere in the older state (KeepUnwrittenPlaces)
 			}
 			if (rid_moves_) {
 				changed.push_back(r.slot);	// by value, as every changed row
@@ -2466,6 +2642,8 @@ private:
 			old_partition = static_cast<size_t>(owner);
 			old_live = ReadSidePage(*before_, old_partition, p, task.old_page);
 		}
+		NoteMoves(task, old_live ? &task.old_page : nullptr, old_live && Compressed(*before_, old_partition),
+				  live ? &task.page : nullptr, Compressed(now_, i));
 		// The records both versions hold unchanged are skipped (no _mssql_rid built for them) -- unless a
 		// value stored off row may have changed under one (its record the same, its LOB pages not).
 		// On a PAGE page a record's bytes mean what its page's compression information says: unchanged bytes
@@ -2847,6 +3025,8 @@ private:
 		const std::vector<PagePointer> *pages = nullptr;
 	};
 	std::vector<WorkSegment> segments_;
+	mutable std::mutex versions_lock_;	// KeptVersions: each state's, the newer's first, none in use
+	mutable std::vector<unique_ptr<PageVersions>> versions_[2];
 	//! ReadAhead: the works below it had their pages fetched (or never will), one task fetching at a time.
 	std::atomic<uint64_t> fetched_to_{0};
 	std::mutex fetch_lock_;
@@ -2933,24 +3113,79 @@ void ChangeCollector::ReleaseItems(uint64_t bytes) {
 	impl_->ReleaseItems(bytes);
 }
 
-bool PutInState(Page &page, int compression, const std::string &what) {
-	page.moved.clear();	 // the page read before into the same object
-	if (!page.versions) {
-		return true;
+namespace {
+
+//! The slots of the page's live forwarded records whose rows have left them (VersionResolver::Left).
+std::vector<uint16_t> LeftRecords(const PageStore &store, const Page &page, bool cd, const std::string &what,
+								  PageVersions &versions) {
+	std::vector<uint16_t> left;
+	const size_t slots = page.header.slot_count;
+	if (PAGE_HEADER_SIZE + 2 * slots > page.bytes.size()) {
+		throw FormatError("backup: page " + page.header.page_id.ToString() + " has " + std::to_string(slots) +
+						  " slots, more than an 8 KB page holds");
 	}
-	PageVersions versions;
-	VersionResolver *resolver = versions.Of(page);
-	if (!resolver) {
+	const size_t slot_array = page.bytes.size() - 2 * slots;
+	CdRecord record;
+	for (size_t slot = 0; slot < slots; slot++) {
+		const uint8_t *entry = page.bytes.data() + page.bytes.size() - 2 - 2 * slot;
+		const size_t offset = entry[0] | (entry[1] << 8);
+		if (offset < PAGE_HEADER_SIZE || offset >= slot_array) {
+			continue;  // a freed slot, or one its reader refuses
+		}
+		const uint8_t *bytes = page.bytes.data() + offset;
+		RecordPlace home, place;
+		if (cd) {
+			if (((*bytes >> 2) & 7) != CD_TYPE_FORWARDED) {
+				continue;
+			}
+			ReadCdBytes(bytes, slot_array - offset, what.c_str(), record);
+			record.BackPointer(home.page, home.file, home.slot);
+		} else {
+			if (((*bytes >> 1) & 7) != RECORD_FORWARDED) {
+				continue;
+			}
+			const RecordView view = ReadRecordBytes(bytes, slot_array - offset, 0, what.c_str());
+			if (view.GhostForwarded()) {
+				continue;
+			}
+			const RowLocation at = ForwardedFrom(view, what);
+			home.file = at.page.file;
+			home.page = at.page.page;
+			home.slot = at.slot;
+		}
+		place.file = page.header.page_id.file;
+		place.page = page.header.page_id.page;
+		place.slot = static_cast<uint16_t>(slot);
+		if (versions.Left(store, home, place, cd ? TaggedForm::Compressed : TaggedForm::FixedVar)) {
+			left.push_back(place.slot);
+		}
+	}
+	return left;
+}
+
+}  // namespace
+
+bool PutInState(const PageStore &store, PageVersions &versions, Page &page, int compression, const std::string &what) {
+	page.moved.clear();	 // the page read before into the same object
+	if (!store.RowVersions()) {
 		return true;
 	}
 	const bool cd = compression != 0;
+	const std::vector<uint16_t> left = LeftRecords(store, page, cd, what, versions);
+	VersionResolver *resolver = versions.Of(page);
+	if (!resolver && left.empty()) {
+		return true;
+	}
 	const TaggedForm form = cd ? TaggedForm::Compressed : TaggedForm::FixedVar;
 	const std::string where = "backup: page " + page.header.page_id.ToString() + " of " + what;
 	// Recovery's page: its slots' records, a PAGE page's in ROW form against its compression information.
 	RecoveredPage state = RecoveredPage::FromCopy(page, cd, compression == 2);
 	ResolvedRecord resolved;
-	bool any = false;
-	for (size_t slot = 0; slot < state.slots.size(); slot++) {
+	bool any = !left.empty();
+	for (uint16_t slot : left) {
+		state.slots[slot].clear();
+	}
+	for (size_t slot = 0; resolver && slot < state.slots.size(); slot++) {
 		std::string &record = state.slots[slot];
 		if (record.empty()) {
 			continue;  // a freed slot

@@ -65,6 +65,13 @@ back pointer tells them apart: it names this place, the row was deleted here, an
 version; it names another, the row is read there and this record is none. Under RCSI alone a committed one lies on the
 pages too.
 
+**A live forwarded record no stub names** is no row either (2026-12-25, `adr_chain` on 2019). An aborted transaction moved
+two rows of `dbo.hr` a second time, and the log holds no delete of their records at the place before, where the 75
+others it moved so have one. Both rows had been put back there by the version cleaner before; that this is why is not
+checked. The server reads a moved row where its stub says. So under row versions a forwarded record is a row only where
+the stub at its back pointer names it, or where what the stub names does not hold the row (copies of two moments, read
+with no recovery). The ghosts' rule above is the same one.
+
 **LOB fragments** have the same tag after their length (u16 at 2). A deleted one is of type 7 (the header and the tag) or
 type 6, whole.
 

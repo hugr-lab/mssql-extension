@@ -167,6 +167,13 @@ public:
 	//! Whether a record of the page (PAGE_SIZE bytes) has a tag naming one of the transactions, nothing resolved: what
 	//! a reader that passes over pages of the same bytes asks first.
 	bool PageHolds(const uint8_t *page, TaggedForm form, const char *what);
+	//! Whether a live forwarded record at `place`, of the row first at `home`, is a copy the row has left: a second
+	//! move by an aborted transaction may leave the first one's record live, tagged or not, with no delete of it in the
+	//! log (measured on 2019: 2 of 77 such moves, both rows put back by the version cleaner before). The server
+	//! finds a moved row by its stub and never meets that record. Left when `home` holds no stub (the row is back
+	//! there, or gone), or its stub names another place that holds the row. Not when a page is not read, or the place
+	//! named does not hold the row: pages copied at two moments, with no recovery, and this record the only one.
+	bool Left(const RecordPlace &home, const RecordPlace &place, TaggedForm form);
 
 private:
 	//! A record's parts the search needs.
@@ -188,6 +195,10 @@ private:
 				  RecordView &row, ResolvedRecord &out);
 	//! Whether the stub at `home` names `place`; false in `out` (NotFound) when it is not read.
 	bool IsHere(const RecordPlace &home, const RecordPlace *place, TaggedForm form, ResolvedRecord &out);
+	//! The record of `at` in its page's bytes, null for a freed slot or a page not read (`read` false, with `why`).
+	const uint8_t *RecordAt(const RecordPlace &at, bool &read, std::string &why);
+	//! The place the stub at `home` names, into `named` (of zeros when no stub is there); false when it is not read.
+	bool StubAt(const RecordPlace &home, TaggedForm form, RecordPlace &named, std::string &why);
 	//! A page of the state, a version store's or a moved row's first one, kept; null, with `why`, when it is not read.
 	const std::vector<uint8_t> *KeptPage(uint16_t file, uint32_t page, std::string &why);
 
@@ -205,12 +216,17 @@ private:
 class PageVersions {
 public:
 	VersionResolver *Of(const Page &page);
+	//! VersionResolver::Left of a live forwarded record of `store`'s state; false, nothing read, where the database
+	//! keeps no row versions.
+	bool Left(const PageStore &store, const RecordPlace &home, const RecordPlace &place, TaggedForm form);
 	//! Whether the record at `record` has a version tag: only such a one is worth resolving.
 	static bool Tagged(const uint8_t *record, TaggedForm form) {
 		return (*record & (form == TaggedForm::Compressed ? 0x02 : 0x40)) != 0;
 	}
 
 private:
+	VersionResolver &ResolverOf(const PageStore &store);
+
 	const PageStore *store_ = nullptr;
 	std::unique_ptr<VersionPages> pages_;
 	std::unique_ptr<VersionResolver> resolver_;

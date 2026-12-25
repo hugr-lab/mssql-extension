@@ -241,9 +241,10 @@ private:
 bool ReadBitmapPage(ClientContext &context, const ChangeSide &side, const SysAllocUnit &unit, const PagePointer &at,
 					int compression, const std::string &what, Page &out) {
 	const PageStore &store = side.data.Store();
+	PageVersions versions;
 	try {
 		try {
-			return ReadUnitDataPage(store, unit, at, what, out) && PutInState(out, compression, what);
+			return ReadUnitDataPage(store, unit, at, what, out) && PutInState(store, versions, out, compression, what);
 		} catch (ZeroCopyError &e) {
 			if (!side.data.recovered) {
 				throw;

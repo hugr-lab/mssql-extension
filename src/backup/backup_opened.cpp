@@ -1260,11 +1260,15 @@ void OpenedBackup::TakeAborted(ClientContext &context, PageStore &store) const {
 		// recovery's to tell.
 		const PageStore &base = *base_->Pages().store;
 		store.UseUndone(base.Undone());
+		if (base.RowVersions()) {
+			store.NoteRowVersions();
+		}
 		if (!base.Unresolved().empty()) {
 			store.NoteUnresolved(base.Unresolved());
 		}
 		return;
 	}
+	store.NoteRowVersions();  // whether the list below reads or not
 	std::string why;
 	try {
 		const AbortedTransactions &aborted = Fuzzy(context).aborted;

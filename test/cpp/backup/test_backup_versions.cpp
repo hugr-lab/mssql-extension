@@ -334,6 +334,69 @@ void GhostForwarded() {
 		  "and every reader takes it for a ghost");
 }
 
+//! A page of one record, `record` at `slot`.
+std::vector<uint8_t> PageOf(uint16_t slot, const std::vector<uint8_t> &record) {
+	std::vector<uint8_t> page(PAGE_SIZE, 0);
+	Put(page, 0, 0x0101, 2);
+	Put(page, 22, slot + 1u, 2);
+	Put(page, PAGE_SIZE - 2 - 2u * slot, 200, 2);
+	std::copy(record.begin(), record.end(), page.begin() + 200);
+	return page;
+}
+
+void LeftCopies() {
+	// The row first at 1:10:3 lies at 1:30:5, as its stub says; a copy of it at 1:20:7 is one it has left.
+	const std::vector<uint8_t> stub = Hex("041e00000001000500");
+	const std::vector<uint8_t> moved =
+		Hex("3200080001000000010000010019800004"
+			"0a00000001000300");
+	const std::vector<uint8_t> cd_stub = Hex("091e00000001000500");
+	const uint64_t file = uint64_t(1) << 32;
+	RecordPlace home, now, old;
+	home.file = now.file = old.file = 1;
+	home.page = 10;
+	home.slot = 3;
+	now.page = 30;
+	now.slot = 5;
+	old.page = 20;
+	old.slot = 7;
+	const UndoneTransactions none;
+	auto left = [&](Pages &pages, const RecordPlace &place, TaggedForm form = TaggedForm::FixedVar) {
+		VersionResolver resolver(none, pages);
+		return resolver.Left(home, place, form);
+	};
+	Pages pages;
+	pages.pages[file | 10] = PageOf(3, stub);
+	pages.pages[file | 30] = PageOf(5, moved);
+	Check(!left(pages, now), "the record its stub names is the row");
+	Check(left(pages, old), "one its stub does not name is a copy the row has left");
+	std::vector<uint8_t> ghost = moved;
+	ghost[1] = 1;
+	pages.pages[file | 30] = PageOf(5, ghost);
+	Check(left(pages, old), "the place named holding the row deleted, too");
+	pages.pages[file | 30] = PageOf(5, Hex(BEFORE));
+	Check(!left(pages, old), "the place named holding another row, the copy is read");
+	pages.pages[file | 30] = PageOf(4, moved);
+	Check(!left(pages, old), "the place named empty, the copy is read");
+	pages.pages.erase(file | 30);
+	Check(!left(pages, old), "the place named not in the backup, the copy is read");
+	pages.pages[file | 10] = PageOf(3, Hex(BEFORE));
+	Check(left(pages, old), "the row is back at its first place");
+	pages.pages[file | 10] = PageOf(2, stub);
+	Check(left(pages, old), "the row is gone from its first place");
+	pages.pages.erase(file | 10);
+	Check(!left(pages, old), "its first place not in the backup, the copy is read");
+	// ROW and PAGE: the stub's header is 0x09.
+	pages.pages[file | 10] = PageOf(3, cd_stub);
+	Check(!left(pages, now, TaggedForm::Compressed), "a CD stub names its record");
+	const std::vector<uint8_t> cd_moved = Hex("1103231681df81616761696e0a00000001000300");
+	pages.pages[file | 30] = PageOf(5, cd_moved);
+	Check(left(pages, old, TaggedForm::Compressed), "a CD copy its stub does not name is left");
+	Check(!left(pages, now, TaggedForm::Compressed), "the one it names is the row");
+	pages.pages[file | 30] = PageOf(5, Hex("1001015b"));
+	Check(!left(pages, old, TaggedForm::Compressed), "a CD stub naming no such record keeps the copy");
+}
+
 void Lobs() {
 	// A LOB fragment changed in place, and one deleted: the version, too long for one row of the store, in two.
 	Pages pages;
@@ -467,6 +530,7 @@ int main() {
 	Short();
 	Compressed();
 	GhostForwarded();
+	LeftCopies();
 	Lobs();
 	Lists();
 	Holds();

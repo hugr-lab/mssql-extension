@@ -2402,6 +2402,24 @@ bool ResolveVersion(const ScanBindData &data, ScanLocalState &local, uint16_t sl
 	return local.resolved.outcome != ResolvedRecord::Outcome::NoRow;
 }
 
+//! Accelerated database recovery: whether the forwarded record of `slot`, its row first at `home`, is a copy the row
+//! has left (VersionResolver::Left).
+bool LeftByItsRow(const ScanBindData &data, ScanLocalState &local, uint16_t slot, TaggedForm form,
+				  const RowLocation &home) {
+	const PageStore &store = data.Store();
+	if (!store.RowVersions()) {
+		return false;
+	}
+	RecordPlace first, place;
+	first.file = home.page.file;
+	first.page = home.page.page;
+	first.slot = home.slot;
+	place.file = local.page.header.page_id.file;
+	place.page = local.page.header.page_id.page;
+	place.slot = slot;
+	return local.versions.Left(store, first, place, form);
+}
+
 //! The record of `slot` as a row (`row` points into `fixed` or the local state's CD row): false for one
 //! that is no live row. `at` is where the row is, or was before it was forwarded.
 bool ReadScanRow(const ScanBindData &data, ScanLocalState &local, const RowsetLayout &layout, uint16_t slot,
@@ -2421,6 +2439,10 @@ bool ReadScanRow(const ScanBindData &data, ScanLocalState &local, const RowsetLa
 		record_end = cd.end;
 		if (cd.kind == CdRecord::Kind::Forwarded) {
 			cd.BackPointer(at.page.page, at.page.file, at.slot);
+			if (((cd.header >> 2) & 7) == CD_TYPE_FORWARDED &&
+				LeftByItsRow(data, local, slot, TaggedForm::Compressed, at)) {
+				return false;
+			}
 		}
 		bool rebuilt = false;
 		if (!ResolveVersion(data, local, slot, TaggedForm::Compressed, rebuilt, at,
@@ -2441,6 +2463,9 @@ bool ReadScanRow(const ScanBindData &data, ScanLocalState &local, const RowsetLa
 		record_end = fixed.End();
 		if (fixed.Type() == RECORD_FORWARDED) {
 			at = ForwardedFrom(fixed, layout.table);
+			if (LeftByItsRow(data, local, slot, TaggedForm::FixedVar, at)) {
+				return false;
+			}
 		}
 		bool rebuilt = false;
 		if (!ResolveVersion(data, local, slot, TaggedForm::FixedVar, rebuilt, at)) {
