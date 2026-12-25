@@ -1459,7 +1459,11 @@ A partial backup leaves the read-only filegroups out: they did not change, so an
 **Which backup supplies a file.** One that carries the same file (its id and unique id, SFIN) read-only since the same
 LSN (ReadOnlyLSN, E11). A read-only file keeps both in every backup taken since, and a file made read-write and
 read-only again has another LSN, so equal ones say equal pages. It may be a full, a partial, a filegroup or file
-backup, or a differential over its base (the file changed between the two). Fulls before differentials, then the one
+backup, or a differential over its base (the file changed between the two). **Of the same recovery fork, or read-only
+since before the forks parted**: a restore goes on with the LSNs of the fork it left, and a script run again after it had
+every LSN of the first run, ReadOnlyLSN too, over other rows (measured on 2017 and 2022; fixture `partial_fork`). The
+backups taken on a fork name its parent and its fork point; a fork no backup of the history tells of supplies nothing to
+the others. Fulls before differentials, then the one
 that finished first. A backup added later may become the supplier; the pages are the same, but an attached version is
 then opened again. A read-write file is never supplied:
 that needs the logs (3c).
@@ -1484,7 +1488,11 @@ that needs the logs (3c).
 - **TDE.** A filegroup's backup has no boot page, where a compressed backup of encrypted pages keeps the database's DEK
   (2017; from 2019 on such a backup is decrypted before it is compressed, whatever its MAXTRANSFERSIZE, measured on
   15.0.4500.2). The supplier takes the DEK of the version it completes. The two are one: the server changes no DEK
-  while a file is read-only.
+  while a file is read-only. The supplier's entry in the opened-file cache holds the key as its own: a statement that
+  finds the entry asks for the secret again (087 D4 / D13), at the paths of the versions that gave it, and opens the
+  supplier anew when none holds it.
+- A filegroup cannot be made read-only while a backup of it runs: the ALTER waits for the backup's end (measured on 2017
+  and 2022), so a supplier's copy of a file with a ReadOnlyLSN is not fuzzy.
 
 **Compared.** Fixture `partial`: the partial backup, its differential and the log version, with the missing file from
 the full, the filegroup's or the partial backup of every file, equal to the whole backups at the same points, as are

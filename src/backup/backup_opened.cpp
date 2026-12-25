@@ -1420,15 +1420,48 @@ void OpenedBackup::TakeAborted(ClientContext &context, PageStore &store) const {
 	}
 }
 
-void OpenedBackup::TakePageKey(const std::shared_ptr<const ContentKey> &key) {
+void OpenedBackup::TakePageKey(const GivenKey &given) {
 	if (base_) {
-		base_->TakePageKey(key);
+		base_->TakePageKey(given);
 	}
 	// Every version that reads the supplier has come through here first, so the lock orders its reads after the key.
 	std::lock_guard<std::mutex> guard(lock_);
-	if (!pages_->index.Encrypted()) {
-		pages_->index.SetPageKey(key);
+	const auto known = std::atomic_load(&given_keys_);
+	if (pages_->index.Encrypted() && !known) {
+		return;	 // its own, asked of as such
 	}
+	if (!known || std::none_of(known->begin(), known->end(), [&](const GivenKey &g) {
+			return g.path == given.path && g.thumbprint == given.thumbprint && g.key == given.key;
+		})) {
+		auto keys = std::make_shared<std::vector<GivenKey>>();
+		if (known) {
+			for (const auto &g : *known) {
+				if (g.path != given.path || g.thumbprint != given.thumbprint) {
+					keys->push_back(g);
+				}
+			}
+		}
+		keys->push_back(given);
+		std::atomic_store(&given_keys_, std::shared_ptr<const std::vector<GivenKey>>(std::move(keys)));
+	}
+	if (!pages_->index.Encrypted()) {
+		pages_->index.SetPageKey(given.key);
+	}
+}
+
+bool OpenedBackup::GivenKeyHeld(ClientContext &context) const {
+	if (base_ && !base_->GivenKeyHeld(context)) {
+		return false;
+	}
+	const auto given = std::atomic_load(&given_keys_);
+	return !given || std::any_of(given->begin(), given->end(), [&](const GivenKey &g) {
+		try {
+			RequireBackupKeySecret(context, g.path, g.thumbprint, "a backup of a TDE database, its DEK", g.key.get());
+			return true;
+		} catch (MissingBackupKey &) {	// a key moved (HeldKeyMovedError) among them
+			return false;
+		}
+	});
 }
 
 bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep, bool pages_only) {
@@ -1484,18 +1517,26 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep, bool pages_o
 			options.log_extents = IsLogVersion();
 		}
 		options.as_part = pages_only;
+		const std::string path = headers_->Path(headers_->families.front()->file);
 		for (const auto &part : parts_) {
 			part.backup->EnsureTables(context, false, true);
 			SuppliedFiles supplied;
 			supplied.pages = &part.backup->Pages();
 			supplied.files = part.files;
 			auto *supplier = part.backup.get();
-			supplied.give_key = [supplier](const std::shared_ptr<const ContentKey> &key) {
-				supplier->TakePageKey(key);
+			supplied.give_key = [supplier, path, &dek_thumbprint, &dek_key,
+								 this](const std::shared_ptr<const ContentKey> &key) {
+				GivenKey given{path, dek_thumbprint, key};
+				for (const auto &f : headers_->families) {
+					if (key != dek_key && f->keys.dek == key) {
+						given.path = headers_->Path(f->file);
+						given.thumbprint = f->container_header.tde_thumbprint;
+					}
+				}
+				supplier->TakePageKey(given);
 			};
 			options.parts.push_back(std::move(supplied));
 		}
-		const std::string path = headers_->Path(headers_->families.front()->file);
 		// The DEK kept for this build, published with its stages when the build succeeds (review of #692: a build that
 		// failed after the unwrap left its origin behind, and a rebuild freed the key a concurrent check read).
 		options.tde_key = [&context, path, &dek_thumbprint, &dek_key, &dek_wrapped, this](
@@ -4197,6 +4238,8 @@ void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
 	if (base_) {
 		base_->RequireKeysHeld(context);
 	}
+	// A part's own keys. One this version gave it (TakePageKey) is asked for below, as the version's: the other
+	// versions that gave it are not this statement's.
 	for (const auto &part : parts_) {
 		part.backup->RequireKeysHeld(context);
 	}
@@ -4237,6 +4280,10 @@ static bool KeysStillHeld(ClientContext &context, ObjectCache &cache, const std:
 	if (backup.AbortedKeyMissing()) {
 		// Its stages were built without the aborted transactions: opened again, the key may be there now.
 		cache.Delete(key);
+		return false;
+	}
+	if (!backup.GivenKeyHeld(context)) {
+		cache.Delete(key);	// a supplier's (spec 101 E12): the version it is opened for now gives it its own
 		return false;
 	}
 	try {

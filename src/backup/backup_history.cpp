@@ -203,6 +203,13 @@ class PartsFinder {
 public:
 	//! `backups` and `aside`, those of the history's database.
 	PartsFinder(const std::vector<HistoryBackup> &backups, const std::vector<HistoryBackup> &aside) {
+		for (const auto *list : {&backups, &aside}) {
+			for (const auto &b : *list) {
+				if (!b.set.fork_point_lsn.IsZero() && !b.set.parent_fork_id.IsZero()) {
+					forks_[b.set.recovery_fork_id.bytes] = Fork{b.set.parent_fork_id.bytes, b.set.fork_point_lsn};
+				}
+			}
+		}
 		std::map<SetGuid, std::shared_ptr<const HistoryBackup>> by_set;
 		std::vector<std::shared_ptr<const HistoryBackup>> all;
 		for (const auto *list : {&backups, &aside}) {
@@ -242,7 +249,8 @@ public:
 		if (set.kind != BackupKind::Log) {
 			for (const DatabaseFile *file : set.AbsentDataFiles()) {
 				size_t s = 0;
-				while (s < suppliers_.size() && !suppliers_[s].Has(*file)) {
+				while (s < suppliers_.size() &&
+					   !(suppliers_[s].Has(*file) && SharePast(suppliers_[s].Last().set, set, file->read_only_lsn))) {
 					s++;
 				}
 				if (s == suppliers_.size()) {
@@ -263,7 +271,51 @@ public:
 		return out;
 	}
 
+	//! Whether a file `set` leaves out is in a backup of another recovery fork alone, which does not supply it.
+	bool OtherForkHas(const BackupSetHeader &set) const {
+		const auto absent = set.AbsentDataFiles();
+		return std::any_of(absent.begin(), absent.end(), [&](const DatabaseFile *file) {
+			bool other = false;
+			for (const auto &s : suppliers_) {
+				if (s.Has(*file)) {
+					if (SharePast(s.Last().set, set, file->read_only_lsn)) {
+						return false;
+					}
+					other = true;
+				}
+			}
+			return other;
+		});
+	}
+
 private:
+	struct Fork {
+		SetGuid parent;
+		Lsn point;
+	};
+	//! The recovery forks `set`'s database was on, or came from, at `lsn` and before: a fork's own LSNs begin past its
+	//! fork point, before which it has its parent's.
+	std::set<SetGuid> ForksAt(const BackupSetHeader &set, const Lsn &lsn) const {
+		std::set<SetGuid> forks;
+		SetGuid at = set.recovery_fork_id.bytes;
+		while (forks.insert(at).second) {
+			auto fork = forks_.find(at);
+			if (fork == forks_.end() || !LsnLess(lsn, fork->second.point)) {
+				break;
+			}
+			at = fork->second.parent;
+		}
+		return forks;
+	}
+	//! Whether the two are of one database up to `lsn`. A restore starts a recovery fork that goes on with the LSNs of
+	//! the one it left, so what was done on both forks, each its own way, can have the same LSNs (measured on 2017 and
+	//! 2022: a script run again after the restore had every one of them).
+	bool SharePast(const BackupSetHeader &a, const BackupSetHeader &b, const Lsn &lsn) const {
+		const auto of_a = ForksAt(a, lsn), of_b = ForksAt(b, lsn);
+		return std::any_of(of_a.begin(), of_a.end(), [&](const SetGuid &fork) { return of_b.count(fork) != 0; });
+	}
+	std::map<SetGuid, Fork> forks_;	 // those a restore started, as the backups taken on them name them
+
 	struct Supplier {
 		std::shared_ptr<const HistoryBackup> full;
 		std::shared_ptr<const HistoryBackup> diff;
@@ -326,7 +378,7 @@ static void LeavePartialsOut(BackupHistory &history, const PartsFinder &finder, 
 }
 
 //! Each full is a state; a differential is one over its base, when the base is among the files.
-static void AddVersions(BackupHistory &history, const PartsFinder &finder) {
+static void AddVersions(BackupHistory &history, const PartsFinder &finder, const std::vector<HistoryBackup> &aside) {
 	bool whole = false;
 	std::map<SetGuid, size_t> fulls;
 	for (size_t i = 0; i < history.backups.size(); i++) {
@@ -351,9 +403,13 @@ static void AddVersions(BackupHistory &history, const PartsFinder &finder) {
 		}
 		auto base = fulls.find(set.differential_base_guid.bytes);
 		if (base == fulls.end()) {
-			history.skipped.push_back({history.backups[i].Name(), "a differential whose full backup (backup set " +
-																	  set.differential_base_guid.ToString() +
-																	  ") is not among the files"});
+			const bool there = std::any_of(aside.begin(), aside.end(), [&](const HistoryBackup &b) {
+				return b.set.backup_set_guid.bytes == set.differential_base_guid.bytes;
+			});
+			history.skipped.push_back(
+				{history.backups[i].Name(), "a differential whose full backup (backup set " +
+												set.differential_base_guid.ToString() + ") is " +
+												(there ? "itself left out" : "not among the files")});
 			continue;
 		}
 		HistoryVersion v;
@@ -365,7 +421,7 @@ static void AddVersions(BackupHistory &history, const PartsFinder &finder) {
 }
 
 //! Spec 101 E12: the backups that are no version: named, unless a version reads files from them.
-static void SkipUnused(BackupHistory &history, const std::vector<HistoryBackup> &aside) {
+static void SkipUnused(BackupHistory &history, const PartsFinder &finder, const std::vector<HistoryBackup> &aside) {
 	std::set<SetGuid> used;
 	for (const auto &v : history.versions) {
 		for (const auto &p : v.parts) {
@@ -377,8 +433,16 @@ static void SkipUnused(BackupHistory &history, const std::vector<HistoryBackup> 
 	}
 	for (const auto &b : aside) {
 		if (!used.count(b.set.backup_set_guid.bytes)) {
-			const std::string why = b.set.NoCatalog();
-			history.skipped.push_back({b.Name(), why.empty() ? b.set.NotWholeDatabase() : why});
+			std::string why = b.set.NoCatalog();
+			if (why.empty()) {
+				why = b.set.NotWholeDatabase();
+				if (b.set.kind != BackupKind::Log && finder.OtherForkHas(b.set)) {
+					why +=
+						"; the backup among the files that has one of them is of another recovery fork (the database "
+						"was restored in between), whose file may differ";
+				}
+			}
+			history.skipped.push_back({b.Name(), why});
 		}
 	}
 }
@@ -492,8 +556,8 @@ BackupHistory BuildHistory(std::vector<HistoryFamily> families, const BackupHist
 	KeepOneDatabase(history, aside, previous);
 	const PartsFinder finder(history.backups, aside);
 	LeavePartialsOut(history, finder, aside);
-	AddVersions(history, finder);
-	SkipUnused(history, aside);
+	AddVersions(history, finder, aside);
+	SkipUnused(history, finder, aside);
 	if (history.versions.empty()) {
 		// The database named when the history has one and backups of another were left out (a refresh).
 		const bool others = std::any_of(history.skipped.begin(), history.skipped.end(), [](const HistorySkipped &s) {

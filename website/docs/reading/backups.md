@@ -889,7 +889,10 @@ A partial differential reads over its partial backup (`diff :=`), and a partial 
 backups after them are a history like any other. In a history, a read-only file a partial backup leaves out is read from another backup among the files that has it: a
 full, a filegroup's, a partial one that names it, or a differential with its full. It must be the same file, read-only
 since the same point; a file made read-write and read-only again since is not
-taken from an older backup, and a differential counts only with the backup its changes to that file are since. Give the
+taken from an older backup, and a differential counts only with the backup its changes to that file are since. After the
+database was restored and changed again, the backups of before and after the restore share only the files that were
+read-only since before the point it was restored to, and only when a backup among the files was taken after that
+restore, since it is the one that records it. Give the
 backups of the read-only filegroups beside the partial ones and every version is the whole database:
 
 ```sql

@@ -312,6 +312,40 @@ int main() {
 				  {first, late, with(Backup("fg2.bak", BackupKind::Full, 41, At(51), 10), 'F', false, recreated)})
 					  .versions.size() == 1,
 			  "nor one of another file under its id");
+		auto over_late = Backup("late_diff.bak", BackupKind::Differential, 42, At(53), 12, 40);
+		over_late.set.type_letter = 'Q';
+		over_late.set.files = {file(1, "db", "PRIMARY", true)};
+		Check(Reason(BuildHistory({first, late, over_late}), "late_diff.bak").find("is itself left out") !=
+				  std::string::npos,
+			  "the differential of a partial backup left out is left out, by that reason");
+		// Its recovery fork: another one's LSNs past the fork point are of other changes.
+		auto on_fork = [&](HistoryFamily b, uint8_t fork, uint8_t parent, uint32_t point) {
+			b.set.recovery_fork_id = G(fork);
+			b.set.parent_fork_id = G(parent);
+			b.set.fork_point_lsn = Lsn();
+			b.set.fork_point_lsn.vlf = point;
+			return b;
+		};
+		auto supplied = [&](const std::vector<HistoryFamily> &backups) {
+			const auto h = BuildHistory(backups);
+			return h.versions.size() == 1 && h.versions[0].parts.size() == 1;
+		};
+		Check(supplied({on_fork(late, 2, 1, 21), fg}) && supplied({late, on_fork(fg, 2, 1, 21)}),
+			  "a file read-only since before the fork is the same on the fork and its parent");
+		Check(!supplied({on_fork(late, 2, 1, 20), fg}) && !supplied({late, on_fork(fg, 2, 1, 19)}),
+			  "one made read-only at the fork point or past it is not");
+		Check(supplied({on_fork(late, 2, 1, 21), on_fork(fg, 3, 1, 25)}) &&
+				  !supplied({on_fork(late, 2, 1, 21), on_fork(fg, 3, 1, 20)}),
+			  "nor on two forks of one parent, unless read-only before both");
+		// Restored twice in a row: the first restore is known by a backup taken after it.
+		const auto between = on_fork(Backup("mid.trn", BackupKind::Log, 61, At(56), 14), 2, 1, 21);
+		const auto twice = BuildHistory({on_fork(late, 3, 2, 30), fg, between});
+		Check(twice.versions.size() == 1 && twice.versions[0].parts.size() == 1 &&
+				  !supplied({on_fork(late, 3, 2, 30), fg}),
+			  "a file read-only since before two restores: by a backup of the fork between them, else not");
+		Check(Reason(BuildHistory({first, on_fork(late, 2, 1, 20), fg}), "late.bak").find("another recovery fork") !=
+				  std::string::npos,
+			  "a partial backup left out for the fork: said");
 		auto log = Backup("log.trn", BackupKind::Log, 60, At(55), 14);
 		log.set.first_lsn = L(8);
 		auto over = BuildHistory({late, fg, log});

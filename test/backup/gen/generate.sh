@@ -103,7 +103,8 @@
 # points (spec 101 E11: pa_*; 2025's committed under test/data/backup/partial); partial_parts.sql, partial backups and those that supply
 # the read-only files they leave out, whole ones at the same points (spec 101 E12: pp_*; 2025's committed under
 # test/data/backup/partial_parts); partial_parts_tde.sql, a TDE database's (pt_*; not run by default; 2017's committed
-# under test/data/backup/partial_parts_tde); torn_page_tde.sql, such a database under TDE, under the same sample
+# under test/data/backup/partial_parts_tde); partial_fork.sql, such backups of two recovery forks with the same LSNs
+# (pf_*; not run by default; 2022's committed under test/data/backup/partial_fork); torn_page_tde.sql, such a database under TDE, under the same sample
 # certificate (not run by default; committed under test/data/backup/torn_page_tde); tde_regenerate.sql, a TDE database
 # whose key change trace flag 5004 stopped half way, its pages under two DEKs (tde_regenerate_full, tde_regenerate_diff;
 # not run by default; committed under test/data/backup/tde_regenerate); tde_2017.sql, compressed backups of a TDE database
@@ -2091,6 +2092,12 @@ for fixture in ${FIXTURES}; do
 			cp "${HERE}/../../data/backup/encryption/${k}" "${OUT}/"
 		done
 		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"
+		;;
+	partial_fork)
+		# Spec 101 E12: two recovery forks whose backups have the same LSNs.
+		sets+=("pf_full|pf_full.bak" "pf_early|pf_early.bak" "pf_log|pf_log.trn" "pf_old_a|pf_old_a.bak"
+			"pf_partial_a|pf_partial_a.bak" "pf_old_b|pf_old_b.bak" "pf_partial_b|pf_partial_b.bak"
+			"pf_whole_b|pf_whole_b.bak")
 		;;
 	partial_parts_tde)
 		# Spec 101 E12: the same of a TDE database, uncompressed and compressed both ways.

@@ -1,0 +1,8 @@
+pf_full|pf_full.bak
+pf_early|pf_early.bak
+pf_log|pf_log.trn
+pf_old_a|pf_old_a.bak
+pf_partial_a|pf_partial_a.bak
+pf_old_b|pf_old_b.bak
+pf_partial_b|pf_partial_b.bak
+pf_whole_b|pf_whole_b.bak
