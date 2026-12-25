@@ -141,6 +141,8 @@
 # the first PFS page, under a removed file's id, under BULK_LOGGED; af_full, af_log1 .. af_log5, af_diff, af_log6), and
 # added_mem.sql, a memory-optimized filegroup added so (am_full, am_log1, am_log2, am_diff, am_log3), chained; every version,
 # 2017's and 2022's committed under test/data/backup/added_files and added_mem;
+# added_reused.sql, a file added under the id of one a partial base leaves out (ar_*; not run by default; 2022's committed
+# under test/data/backup/added_reused);
 # vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
 # dimension limits) in every storage form and off row, then vector_changes.sql's changes and a differential
 # (spec 093 T8d: vector_full, vector_diff, paired as vector_over; skipped before 2025, which has no vector;
@@ -1982,6 +1984,10 @@ for fixture in ${FIXTURES}; do
 			"csh_diff2|csh_diff2.bak" "csh_log6|csh_log6.trn" "csh_log7|csh_log7.trn" "csh_full3|csh_full3.bak"
 			"csh_log8|csh_log8.trn" "csh_tail|csh_tail.trn")
 		chains+=("chain_shapes|csh_full1,csh_log1,csh_log2,csh_log3,csh_copy,csh_log4,csh_full2,csh_log5,csh_diff2,csh_log6,csh_full3,csh_log8,csh_tail")
+		;;
+	added_reused)
+		# Spec 101 E16: a file added under the id of one the partial base leaves out.
+		sets+=("ar_partial|ar_partial.bak" "ar_log1|ar_log1.trn" "ar_log2|ar_log2.trn" "ar_log3|ar_log3.trn" "ar_whole|ar_whole.bak")
 		;;
 	added_files)
 		# Spec 101 E16: data files added between a full and its log and differential backups.

@@ -596,6 +596,12 @@ void ParseTableDescription(const std::string &text, CheckpointTable &table) {
 	}
 }
 
+bool BeforeInMemory(const BackupSetHeader &set, const ContainerFiles &files) {
+	return files.empty() &&
+		   (set.software_major > 12 ||
+			std::none_of(set.files.begin(), set.files.end(), [](const DatabaseFile &f) { return f.type == 'S'; }));
+}
+
 CheckpointRoot ReadCheckpointRoot(const ContainerFiles &files, const std::string &guid) {
 	if (guid.empty()) {
 		return CheckpointRoot();

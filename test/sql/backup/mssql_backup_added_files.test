@@ -3,7 +3,8 @@
 # group: [backup]
 #
 # test/data/backup/added_files (test/backup/gen/added_files.sql, SQL Server 2017) and added_mem (added_mem.sql, 2022);
-# each script lists its versions' changes. The oracle lane compares every version with RESTORE.
+# each script lists its versions' changes. The oracle lane compares every version with RESTORE. added_reused, at the end, is
+# compared with a whole backup taken at its last version.
 
 require mssql
 
@@ -131,3 +132,31 @@ delete	71
 insert	1
 update_postimage	117
 update_preimage	117
+
+# added_reused (added_reused.sql, SQL Server 2022): over a partial backup that leaves a file out. The log writes to the
+# file, minimally logged rows too, whose extents its backup carries: the tables in it are refused by name.
+statement ok
+ATTACH 'test/data/backup/added_reused/ar_[pl]*.[bt][ar][kn]' AS r (TYPE mssql_backup, history true, recovery true)
+
+foreach t t_out t_out_bulk
+
+statement error
+SELECT count(*) FROM r.dbo.{t} AT (VERSION => 2)
+----
+its rows are in data file ar_out (filegroup fg_out), which the backup leaves out
+
+endloop
+
+# A file added under its id after it was removed is another file, which the version holds whole (n lies in PRIMARY).
+foreach t t_new t_new_bulk n
+
+query II
+WITH a AS (FROM r.dbo.{t} AT (VERSION => 4)), b AS (FROM mssql_backup_scan('test/data/backup/added_reused/ar_whole.bak', 'dbo', '{t}'))
+SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM ((FROM a EXCEPT ALL FROM b) UNION ALL (FROM b EXCEPT ALL FROM a)))
+----
+3000	0
+
+endloop
+
+statement ok
+DETACH r

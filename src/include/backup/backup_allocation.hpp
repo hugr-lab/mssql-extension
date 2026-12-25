@@ -46,7 +46,7 @@ public:
 	//! outlive it.
 	AllocationMap(const PageIndex &index, const std::vector<uint16_t> &files,
 				  std::map<uint16_t, const PageIndex *> added = {});
-	AllocationMap(PageIndex &&, const std::vector<uint16_t> &) = delete;
+	AllocationMap(PageIndex &&, const std::vector<uint16_t> &, std::map<uint16_t, const PageIndex *> = {}) = delete;
 	//! Not copied: a thread's last answers (GamFree, PfsByte) are kept by the map's id.
 	AllocationMap(const AllocationMap &) = delete;
 	AllocationMap &operator=(const AllocationMap &) = delete;

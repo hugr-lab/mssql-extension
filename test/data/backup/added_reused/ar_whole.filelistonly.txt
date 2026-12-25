@@ -1,0 +1,5 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+ar|/var/opt/mssql/data/ar.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|B5A3125A-2638-4D98-BBA7-997F13FD177A|0|0|3670016|4096|1|NULL|42000000353600037|B54CB4F0-FFAB-450A-BB69-0676FBEFB3F5|0|1|NULL|NULL
+ar_new|/var/opt/mssql/data/ar_new.ndf|D|fg_new|4194304|35184372080640|3|43000000100000001|0|AA5DFC89-8992-422A-A51F-CAD0A980034A|0|0|524288|4096|2|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+ar_log|/var/opt/mssql/data/ar_log.ldf|L|NULL|8388608|2199023255552|2|0|0|71910400-46F4-4C62-8123-F4E901E66676|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

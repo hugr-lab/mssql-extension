@@ -1586,7 +1586,13 @@ those pages free. `PageStore::FetchForRedo` gives recovery such a page as copied
 2025 (on this Mac the 2017 image's server dies making any memory-optimized table; the lane compares it there). The striped differential was
 equal row by row to the plain one.
 
-**Not measured:** an added file with a partial backup as the base; an IAM chain of a loaded heap that goes on, past 8,088
+**Over a partial backup** (fixture `added_reused`, 2022): the tables in the file it leaves out stay refused by name, though the
+log writes to them and a log backup carries extents of the file; a file added under its id later is read whole. The server
+gave the id again only after a log backup taken since the file's removal (the script without it: another id), and that log
+backup does not list the file. So one log step never both drops a left-out file and lists another under its id;
+`LeftOutBelow` tells the two apart should one do it, untested.
+
+**Not measured:** an IAM chain of a loaded heap that goes on, past 8,088
 pages, in a page the log backup does not carry (it would be refused by name); a split differential of a TDE database.
 
 ## Plan: what is left to read (2026-12-23)

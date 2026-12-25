@@ -2214,13 +2214,7 @@ static ContainerFiles CheckpointFilesOf(const OpenedHeaders &headers, const Page
 		}
 	}
 	const Guid named = ReadBootPage(boot).in_memory_root;
-	// SQL Server 2014 names no root where there is one, and its checkpoint files are not known as such (`files` is
-	// empty): with any container listed, or any file found, the missing root is ReadCheckpointRoot's to refuse.
-	const auto &set = headers.Set();
-	const bool none =
-		files.empty() && (set.software_major > 12 || std::none_of(set.files.begin(), set.files.end(),
-																  [](const DatabaseFile &f) { return f.type == 'S'; }));
-	root = named.IsZero() && none ? std::string() : CheckpointGuid(named.bytes.data());
+	root = named.IsZero() && BeforeInMemory(headers.Set(), files) ? std::string() : CheckpointGuid(named.bytes.data());
 	return files;
 }
 

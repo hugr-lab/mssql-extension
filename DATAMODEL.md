@@ -1957,6 +1957,10 @@ flowchart BT
   no pass. Its recovery reads its path (`RecoveryInputOf`): each file through its own log map, one record
   stream in LSN order (`ChainRecordCursor`, each record once across the overlap with the base's tail), the
   maps merged for the context (`MergeChainMaps`, with the carried pages taken as laid out -- `ChainMap`).
+  A data file added since the data backup at the bottom (spec 101 E16, `AllocationMap::Added`) has no copy of a page
+  below the log backup it came with (`MayHoldCopy`; its id may have been another file's), only the extents a log backup
+  carries: recovery lays out the rest. As a log backup carries such an extent and not always the PFS page that allocates
+  it, recovery alone may ask for a page the copies call free (`PageStore::FetchForRedo`); readers get live pages only.
   A **point in time** (C5, `HistoryVersion::stop`) is a log version whose last log backup is opened with the record
   a STOPAT stops at for its LastLSN (`BackupSetHeader::whole_last_lsn` keeps its own), so every reader above stops
   there; `PointAt` picks its path, `OpenedBackup::FindStop` the record, and the stop is part of the entry's and the

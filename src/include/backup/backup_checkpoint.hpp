@@ -20,6 +20,7 @@
 
 #include "backup/backup_crypto.hpp"
 #include "backup/backup_mtf.hpp"
+#include "backup/backup_set.hpp"
 
 namespace duckdb {
 namespace mssql {
@@ -205,6 +206,11 @@ CheckpointSeal ReadCheckpointSeal(const ContainerFile &file);
 //! The root `guid` (the boot page's), read whole. A FormatError when the backup does not carry it. Empty: a database
 //! that had no memory-optimized filegroup yet, so no tables and no files, whatever the logs after it did.
 CheckpointRoot ReadCheckpointRoot(const ContainerFiles &files, const std::string &guid);
+//! Whether a backup whose boot page names no root is of a database that had no memory-optimized filegroup yet, `files`
+//! being the checkpoint files it carries. SQL Server 2014 names no root where there is one, and its checkpoint files
+//! are not known as such (`files` is empty): with any container listed there, the missing root is ReadCheckpointRoot's
+//! to refuse.
+bool BeforeInMemory(const BackupSetHeader &set, const ContainerFiles &files);
 //! `table` from its description: a user table's XML, an off-row table's fixed schema.
 void ParseTableDescription(const std::string &text, CheckpointTable &table);
 
