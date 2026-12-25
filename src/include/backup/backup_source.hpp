@@ -139,7 +139,7 @@ public:
 	static unique_ptr<ByteSource> Open(ClientContext &context, const vector<std::string> &paths);
 	//! As Open, but a file whose open fails and that `removed` says is no longer there -- asked only then, never
 	//! of an interrupt -- is left out and named in `gone` (a history's folder: a file removed between the listing
-	//! and its open, spec 090 C1).
+	//! and its open, spec 090 C1). `paths` are names here, none a pattern, whatever characters they hold.
 	static unique_ptr<ByteSource> Open(ClientContext &context, const vector<std::string> &paths,
 									   const std::function<bool(const std::string &path)> &removed,
 									   vector<std::string> &gone);

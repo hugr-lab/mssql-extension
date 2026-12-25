@@ -420,3 +420,89 @@ SELECT table_name, parse_filename(oldest_file_needed) FROM mssql_backup_import_s
 ----
 h	cf_full1.bak
 k	cf_full1.bak
+
+# A registry of a later build's layout: the status is read as before, without the file it cannot tell; no file goes
+statement ok
+UPDATE whole_lake.__mssql_backup.config SET value = '1000' WHERE key = 'registry_version';
+
+query II
+SELECT table_name, oldest_file_needed FROM mssql_backup_import_status('whole_lake') WHERE table_name IN ('h', 'k') ORDER BY 1;
+----
+h	NULL
+k	NULL
+
+statement error
+SELECT * FROM mssql_backup_cleanup_old_files('whole_lake', cleanup_all := true, dry_run := true);
+----
+is of another build's layout
+
+# Names with a pattern's characters (review of #931): a file `[1]` is that file, and one the registry names that is gone
+# (`?`, set here in the registry: Windows has no such file) stands for no other
+foreach f cf_full1.bak cf_log1.trn cf_log2.trn cf_full2.bak
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/chain_fulls/{f}')) TO ('{TEST_DIR}/cg_' || replace('{f}', 'full1', 'full[1]')) (FORMAT blob);
+
+endloop
+
+statement ok
+ATTACH '{TEST_DIR}/cg_cf_*' AS named (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cg_lake.ducklake' AS named_lake (DATA_PATH '{TEST_DIR}/cg_lake/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('named', 'named_lake');
+
+statement ok
+UPDATE named_lake.__mssql_backup.imports SET log_files = list_transform(log_files, lambda f: replace(f, 'cg_cf_log1', 'cg_cf_?og1'));
+
+# Not inside a transaction, whose ROLLBACK brings no file back; a look is allowed
+statement ok
+BEGIN;
+
+statement error
+SELECT * FROM mssql_backup_cleanup_old_files('named_lake', cleanup_all := true);
+----
+runs outside a transaction
+
+statement ok
+ROLLBACK;
+
+statement ok
+PREPARE clean AS SELECT * FROM mssql_backup_cleanup_old_files('named_lake', cleanup_all := true);
+
+statement ok
+BEGIN;
+
+statement error
+EXECUTE clean;
+----
+runs outside a transaction
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('named_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
+----
+cg_cf_full[1].bak
+cg_cf_log2.trn
+
+statement ok
+COMMIT;
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('named_lake', cleanup_all := true) ORDER BY 1;
+----
+cg_cf_full[1].bak
+cg_cf_log2.trn
+
+query I
+SELECT parse_filename(file) FROM glob('{TEST_DIR}/cg_cf_*') ORDER BY 1;
+----
+cg_cf_full2.bak
+cg_cf_log1.trn

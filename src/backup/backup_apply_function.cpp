@@ -4560,14 +4560,18 @@ void ImportStatusExecute(ClientContext &context, TableFunctionInput &input, Data
 			for (const auto &t : ReadRegisteredTables(session, bind.lake)) {
 				layouts[t.object_id] = {t.sorting, t.partitioning};
 			}
-			const ImportedBackups backups(session, bind.lake, IMPORT_STATUS);
+			// Not known of a later build's layout, whose other columns are read as before.
+			unique_ptr<ImportedBackups> backups;
+			if (registry.version == REGISTRY_VERSION) {
+				backups = make_uniq<ImportedBackups>(session, bind.lake, IMPORT_STATUS);
+			}
 			auto text = [](const std::string &layout) { return layout.empty() ? Value() : Value(layout); };
 			for (auto &row : state.rows.rows) {
 				const auto &layout = layouts[row[0].GetValue<int32_t>()];
 				row[13] = text(layout.first);
 				row[14] = text(layout.second);
-				if (row[5].ToString() == "live" && !row[9].IsNull()) {
-					row[19] = text(backups.OldestFileNeeded(row[9].ToString()));
+				if (backups && row[5].ToString() == "live" && !row[9].IsNull()) {
+					row[19] = text(backups->OldestFileNeeded(row[9].ToString()));
 				}
 				row[3] = Value(bind.lake.SchemaPath(row[3].ToString()));  // as DuckLake's functions take it
 			}
@@ -4640,6 +4644,12 @@ unique_ptr<FunctionData> CleanupBind(ClientContext &context, TableFunctionBindIn
 			"%s: either older_than := a TIMESTAMP (files whose backups finished before it) or cleanup_all := true "
 			"must be given%s",
 			CLEANUP, older_than ? ", not both" : "");
+	}
+	if (!data->dry_run && !context.transaction.IsAutoCommit()) {
+		throw InvalidInputException(
+			"%s: runs outside a transaction (a ROLLBACK brings no file back): end the transaction first, or look with "
+			"dry_run := true",
+			CLEANUP);
 	}
 	names.emplace_back("path");
 	return_types.push_back(LogicalType::VARCHAR);

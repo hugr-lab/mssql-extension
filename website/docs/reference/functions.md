@@ -425,7 +425,7 @@ CALL mssql_backup_cleanup_old_files('lake', older_than := now() - INTERVAL 30 DA
 ```
 
 `dry_run := true` lists the files and deletes none. Without it every file listed is deleted, whatever `WHERE` or `LIMIT`
-the query has. The lake may be attached read-only.
+the query has, and the call is refused inside a transaction. The lake may be attached read-only.
 
 ### Authentication Test Functions
 

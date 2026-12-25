@@ -895,6 +895,8 @@ those of a lake applied with every file.
 - An object store's files go in one request, and one by one when that fails, by `RemoveFile`: httpfs's `FileExists`
   answers false for any failure, so `TryRemoveFile` would call a file deleted that could not be reached. An object that
   cannot be opened is kept with a WARNING, for the same reason.
+- The registry's paths are names, never patterns: one with `?`, `*` or `[` whose file is gone stands for no other.
+- Refused inside the caller's transaction, `dry_run` aside: a ROLLBACK brings no file back.
 - All files are read before the first goes: a backup written over one in between is deleted with it (documented).
 - **Not known**: a differential over an older full, made after a RESTORE of it and not applied yet, when a later full
   is applied already. The documentation says to apply first, then clean up. Nor is a RESTORE of which no later backup
@@ -904,7 +906,8 @@ those of a lake applied with every file.
   striped backup stay with it.
 - `older_than` is a TIMESTAMPTZ, as DuckLake's; it is compared with the server's clock in the session's time zone.
 - `imports` still names a deleted file. Remote files are looked for by one listing per folder.
-- The registry's layout is 6: `imports.expired` is gone.
+- The registry's layout is 6: `imports.expired` is gone. A lake of layout 5 is refused, as of any earlier one: apply into
+  another lake. `mssql_backup_import_status` leaves `oldest_file_needed` NULL for a later layout.
 
 **Operations missing, after PR 3** (in this order; each its own PR):
 1. reload one table from the backup: a table another writer changed can today only be put right in a new lake

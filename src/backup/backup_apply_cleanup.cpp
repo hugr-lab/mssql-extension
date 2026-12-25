@@ -145,7 +145,10 @@ size_t ImportedBackups::FullPassed(size_t held) const {
 	// A RESTORE since, of a full not known: the next differential may be based on any before it.
 	const bool restored = full != NONE && !backups_[held].fork.empty() && !backups_[full].fork.empty() &&
 						  backups_[held].fork != backups_[full].fork;
-	return restored ? NONE : full;
+	if (restored) {
+		return NONE;
+	}
+	return full;
 }
 
 bool ImportedBackups::NeededAfter(size_t full, const ImportedBackup &backup) const {
@@ -226,14 +229,14 @@ std::vector<std::string> FilesThere(ClientContext &context, const std::vector<st
 	std::set<std::string> not_listed;
 	std::vector<std::string> there;
 	for (const auto &path : paths) {
-		if (path.find('?') != std::string::npos) {
-			there.push_back(path);	// a listing gives no path with its options (s3://…?s3_region=…)
-			continue;
-		}
 		if (!FileSystem::IsRemoteFile(path)) {
 			if (fs.FileExists(path)) {
 				there.push_back(path);
 			}
+			continue;
+		}
+		if (path.find('?') != std::string::npos) {
+			there.push_back(path);	// a listing gives no path with its options (s3://…?s3_region=…)
 			continue;
 		}
 		const auto slash = path.rfind('/');

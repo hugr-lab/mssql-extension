@@ -327,7 +327,8 @@ void ByteSource::ForgetFailures(ClientContext &context, const vector<std::string
 unique_ptr<ByteSource> ByteSource::OpenFiles(ClientContext &context, const vector<std::string> &paths,
 											 const std::function<bool(const std::string &path)> *removed,
 											 vector<std::string> *gone) {
-	const auto expanded = Expand(context, paths);
+	// A folder's listing, or a registry, gave the names: one gone meanwhile is not taken for a pattern of others.
+	const auto expanded = removed ? paths : Expand(context, paths);
 	auto source = make_uniq<ByteSource>();
 	source->cache_ = &ExternalFileCache::Get(context);
 	source->db_ = context.db.get();

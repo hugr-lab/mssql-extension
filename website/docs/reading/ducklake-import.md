@@ -393,7 +393,10 @@ The files are looked for under the paths the backups were attached with. Relativ
 directory, so run it where the backups were attached: in a directory with copies of the same backups under the same names,
 the copies are deleted. Files read over `https://` can be listed, not deleted.
 
-A `WHERE` or a `LIMIT` on the call narrows the list you see, not what is deleted. Use `older_than`.
+A `WHERE` or a `LIMIT` on the call narrows the list you see, not what is deleted. Use `older_than`,
+and `dry_run := true` to look first: whether `LIMIT 0` or `WHERE false` runs the call depends on DuckDB's optimizer.
+
+The call is refused inside a transaction, as a `ROLLBACK` brings no file back; with `dry_run := true` it is not.
 
 :::warning
 Apply the backups first, then clean up, above all after a `RESTORE` of the source database: the next differential can need
