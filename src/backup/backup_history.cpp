@@ -294,7 +294,8 @@ private:
 		Lsn point;
 	};
 	//! The recovery forks `set`'s database was on, or came from, at `lsn` and before: a fork's own LSNs begin past its
-	//! fork point, before which it has its parent's.
+	//! fork point, before which it has its parent's. What is at the point itself is not measured: taken as the fork's
+	//! own, so that a file made read-only there is supplied by no other fork.
 	std::set<SetGuid> ForksAt(const BackupSetHeader &set, const Lsn &lsn) const {
 		std::set<SetGuid> forks;
 		SetGuid at = set.recovery_fork_id.bytes;

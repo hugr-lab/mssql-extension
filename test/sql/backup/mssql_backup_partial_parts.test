@@ -203,8 +203,8 @@ SELECT (SELECT count(*) FROM a),
 
 endloop
 
-# The supplier holds the key of the version it completes, under that version's secret (its own path needs none): with
-# the secret gone it is opened again and takes the next version's, and with none it is refused.
+# The supplier is read under the key of the version it completes, by that version's secret (its own path needs none):
+# another version's opens it no less, and with none it is refused.
 statement ok
 DROP SECRET parts_key;
 

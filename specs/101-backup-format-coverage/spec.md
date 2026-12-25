@@ -1488,9 +1488,9 @@ that needs the logs (3c).
 - **TDE.** A filegroup's backup has no boot page, where a compressed backup of encrypted pages keeps the database's DEK
   (2017; from 2019 on such a backup is decrypted before it is compressed, whatever its MAXTRANSFERSIZE, measured on
   15.0.4500.2). The supplier takes the DEK of the version it completes. The two are one: the server changes no DEK
-  while a file is read-only. The supplier's entry in the opened-file cache holds the key as its own: a statement that
-  finds the entry asks for the secret again (087 D4 / D13), at the paths of the versions that gave it, and opens the
-  supplier anew when none holds it.
+  while a file is read-only. The version passes the key with each read
+  (`PageIndex::SetParts`): the supplier's entry in the opened-file cache, shared by versions, never holds it, so no
+  version reads under a key its own secrets do not hold.
 - A filegroup cannot be made read-only while a backup of it runs: the ALTER waits for the backup's end (measured on 2017
   and 2022), so a supplier's copy of a file with a ReadOnlyLSN is not fuzzy.
 

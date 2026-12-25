@@ -212,8 +212,6 @@ std::vector<CarriedPage> CarriedPagesOf(const OpenedHeaders &headers, const std:
 struct SuppliedFiles {
 	const OpenedPages *pages = nullptr;
 	std::vector<uint32_t> files;
-	//! Gives the supplier the database's DEK (OpenedBackup::TakePageKey), before a page of it is read.
-	std::function<void(const std::shared_ptr<const ContentKey> &)> give_key;
 };
 
 struct OpenPagesOptions {
@@ -433,20 +431,6 @@ public:
 	//! Spec 101 E12: `pages_only`, for a backup that supplies files to another: its pages alone (Pages, not Tables),
 	//! which a backup without the primary data file has too.
 	bool EnsureTables(ClientContext &context, bool sweep = false, bool pages_only = false);
-	//! Spec 101 E12: the database's DEK for its pages, from the version it supplies files to: a backup without the
-	//! primary file carries no boot page, which alone names it in a compressed backup of encrypted pages (2017). A
-	//! supplier that knows its own keeps it: a database's DEK does not change while a file is read-only (33118).
-	//! `given`: the key, and where that version selected it (its file, the certificate), which GivenKeyHeld asks
-	//! the secret of again: the entry outlives the version in the opened-file cache.
-	struct GivenKey {
-		std::string path;
-		Thumbprint thumbprint;
-		std::shared_ptr<const ContentKey> key;
-	};
-	void TakePageKey(const GivenKey &given);
-	//! Whether the key TakePageKey gave, if any, is still held by a secret of one of the versions that gave it; its
-	//! base's too. An entry without it is not taken from the cache (KeysStillHeld): the next version gives its own.
-	bool GivenKeyHeld(ClientContext &context) const;
 	//! Measures what the entry holds now (the searches' samples, the GAM intervals and PFS pages grow
 	//! as statements read) and keeps it for GetEstimatedCacheMemory; true when it changed. Never called
 	//! under the ObjectCache's lock: the measures take the index's and the searches' locks, and a
@@ -714,8 +698,6 @@ private:
 	//! Spec 101 part 5: the wrapped key it was unwrapped from, so the log reuses it (RequireLogKey).
 	std::vector<uint8_t> tde_dek_wrapped_;
 	std::atomic<bool> tde_dek_held_{false};
-	//! Spec 101 E12: the givers of the pages' key (TakePageKey), null for none. std::atomic_load / _store.
-	std::shared_ptr<const std::vector<GivenKey>> given_keys_;
 	//! Spec 101 part 5: the statements (query numbers, unique within the database) RequireLogKey answered, the
 	//! latest few.
 	mutable std::mutex log_checked_lock_;

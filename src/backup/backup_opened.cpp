@@ -1263,7 +1263,7 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 		pages->index.SetBase(options.base);
 		if (primary) {
 			// Not asked of a backup without the primary file, a supplier (E12): an expected page that is not there maps
-			// every searched pass, a compressed backup read whole for it. Its DEK is its version's (TakePageKey), and a
+			// every searched pass, a compressed backup read whole for it. Its DEK is its version's (SetParts), and a
 			// file read-only has no page under an earlier one (33118).
 			ApplyTde(pages->index, options, first);
 			pages->index.FindKeyFlag();
@@ -1290,17 +1290,12 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 		for (const auto &part : index_parts) {
 			data_files.push_back(part.first);
 		}
-		// Its pages' DEK, or its container's (from 2019 on compressed pages are not encrypted themselves).
+		// The parts' DEK: its pages', or its container's (from 2019 on compressed pages are not encrypted themselves).
 		auto dek = pages->index.PageKey();
 		for (size_t i = 0; i < n && !dek; i++) {
 			dek = pages->containers[i].keys.dek;
 		}
-		if (dek) {
-			for (const auto &part : options.parts) {
-				part.give_key(dek);
-			}
-		}
-		pages->index.SetParts(std::move(index_parts));
+		pages->index.SetParts(std::move(index_parts), std::move(dek));
 		pages->allocation.reset(new AllocationMap(pages->index, data_files));
 		pages->allocation->LeaveOut(std::move(left_out));
 		pages->allocation->LeaveOutContainers(std::move(containers_out));
@@ -1420,50 +1415,6 @@ void OpenedBackup::TakeAborted(ClientContext &context, PageStore &store) const {
 	}
 }
 
-void OpenedBackup::TakePageKey(const GivenKey &given) {
-	if (base_) {
-		base_->TakePageKey(given);
-	}
-	// Every version that reads the supplier has come through here first, so the lock orders its reads after the key.
-	std::lock_guard<std::mutex> guard(lock_);
-	const auto known = std::atomic_load(&given_keys_);
-	if (pages_->index.Encrypted() && !known) {
-		return;	 // its own, asked of as such
-	}
-	if (!known || std::none_of(known->begin(), known->end(), [&](const GivenKey &g) {
-			return g.path == given.path && g.thumbprint == given.thumbprint && g.key == given.key;
-		})) {
-		auto keys = std::make_shared<std::vector<GivenKey>>();
-		if (known) {
-			for (const auto &g : *known) {
-				if (g.path != given.path || g.thumbprint != given.thumbprint) {
-					keys->push_back(g);
-				}
-			}
-		}
-		keys->push_back(given);
-		std::atomic_store(&given_keys_, std::shared_ptr<const std::vector<GivenKey>>(std::move(keys)));
-	}
-	if (!pages_->index.Encrypted()) {
-		pages_->index.SetPageKey(given.key);
-	}
-}
-
-bool OpenedBackup::GivenKeyHeld(ClientContext &context) const {
-	if (base_ && !base_->GivenKeyHeld(context)) {
-		return false;
-	}
-	const auto given = std::atomic_load(&given_keys_);
-	return !given || std::any_of(given->begin(), given->end(), [&](const GivenKey &g) {
-		try {
-			RequireBackupKeySecret(context, g.path, g.thumbprint, "a backup of a TDE database, its DEK", g.key.get());
-			return true;
-		} catch (MissingBackupKey &) {	// a key moved (HeldKeyMovedError) among them
-			return false;
-		}
-	});
-}
-
 bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep, bool pages_only) {
 	std::unique_lock<std::mutex> guard(lock_);
 	while (building_) {
@@ -1523,18 +1474,6 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep, bool pages_o
 			SuppliedFiles supplied;
 			supplied.pages = &part.backup->Pages();
 			supplied.files = part.files;
-			auto *supplier = part.backup.get();
-			supplied.give_key = [supplier, path, &dek_thumbprint, &dek_key,
-								 this](const std::shared_ptr<const ContentKey> &key) {
-				GivenKey given{path, dek_thumbprint, key};
-				for (const auto &f : headers_->families) {
-					if (key != dek_key && f->keys.dek == key) {
-						given.path = headers_->Path(f->file);
-						given.thumbprint = f->container_header.tde_thumbprint;
-					}
-				}
-				supplier->TakePageKey(given);
-			};
 			options.parts.push_back(std::move(supplied));
 		}
 		// The DEK kept for this build, published with its stages when the build succeeds (review of #692: a build that
@@ -4238,8 +4177,8 @@ void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
 	if (base_) {
 		base_->RequireKeysHeld(context);
 	}
-	// A part's own keys. One this version gave it (TakePageKey) is asked for below, as the version's: the other
-	// versions that gave it are not this statement's.
+	// A part's own keys; the pages of one that knows none are read under this version's (PageIndex::SetParts), asked
+	// for below.
 	for (const auto &part : parts_) {
 		part.backup->RequireKeysHeld(context);
 	}
@@ -4280,10 +4219,6 @@ static bool KeysStillHeld(ClientContext &context, ObjectCache &cache, const std:
 	if (backup.AbortedKeyMissing()) {
 		// Its stages were built without the aborted transactions: opened again, the key may be there now.
 		cache.Delete(key);
-		return false;
-	}
-	if (!backup.GivenKeyHeld(context)) {
-		cache.Delete(key);	// a supplier's (spec 101 E12): the version it is opened for now gives it its own
 		return false;
 	}
 	try {

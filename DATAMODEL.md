@@ -1945,8 +1945,8 @@ flowchart BT
   parted). Each supplier is an `OpenedBackup` of its own, built for its pages alone (`EnsureTables(pages_only)`), held by
   the version (`OpenedBackup::Parts`); the version's `PageIndex` sends a supplied file's reads to it
   (`PageIndex::SetParts`). The version's cache key names its parts and their files, so another supplier is another entry,
-  and two versions share one supplier's. A TDE supplier takes its key from the version (`TakePageKey`) and is asked for
-  that version's secret before it is used again (`GivenKeyHeld`).
+  and two versions share one supplier's. A TDE supplier that knows no key of its own is read under the
+  version's, passed with each read and never kept in the shared entry.
 
 - **A log version** (spec 090 chain mode, C2a): a chain of `OpenedBackup`s, each log backup's over the
   version before it on its path (`OpenLogOver`, `CheckLogOver`; `IsLogVersion`), a full or a differential
