@@ -378,6 +378,16 @@ SELECT DISTINCT parse_filename(oldest_file_needed) FROM mssql_backup_import_stat
 ----
 csh_full3.bak
 
+# The new fork's full a copy-only one (by a change of the registry): which full the RESTORE was of is not known, and the
+# next differential is based on it, so every file stays
+statement ok
+UPDATE shapes_lake.__mssql_backup.imports SET is_copy_only = true WHERE list_contains(list_transform(full_files, lambda f: parse_filename(f)), 'csh_full3.bak') AND backup_type = 'full';
+
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('shapes_lake', cleanup_all := true, dry_run := true);
+----
+0
+
 # A differential over a full older than the last one (a RESTORE of it makes it the base again) keeps its base: said here
 # by a change of the registry
 query I
@@ -395,3 +405,18 @@ SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('whole_lake', cl
 ----
 cf_log1.trn
 cf_log2.trn
+
+# A table that lags holds a version of its own: what is needed to go on from it stays (by a change of the registry)
+statement ok
+UPDATE whole_lake.__mssql_backup.tables SET applied_backup_set = (SELECT backup_set_guid FROM mssql_backup_snapshots('whole') WHERE snapshot_id = 3) WHERE table_name = 'h' AND status = 'live';
+
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('whole_lake', cleanup_all := true, dry_run := true);
+----
+0
+
+query II
+SELECT table_name, parse_filename(oldest_file_needed) FROM mssql_backup_import_status('whole_lake') WHERE table_name IN ('h', 'k') ORDER BY 1;
+----
+h	cf_full1.bak
+k	cf_full1.bak

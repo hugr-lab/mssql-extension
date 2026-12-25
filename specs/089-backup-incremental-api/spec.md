@@ -889,8 +889,16 @@ those of a lake applied with every file.
   again. LSNs are compared within one recovery fork only.
 - Where the import has passed copy-only fulls alone (an availability group's secondary makes no others), the last of
   them counts. After one plain full, everything from it on stays until the next plain full.
+- After a RESTORE, a version held of another recovery fork than the last full passed: that full may not be the next
+  differential's base, so every file stays until a full of the new fork has been passed.
+- A file that cannot be deleted holds back no other; it is named in a WARNING, and the call fails when none could be.
+- An object store's files go in one request, and one by one when that fails, by `RemoveFile`: httpfs's `FileExists`
+  answers false for any failure, so `TryRemoveFile` would call a file deleted that could not be reached. An object that
+  cannot be opened is kept with a WARNING, for the same reason.
+- All files are read before the first goes: a backup written over one in between is deleted with it (documented).
 - **Not known**: a differential over an older full, made after a RESTORE of it and not applied yet, when a later full
-  is applied already. The documentation says to apply first, then clean up.
+  is applied already. The documentation says to apply first, then clean up. Nor is a RESTORE of which no later backup
+  could be applied.
 - The registry chooses the candidates, the file decides: its sets are read again before it goes. One written over,
   appended to, holding another database's backup, or that does not read is kept, with a WARNING. The other files of a
   striped backup stay with it.

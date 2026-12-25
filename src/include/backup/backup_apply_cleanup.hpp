@@ -70,7 +70,7 @@ public:
 private:
 	static constexpr size_t NONE = static_cast<size_t>(-1);
 	//! The last full backup, not copy-only, that the version `held` (an index) has passed; a copy-only one where no
-	//! other was; or NONE.
+	//! other was; or NONE, also where that full is of another recovery fork than `held`: a RESTORE came between.
 	size_t FullPassed(size_t held) const;
 	//! Whether going on from a version that has passed `full` (or none) needs `backup`, its own path aside.
 	bool NeededAfter(size_t full, const ImportedBackup &backup) const;
@@ -96,6 +96,11 @@ struct DoneFile {
 //! backup written over it or appended, one that does not read -- is kept and named in a WARNING.
 std::vector<DoneFile> FilesDone(ClientContext &context, ApplySession &session, const LakeTarget &lake,
 								const int64_t *older_than, const char *function);
+
+//! Deletes `files`; gives those that went. One that cannot be deleted holds back no other and is named in a WARNING;
+//! an error when none could be.
+std::vector<DoneFile> RemoveDone(ClientContext &context, ApplySession &session, const std::vector<DoneFile> &files,
+								 const char *function);
 
 }  // namespace backup
 }  // namespace mssql

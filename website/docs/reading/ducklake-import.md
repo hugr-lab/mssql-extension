@@ -373,7 +373,8 @@ A file is deleted only when the lake can go on without it. The lake needs:
 - the files the version it holds is read from.
 
 A database that has only copy-only full backups counts from the last of them. Where one ordinary full backup was
-followed by copy-only ones, everything from the ordinary one on stays until the next ordinary one.
+followed by copy-only ones, everything from the ordinary one on stays until the next ordinary one. Once the lake holds
+a version from after a `RESTORE` of the source, every file stays until it has passed an ordinary full backup taken since.
 
 A table that is behind counts with the version it holds, and so does every import of the same lake, whatever its
 `parent_schema`. The files of a striped backup go together, and a file of several backups goes only when none of them is
@@ -382,12 +383,22 @@ needed. `mssql_backup_import_status` names, for each table, the `oldest_file_nee
 Before a file is deleted it is read again. One that holds a backup the lake has not applied (written over the old one, or
 appended to it), or that cannot be read, is kept, with a warning. A file the lake never applied is not looked at.
 
-The files are looked for under the paths the backups were attached with: relative ones from the same working directory.
-Files read over `https://` can be listed, not deleted.
+All the files are read before the first is deleted. Do not run it while a backup is being written over one of them: a new
+backup that lands in between is deleted with the file.
+
+A file that cannot be deleted does not hold back the others: it is named in a warning, and only when none could be
+deleted does the call fail.
+
+The files are looked for under the paths the backups were attached with. Relative ones are taken from the current working
+directory, so run it where the backups were attached: in a directory with copies of the same backups under the same names,
+the copies are deleted. Files read over `https://` can be listed, not deleted.
+
+A `WHERE` or a `LIMIT` on the call narrows the list you see, not what is deleted. Use `older_than`.
 
 :::warning
 Apply the backups first, then clean up, above all after a `RESTORE` of the source database: the next differential can need
-an older full backup again, and the lake knows that only once it has applied that differential.
+an older full backup again, and the lake knows that only once it has applied that differential. A `RESTORE` none of whose
+later backups could be applied, because one of them is missing, is not known to the lake either: delete nothing until it is.
 
 The function knows this lake only. Another lake that reads the same backups, or a `RESTORE` you may need to make, is
 yours to think of: these can need files that this lake does not.

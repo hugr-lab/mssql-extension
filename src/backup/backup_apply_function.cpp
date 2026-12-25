@@ -2144,9 +2144,10 @@ void RequireModesApplied(ApplySession &session, const ApplyBindData &bind, Apply
 		!state.registry.complete) {
 		return;
 	}
+	const auto registered = ReadRegisteredTables(session, bind.lake, false);
 	if (layout_pattern && !bind.schema_only) {
 		std::set<std::string> named;
-		for (const auto &r : ReadRegisteredTables(session, bind.lake, false)) {
+		for (const auto &r : registered) {
 			named.insert(StringUtil::Lower(QualifiedName(r.schema_name, r.table_name)));
 		}
 		const auto *pattern = LayoutPattern(bind, named);
@@ -2154,10 +2155,13 @@ void RequireModesApplied(ApplySession &session, const ApplyBindData &bind, Apply
 			RefuseLayoutPattern(*pattern);
 		}
 	}
+	if (bind.modes.empty() && !bind.histories_given) {
+		return;
+	}
 	state.rules = RulesOf(bind, state.registry);
 	state.histories = HistoriesOf(bind, state.registry);
 	state.histories_off = bind.histories_given && bind.histories.empty();
-	for (const auto &r : ReadRegisteredTables(session, bind.lake, false)) {
+	for (const auto &r : registered) {
 		const auto name = QualifiedName(r.schema_name, r.table_name);
 		if (!r.InLake() || (bind.schema_only && r.IsEmpty())) {
 			continue;
@@ -4610,7 +4614,8 @@ unique_ptr<FunctionData> CleanupBind(ClientContext &context, TableFunctionBindIn
 	bool older_than = false;
 	for (const auto &p : input.named_parameters) {
 		if (p.second.IsNull()) {
-			// A flag's NULL is not its default, false: dry_run := NULL would delete.
+			// A flag's NULL is not its default, false: dry_run := NULL would delete. One left out arrives as its
+			// default, and the others' is NULL.
 			if (p.first == "dry_run" || p.first == "cleanup_all") {
 				throw InvalidInputException("%s: %s is NULL", CLEANUP, p.first.GetIdentifierName());
 			}
@@ -4655,11 +4660,7 @@ void CleanupExecute(ClientContext &context, TableFunctionInput &input, DataChunk
 		ApplySession session(context);
 		state.files = FilesDone(context, session, bind.lake, bind.cleanup_all ? nullptr : &bind.older_than, CLEANUP);
 		if (!bind.dry_run && !state.files.empty()) {
-			vector<string> paths;
-			for (const auto &file : state.files) {
-				paths.push_back(file.path);
-			}
-			FileSystem::GetFileSystem(context).RemoveFiles(paths);
+			state.files = RemoveDone(context, session, state.files, CLEANUP);
 		}
 	}
 	idx_t count = 0;

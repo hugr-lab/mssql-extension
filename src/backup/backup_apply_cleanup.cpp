@@ -11,12 +11,14 @@
 #include "backup/backup_apply_registry.hpp"
 #include "backup/backup_opened.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/main/client_context.hpp"
 
 #include <algorithm>
 #include <tuple>
@@ -139,7 +141,11 @@ size_t ImportedBackups::FullPassed(size_t held) const {
 			(b.copy_only ? copy_only : full) = i;
 		}
 	}
-	return full == NONE ? copy_only : full;
+	full = full == NONE ? copy_only : full;
+	// A RESTORE since, of a full not known: the next differential may be based on any before it.
+	const bool restored = full != NONE && !backups_[held].fork.empty() && !backups_[full].fork.empty() &&
+						  backups_[held].fork != backups_[full].fork;
+	return restored ? NONE : full;
 }
 
 bool ImportedBackups::NeededAfter(size_t full, const ImportedBackup &backup) const {
@@ -201,6 +207,16 @@ std::string ImportedBackups::OldestFileNeeded(const std::string &guid) const {
 }
 
 namespace {
+
+//! An object store's path, of which httpfs deletes many in one request.
+bool IsObjectStorePath(const std::string &path) {
+	for (const char *prefix : {"s3://", "s3a://", "s3n://", "gcs://", "gs://", "r2://"}) {
+		if (StringUtil::StartsWith(path, prefix)) {
+			return true;
+		}
+	}
+	return false;
+}
 
 //! Which of `paths` are there. A remote file is looked for in its folder's listing, so that the files deleted by the
 //! calls before, which the registry names for good, cost no request each.
@@ -325,7 +341,8 @@ std::vector<DoneFile> FilesDone(ClientContext &context, ApplySession &session, c
 	std::map<std::string, std::set<std::string>> files_of;	// a set's, in more than one when striped or copied
 	std::set<std::string> kept_sets, read;
 	std::vector<std::string> unread, unseen;
-	for (const auto &file : ReadFileSets(context, FilesThere(context, candidates))) {
+	const auto there = FilesThere(context, candidates);
+	for (const auto &file : ReadFileSets(context, there)) {
 		read.insert(file.path);
 		bool goes = file.unread.empty();
 		if (!goes) {
@@ -361,6 +378,12 @@ std::vector<DoneFile> FilesDone(ClientContext &context, ApplySession &session, c
 			}
 		}
 	}
+	// ReadFileSets leaves out a file that is gone, and httpfs says so of one it could not reach too.
+	for (const auto &path : there) {
+		if (IsObjectStorePath(path) && path.find('?') == std::string::npos && read.insert(path).second) {
+			unread.push_back("\"" + path + "\" (it could not be opened)");
+		}
+	}
 	// A file that says no more what it held: by the registry, a file kept or there. One deleted before holds back none.
 	for (const auto &b : own.Backups()) {
 		for (const auto &file : b.own) {
@@ -393,6 +416,58 @@ std::vector<DoneFile> FilesDone(ClientContext &context, ApplySession &session, c
 		return std::tie(a.finish_micros, a.path) < std::tie(b.finish_micros, b.path);
 	});
 	return result;
+}
+
+std::vector<DoneFile> RemoveDone(ClientContext &context, ApplySession &session, const std::vector<DoneFile> &files,
+								 const char *function) {
+	auto &fs = FileSystem::GetFileSystem(context);
+	vector<string> batch;
+	for (const auto &file : files) {
+		if (IsObjectStorePath(file.path)) {
+			batch.push_back(file.path);
+		}
+	}
+	bool batch_gone = false;
+	try {
+		if (!batch.empty()) {
+			fs.RemoveFiles(batch);
+			batch_gone = true;
+		}
+	} catch (InterruptException &) {
+		throw;
+	} catch (std::exception &) {
+		// It says so of the request, not of each file: one by one below. Deleting an object again is no error.
+	}
+	std::vector<DoneFile> gone;
+	std::string error;
+	std::vector<std::string> left;
+	for (const auto &file : files) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		try {
+			if (batch_gone && IsObjectStorePath(file.path)) {
+				// done
+			} else if (FileSystem::IsRemoteFile(file.path)) {
+				// Not TryRemoveFile: over a network its FileExists takes any failure for "not there".
+				fs.RemoveFile(file.path);
+			} else {
+				fs.TryRemoveFile(file.path);  // one recorded under two paths is gone by the second
+			}
+			gone.push_back(file);
+		} catch (InterruptException &) {
+			throw;
+		} catch (std::exception &ex) {
+			left.push_back("\"" + file.path + "\"");
+			error = error.empty() ? ErrorData(ex).RawMessage() : error;
+		}
+	}
+	if (gone.empty() && !left.empty()) {
+		throw IOException("%s: no file could be deleted: %s", function, error);
+	}
+	const auto why = "could not be deleted (" + error + ")";
+	WarnKept(session, function, left, why.c_str());
+	return gone;
 }
 
 }  // namespace backup
