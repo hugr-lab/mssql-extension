@@ -199,7 +199,7 @@ CREATE SECRET file_diff_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backu
 statement ok
 CREATE MACRO ft(f) AS 'test/data/backup/file_diff_tde/ft_small_' || f || '.bak';
 
-# Each version reads the base under the DEK the base's own log names, whichever is read first, from the cache too.
+# The base is of both versions, each under another DEK: whichever is read first, from the cache too.
 foreach cache false true
 
 statement ok
@@ -222,3 +222,89 @@ endloop
 endloop
 
 endloop
+
+# --- TDE, the DEK changed between the backups of two files that the logs bring to one point (spec 101 E15) ---
+
+# The secret of fg_a's backup is not there yet: its log, the first of the path, is refused by name. (The DEK of the
+# others is another one: were its pages read under that, their checksums would fail.)
+statement ok
+DROP SECRET file_diff_key;
+
+statement ok
+CREATE SECRET file_logs_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE ['test/data/backup/file_diff_tde/ft_logs_main', 'test/data/backup/file_diff_tde/ft_logs_1',
+           'test/data/backup/file_diff_tde/ft_logs_2']);
+
+statement ok
+CREATE MACRO fl_rows(t) AS TABLE
+SELECT count(*), count(*) FILTER (v = 'logs 1'), count(*) FILTER (v = 'logs 2'), count(*) FILTER (v = 'logs 3')
+FROM mssql_backup_scan(list_transform(['a.bak', 'main.bak', '1.trn', '2.trn'],
+                                      lambda f: 'test/data/backup/file_diff_tde/ft_logs_' || f),
+                       'dbo', t, version := 2, recovery := true);
+
+statement error
+FROM fl_rows('t_a');
+----
+no mssql_backup_key secret whose scope matches the path
+
+statement ok
+CREATE SECRET file_logs_a_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/file_diff_tde/ft_logs_a');
+
+foreach t t_a t_main
+
+query IIII
+FROM fl_rows('{t}');
+----
+2000	20	20	20
+
+endloop
+
+statement ok
+DROP SECRET file_logs_a_key;
+
+statement error
+FROM fl_rows('t_a');
+----
+no mssql_backup_key secret whose scope matches the path
+
+# A base with no secret is read under its version's DEK; one made since settles its own, and files read by path
+# are opened again.
+statement ok
+CREATE SECRET file_diff_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE ['test/data/backup/file_diff_tde/ft_small_full', 'test/data/backup/file_diff_tde/ft_small_diff']);
+
+query I
+SELECT count(*) FROM mssql_backup_scan([ft('full'), ft('base'), ft('diff_1'), ft('diff_2')], 'dbo', 't_a', version := 3);
+----
+2000
+
+statement ok
+ATTACH 'test/data/backup/file_diff_tde/ft_small_*.bak' AS small (TYPE mssql_backup, history true);
+
+query I
+SELECT count(*) FROM small.dbo.t_a;
+----
+2000
+
+statement ok
+CREATE SECRET file_base_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/file_diff_tde/ft_small_base');
+
+query I
+SELECT count(*) FROM mssql_backup_scan([ft('full'), ft('base'), ft('diff_1'), ft('diff_2')], 'dbo', 't_a', version := 3);
+----
+2000
+
+# An attached one is refused, as over a key moved.
+statement error
+SELECT count(*) FROM small.dbo.t_a;
+----
+the secrets there are now give another database encryption key for its pages
+
+statement ok
+DETACH small;

@@ -106,7 +106,7 @@
 # under test/data/backup/partial_parts_tde); partial_fork.sql, such backups of two recovery forks with the same LSNs
 # (pf_*; not run by default; 2022's committed under test/data/backup/partial_fork); file_diff.sql, differentials whose files have different
 # bases (spec 101 E13: fd_*, fp_*; 2017's committed under test/data/backup/file_diff); file_diff_tde.sql, a TDE database's,
-# its DEK changed between two (ft_*; not run by default; 2017's ft_small_* committed under
+# its DEK changed between two (ft_*; not run by default; 2017's ft_small_* and ft_logs_* committed under
 # test/data/backup/file_diff_tde); file_logs.sql, file and filegroup backups at different times, brought to one point by
 # the logs (spec 101 E15: fl_*, under file_logs_open.sql's transaction from file_logs_backup.sql on; 2017's committed but
 # fl_log_1 under test/data/backup/file_logs); torn_page_tde.sql, such a database under TDE, under the same sample
@@ -2227,6 +2227,8 @@ for fixture in ${FIXTURES}; do
 				sets+=("ft_${x}_${n}|ft_${x}_${n}.bak")
 			done
 		done
+		sets+=("ft_logs_a|ft_logs_a.bak" "ft_logs_1|ft_logs_1.trn" "ft_logs_main|ft_logs_main.bak"
+			"ft_logs_2|ft_logs_2.trn" "ft_logs_whole|ft_logs_whole.bak")
 		cp "${HERE}/../../data/backup/encryption/sample_tde_cert.cer" "${HERE}/../../data/backup/encryption/sample_tde_cert.pvk" \
 			"${OUT}/"
 		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"

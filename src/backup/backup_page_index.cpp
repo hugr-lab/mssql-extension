@@ -2810,6 +2810,14 @@ static bool ChecksumHolds(const uint8_t *page) {
 	return PageChecksum(page) == stored;
 }
 
+bool PageKeys::Same(const PageKeys *a, const PageKeys *b) {
+	const ContentKey *x = a ? a->key.get() : nullptr, *y = b ? b->key.get() : nullptr;
+	const bool same = x == y || (x && y && x->algorithm == y->algorithm && x->key.size() == y->key.size() &&
+								 std::memcmp(x->key.data(), y->key.data(), x->key.size()) == 0);
+	const PageKeys *below_a = a ? a->base.get() : nullptr, *below_b = b ? b->base.get() : nullptr;
+	return same && ((!below_a && !below_b) || Same(below_a, below_b));
+}
+
 void PageIndex::FindKeyFlag() {
 	if (!page_key_) {
 		return;

@@ -2,7 +2,9 @@
 -- them (ALTER DATABASE ENCRYPTION KEY REGENERATE). Under the committed TEST-ONLY sample certificate sample_tde_cert, as
 -- partial_parts_tde.sql. Three times over, one form of backup each (<x> plain: uncompressed; small, large: compressed at
 -- MAXTRANSFERSIZE 65536 and 131072): ft_<x>_full, ft_<x>_base (FILEGROUP fg_a), ft_<x>_diff_1, ft_<x>_whole_1,
--- REGENERATE, ft_<x>_diff_2, ft_<x>_whole_2. Not run by default: the lane holds no key. Synthetic rows only (T4).
+-- REGENERATE, ft_<x>_diff_2, ft_<x>_whole_2. Then a log chain (spec 101 E15) with such a change inside it, compressed as
+-- small: ft_logs_a (FILEGROUP fg_a), ft_logs_1, REGENERATE, ft_logs_main (FILEGROUP PRIMARY), ft_logs_2, ft_logs_whole.
+-- Not run by default: the lane holds no key. Synthetic rows only (T4).
 SET NOCOUNT ON;
 SET QUOTED_IDENTIFIER ON;
 GO
@@ -116,4 +118,24 @@ BACKUP DATABASE bak_filediff_tde TO DISK = '$(DIR)/ft_large_diff_2.bak'
 	WITH FORMAT, INIT, COMPRESSION, MAXTRANSFERSIZE = 131072, DIFFERENTIAL, NAME = 'ft_large_diff_2';
 BACKUP DATABASE bak_filediff_tde TO DISK = '$(DIR)/ft_large_whole_2.bak'
 	WITH FORMAT, INIT, COMPRESSION, MAXTRANSFERSIZE = 131072, COPY_ONLY, NAME = 'ft_large_whole_2';
+GO
+BACKUP DATABASE bak_filediff_tde FILEGROUP = 'fg_a' TO DISK = '$(DIR)/ft_logs_a.bak'
+	WITH FORMAT, INIT, COMPRESSION, MAXTRANSFERSIZE = 65536, NAME = 'ft_logs_a';
+UPDATE dbo.t_main SET v = 'logs 1' WHERE id % 100 = 1;
+UPDATE dbo.t_a SET v = 'logs 1' WHERE id % 100 = 1;
+BACKUP LOG bak_filediff_tde TO DISK = '$(DIR)/ft_logs_1.trn'
+	WITH FORMAT, INIT, COMPRESSION, MAXTRANSFERSIZE = 65536, NAME = 'ft_logs_1';
+ALTER DATABASE ENCRYPTION KEY REGENERATE WITH ALGORITHM = AES_256;
+GO
+EXEC dbo.wait_encrypted;
+UPDATE dbo.t_main SET v = 'logs 2' WHERE id % 100 = 2;
+UPDATE dbo.t_a SET v = 'logs 2' WHERE id % 100 = 2;
+BACKUP DATABASE bak_filediff_tde FILEGROUP = 'PRIMARY' TO DISK = '$(DIR)/ft_logs_main.bak'
+	WITH FORMAT, INIT, COMPRESSION, MAXTRANSFERSIZE = 65536, NAME = 'ft_logs_main';
+UPDATE dbo.t_main SET v = 'logs 3' WHERE id % 100 = 3;
+UPDATE dbo.t_a SET v = 'logs 3' WHERE id % 100 = 3;
+BACKUP LOG bak_filediff_tde TO DISK = '$(DIR)/ft_logs_2.trn'
+	WITH FORMAT, INIT, COMPRESSION, MAXTRANSFERSIZE = 65536, NAME = 'ft_logs_2';
+BACKUP DATABASE bak_filediff_tde TO DISK = '$(DIR)/ft_logs_whole.bak'
+	WITH FORMAT, INIT, COMPRESSION, MAXTRANSFERSIZE = 65536, COPY_ONLY, NAME = 'ft_logs_whole';
 GO

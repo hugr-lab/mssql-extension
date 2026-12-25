@@ -119,6 +119,7 @@ Thumbs.db
 !test/data/backup/file_diff/*.bak
 !test/data/backup/file_diff/*.trn
 !test/data/backup/file_diff_tde/*.bak
+!test/data/backup/file_diff_tde/*.trn
 !test/data/backup/file_logs/*.bak
 !test/data/backup/file_logs/*.trn
 !test/data/backup/tde_regenerate/*.bak

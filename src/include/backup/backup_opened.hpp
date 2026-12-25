@@ -139,8 +139,8 @@ struct OpenedHeaders {
 	//! Spec 101 part 5 (E3): the DEKs its VLFs' MSTL blocks name, one a VLF (the first family's: every family lists
 	//! the same); none for a backup whose log is all in clear.
 	std::vector<LogDek> LogDeks() const;
-	//! The DEK the last VLF of its log names, once RequireLogKey gave it: its database's as the backup ended. Null when
-	//! none is named.
+	//! The DEK the last VLF of its log names, once RequireLogKey gave it: its database's as the backup ended; with no
+	//! VLF naming one, the one its file list names. Null when none is named.
 	std::shared_ptr<const ContentKey> LatestLogKey() const;
 	//! Spec 101 part 4: the stream its log is read through, in log order -- the first family's for a set of one
 	//! family, the families' units dealt back (StripedLog, from their MSTL blocks, made at the first call) for a
@@ -634,7 +634,7 @@ private:
 	shared_ptr<OpenedBackup> base_;
 	std::vector<Part> parts_;
 	bool strict_layout_ = false;
-	std::mutex lock_;
+	mutable std::mutex lock_;
 	std::condition_variable built_;
 	bool building_ = false;
 	std::unique_ptr<OpenedPages> pages_;

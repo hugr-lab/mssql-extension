@@ -1465,8 +1465,8 @@ every LSN of the first run, ReadOnlyLSN too, over other rows (measured on 2017 a
 backups taken on a fork name its parent and its fork point; a fork no backup of the history tells of supplies nothing to
 the others. Fulls before differentials, then the one
 that finished first. A backup added later may become the supplier; the pages are the same, but an attached version is
-then opened again. A read-write file is never supplied:
-that needs the logs (3c).
+then opened again. A read-write file is never supplied so:
+that needs the logs (E15), or a differential over its own base (E13).
 
 **Decisions.**
 
@@ -1487,10 +1487,10 @@ that needs the logs (3c).
   out. (As a version of its own: E13.)
 - **TDE.** A filegroup's backup has no boot page, where a compressed backup of encrypted pages keeps the database's DEK
   (2017; from 2019 on such a backup is decrypted before it is compressed, whatever its MAXTRANSFERSIZE, measured on
-  15.0.4500.2). The supplier takes the DEK of the version it completes. The two are one: the server changes no DEK
-  while a file is read-only. The version passes the key with each read
-  (`PageIndex::SetParts`): the supplier's entry in the opened-file cache, shared by versions, never holds it, so no
-  version reads under a key its own secrets do not hold.
+  15.0.4500.2). The supplier's pages are under the DEK its own log names (E15), else the one of the version it completes:
+  for a read-only file the two are one, the server changing no DEK while it is read-only. The version passes the key
+  with each read (`PageIndex::SetParts`): the supplier's entry in the opened-file cache, shared by versions, never holds
+  it, so no version reads under a key its own secrets do not hold.
 - A filegroup cannot be made read-only while a backup of it runs: the ALTER waits for the backup's end (measured on 2017
   and 2022), so a supplier's copy of a file with a ReadOnlyLSN is not fuzzy.
 
@@ -1621,7 +1621,8 @@ by L's end, of the same family and fork. They are `HistoryPart`s with `brought` 
 - **TDE**: each brought backup's pages are under the DEK its own log's last VLF names (`LatestLogKey`), which may be
   another than the version's: `REGENERATE` between two of them. One wrapped by a certificate no secret has: the version's
   DEK, for a rotated certificate leaves the DEK as it was. Were the DEK changed as well, the page checksums fail, not the
-  key by name.
+  key by name. A secret made or dropped since that settles another DEK has the version opened again
+  (`OpenedBackup::RequireKeysHeld`).
 - **Changes with no `start_version`** want the end version's full as the older state. Past a hole, and for a differential
   over the primary file's own backup (E13), that is no version: refused, asking for `start_version`.
 - **The catalog's copies.** Where PRIMARY has several files, their copies are of different times, and a row a page split
@@ -1634,7 +1635,7 @@ an open transaction undone, a table dropped and one created between the files' b
 a file added), over the first backups, a file differential, a second filegroup backup, and past a hole; points in time
 against a whole backup and its logs, and the row changes between versions against those between whole backups (2017 and
 2025); strict layout (2017). Under TDE, compressed at the default size, with `REGENERATE` between two of them too (2017 and
-2022). A two-file PRIMARY's 420 tables and their columns.
+2022; 2017's small one committed, `ft_logs_*` of `file_diff_tde`). A two-file PRIMARY's 420 tables and their columns.
 
 **Not measured:** `RESTORE` of the same sequences (the whole backups stand for it), FILESTREAM containers. A
 memory-optimized filegroup is never backed up without PRIMARY (41347).

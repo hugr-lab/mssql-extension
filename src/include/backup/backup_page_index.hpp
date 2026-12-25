@@ -463,6 +463,9 @@ struct IndexedPass {
 struct PageKeys {
 	std::shared_ptr<const ContentKey> key;
 	std::shared_ptr<const PageKeys> base;
+
+	//! Whether both read every page under the same key; null is no keys.
+	static bool Same(const PageKeys *a, const PageKeys *b);
 };
 
 class PageIndex {
@@ -608,6 +611,17 @@ public:
 				part.second.keys = WithKey(part.second.keys, key);
 			}
 		}
+		part_key_ = std::move(key);
+	}
+	//! Whether file `file`, a part's or one with a base of its own, is read under the keys SetParts would give it now
+	//! that its supplier's log gives `own`.
+	bool ReadsUnder(uint16_t file, const std::shared_ptr<const PageKeys> &own) const {
+		const Part *part = FindPart(file);
+		auto base = file_bases_.find(file);
+		if (!part && base != file_bases_.end()) {
+			part = &base->second;
+		}
+		return !part || PageKeys::Same(part->keys.get(), WithKey(own, part_key_).get());
 	}
 	//! The index that supplies file `file`, or null: this backup's own passes, over its base's.
 	const PageIndex *PartOf(uint16_t file) const {
@@ -790,6 +804,7 @@ private:
 		return part == parts_.end() ? nullptr : &part->second;
 	}
 	std::map<uint16_t, Part> parts_;
+	std::shared_ptr<const ContentKey> part_key_;  // SetParts' `key`
 };
 
 //! Spec 097 task 6: the DuckDB layer's automatic sweep of `index`'s sweepable passes that SweepWanted(`wanted`), where

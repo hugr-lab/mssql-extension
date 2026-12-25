@@ -1990,8 +1990,14 @@ flowchart BT
   parted). Each supplier is an `OpenedBackup` of its own, built for its pages alone (`EnsureTables(pages_only)`), held by
   the version (`OpenedBackup::Parts`); the version's `PageIndex` sends a supplied file's reads to it
   (`PageIndex::SetParts`). The version's cache key names its parts and their files, so another supplier is another entry,
-  and two versions share one supplier's. A TDE supplier that knows no key of its own is read under the
-  version's, passed with each read and never kept in the shared entry.
+  and two versions share one supplier's. A TDE supplier that knows no key of its own is read under the one its own
+  log's last VLF names (`OpenedBackup::OwnPageKeys`), else the version's: the version holds them (`PageKeys`) and passes
+  them with each read, never kept in the shared entry.
+  Two more kinds of version are put together so. A differential whose files have different bases (E13) reads what it does
+  not carry of a file from that file's own base (`PageIndex::SetFileBases`), whose pages may then all differ from the
+  full's (`MayDifferFromBase`). A log version over file or filegroup backups of different times (E15,
+  `HistoryPart::brought`) starts its log from the backup whose tail starts first (`OpenedBackup::TailSource`), its path
+  from the one that ends first (`EndsFirst`); its copies are of no single time, so it is read under recovery only.
 
 - **A log version** (spec 090 chain mode, C2a): a chain of `OpenedBackup`s, each log backup's over the
   version before it on its path (`OpenLogOver`, `CheckLogOver`; `IsLogVersion`), a full or a differential

@@ -931,8 +931,11 @@ std::shared_ptr<const OpenedHeaders::LogKeys> OpenedHeaders::HeldLogKeys() const
 std::shared_ptr<const ContentKey> OpenedHeaders::LatestLogKey() const {
 	const auto keys = HeldLogKeys();
 	const std::vector<LogDek> deks = LogDeks();
-	if (!keys || deks.empty()) {
+	if (!keys) {
 		return nullptr;
+	}
+	if (deks.empty()) {
+		return keys->database;
 	}
 	auto it = keys->by_vlf.find(deks.back().vlf);
 	return it == keys->by_vlf.end() ? nullptr : it->second;
@@ -1506,9 +1509,17 @@ std::shared_ptr<const PageKeys> OpenedBackup::OwnPageKeys(ClientContext &context
 	if (pages_->index.Encrypted()) {
 		return keys;  // its boot page or its SFIN names it
 	}
+	Thumbprint thumbprint{};
+	std::vector<uint8_t> wrapped;
+	if (!headers_->EncryptedLog() ||
+		(headers_->LogDeks().empty() && (!headers_->TdeDek(thumbprint, wrapped) || wrapped.empty()))) {
+		return keys;  // none named: the version's
+	}
 	try {
 		RequireLogKey(context);
 		keys->key = headers_->LatestLogKey();
+	} catch (HeldKeyMovedError &) {
+		throw;
 	} catch (MissingBackupKey &) {
 		// Its log's DEK is wrapped by a certificate no secret has: the version's then, the same one when only the
 		// certificate was changed.
@@ -4420,6 +4431,26 @@ void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
 	// (PageIndex::SetParts), asked for below.
 	for (const auto &part : parts_) {
 		part.backup->RequireKeysHeld(context);
+	}
+	// Which of the two it was read under is settled as the pages are opened, by the secrets there were (OwnPageKeys). A
+	// secret made or dropped since may settle it otherwise: opened again then, as over a key moved.
+	const OpenedPages *pages = nullptr;
+	if (!parts_.empty()) {
+		std::lock_guard<std::mutex> guard(lock_);
+		pages = pages_.get();
+	}
+	for (size_t i = 0; pages && i < parts_.size(); i++) {
+		const auto own = parts_[i].backup->OwnPageKeys(context);
+		for (uint32_t file : parts_[i].files) {
+			if (!pages->index.ReadsUnder(static_cast<uint16_t>(file), own)) {
+				const auto &headers = parts_[i].backup->Headers();
+				throw HeldKeyMovedError(
+					"backup file \"" + headers.Path(headers.families.front()->file) +
+					"\": the secrets there are now give another database encryption key for its "
+					"pages than the one they were opened under (a mssql_backup_key secret was made or "
+					"dropped since): open the backup again (DETACH / ATTACH)");
+			}
+		}
 	}
 	const OpenedHeaders &headers = *headers_;
 	for (const auto &f : headers.families) {
