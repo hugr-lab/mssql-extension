@@ -167,15 +167,17 @@ bool RecoveryStatusIsSet(const RecoveredBackup &stage, const CatalogTable &t);
 //! (LiveDeletedRows), `exact` false when it cannot be. Under
 //! accelerated database recovery the counts are the server's own, aborted transactions' rows among them. False when
 //! recovery does not cover the table (its status not "recovered"), or when its count is not known: the catalog's count
-//! then stands. A sum below 0 where the bitmap had to be read (CatalogTable::row_count_exact) is no count: `exact`
-//! false.
+//! then stands. A sum below 0, a rowstore's too, is no count: `exact` false. A FormatError when a page the table's
+//! recovery needs cannot be read (LiveDeletedRowsUnderRecovery too): the listing gives no count then, and a
+//! WARNING.
 bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,
 					   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, int64_t &rows,
 					   bool &exact);
 //! The tuples of clustered columnstore `t`'s live compressed rowgroups in the delete bitmaps of its partitions with
 //! replaced rowgroups (CatalogTable::row_count_exact), counted from the bitmaps' records in `store`, into `deleted`.
 //! Without recovery approximate for a backup taken under writes, as every count then (DeleteBitmap::ForEach). False
-//! when a page of one cannot be read; a file that changed is thrown (FileChangedError).
+//! when a page of one cannot be read; a file that changed is thrown (FileChangedError). A tuple past its rowgroup's
+//! rows is not counted: it deletes nothing (RowgroupReader).
 bool LiveDeletedRows(const PageStore &store, const BootstrapTables &tables, const CatalogTable &t, int64_t &deleted);
 //! LiveDeletedRows under recovery where RecoveredRowCount gives no count and the catalog's stands (the review of #922):
 //! `t`'s own recovered pages where recovery covers it, else its pages as the backup copied them, read over `stage`:

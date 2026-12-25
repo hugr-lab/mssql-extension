@@ -1146,6 +1146,12 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 				}
 			} catch (FileChangedError &e) {
 				throw InvalidInputException("%s: %s", FunctionName(data.listing), e.what());
+			} catch (FormatError &e) {
+				// A page the count needs cannot be read: no count. (The table's status, when asked for, reads it too
+				// and throws, above.)
+				DUCKDB_LOG_WARNING(context, "%s: the rows of %s.%s are not counted: %s", FunctionName(data.listing),
+								   t.schema_name, t.name, e.what());
+				row[ROW_COUNT] = Value(LogicalType::BIGINT);
 			}
 		}
 		EmitRow(output, count, state.column_ids, row);

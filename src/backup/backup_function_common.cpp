@@ -351,17 +351,20 @@ bool LiveDeletedRows(const PageStore &store, const BootstrapTables &tables, cons
 	try {
 		for (const auto &p : t.partitions) {
 			bool replaced = false;
-			std::unordered_set<int32_t> live;
+			std::unordered_map<int32_t, int64_t> live;	// the compressed rowgroups' rows
 			for (const auto &g : p.rowgroups) {
 				replaced = replaced || g.Replaced();
 				if (static_cast<columnstore::RowgroupState>(g.state) == columnstore::RowgroupState::Compressed) {
-					live.insert(g.id);
+					live[g.id] = g.rows;
 				}
 			}
 			if (replaced) {
 				columnstore::DeleteBitmap::ForEach(
-					store, tables, t.object_id, p.delete_bitmap, name, read,
-					[&](int32_t rowgroup, uint32_t) { deleted += static_cast<int64_t>(live.count(rowgroup)); });
+					store, tables, t.object_id, p.delete_bitmap, name, read, [&](int32_t rowgroup, uint32_t tuple) {
+						const auto rows = live.find(rowgroup);
+						// A tuple past the rowgroup's rows deletes nothing, as in the scan (RowgroupReader).
+						deleted += rows != live.end() && static_cast<int64_t>(tuple) < rows->second ? 1 : 0;
+					});
 			}
 		}
 	} catch (FileChangedError &) {
@@ -439,11 +442,8 @@ bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,
 		}
 	}
 	rows = sum;
-	if (sum < 0 && !t.row_count_exact) {
-		exact = false;	// counts that do not agree: none is listed
-		return true;
-	}
-	return sum >= 0;
+	exact = exact && sum >= 0;	// below 0: counts that do not agree, none is listed
+	return true;
 }
 
 bool LiveDeletedRowsUnderRecovery(ClientContext &context, const OpenedForStatement &opened,
@@ -452,15 +452,9 @@ bool LiveDeletedRowsUnderRecovery(ClientContext &context, const OpenedForStateme
 	if (!stage->store || !stage->tables) {
 		return false;
 	}
-	try {
-		const auto table = StatementRecoveredTable(context, opened, stage, t);
-		if (table && table->store && CoverageOf(*stage, table.get(), t).Covered()) {
-			return LiveDeletedRows(*table->store, *stage->tables, t, deleted);
-		}
-	} catch (FileChangedError &) {
-		throw;
-	} catch (FormatError &) {
-		return false;  // no count, the listing goes on
+	const auto table = StatementRecoveredTable(context, opened, stage, t);
+	if (table && table->store && CoverageOf(*stage, table.get(), t).Covered()) {
+		return LiveDeletedRows(*table->store, *stage->tables, t, deleted);
 	}
 	return !opened.backup->IsLogVersion() && LiveDeletedRows(*stage->store, *stage->tables, t, deleted);
 }
