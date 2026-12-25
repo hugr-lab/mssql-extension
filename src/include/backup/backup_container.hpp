@@ -172,6 +172,9 @@ ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size
 //! not read). Ends at the first header of no kind known (0x21 / 0x23, their encrypted and TDE forms, 0x20 a pad of no
 //! output). Every length is checked against the file and the 64 KB block limit.
 BlockChain WalkChain(const RandomAccess &file, const ContainerFilemarks &marks);
+//! The first block of `chain` that has an output: a pad before it has no layer of its own. False when none of its first
+//! part has.
+bool FirstBlockWithOutput(const RandomAccess &file, const BlockChain &chain, ChainBlock &block);
 
 //! One entry of the seek index after the chain: a block that starts at `logical`, or, `inside` set, the block that
 //! holds it (spec 087 E4c; spec 101 E14).

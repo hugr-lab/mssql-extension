@@ -174,10 +174,8 @@ static std::unique_ptr<OpenedFamily> OpenFamily(const OpenedHeaders &headers, si
 			f->chain = WalkChain(access, marks);
 			f->seek = ReadSeekIndex(access, f->chain);
 		}
-		// The first checkpoint that has an output: a pad has no layer of its own.
-		const auto &points = f->chain.checkpoints;
-		const auto first = std::find_if(points.begin(), points.end(), [](const ChainBlock &b) { return b.output > 0; });
-		if (f->container_header.tde && first != points.end() && !first->DekLayer()) {
+		ChainBlock first;
+		if (f->container_header.tde && FirstBlockWithOutput(access, f->chain, first) && !first.DekLayer()) {
 			// Spec 101 E14: SQL Server 2017 writes a set appended to a TDE database's compressed backup as any
 			// compressed one, a TDE database's pages in it still under their DEK (its boot page names it: ApplyTde) --
 			// of any database. The header's DEK is the first set's and the media label's alone.
