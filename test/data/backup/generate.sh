@@ -104,10 +104,10 @@ OUT="${HERE}/in_memory_cci" VERSION="${VERSION}" FIXTURES=in_memory_cci "${HERE}
 OUT="${HERE}/diff_base" VERSION="${VERSION}" FIXTURES=diff_base "${HERE}/../../backup/gen/generate.sh"
 # Memory-optimized tables along a history: log backups, a differential, a second full, compressed (spec 101 part 2 step
 # B-3). On 2022: 2025's server does not run In-Memory OLTP under emulation (an arm64 host).
+OUT="${HERE}/in_memory_chain" VERSION=2022 FIXTURES=in_memory_chain "${HERE}/../../backup/gen/generate.sh"
 # Data files and a memory-optimized filegroup added between a full and its log and differential backups (spec 101 E16).
 OUT="${HERE}/added_files" VERSION=2017 FIXTURES=added_files "${HERE}/../../backup/gen/generate.sh"
 OUT="${HERE}/added_mem" VERSION=2022 FIXTURES=added_mem "${HERE}/../../backup/gen/generate.sh"
 OUT="${HERE}/added_reused" VERSION=2022 FIXTURES=added_reused "${HERE}/../../backup/gen/generate.sh"
-OUT="${HERE}/in_memory_chain" VERSION=2022 FIXTURES=in_memory_chain "${HERE}/../../backup/gen/generate.sh"
 # Values stored off row changed every way, then a shrink (spec 085 PR 4c-3, the LOB tail).
 OUT="${HERE}/lob_changes" VERSION="${VERSION}" FIXTURES=lob_changes exec "${HERE}/../../backup/gen/generate.sh"

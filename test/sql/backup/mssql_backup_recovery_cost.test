@@ -11,8 +11,8 @@
 #   limit raised, reads the table as RESTORE gives it (100 rows). The committed samples are too small for a limit to
 #   stop the table's own build, or redo by page's buckets, deterministically (a 1 MB window): that path is the same
 #   reservation, its mark cleared and its blocks freed with the spill when it throws (RecoveredTableOf's catch).
-#   Through the read-ahead (make test-backup-read-ahead) the reads in flight count as well, and now and then DuckDB's
-#   own allocation of a read's buffer is what passes the limit: its text then, the same error.
+#   On one thread: with more, make test-backup-read-ahead reads ahead, and now and then DuckDB's own allocation of a
+#   read's buffer is what passes the limit, in its own words.
 
 require mssql
 
@@ -24,15 +24,21 @@ statement ok
 SET temp_directory = '';
 
 statement ok
+SET threads = 1;
+
+statement ok
 SET memory_limit = '10MB';
 
 statement error
 SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'stale_update', recovery := true);
 ----
-<REGEX>:.*Out of Memory.*(passes what DuckDB's memory_limit leaves|could not allocate block of size).*
+<REGEX>:.*Out of Memory.*passes what DuckDB's memory_limit leaves.*
 
 statement ok
 SET memory_limit = '1GB';
+
+statement ok
+RESET threads;
 
 query I
 SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'stale_update', recovery := true);

@@ -245,14 +245,16 @@ int main() {
 		f.type = 'D';
 		set.files.push_back(f);
 		set.software_major = 12;
-		Check(BeforeInMemory(set, {}), "no container and no checkpoint file: none yet, SQL Server 2014 too");
+		Check(!BeforeInMemory(set, {}), "SQL Server 2014: its boot page names no root, whatever the database has");
+		set.software_major = 13;
+		Check(BeforeInMemory(set, {}), "no container and no checkpoint file: none yet");
 		f.type = 'S';
 		set.files.push_back(f);
-		Check(!BeforeInMemory(set, {}), "SQL Server 2014 with a container: its checkpoint files are not known as such");
-		set.software_major = 13;
 		Check(BeforeInMemory(set, {}), "a later version's container with none (FILESTREAM's)");
 		ContainerFiles files;
-		files["a"];
+		files["a"].path = "/filestream.hdr";
+		Check(BeforeInMemory(set, files), "a FILESTREAM container's own file is no checkpoint file");
+		files["b"].path = "/$HKv2/{b}.hkckp";
 		Check(!BeforeInMemory(set, files), "a checkpoint file and no root: refused, not empty");
 	}
 	Sealed();

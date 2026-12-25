@@ -1575,7 +1575,10 @@ it made each of these unreadable:
 - A pass of several streams is mapped by its headers, and with it every pass of the set: it is read once through at the open, where
   another differential's pass 1 is ranked from its DCM pages.
 - A boot page that names no root, in a backup with no checkpoint file, is a checkpoint with no tables; the logs give the
-  rest. 2014's stays refused by name: it lists a container, names no root, and its checkpoint files are not known as such.
+  rest. 2014's stays refused by name, with a container or without: it names no root where there is one, and its log's
+  records of such tables have not been measured.
+- A file added under the id of an earlier one of the path: the version does not resume from a redo stage (spec 090 C2b)
+  of before that log backup, whose run read the earlier file's pages.
 
 **Found on the way, not only of added files:** the rows of a minimally logged load past the first 8,088 pages of a file
 (63 MB), changed later in the log, left their table unrecovered at a log version ("changed by the tail with no copy to redo it over"). The log backup

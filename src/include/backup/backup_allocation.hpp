@@ -39,7 +39,8 @@ class AllocationMap {
 public:
 	//! The map of data files `files` (their ids: the backup set's data files), read from the latest
 	//! copies `index` locates. A file whose header page the backup lacks is refused by name here,
-	//! one whose GAM page for an interval it lacks when that interval is first asked about. A
+	//! one whose GAM page for an interval it lacks when that interval is first asked about -- but
+	//! one of `added` is passed over, and its allocation page with no copy says nothing is in use. A
 	//! differential alone lacks the allocation pages that did not change: its map is to be built
 	//! over its full (spec 085 D12, the overlay of task 24); alone it fails on the first allocation
 	//! page it lacks, named. The map keeps `index` (and so its streams) by reference: they must
@@ -135,7 +136,8 @@ private:
 	uint8_t PfsByte(const File &file, uint32_t page) const;
 	//! Whether extent `extent` of `file` is GAM-free: its interval's GAM page read first if needed.
 	bool GamFree(const File &file, uint32_t extent) const;
-	//! The allocation page (file, page), of m_type `type`; FormatError naming `what` otherwise.
+	//! The allocation page (file, page), of m_type `type`; FormatError naming `what` otherwise. Empty for an added
+	//! file's page with no copy (MayHoldCopy).
 	std::vector<uint8_t> ReadPage(uint16_t file, uint32_t page, uint8_t type, const char *what) const;
 
 	const PageIndex &index_;

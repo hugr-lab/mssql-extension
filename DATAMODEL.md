@@ -1973,7 +1973,8 @@ flowchart BT
   its block list on the heap). A version's pass 1 loads the nearest stage kept on its path below it
   (`RecoveryRun::Load`: layouts and transaction outcomes from its own merged map, the records of
   transactions that ended since dropped, and the moves and kept CIs noted for their units alone; a stage
-  of another plan, or holding state of a page a later log backup carries, is passed over for one further
+  of another plan, or holding state of a page a later log backup carries, or from before a data file came
+  under an earlier file's id (`ReusedFileIdAt`), is passed over for one further
   down or the whole path) and reads only the files after it; a data version keeps none. A carried page's header fields are kept
   from the pass's mapping (`PassMap::pages`), so `ChainMap` does not read the pages again, and a cached
   log entry over another entry of the same files below adopts that chain (`AdoptChain`).

@@ -1216,7 +1216,21 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	if (log_extents && options.base_allocation) {
 		containers_out = options.base_allocation->ContainersLeftOut();
 	}
+	// The data files left out (one flag a file of the list), and the filegroups some file of which is not: each file
+	// asked about once, as a database may have thousands. A log backup lists every file as present, whatever the backup
+	// its version starts from carries.
+	std::vector<bool> file_out;
+	std::set<uint32_t> filegroups_held;
 	for (const auto &file : set.files) {
+		const bool data = file.type == 'D' && !file.marked_removed;
+		file_out.push_back(
+			data && (log_extents ? LeftOutBelow(file, options) : !file.present && !supplied.count(file.file_id)));
+		if (data && !file_out.back()) {
+			filegroups_held.insert(file.filegroup_id);
+		}
+	}
+	for (size_t at = 0; at < set.files.size(); at++) {
+		const auto &file = set.files[at];
 		if (file.type == 'S' && !file.present && !file.marked_removed && !log_extents &&
 			!supplied.count(file.file_id)) {
 			AllocationMap::LeftOutFile out;
@@ -1234,8 +1248,6 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 			throw FormatError("backup file \"" + first + "\" lists data file \"" + file.logical_name + "\" with id " +
 							  std::to_string(file.file_id) + ", outside 1..32767");
 		}
-		// A log backup lists every file as present, whatever the backup its version starts from carries.
-		const bool base_lacks = log_extents && LeftOutBelow(file, options);
 		if (!file.marked_removed && !log_extents && !file.present && supplied.count(file.file_id)) {
 			// As the base has it when that leaves the same file out: its pages are then no change of this backup's.
 			const auto *below = options.base_allocation
@@ -1248,21 +1260,13 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 			index_parts[static_cast<uint16_t>(file.file_id)] = part;
 			continue;
 		}
-		if (!file.marked_removed && (log_extents ? base_lacks : !file.present)) {
+		if (!file.marked_removed && file_out[at]) {
 			auto &out = left_out[static_cast<uint16_t>(file.file_id)];
 			out.name = "data file " + file.logical_name + " (filegroup " +
 					   (file.filegroup_name.empty() ? std::to_string(file.filegroup_id) : file.filegroup_name) + ")";
 			out.read_only_lsn = file.read_only_lsn;
 			out.filegroup_id = file.filegroup_id;
-			for (const auto &other : set.files) {
-				const bool other_out =
-					other.file_id == file.file_id ||
-					(log_extents ? LeftOutBelow(other, options) : !other.present && !supplied.count(other.file_id));
-				if (other.type == 'D' && other.filegroup_id == file.filegroup_id && !other.marked_removed &&
-					!other_out) {
-					out.whole_filegroup = false;
-				}
-			}
+			out.whole_filegroup = !filegroups_held.count(file.filegroup_id);
 			continue;
 		}
 		if (log_extents && !file.marked_removed) {
@@ -1637,6 +1641,30 @@ static std::vector<const OpenedBackup *> PathOf(const OpenedBackup *e) {
 	}
 	std::reverse(path.begin(), path.end());
 	return path;
+}
+
+size_t OpenedBackup::ReusedFileIdAt(const std::vector<const OpenedBackup *> &path) {
+	std::map<const PageIndex *, std::vector<uint16_t>> added;  // the newest entry's, by the log backup they came with
+	for (const auto &file : path.back()->pages_->allocation->Added()) {
+		added[file.second].push_back(file.first);
+	}
+	size_t at = 0;
+	std::set<uint32_t> known;  // the ids of the entries passed
+	for (size_t i = 0; i < path.size() && !added.empty(); i++) {
+		auto came = added.find(&path[i]->pages_->index);
+		if (came != added.end()) {
+			for (uint16_t id : came->second) {
+				at = known.count(id) ? i : at;
+			}
+			added.erase(came);
+		}
+		for (const auto &file : path[i]->headers_->Set().files) {
+			if (file.type == 'D') {
+				known.insert(file.file_id);
+			}
+		}
+	}
+	return at;
 }
 
 std::shared_ptr<const SpilledBytes> OpenedBackup::RedoStage() const {
@@ -2963,7 +2991,10 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 				size_t carried_from = chain.size();		  // the files whose pages `carried` holds: [carried_from, size)
 				const uint64_t CARRIED_ENTRY_BYTES = 48;  // a node of the set and its bucket
 				uint64_t carried_held = 0;	// the set's bytes in `held` while the search runs (Load's Grow counts them)
-				for (size_t i = chain.size() - 1; i-- > 1;) {
+				// Nor is one from before a data file was added under the id of an earlier file (spec 101 E16): its run
+				// read that file's pages, this version's does not, and a unit given up over them would stay so.
+				const size_t reused_at = ReusedFileIdAt(chain);
+				for (size_t i = chain.size() - 1; i-- > std::max<size_t>(1, reused_at);) {
 					const auto below = chain[i]->RedoStage();
 					if (!below) {
 						continue;
