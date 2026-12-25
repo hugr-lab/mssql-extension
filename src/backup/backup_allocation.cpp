@@ -31,8 +31,12 @@ static std::string PageName(uint16_t file, uint32_t page) {
 	return std::to_string(file) + ":" + std::to_string(page);
 }
 
+//! Empty for an added file's page no log backup carries (AddedFiles).
 std::vector<uint8_t> AllocationMap::ReadPage(uint16_t file, uint32_t page, uint8_t type, const char *what) const {
 	std::vector<uint8_t> bytes;
+	if (!MayHoldCopy(file, page)) {
+		return bytes;
+	}
 	// Every allocation page a map reads is one a full's pass 1 carries (E12): `expected`, so a
 	// searched pass cannot answer it absent on an order it does not have.
 	if (!index_.ReadPage(file, page, bytes, true)) {
@@ -73,8 +77,8 @@ thread_local LastPfs last_pfs;
 
 }  // namespace
 
-AllocationMap::AllocationMap(const PageIndex &index, const std::vector<uint16_t> &files)
-	: index_(index), id_(NextMapId()) {
+AllocationMap::AllocationMap(const PageIndex &index, const std::vector<uint16_t> &files, AddedFiles added)
+	: index_(index), added_(std::move(added)), id_(NextMapId()) {
 	std::vector<uint16_t> ids = files;
 	std::sort(ids.begin(), ids.end());
 	ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
@@ -82,6 +86,9 @@ AllocationMap::AllocationMap(const PageIndex &index, const std::vector<uint16_t>
 		File f;
 		f.id = id;
 		auto header = ReadPage(id, 0, PAGE_TYPE_FILE_HEADER, "the file header page");
+		if (header.empty()) {
+			continue;  // an added file with no copy at all: none of its pages is live as copied
+		}
 		const auto record = ReadFileHeaderRecord(header.data(), header.size());
 		if (record.file_id != id) {
 			throw FormatError("backup: file " + std::to_string(id) + "'s header record names file " +
@@ -142,7 +149,7 @@ bool AllocationMap::GamFree(const File &file, uint32_t extent) const {
 	// mark a whole interval free, and its pages not live.
 	if (recorded) {
 		gam = ReadPage(f.id, gam_page, PAGE_TYPE_GAM, "a GAM page");
-	} else if (!index_.ReadPage(f.id, gam_page, gam, true)) {
+	} else if (!MayHoldCopy(f.id, gam_page) || !index_.ReadPage(f.id, gam_page, gam, true)) {
 		gam.clear();
 	}
 	if (!gam.empty()) {
@@ -218,8 +225,11 @@ uint8_t AllocationMap::PfsByte(const File &file, uint32_t page) const {
 	PfsPage entry;
 	entry.file = file.id;
 	entry.page = pfs_page;
-	entry.bytes =
-		std::make_shared<const std::vector<uint8_t>>(ReadPage(file.id, pfs_page, PAGE_TYPE_PFS, "a PFS page"));
+	auto pfs = ReadPage(file.id, pfs_page, PAGE_TYPE_PFS, "a PFS page");
+	if (pfs.empty()) {
+		pfs.assign(PAGE_SIZE, 0);  // no page in use
+	}
+	entry.bytes = std::make_shared<const std::vector<uint8_t>>(std::move(pfs));
 	const uint8_t value = (*entry.bytes)[PFS_BYTES_AT + page % PFS_INTERVAL];
 	last_pfs.map = id_;
 	last_pfs.file = file.id;

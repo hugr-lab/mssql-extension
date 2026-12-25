@@ -539,10 +539,47 @@ int main() {
 			}
 			return block;
 		};
+		// Spec 101 E16: a pass in several data streams, a differential's of a database with a file added since its
+		// base.
 		MtfLayout two_streams;
 		two_streams.blocks.push_back(make_block(false, 2));
-		Check(ErrorOf([&]() { BuildPageIndex(f, two_streams); }).find("two data streams") != std::string::npos,
-			  "an MSDA block with two data streams is refused");
+		const PageIndex twice = BuildPageIndex(f, two_streams);
+		PageLocation at;
+		Check(ErrorOf([&]() { twice.Locate(ascending[0].file, ascending[0].page, at); }).find("two data streams") !=
+				  std::string::npos,
+			  "an extent in two data streams of one pass is refused");
+		{
+			// Its extents nearly in order, one after its place in the next stream, the last padded with zero groups.
+			std::vector<Unit> head, tail;
+			AddExtent(head, 1, 0);
+			AddExtent(head, 1, 2);
+			AddExtent(tail, 1, 5);
+			AddExtent(tail, 1, 1);
+			AddEmpty(tail, 'z');
+			Bytes both = Pass(head);
+			const size_t second = both.size();
+			const Bytes rest = Pass(tail);
+			both.insert(both.end(), rest.begin(), rest.end());
+			MtfBlock block;
+			block.type = "MSDA";
+			for (int i = 0; i < 2; i++) {
+				MtfStream data;
+				data.id = "MQDA";
+				data.data_offset = i == 0 ? 0 : second;
+				data.length = i == 0 ? second : rest.size();
+				block.streams.push_back(data);
+			}
+			MtfLayout split;
+			split.blocks.push_back(block);
+			MemoryAccess file("split.bak", both.data(), both.size());
+			const PageIndex index = BuildPageIndex(file, split);
+			for (uint32_t extent : {0u, 1u, 2u, 5u}) {
+				Bytes page;
+				Check(index.ReadPage(1, extent * 8 + 3, page, true) && page[32] == extent * 8 + 3,
+					  "a page of a pass in two data streams, extent " + std::to_string(extent));
+			}
+			Check(!index.Locate(1, 3 * 8, at, true), "an extent in neither stream is in no pass");
+		}
 		MtfLayout encrypted;
 		encrypted.blocks.push_back(make_block(true, 1));
 		Check(ErrorOf([&]() { BuildPageIndex(f, encrypted); }).find("encrypted") != std::string::npos,

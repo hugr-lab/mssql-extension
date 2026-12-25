@@ -234,6 +234,8 @@ struct OpenPagesOptions {
 	const FileStreams *base_files = nullptr;
 	//! And its allocation, set with it: a data file it leaves out (spec 101 E11) is left out of a log version too.
 	const AllocationMap *base_allocation = nullptr;
+	//! And its backup set, set with it: a data file it does not list was added since (spec 101 E16).
+	const BackupSetHeader *base_set = nullptr;
 	//! Spec 101 E12: the files the backup leaves out that others supply. Must outlive the pages.
 	std::vector<SuppliedFiles> parts;
 	//! Spec 101 E12: the backup is opened to supply files to another, so it may be one without the primary file.

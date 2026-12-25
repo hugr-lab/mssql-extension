@@ -1,0 +1,8 @@
+af_full|af_full.bak
+af_log1|af_log1.trn
+af_log2|af_log2.trn
+af_log3|af_log3.trn
+af_log4|af_log4.trn
+af_log5|af_log5.trn
+af_diff|af_diff.bak
+af_log6|af_log6.trn

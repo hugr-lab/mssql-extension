@@ -1926,6 +1926,19 @@ bool PageIndex::LocateOwn(uint16_t file, uint32_t page, PageLocation &location, 
 	return searched && LocateOnce(file, page, location);
 }
 
+bool PageIndex::InLogExtents(uint16_t file, uint32_t page, const PageIndex *last) const {
+	PageLocation at;
+	for (const PageIndex *index = this; index && index->log_extents_; index = index->base_) {
+		if (index->LocateOwn(file, page, at)) {
+			return true;
+		}
+		if (index == last) {
+			break;
+		}
+	}
+	return false;
+}
+
 bool PageIndex::FreeAsCopied(uint16_t file, uint32_t page) const {
 	ExtentId e;
 	e.file = file;
@@ -1996,10 +2009,13 @@ bool PageIndex::LocateOnce(uint16_t file, uint32_t page, PageLocation &location)
 				uint64_t other;
 				bool other_block = false;
 				if (FindIn(j, extent, other, other_block)) {
-					throw FormatError("backup: data pass " + std::to_string(passes_[i].number + 1) +
-									  " carries extent " + std::to_string(file) + ":" + std::to_string(extent.extent) +
-									  " in two media families (" + std::to_string(passes_[j].family + 1) + " and " +
-									  std::to_string(passes_[i].family + 1) + ")");
+					const bool split = passes_[j].family == passes_[i].family;
+					throw FormatError(
+						"backup: data pass " + std::to_string(passes_[i].number + 1) + " carries extent " +
+						std::to_string(file) + ":" + std::to_string(extent.extent) +
+						(split ? " in two data streams of media family "
+							   : " in two media families (" + std::to_string(passes_[j].family + 1) + " and ") +
+						std::to_string(passes_[i].family + 1) + (split ? "" : ")"));
 				}
 			}
 			const auto &pass = passes_[i];
@@ -2722,20 +2738,18 @@ static std::unique_ptr<PassSearch> SearchFor(const FamilyStream &family, const M
 	return search;
 }
 
-//! The data stream of an MSDA block (MQDA, with bytes), or null when it has none: an encrypted one, or
-//! two in one block, refused by name.
-static const MtfStream *DataStreamOf(const RandomAccess &stream, const MtfBlock &block) {
-	const MtfStream *data = nullptr;
+//! The data streams of an MSDA block (MQDA, with bytes), none when it has none; an encrypted one is refused by name.
+//! One pass is one stream, but in a differential of a database whose data file was added since its base (measured on
+//! 2022, spec 101 E16): its pass 1 is then a run of streams, each shorter than the one before it, the extents dealt
+//! over them nearly in order, one met here and there after its place.
+static std::vector<const MtfStream *> DataStreamsOf(const RandomAccess &stream, const MtfBlock &block) {
+	std::vector<const MtfStream *> data;
 	for (const auto &s : block.streams) {
 		if (s.id == "MQDA" && s.length > 0) {
 			if (s.encryption != 0) {
 				throw FormatError(Where(stream, s.header_offset) + ": an encrypted data stream (spec 087)");
 			}
-			if (data) {
-				throw FormatError(Where(stream, block.offset) +
-								  ": an MSDA block with two data streams, a layout the reader does not know");
-			}
-			data = &s;
+			data.push_back(&s);
 		}
 	}
 	return data;
@@ -2868,20 +2882,35 @@ static void AddFamilyPasses(const FamilyStream &family_stream, uint32_t family, 
 		if (block.type != "MSDA") {
 			continue;
 		}
-		const MtfStream *data = DataStreamOf(stream, block);
 		// Numbered by the MSDA block's position, not by the data streams met: a family whose pass
 		// has no data must not shift its later passes onto another family's earlier ones.
 		const uint32_t this_number = number++;
-		if (!data) {
-			continue;
+		for (const auto *data : DataStreamsOf(stream, block)) {
+			passes.push_back(IndexPass(family_stream, family, single_family, options, *data, this_number));
 		}
-		passes.push_back(IndexPass(family_stream, family, single_family, options, *data, this_number));
 	}
 	RecheckDifferentialRanks(stream, family, options, passes);
 }
 
-PageIndex BuildPageIndex(const std::vector<FamilyStream> &families, const PageIndexOptions &options) {
+//! Whether some family writes a pass in several data streams (DataStreamsOf).
+static bool HasSplitPass(const std::vector<FamilyStream> &families) {
+	for (const auto &family : families) {
+		for (const auto &block : family.layout->blocks) {
+			if (block.type == "MSDA" && DataStreamsOf(*family.stream, block).size() > 1) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+PageIndex BuildPageIndex(const std::vector<FamilyStream> &families, const PageIndexOptions &wanted) {
+	PageIndexOptions options = wanted;
+	// A pass in several streams has neither the order a search goes by nor the ranks a DCM gives: read by its headers,
+	// and the others with it (a striped differential's DCM set is of all its families' pass 1).
+	options.by_headers = wanted.by_headers || HasSplitPass(families);
 	PageIndex index;
+	index.log_extents_ = wanted.by_headers;
 	index.families_ = families;
 	index.mapper_ = options.mapper;
 	index.page_key_ = options.page_key;

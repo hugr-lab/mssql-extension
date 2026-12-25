@@ -1,0 +1,5 @@
+am_full|am_full.bak
+am_log1|am_log1.trn
+am_log2|am_log2.trn
+am_diff|am_diff.bak
+am_log3|am_log3.trn

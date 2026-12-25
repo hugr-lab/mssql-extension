@@ -44,7 +44,8 @@ public:
 	//! over its full (spec 085 D12, the overlay of task 24); alone it fails on the first allocation
 	//! page it lacks, named. The map keeps `index` (and so its streams) by reference: they must
 	//! outlive it.
-	AllocationMap(const PageIndex &index, const std::vector<uint16_t> &files);
+	AllocationMap(const PageIndex &index, const std::vector<uint16_t> &files,
+				  std::map<uint16_t, const PageIndex *> added = {});
 	AllocationMap(PageIndex &&, const std::vector<uint16_t> &) = delete;
 	//! Not copied: a thread's last answers (GamFree, PfsByte) are kept by the map's id.
 	AllocationMap(const AllocationMap &) = delete;
@@ -83,6 +84,20 @@ public:
 	const LeftOutFile *LeftOut(uint16_t file) const {
 		auto f = left_out_.find(file);
 		return f == left_out_.end() ? nullptr : &f->second;
+	}
+
+	//! Spec 101 E16: the files of a log version added after the data backup it starts from, each with the index of the
+	//! log backup it came with. Copies of their pages are only the extents that log backup and those after it carry
+	//! (a minimally logged operation's): what lies below under the same id is another file's. An allocation page not
+	//! among them says that nothing is in use; the rest the log laid out, and is recovery's.
+	typedef std::map<uint16_t, const PageIndex *> AddedFiles;
+	const AddedFiles &Added() const {
+		return added_;
+	}
+	//! Whether the index may be asked for a copy of the page: false for an added file's page no log backup carries.
+	bool MayHoldCopy(uint16_t file, uint32_t page) const {
+		auto a = added_.find(file);
+		return a == added_.end() || index_.InLogExtents(file, page, a->second);
 	}
 
 	//! The file's Size in pages as its header records it, or 0 when the file is not one of the map's.
@@ -126,6 +141,7 @@ private:
 	const PageIndex &index_;
 	std::vector<LeftOutFile> containers_left_out_;
 	std::map<uint16_t, LeftOutFile> left_out_;	// set before the map is shared
+	const AddedFiles added_;
 	//! This map among every one made, so a thread's last answer is never another map's.
 	const uint64_t id_;
 	mutable std::vector<File> files_;  // the GAM intervals are filled in on demand, under lock_

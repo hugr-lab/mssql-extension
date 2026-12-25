@@ -597,6 +597,9 @@ void ParseTableDescription(const std::string &text, CheckpointTable &table) {
 }
 
 CheckpointRoot ReadCheckpointRoot(const ContainerFiles &files, const std::string &guid) {
+	if (guid.empty()) {
+		return CheckpointRoot();
+	}
 	const auto *file = FindCheckpointFile(files, guid);
 	if (!file) {
 		// Measured on 12.0.6024: SQL Server 2014's boot page has zeros where the root is named.

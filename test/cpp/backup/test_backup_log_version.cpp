@@ -207,7 +207,7 @@ void SplitChecks(const std::string &name, const std::vector<const LoggedFile *> 
 	auto fetch_of = [&stores](size_t upto) {
 		const PageStore *store = stores[upto];
 		return PageFetch([store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
-			return whatever_allocated ? store->FetchAsCopied(file, page, out) : store->Fetch(file, page, out);
+			return whatever_allocated ? store->FetchAsCopied(file, page, out) : store->FetchForRedo(file, page, out);
 		});
 	};
 	const std::function<void(uint64_t)> grow;
@@ -578,7 +578,7 @@ int main() {
 			const RecoveryPlan pass1 = PlanCatalogRecovery(chain_model), rows = PlanRecovery(chain_model);
 			const PageFetch fetch = [chain_store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
 				return whatever_allocated ? chain_store->FetchAsCopied(file, page, out)
-										  : chain_store->Fetch(file, page, out);
+										  : chain_store->FetchForRedo(file, page, out);
 			};
 			const LogMap early_map = MergeChainMaps({&c0.map, &c1.map}, {Lsn(), c0.last});
 			const LogMap later_map = MergeChainMaps({&c0.map, &c1.map, &c2.map}, {Lsn(), c0.last, c1.last});

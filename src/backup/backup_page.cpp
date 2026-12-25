@@ -191,6 +191,13 @@ PageState PageStore::Fetch(uint16_t file, uint32_t page, Page &out) const {
 	return FetchAsCopied(file, page, out);
 }
 
+PageState PageStore::FetchForRedo(uint16_t file, uint32_t page, Page &out) const {
+	if (LogVersionCopy() && !IsLive(file, page) && index_.InLogExtents(file, page)) {
+		return FetchAsCopied(file, page, out);
+	}
+	return Fetch(file, page, out);
+}
+
 PageState PageStore::FetchAsCopied(uint16_t file, uint32_t page, Page &out) const {
 	out.versions = undone_ ? this : nullptr;
 	if (FromRecovered(file, page, out)) {
@@ -208,7 +215,7 @@ PageState PageStore::FetchAsCopied(uint16_t file, uint32_t page, Page &out) cons
 	// page -- an index that does not find it searched wrongly or the backup is short, refused.
 	bool copied = false;
 	try {
-		copied = index_.ReadPage(file, page, out.bytes, true);
+		copied = allocation_.MayHoldCopy(file, page) && index_.ReadPage(file, page, out.bytes, true);
 	} catch (PageVerifyError &e) {
 		throw UnreadablePageError(e.what(), this);
 	}
@@ -231,10 +238,11 @@ bool PageStore::LoadExtent(uint16_t file, uint32_t page, ExtentCopy &out) const 
 		CheckLeftOut(file, page);
 		return false;
 	}
-	if (recovered_ && AllRecovered(file, page - page % PAGES_PER_EXTENT)) {
+	if (!allocation_.MayHoldCopy(file, page) || (recovered_ && AllRecovered(file, page - page % PAGES_PER_EXTENT))) {
 		// Spec 090 C3: every page a reader can ask of it is recovery's (FetchIn asks it first): its copy, which
-		// recovery read, is not read again. What `out` knows of the chain's next block stays as it was: checked against
-		// the extent asked for before it is used, as ever.
+		// recovery read, is not read again. An added file's page may have none (AllocationMap::AddedFiles). What `out`
+		// knows of the chain's next block stays as it was: checked against the extent asked for before it is used, as
+		// ever.
 		out.file = file;
 		out.first = page - page % PAGES_PER_EXTENT;
 		out.copied = false;
@@ -251,7 +259,7 @@ bool PageStore::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cur
 	if (!IsLive(file, page)) {
 		return false;  // as LoadExtent: never read for a page that is not live
 	}
-	if (recovered_ && AllRecovered(file, page - page % PAGES_PER_EXTENT)) {
+	if (!allocation_.MayHoldCopy(file, page) || (recovered_ && AllRecovered(file, page - page % PAGES_PER_EXTENT))) {
 		return true;  // as LoadExtent: its copy is read by nobody
 	}
 	index_.PrefetchExtent(file, page, cursor);

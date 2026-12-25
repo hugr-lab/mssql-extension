@@ -464,6 +464,9 @@ public:
 	bool Locate(uint16_t file, uint32_t page, PageLocation &location, bool expected = false) const;
 	//! Locate over this index's own passes only, never its base's: whether this backup carries the page.
 	bool LocateOwn(uint16_t file, uint32_t page, PageLocation &location, bool expected = false) const;
+	//! Whether a log backup of a log version's path (this index's, or one below it) carries the page among the extents
+	//! of its data section (PageIndexOptions::by_headers). `last`: the lowest one asked, null for all of them.
+	bool InLogExtents(uint16_t file, uint32_t page, const PageIndex *last = nullptr) const;
 	//! The 8 KB at `page`'s location into `out`: false when no pass carries it (`expected` as for
 	//! Locate). Its header is the caller's to check (a ranked pass may locate a zero unit, E12).
 	//! `given`: the DEK of the version this backup supplies the page to (spec 101 E12), used where the backup knows
@@ -694,6 +697,7 @@ private:
 	bool earlier_named_ = false;
 	uint8_t key_flag_ = 0;	// 0: not known, a page's checksum alone tells
 	bool verify_checksums_ = false;
+	bool log_extents_ = false;	// a log backup's data section (InLogExtents)
 	const PageIndex *base_ = nullptr;
 	const Part *FindPart(uint16_t file) const {
 		if (parts_.empty()) {

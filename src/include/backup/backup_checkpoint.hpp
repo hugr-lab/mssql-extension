@@ -202,7 +202,8 @@ struct CheckpointSeal {
 	std::vector<uint8_t> wrapped;  // empty: names none
 };
 CheckpointSeal ReadCheckpointSeal(const ContainerFile &file);
-//! The root `guid` (the boot page's), read whole. A FormatError when the backup does not carry it.
+//! The root `guid` (the boot page's), read whole. A FormatError when the backup does not carry it. Empty: a database
+//! that had no memory-optimized filegroup yet, so no tables and no files, whatever the logs after it did.
 CheckpointRoot ReadCheckpointRoot(const ContainerFiles &files, const std::string &guid);
 //! `table` from its description: a user table's XML, an off-row table's fixed schema.
 void ParseTableDescription(const std::string &text, CheckpointTable &table);
