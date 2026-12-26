@@ -88,9 +88,13 @@ Each of these is refused by name, before any value is returned:
 - **A database file of a type other than data, log or the container of a FILESTREAM or memory-optimized filegroup** in
   the file list (a full-text catalog made before SQL Server 2008): refused naming the file id.
 - **A file or filegroup backup without the primary data file** (`BACKUP DATABASE … FILEGROUP = 'fg_archive'`), for
-  reading: the catalog of the database's tables is in the primary file. `mssql_backup_info` reads it. One with the
+  reading alone: the catalog of the database's tables is in the primary file. `mssql_backup_info` reads it, and in a
+  history it can supply its read-only files to a partial backup. One with the
   primary file, and a partial backup, are read for the tables they carry
   ([below](#backups-that-leave-data-files-out)).
+- **A differential of the whole database taken after a filegroup or file backup** that was not `COPY_ONLY`: that backup
+  becomes the base of its files' changes, and a differential over two bases is refused; a history leaves it out with a WARNING. `RESTORE`
+  too refuses it over the full alone. Take such filegroup backups `WITH COPY_ONLY`.
 - **A file that is not a well-formed backup.** The headers the reader uses are checked (their
   checksums, lengths and offsets), and one that does not fit is an error naming the file, not a
   guess.
@@ -882,9 +886,25 @@ catalog of the tables is, reads as a full does, for what it carries:
 - a nonclustered index there makes no difference: no scan reads one.
 
 A partial differential reads over its partial backup (`diff :=`), and a partial backup, its differential and the log
-backups after them are a history like any other. After a full backup of the whole database, partial ones are left out of
-the history with a WARNING. Between two states of such a history
-the change functions compare what both carry: a table in a read-only filegroup left out by both is not listed as
+backups after them are a history like any other. In a history, a read-only file a partial backup leaves out is read from another backup among the files that has it: a
+full, a filegroup's, a partial one that names it, or a differential with its full. It must be the same file, read-only
+since the same point; a file made read-write and read-only again since is not
+taken from an older backup, and a differential counts only with the backup its changes to that file are since. After the
+database was restored and changed again, the backups of before and after the restore share only the files that were
+read-only since before the point it was restored to, and only when a backup among the files was taken after that
+restore, since it is the one that records it. Give the
+backups of the read-only filegroups beside the partial ones and every version is the whole database:
+
+```sql
+ATTACH 's3://backups/sales/*' AS sales (TYPE mssql_backup, history true, recovery true);
+SELECT snapshot_id, backup_type, full_files, part_files FROM sales.snapshots();
+```
+
+`part_files` lists the backups a version's files are read from beside its own. A supplier that arrives later joins at the
+next refresh. After a full backup of the whole database, a partial one with a file nothing supplies is left out of the
+history with a WARNING.
+
+Between two states of a history that lacks files the change functions compare what both carry: a table in a read-only filegroup left out by both is not listed as
 changed, and a changed row's value stored there is NULL in its images. A table that is in part in files left out is
 compared for the partitions both carry, with a WARNING; one of a filegroup carried in part may be refused by name.
 A row that an UPDATE of its partitioning column moved between a partition one of the backups leaves out and one both carry
@@ -892,8 +912,8 @@ cannot be told from a deleted or an inserted one, and is listed so: the WARNING 
 `mssql_backup_changed_tables` gives such a table the `status` `unknown` (under `recovery := true`) and the `reason`.
 `mssql_backup_apply` skips a table with `rows_left_out`, naming it, and keeps the rows the lake has.
 
-A differential of a filegroup without the primary file, and a database put together from the backups of its
-filegroups, are not read yet.
+Read-write filegroups backed up one by one (`FILEGROUP = …` in turn, brought to one point by the log backups) are not
+put together yet.
 
 ## Attaching a backup
 
@@ -1031,7 +1051,8 @@ backup: a differential's own, a log version's log backup), the backup set GUIDs,
 recovery fork or another family GUID: the database restored or recreated between them), `is_default`, `database_name` and the files (`full_files`,
 `diff_files` -- a log version's base -- and `log_files`, the log backups from the base to it), and each one's backup
 set in its files (`full_position`, `diff_position`, `log_positions`: see
-[Files of several backup sets](#files-of-several-backup-sets)). It takes
+[Files of several backup sets](#files-of-several-backup-sets)), and `part_files`, the backups that supply the data files
+the version's own leaves out (NULL when it has them all). It takes
 files too, with no `ATTACH`, reading each one's header only.
 
 A tail-log backup is a version like any other log backup: the one taken `WITH NORECOVERY` before a restore, and one
@@ -1045,9 +1066,9 @@ else until a version is read. Left out with a WARNING in `duckdb_logs`: a log ba
 after the gap and before it; one across a restore's recovery fork point, and those after it until a full
 or differential taken after the restore is among the files), a differential whose full is
 not among the files, a striped backup missing a file, a copy of a file beside it (the same backup, read
-once), a file, filegroup or partial backup after a full of the whole database (it is no
-state of the whole database; the WARNING names its files; [before such a full](#backups-that-leave-data-files-out)
-it is a version), a file that is not a backup the reader reads (one still being written or copied in, appended
+once), a file, filegroup or partial backup after a full of the whole database, when no other backup supplies the files it
+lacks (it is no state of the whole database; the WARNING names its files;
+[before such a full](#backups-that-leave-data-files-out) it is a version), a file that is not a backup the reader reads (one still being written or copied in, appended
 sets), and a backup of another database than the history's. A backup left out because files of it are
 missing joins the history at the refresh that finds them, and so does an encrypted backup left out for
 want of its key once a secret holds it, and a file read again once it is whole; a file removed between

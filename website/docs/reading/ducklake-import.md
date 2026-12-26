@@ -370,11 +370,15 @@ A file is deleted only when the lake can go on without it. The lake needs:
 - the last full backup, not a copy-only one, before the version it holds, and every backup after that one;
 - a log backup that reaches past that full backup's beginning;
 - the full backup of every differential among these;
-- the files the version it holds is read from.
+- the files the version it holds is read from;
+- the backups that supply the read-only files a partial backup (`READ_WRITE_FILEGROUPS`) among these leaves out. A
+  partial backup does not count as the last full one: the full backup before it stays until the next whole one. A
+  filegroup's backup that is no version by itself is never deleted.
 
-A database that has only copy-only full backups counts from the last of them. Where one ordinary full backup was
-followed by copy-only ones, everything from the ordinary one on stays until the next ordinary one. Once the lake holds
-a version from after a `RESTORE` of the source, every file stays until it has passed an ordinary full backup taken since.
+A database that has only copy-only full backups, and no partial ones, counts from the last of them. Where one ordinary
+full backup was followed by copy-only ones, everything from the ordinary one on stays until the next ordinary one. Once
+the lake holds a version from after a `RESTORE` of the source, every file stays until it has passed an ordinary full
+backup taken since.
 
 A table that is behind counts with the version it holds, and so does every import of the same lake, whatever its
 `parent_schema`. The files of a striped backup go together, and a file of several backups goes only when none of them is

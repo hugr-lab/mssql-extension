@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -100,7 +100,11 @@
 # torn_page_changes.sql's log backups and differential (torn_log1, torn_diff, paired as torn_over, torn_log2; 2025's
 # committed under test/data/backup/torn_page); partial.sql, backups that leave data files
 # out -- partial, filegroup and file ones, their differentials, two under an open transaction -- with whole ones at the same
-# points (spec 101 E11: pa_*; 2025's committed under test/data/backup/partial); torn_page_tde.sql, such a database under TDE, under the same sample
+# points (spec 101 E11: pa_*; 2025's committed under test/data/backup/partial); partial_parts.sql, partial backups and those that supply
+# the read-only files they leave out, whole ones at the same points (spec 101 E12: pp_*; 2025's committed under
+# test/data/backup/partial_parts); partial_parts_tde.sql, a TDE database's (pt_*; not run by default; 2017's committed
+# under test/data/backup/partial_parts_tde); partial_fork.sql, such backups of two recovery forks with the same LSNs
+# (pf_*; not run by default; 2022's committed under test/data/backup/partial_fork); torn_page_tde.sql, such a database under TDE, under the same sample
 # certificate (not run by default; committed under test/data/backup/torn_page_tde); tde_regenerate.sql, a TDE database
 # whose key change trace flag 5004 stopped half way, its pages under two DEKs (tde_regenerate_full, tde_regenerate_diff;
 # not run by default; committed under test/data/backup/tde_regenerate); tde_2017.sql, compressed backups of a TDE database
@@ -249,7 +253,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -537,7 +541,7 @@ for fixture in ${FIXTURES}; do
 	fi
 	if [ "${fixture}" = encrypted_blocksize ] || [ "${fixture}" = stripe_log_enc ] || [ "${fixture}" = tde_tail ] ||
 		[ "${fixture}" = in_memory_tde ] || [ "${fixture}" = torn_page_tde ] || [ "${fixture}" = tde_regenerate ] ||
-		[ "${fixture}" = tde_2017 ]; then
+		[ "${fixture}" = tde_2017 ] || [ "${fixture}" = partial_parts_tde ]; then
 		for k in sample_enc_cert.cer sample_enc_cert.pvk sample_tde_cert.cer sample_tde_cert.pvk; do
 			docker cp "${HERE}/../../data/backup/encryption/${k}" "${CONTAINER}:/tmp/gen/${k}"
 		done
@@ -1068,6 +1072,14 @@ for fixture in ${FIXTURES}; do
 			"pa_fg_rw_diff|pa_fg_rw_diff.bak" "pa_file_rw2|pa_file_rw2.bak" "pa_log|pa_log.trn" "pa_full_3|pa_full_3.bak"
 			"pa_open_primary|pa_open_primary.bak" "pa_open_partial|pa_open_partial.bak" "pa_moved_1|pa_moved_1.bak"
 			"pa_moved_2|pa_moved_2.bak" "pa_cross_1|pa_cross_1.bak" "pa_cross_2|pa_cross_2.bak" "pa_cross_3|pa_cross_3.bak" "pa_merged|pa_merged.bak")
+		;;
+	partial_parts)
+		# Spec 101 E12: partial backups and those that supply the files they leave out, whole ones at the same points.
+		sets+=("pp_full|pp_full.bak" "pp_diff|pp_diff.bak" "pp_partial_1|pp_partial_1.bak" "pp_whole_1|pp_whole_1.bak"
+			"pp_old|pp_old_1.bak,pp_old_2.bak" "pp_partial_2|pp_partial_2.bak" "pp_whole_2|pp_whole_2.bak"
+			"pp_log|pp_log.trn" "pp_whole_3|pp_whole_3.bak"
+			"pp_old_own|pp_old_own.bak" "pp_diff_own|pp_diff_own.bak")
+		overlays+=("pp_over|pp_full|pp_diff")
 		;;
 	adr_columnstore_drop)
 		# An aborted DROP COLUMN of a clustered columnstore, which a restored database cannot read (see the script).
@@ -2079,6 +2091,21 @@ for fixture in ${FIXTURES}; do
 		for k in sample_enc_cert.cer sample_enc_cert.pvk sample_tde_cert.cer sample_tde_cert.pvk; do
 			cp "${HERE}/../../data/backup/encryption/${k}" "${OUT}/"
 		done
+		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"
+		;;
+	partial_fork)
+		# Spec 101 E12: two recovery forks whose backups have the same LSNs.
+		sets+=("pf_full|pf_full.bak" "pf_early|pf_early.bak" "pf_log|pf_log.trn" "pf_old_a|pf_old_a.bak"
+			"pf_partial_a|pf_partial_a.bak" "pf_old_b|pf_old_b.bak" "pf_partial_b|pf_partial_b.bak"
+			"pf_whole_b|pf_whole_b.bak")
+		;;
+	partial_parts_tde)
+		# Spec 101 E12: the same of a TDE database, uncompressed and compressed both ways.
+		sets+=("pt_old_plain|pt_old_plain.bak" "pt_old_small|pt_old_small.bak" "pt_old_large|pt_old_large.bak"
+			"pt_partial_plain|pt_partial_plain.bak" "pt_partial_small|pt_partial_small.bak"
+			"pt_partial_large|pt_partial_large.bak" "pt_whole|pt_whole.bak")
+		cp "${HERE}/../../data/backup/encryption/sample_tde_cert.cer" "${HERE}/../../data/backup/encryption/sample_tde_cert.pvk" \
+			"${OUT}/"
 		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"
 		;;
 	torn_page_tde)

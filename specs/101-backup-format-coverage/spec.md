@@ -1436,7 +1436,8 @@ over all three (partitioned, rowstore and columnstore), and with their LOBs or a
   part is refused by name when a listing meets one. A file both states leave out,
   read-only since one LSN, holds the same pages in both, so its tables are not listed as changed; any other file left
   out makes its tables listed with `est_pages` NULL and why. A value in such a file is compared by its pointer.
-- In a history, such a backup is a version unless a full backup of the database (`D`) is before it. A full that comes
+- In a history, such a backup is a version unless a full backup of the database (`D`) is before it (or other backups
+  supply the files it leaves out: E12). A full that comes
   later takes no version away, nor does another database's. A partial backup of every file is no such full.
 
 **Compared** on the four versions, every table of the fixture: the partial with all files equal to the full; each
@@ -1451,12 +1452,68 @@ cleared), a SPLIT of a partition left out, a PRIMARY filegroup of several files
 of which some are left out (refused by name if a catalog page is there). The oracle lane compares the whole fulls and
 every set's header and log; the comparison above was made by hand, and `mssql_backup_partial.test` repeats it on 2025's.
 
+## E12 -- a database put together from its parts, as built (2026-12-24, SQL Server 2017, 2019, 2022, 2025)
+
+A partial backup leaves the read-only filegroups out: they did not change, so another backup of the history has them.
+
+**Which backup supplies a file.** One that carries the same file (its id and unique id, SFIN) read-only since the same
+LSN (ReadOnlyLSN, E11). A read-only file keeps both in every backup taken since, and a file made read-write and
+read-only again has another LSN, so equal ones say equal pages. It may be a full, a partial, a filegroup or file
+backup, or a differential over its base (the file changed between the two). **Of the same recovery fork, or read-only
+since before the forks parted**: a restore goes on with the LSNs of the fork it left, and a script run again after it had
+every LSN of the first run, ReadOnlyLSN too, over other rows (measured on 2017 and 2022; fixture `partial_fork`). The
+backups taken on a fork name its parent and its fork point; a fork no backup of the history tells of supplies nothing to
+the others. Fulls before differentials, then the one
+that finished first. A backup added later may become the supplier; the pages are the same, but an attached version is
+then opened again. A read-write file is never supplied:
+that needs the logs (3c).
+
+**Decisions.**
+
+- A partial backup all of whose missing files are supplied is a version wherever it stands in the history, after a
+  full too. One that still lacks a file is as E11 has it. Its differential, the log versions and the points in them
+  take its parts.
+- A backup without the primary file is no version. In a history it supplies files; one no version uses is left out with
+  a WARNING, as before. A supplier found by a refresh completes the versions that lacked it.
+- `mssql_backup_snapshots`' `part_files` names the backups a version's files are supplied by.
+- A supplier is opened as its own entry of the opened-file cache, its pages alone, so two versions share it. The
+  version's page index sends the reads of a supplied file to it (`PageIndex::SetParts`), and its allocation is the
+  supplier's.
+- Changes: a file supplied in both states holds the same pages in both, told by its LSN; its tables are not listed.
+- **A differential's files may have different bases** (measured on 2017 and 2022). A filegroup backup that is not
+  copy-only becomes its files' differential base; each file's is in its SFIN at **+170** (FILELISTONLY's
+  DifferentialBaseGUID), and the set then names none (SCIN +260 and +272 are zero). `RESTORE` refuses such a differential over the full
+  alone. It supplies a file only when that full is the base of every file in it (one with several is not read yet, below); else
+  the partial backup has the file left out.
+- **TDE.** A filegroup's backup has no boot page, where a compressed backup of encrypted pages keeps the database's DEK
+  (2017; from 2019 on such a backup is decrypted before it is compressed, whatever its MAXTRANSFERSIZE, measured on
+  15.0.4500.2). The supplier takes the DEK of the version it completes. The two are one: the server changes no DEK
+  while a file is read-only. The version passes the key with each read
+  (`PageIndex::SetParts`): the supplier's entry in the opened-file cache, shared by versions, never holds it, so no
+  version reads under a key its own secrets do not hold.
+- A filegroup cannot be made read-only while a backup of it runs: the ALTER waits for the backup's end (measured on 2017
+  and 2022), so a supplier's copy of a file with a ReadOnlyLSN is not fuzzy.
+
+**Compared.** Fixture `partial`: the partial backup, its differential and the log version, with the missing file from
+the full, the filegroup's or the partial backup of every file, equal to the whole backups at the same points, as are
+the row changes between them. Fixture `partial_parts` (`partial_parts.sql`): a supplier that is a differential, a
+filegroup made read-write and read-only again (the older supplier not taken), a striped supplier of two files, a log
+version over the parts. Fixture `partial_parts_tde`: a TDE database's supplier and partial, each uncompressed and
+compressed at 64 and 128 KB, in every pair.
+
+**Not read yet (3c):** a differential whose files have different bases, as a version of its own. Its SCIN has no base LSN
+(+260 zero; HEADERONLY's DifferentialBaseLSN and GUID are NULL, and so are `mssql_backup_info`'s now), and its MSDA block
+has a data stream for each base. A history leaves it out with a WARNING; over a full it is refused by name.
+
+**Not measured:** a FILESTREAM container supplied by another backup (built; tested on copies of a full with their trailers
+changed, a filegroup backup of the container alone among them: whether the server writes a ReadOnlyLSN for a container is
+not seen, and with none it is not supplied); a supplier or a partial WITH ENCRYPTION.
+
 ## E14 -- a TDE database's compressed backup of SQL Server 2017 and 2016, as built (2026-12-24)
 
 With MAXTRANSFERSIZE above 64 KB these versions compress a TDE database's pages in clear and encrypt the blocks, as 2019
 does at any size (087 E4c), in a container that was refused by its flags word: **0x1B**, **0x1F** WITH ENCRYPTION (bit
-0x10 where 2019 has 0x20). Up to 64 KB 2017 writes 0x3: the encrypted pages, compressed. (E12 and E13 are kept for the
-partial and file backups.)
+0x10 where 2019 has 0x20). Up to 64 KB 2017 writes 0x3: the encrypted pages, compressed. (E13 is kept for 3c.)
 
 **Measured** on 2017 (14.0), a throwaway container, beside the same script on 2019: a full, one WITH ENCRYPTION, one of
 64 KB blocks, one striped over two files, CHECKSUM and MAXTRANSFERSIZE 4 MB, a differential, a log backup, files of up
@@ -1507,8 +1564,9 @@ Asked by the owner: every format and kind of backup read to the maximum. Sizes: 
 |---|---|---|---|---|
 | 1 | a TDE backup during a key change | -- | **done, E7** | S |
 | 2 | ZSTD + TDE + `WITH ENCRYPTION` | refused: flags word `0xAF` not seen (087 E4c) | a sample from 2025, admit it, a fixture | S |
+| 2a | a compressed TDE backup of 2017 with MAXTRANSFERSIZE above 64 KB (2016 the same, by its samples) | *built 2026-12-24*: flags word `0x1B` (E14) | | M |
 | 3a | a partial backup alone | -- | **done, E11** (its differential and logs too) | M |
-| 3b | a partial backup with the read-only filegroups' | the read-only filegroups' tables not read | the database put together from its parts | M |
+| 3b | a partial backup with the read-only filegroups' | -- | **done, E12** | M |
 | 3c | file / filegroup backups and their differentials in a history | left out with a WARNING beside a full; without the primary file refused | over a full, brought to one point by the logs | L |
 | 4 | a columnstore's log versions under ADR | not checked | a fixture with logs, compared with `RESTORE` | M |
 

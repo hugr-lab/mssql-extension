@@ -63,7 +63,7 @@ ImportedBackups::ImportedBackups(ApplySession &session, const LakeTarget &lake, 
 		"SELECT backup_set_guid::VARCHAR, backup_type, coalesce(is_copy_only, false), epoch_us(backup_finish_date), "
 		"lpad(first_lsn::VARCHAR, 25, '0'), lpad(last_lsn::VARCHAR, 25, '0'), full_files, diff_files, log_files, "
 		"recovery_fork_id::VARCHAR, "
-		"differential_base_guid::VARCHAR FROM " +
+		"differential_base_guid::VARCHAR, part_files FROM " +
 		RegistryTable(lake, "imports"));
 	for (const auto &row : rows) {
 		ImportedBackup b;
@@ -75,6 +75,7 @@ ImportedBackups::ImportedBackups(ApplySession &session, const LakeTarget &lake, 
 		b.last_lsn = Text(row[5]);
 		b.fork = StringUtil::Lower(Text(row[9]));
 		b.base = b.kind == "differential" ? StringUtil::Lower(Text(row[10])) : std::string();
+		b.parts = Texts(row[11]);
 		const auto full = Texts(row[6]), diff = Texts(row[7]), logs = Texts(row[8]);
 		b.own = b.kind == "log" ? logs : b.kind == "differential" ? diff : full;
 		for (const auto *files : {&full, &diff, &logs}) {
@@ -135,13 +136,21 @@ size_t ImportedBackups::FullPassed(size_t held) const {
 	// A copy-only full is no differential's base, so the backups to come may need the one before it. Where none before
 	// it is known (an availability group's secondary makes copy-only fulls alone), there is no such base to keep.
 	size_t full = NONE, copy_only = NONE;
+	bool partial = false;
 	for (size_t i = 0; i <= held; i++) {
 		const auto &b = backups_[i];
-		if (b.kind == "full" && b.finish_micros != ImportedBackup::NO_FINISH) {
-			(b.copy_only ? copy_only : full) = i;
+		if (b.kind != "full" || b.finish_micros == ImportedBackup::NO_FINISH) {
+			continue;
 		}
+		if (!b.parts.empty()) {
+			// A partial one is no such full: the read-only files it leaves out are in a backup before it, for the
+			// partial ones to come too. But it is a base, of the partial differentials to come.
+			partial = partial || !b.copy_only;
+			continue;
+		}
+		(b.copy_only ? copy_only : full) = i;
 	}
-	full = full == NONE ? copy_only : full;
+	full = full == NONE && !partial ? copy_only : full;
 	// A RESTORE since, of a full not known: the next differential may be based on any before it.
 	const bool restored = full != NONE && !backups_[held].fork.empty() && !backups_[full].fork.empty() &&
 						  backups_[held].fork != backups_[full].fork;
@@ -176,12 +185,21 @@ bool ImportedBackups::Needs(const ImportedBackup &backup) const {
 std::vector<size_t> ImportedBackups::NeededFrom(size_t held) const {
 	const size_t full = FullPassed(held);
 	const auto &version = backups_[held];
+	auto holds_one_of = [](const ImportedBackup &backup, const std::set<std::string> &files) {
+		return std::any_of(backup.own.begin(), backup.own.end(),
+						   [&](const std::string &file) { return files.count(file) > 0; });
+	};
 	const std::set<std::string> path(version.path.begin(), version.path.end());
 	std::vector<size_t> needed;
+	std::set<std::string> parts(version.parts.begin(), version.parts.end());
 	for (size_t i = 0; i < backups_.size(); i++) {
-		const auto &own = backups_[i].own;
-		if (NeededAfter(full, backups_[i]) ||
-			std::any_of(own.begin(), own.end(), [&](const std::string &file) { return path.count(file) > 0; })) {
+		if (NeededAfter(full, backups_[i]) || holds_one_of(backups_[i], path)) {
+			needed.push_back(i);
+			parts.insert(backups_[i].parts.begin(), backups_[i].parts.end());
+		}
+	}
+	for (size_t i = 0; i < backups_.size() && !parts.empty(); i++) {
+		if (holds_one_of(backups_[i], parts)) {
 			needed.push_back(i);
 		}
 	}

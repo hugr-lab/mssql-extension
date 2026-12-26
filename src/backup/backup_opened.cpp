@@ -1089,6 +1089,15 @@ static void ApplyEarlierDek(PageIndex &index, const PageIndex *log_base) {
 	}
 }
 
+//! Spec 101 E11: a backup that leaves data files out is read for what it carries (the model says which tables' rows are
+//! not in it), but not without the primary file's catalog.
+static void RequireCatalog(const OpenedHeaders &headers) {
+	const std::string no_catalog = headers.Set().NoCatalog();
+	if (!no_catalog.empty()) {
+		throw FormatError("backup file \"" + headers.Path(headers.families.front()->file) + "\" is " + no_catalog);
+	}
+}
+
 std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const OpenPagesOptions &options) {
 	const auto &set = headers.Set();
 	const std::string &first = headers.Path(headers.families.front()->file);
@@ -1096,12 +1105,10 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	if (set.kind == BackupKind::Log && !log_extents) {
 		throw FormatError("backup file \"" + first + "\" is a log backup: it holds no data pages to read");
 	}
-	// Spec 101 E11: a backup that leaves data files out is read for what it carries (the model says which tables' rows
-	// are not in it), but not without the primary file's catalog.
-	const std::string no_catalog = set.NoCatalog();
-	if (!no_catalog.empty()) {
-		throw FormatError("backup file \"" + first + "\" is " + no_catalog);
+	if (!options.as_part) {
+		RequireCatalog(headers);
 	}
+	const bool primary = set.NoCatalog().empty();
 	if (set.kind == BackupKind::Differential && !options.base) {
 		// It lacks every page that did not change since its base, the catalog's among them (089 D5).
 		throw FormatError("backup file \"" + first +
@@ -1160,13 +1167,23 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	std::vector<uint16_t> data_files;
 	std::vector<uint16_t> marked_removed;
 	std::map<uint16_t, AllocationMap::LeftOutFile> left_out;
+	// Spec 101 E12: the files of `options.parts`, each read through the backup that supplies it.
+	std::map<uint32_t, const OpenedPages *> supplied;
+	std::map<uint16_t, PageIndex::Part> index_parts;
+	for (const auto &part : options.parts) {
+		for (uint32_t file : part.files) {
+			supplied[file] = part.pages;
+		}
+		pages->files.AddPart(&part.pages->files);
+	}
 	// A log backup lists them as present too: a version over a base without one has none of its earlier files.
 	std::vector<AllocationMap::LeftOutFile> containers_out;
 	if (log_extents && options.base_allocation) {
 		containers_out = options.base_allocation->ContainersLeftOut();
 	}
 	for (const auto &file : set.files) {
-		if (file.type == 'S' && !file.present && !file.marked_removed && !log_extents) {
+		if (file.type == 'S' && !file.present && !file.marked_removed && !log_extents &&
+			!supplied.count(file.file_id)) {
 			AllocationMap::LeftOutFile out;
 			out.name = "container " + file.logical_name + " (filegroup " +
 					   (file.filegroup_name.empty() ? std::to_string(file.filegroup_id) : file.filegroup_name) + ")";
@@ -1185,6 +1202,18 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 		// A log backup lists every file as present, whatever the backup its version starts from carries.
 		const bool base_lacks = log_extents && options.base_allocation &&
 								options.base_allocation->LeftOut(static_cast<uint16_t>(file.file_id));
+		if (!file.marked_removed && !log_extents && !file.present && supplied.count(file.file_id)) {
+			// As the base has it when that leaves the same file out: its pages are then no change of this backup's.
+			const auto *below = options.base_allocation
+									? options.base_allocation->LeftOut(static_cast<uint16_t>(file.file_id))
+									: nullptr;
+			PageIndex::Part part;
+			part.index = &supplied[file.file_id]->index;
+			part.changed = !below || !(below->read_only_lsn <= file.read_only_lsn) ||
+						   !(file.read_only_lsn <= below->read_only_lsn);
+			index_parts[static_cast<uint16_t>(file.file_id)] = part;
+			continue;
+		}
 		if (!file.marked_removed && (log_extents ? base_lacks : !file.present)) {
 			auto &out = left_out[static_cast<uint16_t>(file.file_id)];
 			out.name = "data file " + file.logical_name + " (filegroup " +
@@ -1195,7 +1224,7 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 				const bool other_out =
 					other.file_id == file.file_id ||
 					(log_extents ? options.base_allocation->LeftOut(static_cast<uint16_t>(other.file_id)) != nullptr
-								 : !other.present);
+								 : !other.present && !supplied.count(other.file_id));
 				if (other.type == 'D' && other.filegroup_id == file.filegroup_id && !other.marked_removed &&
 					!other_out) {
 					out.whole_filegroup = false;
@@ -1232,9 +1261,14 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 		// allocation pages' (the map below reads them through the index), never the full's alone -- a
 		// naive overlay doubled every row after a shrink (E2 apply_diff).
 		pages->index.SetBase(options.base);
-		ApplyTde(pages->index, options, first);
-		pages->index.FindKeyFlag();
-		ApplyEarlierDek(pages->index, log_extents ? options.base : nullptr);
+		if (primary) {
+			// Not asked of a backup without the primary file, a supplier (E12): an expected page that is not there maps
+			// every searched pass, a compressed backup read whole for it. Its DEK is its version's (SetParts), and a
+			// file read-only has no page under an earlier one (33118).
+			ApplyTde(pages->index, options, first);
+			pages->index.FindKeyFlag();
+			ApplyEarlierDek(pages->index, log_extents ? options.base : nullptr);
+		}
 		// A file marked removed (SFIN flag 0x20, a hint: DatabaseFile::marked_removed) is one only when
 		// the backup carries no page 0 of it -- asked as an expected page, so a searched pass is mapped
 		// rather than trusted --; else it is a live file, read as any other (its id reused by a later ADD
@@ -1249,9 +1283,19 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 				data_files.push_back(id);
 			}
 		}
-		if (data_files.empty()) {
+		// A supplier may carry a FILESTREAM container alone, its filegroup's backup (E12): no page of it is read.
+		if (data_files.empty() && !options.as_part) {
 			throw FormatError("the set lists no data file");
 		}
+		for (const auto &part : index_parts) {
+			data_files.push_back(part.first);
+		}
+		// The parts' DEK: its pages', or its container's (from 2019 on compressed pages are not encrypted themselves).
+		auto dek = pages->index.PageKey();
+		for (size_t i = 0; i < n && !dek; i++) {
+			dek = pages->containers[i].keys.dek;
+		}
+		pages->index.SetParts(std::move(index_parts), std::move(dek));
 		pages->allocation.reset(new AllocationMap(pages->index, data_files));
 		pages->allocation->LeaveOut(std::move(left_out));
 		pages->allocation->LeaveOutContainers(std::move(containers_out));
@@ -1308,8 +1352,9 @@ static std::string WithoutPrefix(const FormatError &e) {
 	return why;
 }
 
-OpenedBackup::OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base, bool strict_layout)
-	: headers_(std::move(headers)), base_(std::move(base)), strict_layout_(strict_layout) {}
+OpenedBackup::OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base, bool strict_layout,
+						   std::vector<Part> parts)
+	: headers_(std::move(headers)), base_(std::move(base)), parts_(std::move(parts)), strict_layout_(strict_layout) {}
 
 bool SweepSetting(ClientContext &context) {
 	return MSSQLSettingBool(context, "mssql_backup_sweep");
@@ -1370,7 +1415,7 @@ void OpenedBackup::TakeAborted(ClientContext &context, PageStore &store) const {
 	}
 }
 
-bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
+bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep, bool pages_only) {
 	std::unique_lock<std::mutex> guard(lock_);
 	while (building_) {
 		// Another statement builds them: wait for it in slices, so an interrupt still ends this one.
@@ -1379,12 +1424,15 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 			throw InterruptException();
 		}
 	}
-	if (tables_) {
+	if (tables_ || (pages_only && pages_)) {
 		guard.unlock();
-		SweepBuilt(context, sweep);
+		if (!pages_only) {
+			SweepBuilt(context, sweep);
+		}
 		return false;
 	}
 	building_ = true;
+	OpenedPages *built = pages_.get();	// by a statement that took its pages alone
 	guard.unlock();
 	std::unique_ptr<OpenedPages> pages;
 	std::unique_ptr<BootstrapTables> tables(new BootstrapTables());
@@ -1413,13 +1461,21 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 		if (base_) {
 			// A differential: its full's stages first (the statement's binding names both backups). Spec 090 C2a: a log
 			// version's, the version before it on its path; its data section over its base's pages.
-			base_->EnsureTables(context, sweep);
+			base_->EnsureTables(context, sweep, pages_only);
 			options.base = &base_->Pages().index;
 			options.base_files = &base_->Pages().files;
 			options.base_allocation = base_->Pages().allocation.get();
 			options.log_extents = IsLogVersion();
 		}
+		options.as_part = pages_only;
 		const std::string path = headers_->Path(headers_->families.front()->file);
+		for (const auto &part : parts_) {
+			part.backup->EnsureTables(context, false, true);
+			SuppliedFiles supplied;
+			supplied.pages = &part.backup->Pages();
+			supplied.files = part.files;
+			options.parts.push_back(std::move(supplied));
+		}
 		// The DEK kept for this build, published with its stages when the build succeeds (review of #692: a build that
 		// failed after the unwrap left its origin behind, and a rebuild freed the key a concurrent check read).
 		options.tde_key = [&context, path, &dek_thumbprint, &dek_key, &dek_wrapped, this](
@@ -1438,31 +1494,39 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 			return key;
 		};
 		options.region_bytes = RegionBytes(context);
-		pages = OpenBackupPages(*headers_, options);
+		if (!built) {
+			pages = OpenBackupPages(*headers_, options);
+			built = pages.get();
+		} else if (!pages_only) {
+			RequireCatalog(*headers_);	// built as a supplier's (E12), which needs none
+		}
 		if (sweep) {
 			// Before the boot page: the catalog's reads then find every block placed, and fetched.
-			SweepSearchedPasses(context, pages->index);
+			SweepSearchedPasses(context, built->index);
 		}
-		try {
-			Page boot_page;
-			pages->store->ReadLive(1, 9, boot_page, "the boot page");
-			const BootPage boot = ReadBootPage(boot_page);
-			if (!IsLogVersion()) {
-				// Spec 090 C4: a log version's boot page here is its base's -- a log backup carries no copy of it --,
-				// older than its own set when an ALTER DATABASE between them changed a field: checked once recovery
-				// redid it (Recovered).
-				CheckBootAgainstSet(boot, headers_->Set());
+		if (pages_only) {
+			tables.reset();
+		} else
+			try {
+				Page boot_page;
+				built->store->ReadLive(1, 9, boot_page, "the boot page");
+				const BootPage boot = ReadBootPage(boot_page);
+				if (!IsLogVersion()) {
+					// Spec 090 C4: a log version's boot page here is its base's -- a log backup carries no copy of it
+					// --, older than its own set when an ALTER DATABASE between them changed a field: checked once
+					// recovery redid it (Recovered).
+					CheckBootAgainstSet(boot, headers_->Set());
+				}
+				row_versions_.store(boot.row_versions, std::memory_order_release);
+				versions_on_.store(boot.versions_on, std::memory_order_release);
+				if (boot.row_versions) {
+					TakeAborted(context, *built->store);
+				}
+				*tables = ReadBootstrapTables(*built->store, boot);
+			} catch (FormatError &e) {
+				throw FormatError("backup file \"" + headers_->Path(headers_->families.front()->file) +
+								  "\": " + WithoutPrefix(e));
 			}
-			row_versions_.store(boot.row_versions, std::memory_order_release);
-			versions_on_.store(boot.versions_on, std::memory_order_release);
-			if (boot.row_versions) {
-				TakeAborted(context, *pages->store);
-			}
-			*tables = ReadBootstrapTables(*pages->store, boot);
-		} catch (FormatError &e) {
-			throw FormatError("backup file \"" + headers_->Path(headers_->families.front()->file) +
-							  "\": " + WithoutPrefix(e));
-		}
 	} catch (...) {
 		guard.lock();
 		building_ = false;
@@ -1476,7 +1540,9 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 		tde_dek_wrapped_ = std::move(dek_wrapped);
 		tde_dek_held_.store(true, std::memory_order_release);
 	}
-	pages_ = std::move(pages);
+	if (pages) {
+		pages_ = std::move(pages);
+	}
 	tables_ = std::move(tables);
 	building_ = false;
 	built_.notify_all();
@@ -3497,12 +3563,32 @@ void CheckDifferentialBase(const OpenedHeaders &full, const OpenedHeaders &diff)
 		throw FormatError("the differential " + diff_name + " is of another database than " + full_name +
 						  " (family GUID " + d.family_guid.ToString() + ", not " + f.family_guid.ToString() + ")");
 	}
+	if (d.differential_base_guid.IsZero()) {
+		throw FormatError(
+			"the differential " + diff_name +
+			" has files with different bases (a file or filegroup backup, not copy-only, was taken since the "
+			"full): it is not read yet");
+	}
 	if (d.differential_base_guid.bytes != f.backup_set_guid.bytes) {
 		// E1 rule 1: a differential over another full than its base corrupted the tables it changed.
 		throw FormatError("the differential " + diff_name + " is based on backup set " +
 						  d.differential_base_guid.ToString() + ", not on " + full_name + " (backup set " +
 						  f.backup_set_guid.ToString() + "): give it its own full backup");
 	}
+}
+
+//! `opened`'s binding names those of the backups it is read with: its parts', each down its own bases, then its base's.
+static void LinkBindings(OpenedForStatement &opened) {
+	FileBinding *last = &opened.binding;
+	for (const auto &part : opened.parts) {
+		last->also = &part->binding;
+		OpenedForStatement *level = part.get();
+		while (level->base) {
+			level = level->base.get();
+		}
+		last = &level->binding;
+	}
+	last->also = opened.base ? &opened.base->binding : nullptr;
 }
 
 //! `backup`'s files opened for this statement, each checked to be as when `backup` was opened (an
@@ -3514,15 +3600,22 @@ static OpenedForStatement OpenHeld(ClientContext &context, const shared_ptr<Open
 	for (const auto &key : headers.files) {
 		paths.push_back(key.path);
 	}
-	if (!bases_opened && backup->Base()) {
+	if (!bases_opened && (backup->Base() || !backup->Parts().empty())) {
 		// Spec 090 C3's speed-ups (PR 3): every file down to its base -- a log version's path, a differential's full
 		// -- opened side by side, one round trip over httpfs where each level's waited on the one above.
-		vector<std::string> all = paths;
-		for (auto base = backup->Base(); base; base = base->Base()) {
-			for (const auto &key : base->Headers().files) {
+		vector<std::string> all;
+		std::function<void(const OpenedBackup &)> below = [&](const OpenedBackup &b) {
+			for (const auto &key : b.Headers().files) {
 				all.push_back(key.path);
 			}
-		}
+			if (b.Base()) {
+				below(*b.Base());
+			}
+			for (const auto &part : b.Parts()) {
+				below(*part.backup);
+			}
+		};
+		below(*backup);
 		ByteSource::OpenSideBySide(context, all);
 	}
 	OpenedForStatement opened;
@@ -3552,8 +3645,11 @@ static OpenedForStatement OpenHeld(ClientContext &context, const shared_ptr<Open
 	opened.binding = BindingFor(headers, *opened.files);
 	if (backup->Base()) {
 		opened.base.reset(new OpenedForStatement(OpenHeld(context, backup->Base(), std::string(), name, true)));
-		opened.binding.also = &opened.base->binding;
 	}
+	for (const auto &part : backup->Parts()) {
+		opened.parts.emplace_back(new OpenedForStatement(OpenHeld(context, part.backup, std::string(), name, true)));
+	}
+	LinkBindings(opened);
 	return opened;
 }
 
@@ -3569,7 +3665,8 @@ static OpenedForStatement OpenAttached(ClientContext &context, const AttachedBac
 
 static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vector<std::string> &paths,
 										  const std::vector<std::string> &diff, bool strict_layout, uint32_t position,
-										  uint32_t diff_position, const LogSteps &logs = LogSteps());
+										  uint32_t diff_position, const LogSteps &logs = LogSteps(),
+										  const BackupParts &parts = BackupParts());
 
 void CheckVersionFiles(const OpenedBackup &opened, const BackupHistory &history, const HistoryVersion &version,
 					   const std::string &name, bool attached) {
@@ -3609,6 +3706,14 @@ void CheckVersionFiles(const OpenedBackup &opened, const BackupHistory &history,
 	check(*full, history.backups[version.full]);
 	if (version.IsDifferential()) {
 		check(*data, history.backups[version.diff]);
+	}
+	for (size_t i = 0; i < version.parts.size() && i < data->Parts().size(); i++) {
+		const auto &part = version.parts[i];
+		const OpenedBackup &supplier = *data->Parts()[i].backup;
+		check(supplier.Base() ? *supplier.Base() : supplier, *part.full);
+		if (part.diff) {
+			check(supplier, *part.diff);
+		}
 	}
 }
 
@@ -3758,6 +3863,22 @@ LogSteps LogStepsOf(const BackupHistory &history, const HistoryVersion &version)
 		logs.back().stop = version.stop;
 	}
 	return logs;
+}
+
+BackupParts PartsOf(const HistoryVersion &version) {
+	BackupParts parts;
+	for (const auto &p : version.parts) {
+		BackupPart part;
+		part.paths = p.full->paths;
+		part.position = p.full->position;
+		if (p.diff) {
+			part.diff = p.diff->paths;
+			part.diff_position = p.diff->position;
+		}
+		part.files = p.files;
+		parts.push_back(std::move(part));
+	}
+	return parts;
 }
 
 BackupAt BackupAtOf(const named_argument_map_t &named, const char *function) {
@@ -3929,7 +4050,7 @@ OpenedForStatement OpenBackup(ClientContext &context, const std::vector<std::str
 		LogSteps logs;
 		const auto chosen = PathsOfVersion(context, paths, diff, logs, at);
 		auto opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at), chosen.position,
-									  chosen.diff_position, logs);
+									  chosen.diff_position, logs, PartsOf(chosen.version));
 		CheckVersionFiles(*opened.backup, chosen.history, chosen.version, chosen.name, false);
 		return opened;
 	}
@@ -4056,6 +4177,11 @@ void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
 	if (base_) {
 		base_->RequireKeysHeld(context);
 	}
+	// A part's own keys; the pages of one that knows none are read under this version's (PageIndex::SetParts), asked
+	// for below.
+	for (const auto &part : parts_) {
+		part.backup->RequireKeysHeld(context);
+	}
 	const OpenedHeaders &headers = *headers_;
 	for (const auto &f : headers.families) {
 		if (f->keys.backup) {
@@ -4104,17 +4230,68 @@ static bool KeysStillHeld(ClientContext &context, ObjectCache &cache, const std:
 	}
 }
 
+static void AdoptChain(ObjectCache &cache, OpenedForStatement &level, shared_ptr<OpenedBackup> entry);
+
+//! Spec 101 E12: the statement's parts bound to `entry`'s, the same files by its key, as AdoptChain binds a chain.
+static void AdoptParts(ObjectCache &cache, std::vector<std::unique_ptr<OpenedForStatement>> &parts,
+					   const OpenedBackup &entry) {
+	for (size_t i = 0; i < parts.size() && i < entry.Parts().size(); i++) {
+		AdoptChain(cache, *parts[i], entry.Parts()[i].backup);
+	}
+}
+
+//! Spec 101 E12: the backups `parts` names opened for the statement, each as a version's own would be (its entry in the
+//! opened-file cache is one with it).
+static std::vector<std::unique_ptr<OpenedForStatement>> OpenParts(ClientContext &context, const BackupParts &parts,
+																  bool strict_layout) {
+	std::vector<std::unique_ptr<OpenedForStatement>> opened;
+	for (const auto &p : parts) {
+		opened.emplace_back(new OpenedForStatement(
+			OpenBackupFiles(context, p.paths, p.diff, strict_layout, p.position, p.diff_position)));
+	}
+	return opened;
+}
+
+//! `key` -- a backup's in the opened-file cache -- with the parts it is read with; empty when one of them has none.
+static std::string KeyWithParts(std::string key, const std::vector<std::unique_ptr<OpenedForStatement>> &opened,
+								const BackupParts &parts) {
+	for (size_t i = 0; i < opened.size() && !key.empty(); i++) {
+		if (opened[i]->cache_key.empty()) {
+			return std::string();
+		}
+		key += "\x1dpart:" + opened[i]->cache_key;
+		for (uint32_t file : parts[i].files) {
+			key += '\x1f' + std::to_string(file);
+		}
+	}
+	return key;
+}
+
+static std::vector<OpenedBackup::Part> PartEntries(const std::vector<std::unique_ptr<OpenedForStatement>> &opened,
+												   const BackupParts &parts) {
+	std::vector<OpenedBackup::Part> entries;
+	for (size_t i = 0; i < opened.size(); i++) {
+		OpenedBackup::Part part;
+		part.backup = opened[i]->backup;
+		part.files = parts[i].files;
+		entries.push_back(std::move(part));
+	}
+	return entries;
+}
+
 //! The differential on `diff` over `full` (opened for the statement): its own files, its entry in the
 //! ObjectCache keyed by both backups' files (the full's stages its base), its chain checked.
 static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement full,
-									  const std::vector<std::string> &diff, uint32_t diff_position) {
+									  const std::vector<std::string> &diff, uint32_t diff_position,
+									  const BackupParts &parts) {
 	// An overlay's differential follows its full's layout (spec 097 D2).
 	const bool strict = full.backup->StrictLayout();
 	OpenedForStatement opened;
 	opened.files.reset(
 		new StatementFiles(context, ByteSource::Open(context, vector<std::string>(diff.begin(), diff.end()))));
+	opened.parts = OpenParts(context, parts, strict);
 	auto &cache = ObjectCache::GetObjectCache(context);
-	const std::string diff_key = CacheKey(*opened.files, strict, diff_position);
+	const std::string diff_key = KeyWithParts(CacheKey(*opened.files, strict, diff_position), opened.parts, parts);
 	if (!full.cache_key.empty() && !diff_key.empty()) {
 		opened.cache_key = "mssql_backup_overlay:" + full.cache_key + '\x1d' + diff_key;
 		opened.backup = cache.Get<OpenedBackup>(opened.cache_key);
@@ -4134,10 +4311,13 @@ static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement
 			PutInCache(cache, full.cache_key, full.backup);
 		}
 	}
-	if (!opened.backup) {
+	if (opened.backup) {
+		AdoptParts(cache, opened.parts, *opened.backup);
+	} else {
 		auto headers = ReadBackupHeaders(*opened.files, diff_position);
 		CheckDifferentialBase(full.backup->Headers(), *headers);
-		opened.backup = make_shared_ptr<OpenedBackup>(std::move(headers), full.backup, strict);
+		opened.backup =
+			make_shared_ptr<OpenedBackup>(std::move(headers), full.backup, strict, PartEntries(opened.parts, parts));
 		if (!opened.cache_key.empty()) {
 			opened.backup->Reweigh();
 			PutInCache(cache, opened.cache_key, opened.backup);
@@ -4145,7 +4325,7 @@ static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement
 	}
 	opened.binding = BindingFor(opened.backup->Headers(), *opened.files);
 	opened.base.reset(new OpenedForStatement(std::move(full)));
-	opened.binding.also = &opened.base->binding;
+	LinkBindings(opened);
 	return opened;
 }
 
@@ -4158,6 +4338,7 @@ static void AdoptChain(ObjectCache &cache, OpenedForStatement &level, shared_ptr
 			break;
 		}
 		l->backup = entry;
+		AdoptParts(cache, l->parts, *entry);
 		const FileBinding *also = l->binding.also;
 		l->binding = BindingFor(entry->Headers(), *l->files);
 		l->binding.also = also;
@@ -4221,8 +4402,8 @@ static OpenedForStatement OpenLogOver(ClientContext &context, OpenedForStatement
 
 static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vector<std::string> &paths,
 										  const std::vector<std::string> &diff, bool strict_layout, uint32_t position,
-										  uint32_t diff_position, const LogSteps &logs) {
-	if (!logs.empty()) {
+										  uint32_t diff_position, const LogSteps &logs, const BackupParts &parts) {
+	if (!logs.empty() || !parts.empty()) {
 		// Spec 090 C2a: a log version, its log backups each over the version before it. Its files opened side by side
 		// first (spec 090 C3's speed-ups, PR 3), each a request over httpfs.
 		vector<std::string> all(paths.begin(), paths.end());
@@ -4230,8 +4411,15 @@ static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vec
 		for (const auto &log : logs) {
 			all.insert(all.end(), log.paths.begin(), log.paths.end());
 		}
+		for (const auto &part : parts) {
+			all.insert(all.end(), part.paths.begin(), part.paths.end());
+			all.insert(all.end(), part.diff.begin(), part.diff.end());
+		}
 		ByteSource::OpenSideBySide(context, all);
-		OpenedForStatement opened = OpenBackupFiles(context, paths, diff, strict_layout, position, diff_position);
+	}
+	if (!logs.empty()) {
+		OpenedForStatement opened =
+			OpenBackupFiles(context, paths, diff, strict_layout, position, diff_position, LogSteps(), parts);
 		for (const auto &log : logs) {
 			opened = OpenLogOver(context, std::move(opened), log);
 		}
@@ -4240,32 +4428,51 @@ static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vec
 	if (!diff.empty()) {
 		return OpenOverlay(context,
 						   OpenBackupFiles(context, paths, std::vector<std::string>(), strict_layout, position, 1),
-						   diff, diff_position);
+						   diff, diff_position, parts);
 	}
 	OpenedForStatement opened;
 	opened.files.reset(
 		new StatementFiles(context, ByteSource::Open(context, vector<std::string>(paths.begin(), paths.end()))));
+	opened.parts = OpenParts(context, parts, strict_layout);
 	auto &cache = ObjectCache::GetObjectCache(context);
 	// D9: the key (each file's path, size and version tag) is trusted alone, no header read again on a
 	// hit: a file rewritten in place at the same size whose modification time reads as before is taken for
 	// the cached one (owner, review of #567; documented, `mssql_backup_cache = false` the way out).
 	if (BackupCacheOn(context)) {
-		opened.cache_key = CacheKey(*opened.files, strict_layout, position);
+		opened.cache_key = KeyWithParts(CacheKey(*opened.files, strict_layout, position), opened.parts, parts);
 		opened.backup = cache.Get<OpenedBackup>(opened.cache_key);
 		if (opened.backup && !KeysStillHeld(context, cache, opened.cache_key, *opened.backup)) {
 			opened.backup = nullptr;
 		}
 	}
-	if (!opened.backup) {
-		opened.backup =
-			make_shared_ptr<OpenedBackup>(ReadBackupHeaders(*opened.files, position), nullptr, strict_layout);
+	if (opened.backup) {
+		AdoptParts(cache, opened.parts, *opened.backup);
+	} else {
+		opened.backup = make_shared_ptr<OpenedBackup>(ReadBackupHeaders(*opened.files, position), nullptr,
+													  strict_layout, PartEntries(opened.parts, parts));
 		if (!opened.cache_key.empty()) {
 			opened.backup->Reweigh();
 			PutInCache(cache, opened.cache_key, opened.backup);
 		}
 	}
 	opened.binding = BindingFor(opened.backup->Headers(), *opened.files);
+	LinkBindings(opened);
 	return opened;
+}
+
+//! The entries under `opened` -- its bases', its parts' -- measured again and put back where their measure changed.
+static void WeighBelow(ObjectCache &cache, const OpenedForStatement &opened) {
+	for (const OpenedForStatement *level = &opened; level; level = level->base.get()) {
+		if (level != &opened && !level->cache_key.empty() && level->backup->Reweigh()) {
+			PutInCache(cache, level->cache_key, level->backup);
+		}
+		for (const auto &part : level->parts) {
+			if (!part->cache_key.empty() && part->backup->Reweigh()) {
+				PutInCache(cache, part->cache_key, part->backup);
+			}
+			WeighBelow(cache, *part);
+		}
+	}
 }
 
 //! The shared stages of the backup `catalog->opened` opened, built now when they are not, into `catalog`.
@@ -4285,11 +4492,7 @@ static void TakeStages(ClientContext &context, OpenedCatalog &catalog) {
 	// A differential's full: its stages were built through the overlay, and grow as its reads search it. Spec 090 C2b
 	// (review of #820): a log version's every level down to its base -- one built during this version's recovery (its
 	// index, its carried pages' headers) is reweighed here or never.
-	for (OpenedForStatement *level = opened.base.get(); level; level = level->base.get()) {
-		if (!level->cache_key.empty() && level->backup->Reweigh()) {
-			PutInCache(ObjectCache::GetObjectCache(context), level->cache_key, level->backup);
-		}
-	}
+	WeighBelow(ObjectCache::GetObjectCache(context), opened);
 	catalog.headers = &opened.backup->Headers();
 	catalog.pages = &opened.backup->Pages();
 	catalog.tables = &opened.backup->Tables();
@@ -4362,7 +4565,8 @@ std::shared_ptr<const CatalogModel> WholeModel(const OpenedCatalog &catalog, con
 std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const std::vector<std::string> &paths_p,
 												 bool with_model, const CatalogScope &scope,
 												 const std::vector<std::string> &diff_p, const BackupAt &at,
-												 const LogSteps &logs_p, const std::string &fuzzy) {
+												 const LogSteps &logs_p, const std::string &fuzzy,
+												 const BackupParts &parts_p) {
 	FileValidationScope validation(at.validate_cache);	// PR 3b: the call's, over an outer one
 	std::vector<std::string> paths = paths_p;
 	std::vector<std::string> diff = diff_p;
@@ -4384,11 +4588,11 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 		LogSteps logs;
 		const auto chosen = PathsOfVersion(context, paths, diff, logs, at);
 		catalog->opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at), chosen.position,
-										  chosen.diff_position, logs);
+										  chosen.diff_position, logs, PartsOf(chosen.version));
 		CheckVersionFiles(*catalog->opened.backup, chosen.history, chosen.version, chosen.name, false);
 	} else {
-		catalog->opened =
-			OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at), at.position, at.diff_position, logs_p);
+		catalog->opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at), at.position,
+										  at.diff_position, logs_p, parts_p);
 		WarnUnnamedSets(context, catalog->opened, at, paths);
 	}
 	TakeStages(context, *catalog);
@@ -4417,7 +4621,7 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
 	const std::vector<std::string> &diff, bool strict_layout, bool layout_given, bool recovery, bool sweep,
-	uint32_t position, uint32_t diff_position, const LogSteps &logs, int8_t validate_cache) {
+	uint32_t position, uint32_t diff_position, const LogSteps &logs, int8_t validate_cache, const BackupParts &parts) {
 	// PR 3b: the ATTACH's -- unless the call that opens this version named its own (review: a version first read by a
 	// call is opened as the call says; the version keeps the ATTACH's for every later statement).
 	FileValidationScope validation(CurrentFileValidation() >= 0 ? int8_t(-1) : validate_cache);
@@ -4431,7 +4635,8 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	attached->sweep = sweep;
 	attached->validate_cache = validate_cache;
 	attached->wants_schema = std::move(wants_schema);
-	OpenedForStatement opened = OpenBackupFiles(context, paths, diff, strict_layout, position, diff_position, logs);
+	OpenedForStatement opened =
+		OpenBackupFiles(context, paths, diff, strict_layout, position, diff_position, logs, parts);
 	BindFiles bound(opened.binding);
 	opened.backup->EnsureTables(context, sweep);
 	if (!opened.cache_key.empty() && opened.backup->Reweigh()) {

@@ -4,9 +4,9 @@
 // backup/backup_apply_cleanup.hpp
 //
 // Spec 089 PR 3: the backup files mssql_backup_apply is done with. An import needs the last full backup, not copy-only,
-// that the version it holds has passed, every backup after it, those backups' bases, the logs that reach past its
-// FirstLSN, and the files the version itself is read from. What a file holds is asked of the file: its name may have
-// been written over. [DuckDB]
+// that the version it holds has passed, every backup after it, those backups' bases and the backups that supply the
+// files a partial one leaves out (spec 101 E12), the logs that reach past its FirstLSN, and the files the version
+// itself is read from. What a file holds is asked of the file: its name may have been written over. [DuckDB]
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -44,6 +44,9 @@ struct ImportedBackup {
 	//! it too, and a file is the first version's that lists it.
 	std::vector<std::string> path;
 	std::vector<std::string> own;
+	//! Spec 101 E12: the files its version reads the data files it leaves out from (a partial backup's read-only ones);
+	//! empty: it leaves none out, or none supplies them.
+	std::vector<std::string> parts;
 };
 
 //! What one import of a lake has seen and still needs.
@@ -70,11 +73,12 @@ public:
 private:
 	static constexpr size_t NONE = static_cast<size_t>(-1);
 	//! The last full backup, not copy-only, that the version `held` (an index) has passed; a copy-only one where no
-	//! other was; or NONE, also where that full is of another recovery fork than `held`: a RESTORE came between.
+	//! other was; never a partial one that others supply files of, after which alone it is NONE; or NONE, also where
+	//! that full is of another recovery fork than `held`: a RESTORE came between.
 	size_t FullPassed(size_t held) const;
 	//! Whether going on from a version that has passed `full` (or none) needs `backup`, its own path aside.
 	bool NeededAfter(size_t full, const ImportedBackup &backup) const;
-	//! The backups needed to go on from `held`.
+	//! The backups needed to go on from `held`, with those that supply them files.
 	std::vector<size_t> NeededFrom(size_t held) const;
 
 	std::string family_;

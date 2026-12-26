@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -67,6 +68,15 @@ struct HistoryBackup {
 	}
 };
 
+//! Spec 101 E12: data files (and FILESTREAM containers) a version's own backup leaves out, read from another backup of
+//! the history that carries them as they are: the same file (its GUID), read-only since the same LSN. A full, a partial
+//! or a filegroup backup, or a differential over one.
+struct HistoryPart {
+	std::shared_ptr<const HistoryBackup> full;
+	std::shared_ptr<const HistoryBackup> diff;	// null: `full` alone
+	std::vector<uint32_t> files;				// their ids, ascending
+};
+
 //! A state of the database: a full backup, or a differential over it, or (spec 090 D12) a log backup's end
 //! over its base -- a full, or a differential over it -- and the log backups from there to it.
 struct HistoryVersion {
@@ -78,6 +88,9 @@ struct HistoryVersion {
 	//! backups). The first holds the base's LastLSN; each next begins where the previous ends. Empty for a
 	//! full or a differential.
 	std::vector<size_t> logs;
+	//! Spec 101 E12: the files its full (its differential, when it is one) leaves out that other backups supply; a log
+	//! version's, its base's.
+	std::vector<HistoryPart> parts;
 	//! The state's recovery fork, or its database (family GUID: recreated under its name), is not the
 	//! previous one's: the database was restored or recreated meanwhile, and the two compare only as a
 	//! reload (DQ-48). False for the first.

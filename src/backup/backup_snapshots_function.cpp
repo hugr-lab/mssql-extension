@@ -36,32 +36,35 @@ struct Column {
 };
 
 std::vector<Column> Columns() {
-	return {{"snapshot_id", LogicalType::BIGINT},
-			{"snapshot_time", LogicalType::TIMESTAMP},
-			{"backup_type", LogicalType::VARCHAR},
-			{"is_copy_only", LogicalType::BOOLEAN},
-			{"backup_start_date", LogicalType::TIMESTAMP},
-			// Spec 089: the LSNs and the family GUID an importer's registry keeps per version, its last backup's (the
-			// differential's for a differential), in mssql_backup_info's order.
-			{"first_lsn", LogicalType::DECIMAL(25, 0)},
-			{"last_lsn", LogicalType::DECIMAL(25, 0)},
-			{"checkpoint_lsn", LogicalType::DECIMAL(25, 0)},
-			{"database_backup_lsn", LogicalType::DECIMAL(25, 0)},
-			{"differential_base_lsn", LogicalType::DECIMAL(25, 0)},
-			{"backup_set_guid", LogicalType::UUID},
-			{"differential_base_guid", LogicalType::UUID},
-			{"recovery_fork_id", LogicalType::UUID},
-			{"family_guid", LogicalType::UUID},
-			{"history_break", LogicalType::BOOLEAN},
-			{"is_default", LogicalType::BOOLEAN},
-			{"database_name", LogicalType::VARCHAR},
-			{"full_files", LogicalType::LIST(LogicalType::VARCHAR)},
-			{"diff_files", LogicalType::LIST(LogicalType::VARCHAR)},
-			{"log_files", LogicalType::LIST(LogicalType::VARCHAR)},
-			// Spec 101 D4: which backup set of its files each backup is (RESTORE's FILE = n), beside them.
-			{"full_position", LogicalType::INTEGER},
-			{"diff_position", LogicalType::INTEGER},
-			{"log_positions", LogicalType::LIST(LogicalType::INTEGER)}};
+	return {
+		{"snapshot_id", LogicalType::BIGINT},
+		{"snapshot_time", LogicalType::TIMESTAMP},
+		{"backup_type", LogicalType::VARCHAR},
+		{"is_copy_only", LogicalType::BOOLEAN},
+		{"backup_start_date", LogicalType::TIMESTAMP},
+		// Spec 089: the LSNs and the family GUID an importer's registry keeps per version, its last backup's (the
+		// differential's for a differential), in mssql_backup_info's order.
+		{"first_lsn", LogicalType::DECIMAL(25, 0)},
+		{"last_lsn", LogicalType::DECIMAL(25, 0)},
+		{"checkpoint_lsn", LogicalType::DECIMAL(25, 0)},
+		{"database_backup_lsn", LogicalType::DECIMAL(25, 0)},
+		{"differential_base_lsn", LogicalType::DECIMAL(25, 0)},
+		{"backup_set_guid", LogicalType::UUID},
+		{"differential_base_guid", LogicalType::UUID},
+		{"recovery_fork_id", LogicalType::UUID},
+		{"family_guid", LogicalType::UUID},
+		{"history_break", LogicalType::BOOLEAN},
+		{"is_default", LogicalType::BOOLEAN},
+		{"database_name", LogicalType::VARCHAR},
+		{"full_files", LogicalType::LIST(LogicalType::VARCHAR)},
+		{"diff_files", LogicalType::LIST(LogicalType::VARCHAR)},
+		{"log_files", LogicalType::LIST(LogicalType::VARCHAR)},
+		// Spec 101 D4: which backup set of its files each backup is (RESTORE's FILE = n), beside them.
+		{"full_position", LogicalType::INTEGER},
+		{"diff_position", LogicalType::INTEGER},
+		{"log_positions", LogicalType::LIST(LogicalType::INTEGER)},
+		// Spec 101 E12: the backups the version's other data files are read from; NULL for one that carries them all.
+		{"part_files", LogicalType::LIST(LogicalType::VARCHAR)}};
 }
 
 Value Timestamp(const MtfDate &d) {
@@ -174,6 +177,12 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 										 : Value(LogicalType::INTEGER));
 		row.push_back(v.IsLog() ? Value::LIST(LogicalType::INTEGER, std::move(log_positions))
 								: Value(LogicalType::LIST(LogicalType::INTEGER)));
+		std::vector<std::string> part_files;
+		for (const auto &part : PartsOf(v)) {
+			part_files.insert(part_files.end(), part.paths.begin(), part.paths.end());
+			part_files.insert(part_files.end(), part.diff.begin(), part.diff.end());
+		}
+		row.push_back(part_files.empty() ? Value(LogicalType::LIST(LogicalType::VARCHAR)) : Files(part_files));
 		data->rows.push_back(std::move(row));
 	}
 	return std::move(data);

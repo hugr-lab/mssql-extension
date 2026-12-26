@@ -189,6 +189,15 @@ int main() {
 		Check(set.kind == BackupKind::Differential && set.differential_base_lsn.ToDecimal() == "46000000010000001" &&
 				  set.differential_base_guid.ToString() == "6b6a6968-6d6c-6f6e-7071-727374757677",
 			  "a differential reports its own base, SCIN +260 / +272, not the last full's (+200)");
+		// One whose files have different bases names none (spec 101 E12); +200 still has the last full's.
+		const std::string tag = "SCIN";
+		const auto scin = std::search(image.begin(), image.end(), tag.begin(), tag.end());
+		std::fill(scin + 260, scin + 288, 0);
+		MemoryAccess bases("bases.bak", image.data(), image.size());
+		set = ReadBackupSet(bases, WalkMtf(bases));
+		Check(set.kind == BackupKind::Differential && set.differential_base_lsn.IsZero() &&
+				  set.differential_base_guid.IsZero(),
+			  "a differential whose files have different bases reports none");
 	}
 	{
 		Options o;

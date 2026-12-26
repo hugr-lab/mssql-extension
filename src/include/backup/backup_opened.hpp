@@ -208,6 +208,12 @@ struct OpenedPages {
 //! the thread; `hold` is given the bytes the lists take before they are built. None for one with no data section.
 std::vector<CarriedPage> CarriedPagesOf(const OpenedHeaders &headers, const std::function<void(uint64_t)> &hold);
 
+//! Spec 101 E12: data files (and FILESTREAM containers), by id, that a backup leaves out and `pages`, another's, carry.
+struct SuppliedFiles {
+	const OpenedPages *pages = nullptr;
+	std::vector<uint32_t> files;
+};
+
 struct OpenPagesOptions {
 	//! DQ-41: a container's pass searched by resync from any offset (trusted row data only).
 	bool trust_layout = false;
@@ -228,6 +234,10 @@ struct OpenPagesOptions {
 	const FileStreams *base_files = nullptr;
 	//! And its allocation, set with it: a data file it leaves out (spec 101 E11) is left out of a log version too.
 	const AllocationMap *base_allocation = nullptr;
+	//! Spec 101 E12: the files the backup leaves out that others supply. Must outlive the pages.
+	std::vector<SuppliedFiles> parts;
+	//! Spec 101 E12: the backup is opened to supply files to another, so it may be one without the primary file.
+	bool as_part = false;
 	//! Spec 090 C2a: a log backup's data section over `base` -- the version before it on a log version's path --, as
 	//! a differential's pages are over its full's: under BULK_LOGGED the extents its bulk operations changed, as the
 	//! log backup copied them, and their GAM intervals' allocation pages (spec 090 D12, measured on bulk_logged).
@@ -397,8 +407,13 @@ public:
 	//! `base`: a differential's full (task 24, D12), whose stages this one's pages lie over; its chain is
 	//! checked by the caller (CheckDifferentialBase). `strict_layout` (spec 097 D2): a container's passes found
 	//! by DQ-41's walk, not by resync; an overlay's is its full's.
+	//! `parts` (spec 101 E12): the backups that supply files this one leaves out.
+	struct Part {
+		shared_ptr<OpenedBackup> backup;
+		std::vector<uint32_t> files;
+	};
 	explicit OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base = nullptr,
-						  bool strict_layout = false);
+						  bool strict_layout = false, std::vector<Part> parts = std::vector<Part>());
 	//! Spec 097 D2: how its containers' passes are found (part of its ObjectCache key).
 	bool StrictLayout() const {
 		return strict_layout_;
@@ -413,7 +428,9 @@ public:
 	//! Spec 097 task 6: `sweep` (mssql_backup_sweep, an ATTACH's sweep): its searched passes -- and its full's --
 	//! swept (SweepSearchedPasses) before the bootstrap tables are read, or now when they were. Without it, stages
 	//! built before are swept where their reads cover half a pass and the sweep pays (SweepWhenWanted).
-	bool EnsureTables(ClientContext &context, bool sweep = false);
+	//! Spec 101 E12: `pages_only`, for a backup that supplies files to another: its pages alone (Pages, not Tables),
+	//! which a backup without the primary data file has too.
+	bool EnsureTables(ClientContext &context, bool sweep = false, bool pages_only = false);
 	//! Measures what the entry holds now (the searches' samples, the GAM intervals and PFS pages grow
 	//! as statements read) and keeps it for GetEstimatedCacheMemory; true when it changed. Never called
 	//! under the ObjectCache's lock: the measures take the index's and the searches' locks, and a
@@ -433,6 +450,9 @@ public:
 	//! A differential's full, a log version's version before it (spec 090 C2a), or none.
 	const shared_ptr<OpenedBackup> &Base() const {
 		return base_;
+	}
+	const std::vector<Part> &Parts() const {
+		return parts_;
 	}
 	//! Spec 090 C2a (D12): a log version -- a log backup's entry over the version before it on its path (its base: a
 	//! log version, or the full or differential the path starts from). Its pages are its base's, with its data section
@@ -589,6 +609,7 @@ private:
 
 	std::unique_ptr<OpenedHeaders> headers_;
 	shared_ptr<OpenedBackup> base_;
+	std::vector<Part> parts_;
 	bool strict_layout_ = false;
 	std::mutex lock_;
 	std::condition_variable built_;
@@ -722,6 +743,8 @@ struct OpenedForStatement {
 	std::unique_ptr<StatementFiles> files;
 	//! A differential's: its full opened for the statement too, which `binding.also` binds.
 	std::unique_ptr<OpenedForStatement> base;
+	//! Spec 101 E12: the backups that supply files to it (OpenedBackup::Parts), opened too, in `binding.also`'s chain.
+	std::vector<std::unique_ptr<OpenedForStatement>> parts;
 	FileBinding binding;
 	//! The ObjectCache key of the backup, empty when it is not cached (mssql_backup_cache off, or a file
 	//! with no version tag).
@@ -817,6 +840,16 @@ struct LogStep {
 };
 using LogSteps = std::vector<LogStep>;
 
+//! Spec 101 E12: a backup that supplies `files` to a version (HistoryPart): its files and set, and its differential's.
+struct BackupPart {
+	std::vector<std::string> paths;
+	uint32_t position = 1;
+	std::vector<std::string> diff;
+	uint32_t diff_position = 1;
+	std::vector<uint32_t> files;
+};
+using BackupParts = std::vector<BackupPart>;
+
 //! A version of a history (task 24b, DQ-48), as AT names one: `unit` "version" (a number) or "timestamp"
 //! (the last version finished by it); none when `unit` is empty -- the default version. `key`, set when a
 //! query over an attached backup is bound (PinAttachedVersion), names the version AT named then by its
@@ -873,6 +906,8 @@ HistoryVersion ResolveState(ClientContext &context, const BackupHistory &history
 							const std::string &what, bool strict_layout, bool *inexact = nullptr);
 //! The log backups of `version` in path order, its last to its stop.
 LogSteps LogStepsOf(const BackupHistory &history, const HistoryVersion &version);
+//! The backups that supply files to `version` (HistoryVersion::parts).
+BackupParts PartsOf(const HistoryVersion &version);
 
 //! `opened`, the backup of `version` opened after the history was read, is the history's: the same
 //! files (path, size, version tag) and backup sets. An InvalidInputException naming the file and the
@@ -929,7 +964,8 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
 	const std::vector<std::string> &diff = std::vector<std::string>(), bool strict_layout = false,
 	bool layout_given = false, bool recovery = false, bool sweep = false, uint32_t position = 1,
-	uint32_t diff_position = 1, const LogSteps &logs = LogSteps(), int8_t validate_cache = -1);
+	uint32_t diff_position = 1, const LogSteps &logs = LogSteps(), int8_t validate_cache = -1,
+	const BackupParts &parts = BackupParts());
 //! Spec 097 task 6: the setting mssql_backup_sweep.
 bool SweepSetting(ClientContext &context);
 
@@ -992,14 +1028,15 @@ struct OpenedCatalog {
 //! `with_model` false stops after the bootstrap tables (the model left empty): what a reader of the
 //! base tables needs. `scope`: the tables and views the model is built for (task 16e). An attached
 //! backup's is its own model, built at its ATTACH (`with_model` and `scope` do not apply). Spec 090 C3: `logs`, a log
-//! version's path after its full and differential, from a history the caller read (not with `at`'s version). `fuzzy`:
-//! the call's own policy, under whose 'ignore' the open says nothing of aborted transactions' rows ("": the ATTACH's,
-//! else the setting's).
+//! version's path after its full and differential, from a history the caller read (not with `at`'s version), and
+//! `parts`, the backups that supply its files (spec 101 E12). `fuzzy`: the call's own policy, under whose 'ignore' the
+//! open says nothing of aborted transactions' rows ("": the ATTACH's, else the setting's).
 std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const std::vector<std::string> &paths,
 												 bool with_model = true, const CatalogScope &scope = CatalogScope(),
 												 const std::vector<std::string> &diff = std::vector<std::string>(),
 												 const BackupAt &at = BackupAt(), const LogSteps &logs = LogSteps(),
-												 const std::string &fuzzy = std::string());
+												 const std::string &fuzzy = std::string(),
+												 const BackupParts &parts = BackupParts());
 //! A WARNING that rows of aborted transactions may be read, with why, unless `catalog.fuzzy` is 'ignore'; none for an
 //! empty `why`.
 void SayUnresolvedRows(ClientContext &context, const OpenedCatalog &catalog, const std::string &why);

@@ -891,6 +891,11 @@ those of a lake applied with every file.
   them counts. After one plain full, everything from it on stays until the next plain full.
 - After a RESTORE, a version held of another recovery fork than the last full passed: that full may not be the next
   differential's base, so every file stays until a full of the new fork has been passed.
+- A partial backup whose files others supply is no full passed (spec 101 E12): the read-only files it leaves out are in a
+  backup before it, which the partial ones to come read too. `imports.part_files` names the backups that supply a version's, and a needed
+  version's are needed. A filegroup backup that only supplies files is no version, so it is in no `imports` row and is
+  never listed. Where no other full but copy-only ones was passed, every file stays: the partial one is the base of the
+  partial differentials to come.
 - A file that cannot be deleted holds back no other; it is named in a WARNING, and the call fails when none could be.
 - An object store's files go in one request, and one by one when that fails, by `RemoveFile`: httpfs's `FileExists`
   answers false for any failure, so `TryRemoveFile` would call a file deleted that could not be reached. An object that
@@ -907,7 +912,7 @@ those of a lake applied with every file.
 - `older_than` is a TIMESTAMPTZ, as DuckLake's; it is compared with the server's clock in the session's time zone.
 - `imports` still names a deleted file. Remote files are looked for by one listing per folder.
 - The registry's layout is 6: `imports.expired` is gone. A lake of layout 5 is refused, as of any earlier one: apply into
-  another lake. `mssql_backup_import_status` leaves `oldest_file_needed` NULL for a later layout.
+  another lake. (7 since spec 101 E12: `imports.part_files`.) `mssql_backup_import_status` leaves `oldest_file_needed` NULL for a later layout.
 
 **Operations missing, after PR 3** (in this order; each its own PR):
 1. reload one table from the backup: a table another writer changed can today only be put right in a new lake

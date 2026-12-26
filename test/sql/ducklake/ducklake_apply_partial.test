@@ -1,5 +1,5 @@
 # name: test/sql/ducklake/ducklake_apply_partial.test
-# description: Spec 101 E11: a table some of whose rows a version's backup leaves out (a partial backup) is not applied, named, the lake's rows kept; a full after it applies it
+# description: Spec 101 E11: a table some of whose rows a version's backup leaves out (a partial backup) is not applied, named, the lake's rows kept; a full after it applies it; E12: with the file supplied by another backup nothing is skipped
 # group: [ducklake]
 #
 # test/data/backup/partial (test/backup/gen/partial.sql): pa_full whole, then pa_partial, its differential and a log
@@ -94,11 +94,8 @@ SELECT count(*) FROM ((SELECT id, n, v FROM lake.dbo.t_lob_ro EXCEPT ALL SELECT 
 ----
 0
 
-statement ok
-DETACH last;
-
-# One history of them all, from a partial backup of every file on: a table a version leaves out stays at the version the
-# lake holds and catches up at the full. 'strict' refuses none of it: a file left out is no failed recovery.
+# One history of them all, from a partial backup of every file on, which supplies the read-only file the others leave out
+# (spec 101 E12): every version is the whole database, nothing skipped.
 statement ok
 COPY (SELECT content FROM read_blob('test/data/backup/partial/pa_partial_ro.bak')) TO '{TEST_DIR}/aq_1.bak' (FORMAT blob);
 
@@ -120,11 +117,31 @@ ATTACH '{TEST_DIR}/aq_*' AS every (TYPE mssql_backup, history true, recovery tru
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/apply_partial_every.db' AS lake_every (DATA_PATH '{TEST_DIR}/apply_partial_every_files');
 
+statement ok
+SET VARIABLE log_end = (SELECT backup_set_guid FROM mssql_backup_snapshots('every') WHERE snapshot_id = 4);
+
 query II
-SELECT count(*), count(*) FILTER (WHERE tables_skipped::VARCHAR LIKE '%t_part%')
+SELECT count(*), count(*) FILTER (WHERE len(tables_skipped) > 0)
+FROM mssql_backup_apply('every', 'lake_every', unrecoverable := 'strict', until := getvariable('log_end'));
+----
+4	0
+
+# The log version's state, before the full after it: the whole full at the log's end.
+foreach t t_primary t_rw t_ro t_part t_ix_ro cs_part cs_ro
+
+query I
+SELECT count(*) FROM ((SELECT id, v FROM lake_every.dbo.{t} EXCEPT ALL SELECT id, v FROM last.dbo.{t})
+    UNION ALL (SELECT id, v FROM last.dbo.{t} EXCEPT ALL SELECT id, v FROM lake_every.dbo.{t}));
+----
+0
+
+endloop
+
+query II
+SELECT count(*), count(*) FILTER (WHERE len(tables_skipped) > 0)
 FROM mssql_backup_apply('every', 'lake_every', unrecoverable := 'strict');
 ----
-5	3
+1	0
 
 foreach t t_primary t_rw t_ro t_part t_ix_ro cs_part cs_ro
 
@@ -142,8 +159,8 @@ SELECT count(*) FROM ((SELECT id, n, v FROM lake_every.dbo.t_lob_ro EXCEPT ALL S
 ----
 0
 
-# A row moved by an UPDATE of its partitioning column between a partition the next version leaves out and one it has: the
-# table stays at the whole version before it and catches up at the full, where the row's change is an update.
+# A row moved by an UPDATE of its partitioning column between a partition the next version's backup leaves out and one it
+# has: the full after it supplies the file, so every version is whole and the row's change is an update.
 statement ok
 COPY (SELECT content FROM read_blob('test/data/backup/partial/pa_cross_1.bak')) TO '{TEST_DIR}/ar_1.bak' (FORMAT blob);
 
@@ -162,7 +179,7 @@ ATTACH 'ducklake:{TEST_DIR}/apply_partial_crossed.db' AS lake_crossed (DATA_PATH
 query II
 SELECT count(*), count(*) FILTER (WHERE tables_skipped::VARCHAR LIKE '%t_cross%partitions 1%') FROM mssql_backup_apply('crossed', 'lake_crossed');
 ----
-3	1
+3	0
 
 query I
 SELECT count(*) FROM ((SELECT id, part, v FROM lake_crossed.dbo.t_cross EXCEPT ALL SELECT id, part, v FROM crossed.dbo.t_cross)
@@ -183,3 +200,29 @@ SELECT change_type, list(id ORDER BY id) FROM ducklake_table_changes('lake_cross
 ----
 update_postimage	[1, 2, 3, 4, 5, 101, 103]
 update_preimage	[1, 2, 3, 4, 5, 101, 103]
+
+# A read-write file left out, which nothing supplies: its tables are skipped until the full. 'strict' refuses none of
+# it: a file left out is no failed recovery.
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial/pa_primary.bak')) TO '{TEST_DIR}/al_1.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial/pa_full_3.bak')) TO '{TEST_DIR}/al_2.bak' (FORMAT blob);
+
+statement ok
+ATTACH '{TEST_DIR}/al_*' AS lacking (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/apply_partial_lacking.db' AS lake_lacking (DATA_PATH '{TEST_DIR}/apply_partial_lacking_files');
+
+query II
+SELECT count(*), count(*) FILTER (WHERE tables_skipped::VARCHAR LIKE '%t_rw%')
+FROM mssql_backup_apply('lacking', 'lake_lacking', unrecoverable := 'strict');
+----
+2	1
+
+query I
+SELECT count(*) FROM ((SELECT id, v FROM lake_lacking.dbo.t_rw EXCEPT ALL SELECT id, v FROM lacking.dbo.t_rw)
+    UNION ALL (SELECT id, v FROM lacking.dbo.t_rw EXCEPT ALL SELECT id, v FROM lake_lacking.dbo.t_rw));
+----
+0

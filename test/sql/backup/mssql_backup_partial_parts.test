@@ -1,0 +1,292 @@
+# name: test/sql/backup/mssql_backup_partial_parts.test
+# description: Partial backups put together with the backups that supply the read-only files they leave out (spec 101 E12)
+# group: [mssql]
+#
+# test/data/backup/partial_parts (test/backup/gen/partial_parts.sql, SQL Server 2025): a filegroup of two files made
+# read-only twice, each state's supplier another, and a whole backup at each point to compare with.
+# partial_parts_tde (partial_parts_tde.sql, SQL Server 2017): a supplier whose encrypted pages' key it does not name.
+# No SQL Server is needed.
+
+require mssql
+
+statement ok
+CREATE MACRO pp(f) AS 'test/data/backup/partial_parts/' || f;
+
+# The first state's files from a differential over the full, the full alone having them read-write; the second's from
+# the filegroup's striped backup, not from the differential, which has them read-only since an earlier LSN.
+query IIII
+SELECT snapshot_id, backup_type, parse_filename(full_files[1]), list_transform(part_files, lambda x: parse_filename(x))
+FROM mssql_backup_snapshots([pp('pp_full.bak'), pp('pp_diff.bak'), pp('pp_partial_1.bak'), pp('pp_old_1.bak'),
+                             pp('pp_old_2.bak'), pp('pp_partial_2.bak')]) ORDER BY 1;
+----
+1	full	pp_full.bak	NULL
+2	differential	pp_full.bak	NULL
+3	full	pp_partial_1.bak	[pp_full.bak, pp_diff.bak]
+4	full	pp_partial_2.bak	[pp_old_1.bak, pp_old_2.bak]
+
+query I
+SELECT count(*) FROM mssql_backup_snapshots([pp('pp_full.bak'), pp('pp_diff.bak'), pp('pp_partial_2.bak')]);
+----
+2
+
+# A differential whose changes to those files are since a backup not among the files supplies none (its pages of them,
+# over pp_full, would be older ones); with that backup there, it is the supplier.
+query I
+SELECT count(*) FROM mssql_backup_snapshots([pp('pp_full.bak'), pp('pp_diff_own.bak'), pp('pp_partial_2.bak')])
+WHERE full_files::VARCHAR LIKE '%pp_partial_2%';
+----
+0
+
+query I
+SELECT list_transform(part_files, lambda x: parse_filename(x))
+FROM mssql_backup_snapshots([pp('pp_full.bak'), pp('pp_diff_own.bak'), pp('pp_old_own.bak'), pp('pp_partial_2.bak')])
+WHERE full_files::VARCHAR LIKE '%pp_partial_2%';
+----
+[pp_old_own.bak]
+
+# Such a differential is no version, which a WARNING says, nor read over the full.
+statement ok
+CALL enable_logging(level := 'warning', storage := 'memory');
+
+query I
+SELECT count(*) FROM mssql_backup_snapshots([pp('pp_full.bak'), pp('pp_diff_own.bak')]);
+----
+1
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE '%pp_diff_own.bak%files have different bases%';
+----
+true
+
+# Beside it a log backup is a version over the full.
+foreach t t_new t_old
+
+query II
+WITH a AS (FROM mssql_backup_scan([pp('pp_full.bak'), pp('pp_diff_own.bak'), pp('pp_log.trn')], 'dbo', '{t}', version := 2,
+                                  recovery := true)),
+     b AS (FROM mssql_backup_scan(pp('pp_whole_3.bak'), 'dbo', '{t}'))
+SELECT (SELECT count(*) FROM (FROM a EXCEPT ALL FROM b)), (SELECT count(*) FROM (FROM b EXCEPT ALL FROM a));
+----
+0	0
+
+endloop
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(pp('pp_full.bak'), 'dbo', 't_new', diff := pp('pp_diff_own.bak'));
+----
+has files with different bases
+
+foreach strict false true
+
+foreach v 3:pp_whole_1 4:pp_whole_2
+
+foreach t t_new t_old t_part
+
+query II
+WITH a AS (FROM mssql_backup_scan([pp('pp_full.bak'), pp('pp_diff.bak'), pp('pp_partial_1.bak'), pp('pp_old_1.bak'),
+                                   pp('pp_old_2.bak'), pp('pp_partial_2.bak')], 'dbo', '{t}',
+                                  version := split_part('{v}', ':', 1)::INT, recovery := true, strict_layout := {strict})),
+     b AS (FROM mssql_backup_scan(pp(split_part('{v}', ':', 2) || '.bak'), 'dbo', '{t}'))
+SELECT (SELECT count(*) FROM a) > 2000,
+       (SELECT count(*) FROM ((FROM a EXCEPT ALL FROM b) UNION ALL (FROM b EXCEPT ALL FROM a)));
+----
+true	0
+
+endloop
+
+endloop
+
+endloop
+
+# A log version over the parts.
+foreach t t_new t_old t_part
+
+query II
+WITH a AS (FROM mssql_backup_scan([pp('pp_old_1.bak'), pp('pp_old_2.bak'), pp('pp_partial_2.bak'), pp('pp_log.trn')],
+                                  'dbo', '{t}', version := 2, recovery := true)),
+     b AS (FROM mssql_backup_scan(pp('pp_whole_3.bak'), 'dbo', '{t}'))
+SELECT (SELECT count(*) FROM a) > 2000,
+       (SELECT count(*) FROM ((FROM a EXCEPT ALL FROM b) UNION ALL (FROM b EXCEPT ALL FROM a)));
+----
+true	0
+
+endloop
+
+# Changes between two states whose parts are of two times: the tables of the supplied file among them.
+query II
+SELECT count(*) FILTER (change_type = 'update_postimage'), count(*) FILTER (change_type = 'delete')
+FROM mssql_backup_table_changes([pp('pp_full.bak'), pp('pp_diff.bak'), pp('pp_partial_1.bak'), pp('pp_old_1.bak'),
+    pp('pp_old_2.bak'), pp('pp_partial_2.bak')], 'dbo', 't_old', start_version := 3, end_version := 4, recovery := true);
+----
+30	1
+
+# With the cache off, where a full that is a part and a base too is opened twice.
+statement ok
+SET mssql_backup_cache = false;
+
+foreach v 3:pp_whole_1 4:pp_whole_2
+
+foreach t t_new t_old t_part
+
+query I
+SELECT count(*) FROM (FROM mssql_backup_scan([pp('pp_full.bak'), pp('pp_diff.bak'), pp('pp_partial_1.bak'), pp('pp_old_1.bak'),
+        pp('pp_old_2.bak'), pp('pp_partial_2.bak')], 'dbo', '{t}', version := split_part('{v}', ':', 1)::INT, recovery := true)
+    EXCEPT ALL FROM mssql_backup_scan(pp(split_part('{v}', ':', 2) || '.bak'), 'dbo', '{t}'));
+----
+0
+
+endloop
+
+endloop
+
+statement ok
+RESET mssql_backup_cache;
+
+# --- recovery forks ---
+
+# partial_fork (partial_fork.sql, SQL Server 2022): the database restored to one point twice and the same statements run
+# after each restore, so the backups of the two forks have the same LSNs, ReadOnlyLSN too, and other rows. A file is
+# supplied by its own fork's backup, or by one that has it read-only since before the fork (pf_early).
+statement ok
+CREATE MACRO pf(f) AS 'test/data/backup/partial_fork/' || f;
+
+query I
+SELECT list_transform(part_files, lambda x: parse_filename(x)) FROM mssql_backup_snapshots([pf('pf_full.bak'), pf('pf_early.bak'),
+    pf('pf_old_a.bak'), pf('pf_old_b.bak'), pf('pf_partial_b.bak')]) WHERE snapshot_id = 2;
+----
+[pf_early.bak, pf_old_b.bak]
+
+foreach t t_new t_old t_early
+
+query II
+WITH a AS (FROM mssql_backup_scan([pf('pf_early.bak'), pf('pf_old_a.bak'), pf('pf_old_b.bak'), pf('pf_partial_b.bak')], 'dbo', '{t}',
+                                  version := 1)),
+     b AS (FROM mssql_backup_scan(pf('pf_whole_b.bak'), 'dbo', '{t}'))
+SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM ((FROM a EXCEPT ALL FROM b) UNION ALL (FROM b EXCEPT ALL FROM a)));
+----
+1000	0
+
+endloop
+
+# With the other fork's alone it is no version after a full, and before one it lacks the file, by name.
+query I
+SELECT count(*) FROM mssql_backup_snapshots([pf('pf_full.bak'), pf('pf_early.bak'), pf('pf_old_a.bak'), pf('pf_partial_b.bak')]);
+----
+1
+
+query TII
+SELECT table_name, decodable, reason LIKE '%pf_old (filegroup fg_old), which the backup leaves out%'
+FROM mssql_backup_tables([pf('pf_early.bak'), pf('pf_old_a.bak'), pf('pf_partial_b.bak')], version := 1)
+WHERE schema_name = 'dbo' ORDER BY 1;
+----
+t_early	true	NULL
+t_new	true	NULL
+t_old	false	true
+
+# --- TDE ---
+
+statement ok
+CREATE SECRET parts_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/partial_parts_tde/');
+
+foreach t t_new t_old
+
+query II
+WITH a AS (FROM mssql_backup_scan(['test/data/backup/partial_parts_tde/pt_old_small.bak',
+                                   'test/data/backup/partial_parts_tde/pt_partial_small.bak'], 'dbo', '{t}', version := 1)),
+     b AS (FROM mssql_backup_scan('test/data/backup/partial_parts_tde/pt_whole.bak', 'dbo', '{t}'))
+SELECT (SELECT count(*) FROM a),
+       (SELECT count(*) FROM ((FROM a EXCEPT ALL FROM b) UNION ALL (FROM b EXCEPT ALL FROM a)));
+----
+2000	0
+
+endloop
+
+# The supplier is read under the key of the version it completes, by that version's secret (its own path needs none):
+# another version's opens it no less, and with none it is refused.
+statement ok
+DROP SECRET parts_key;
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/partial_parts_tde/pt_old_small.bak',
+    'test/data/backup/partial_parts_tde/pt_partial_small.bak'], 'dbo', 't_old', version := 1);
+----
+mssql_backup_key
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial_parts_tde/pt_partial_small.bak')) TO '{TEST_DIR}/pt_partial_copy.bak' (FORMAT blob);
+
+foreach p test/data/backup/partial_parts_tde/pt_partial_small.bak {TEST_DIR}/pt_partial_copy.bak test/data/backup/partial_parts_tde/pt_partial_small.bak
+
+statement ok
+CREATE SECRET one_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!', SCOPE '{p}');
+
+query I
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/partial_parts_tde/pt_old_small.bak', '{p}'], 'dbo', 't_old', version := 1);
+----
+2000
+
+statement ok
+DROP SECRET one_key;
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/partial_parts_tde/pt_old_small.bak', '{p}'], 'dbo', 't_old', version := 1);
+----
+mssql_backup_key
+
+endloop
+
+# Two versions, each under a secret of its own path, share the supplier: each is read, and refused, by its own.
+statement ok
+CREATE OR REPLACE SECRET one_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/partial_parts_tde/pt_partial_small.bak');
+
+statement ok
+CREATE OR REPLACE SECRET copy_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE '{TEST_DIR}/pt_partial_copy.bak');
+
+query I
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/partial_parts_tde/pt_old_small.bak',
+    '{TEST_DIR}/pt_partial_copy.bak'], 'dbo', 't_old', version := 1);
+----
+2000
+
+query I
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/partial_parts_tde/pt_old_small.bak',
+    'test/data/backup/partial_parts_tde/pt_partial_small.bak'], 'dbo', 't_old', version := 1);
+----
+2000
+
+statement ok
+DROP SECRET one_key;
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/partial_parts_tde/pt_old_small.bak',
+    'test/data/backup/partial_parts_tde/pt_partial_small.bak'], 'dbo', 't_old', version := 1);
+----
+pt_partial_small.bak" is a backup of a TDE database
+
+query I
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/partial_parts_tde/pt_old_small.bak',
+    '{TEST_DIR}/pt_partial_copy.bak'], 'dbo', 't_old', version := 1);
+----
+2000
+
+statement ok
+DROP SECRET copy_key;
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/partial_parts_tde/pt_old_small.bak',
+    '{TEST_DIR}/pt_partial_copy.bak'], 'dbo', 't_old', version := 1);
+----
+pt_partial_copy.bak" is a backup of a TDE database
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/partial_parts_tde/pt_old_small.bak',
+    'test/data/backup/partial_parts_tde/pt_partial_small.bak'], 'dbo', 't_old', version := 1);
+----
+pt_partial_small.bak" is a backup of a TDE database

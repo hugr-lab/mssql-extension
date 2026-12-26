@@ -242,7 +242,8 @@ std::vector<Value> InfoRow(const OpenedHeaders &opened) {
 	row.push_back(LsnValue(set.checkpoint_lsn));
 	row.push_back(LsnValue(set.database_backup_lsn));
 	const bool differential = set.kind == BackupKind::Differential;
-	row.push_back(differential ? LsnValue(set.differential_base_lsn) : Value(LogicalType::DECIMAL(25, 0)));
+	row.push_back(differential && !set.differential_base_lsn.IsZero() ? LsnValue(set.differential_base_lsn)
+																	  : Value(LogicalType::DECIMAL(25, 0)));
 	row.push_back(differential ? GuidValue(set.differential_base_guid) : Value(LogicalType::UUID));
 	row.push_back(Text(set.database_name));
 	row.push_back(Text(set.server_name));

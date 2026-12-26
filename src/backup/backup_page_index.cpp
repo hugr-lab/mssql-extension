@@ -1848,7 +1848,20 @@ void SetPassSweeper(PassSweeper sweeper) {
 
 bool SweepWhenWanted(const PageIndex &index, const std::vector<ExtentId> &wanted) {
 	const PassSweeper sweeper = pass_sweeper.load();
-	return sweeper && sweeper(index, wanted);
+	if (!sweeper) {
+		return false;
+	}
+	if (index.HasParts()) {
+		// Spec 101 E12: the extents of a file another backup supplies are in none of the passes a sweep reads.
+		std::vector<ExtentId> own;
+		for (const auto &extent : wanted) {
+			if (!index.Supplied(extent.file)) {
+				own.push_back(extent);
+			}
+		}
+		return sweeper(index, own);
+	}
+	return sweeper(index, wanted);
 }
 
 void PageIndex::FallBack(size_t i) const {
@@ -1871,6 +1884,9 @@ void PageIndex::FallBack(size_t i) const {
 }
 
 bool PageIndex::Locate(uint16_t file, uint32_t page, PageLocation &location, bool expected) const {
+	if (const PageIndex *part = PartOf(file)) {
+		return part->Locate(file, page, location, expected);
+	}
 	if (base_) {
 		// A differential's passes (its pass 1 ranked from its DCM, the others by their headers): what they lack is
 		// the base's.
@@ -1880,6 +1896,9 @@ bool PageIndex::Locate(uint16_t file, uint32_t page, PageLocation &location, boo
 }
 
 bool PageIndex::LocateOwn(uint16_t file, uint32_t page, PageLocation &location, bool expected) const {
+	if (const Part *part = FindPart(file)) {
+		return part->changed && part->index->Locate(file, page, location, expected);
+	}
 	if (LocateOnce(file, page, location)) {
 		return true;
 	}
@@ -1936,7 +1955,9 @@ bool PageIndex::FreeAsCopied(uint16_t file, uint32_t page) const {
 	} catch (FileChangedError &) {
 		throw;
 	} catch (FormatError &) {
-		bits.clear();  // no GAM to go by: the passes are mapped by their headers
+		// No GAM to go by: the passes are mapped by their headers. So too for a supplier's encrypted GAM whose DEK is
+		// its version's (SetParts): the bits are kept for every version, so none of them gives its key for them.
+		bits.clear();
 	}
 	std::lock_guard<std::mutex> guard(gams_->lock);
 	const auto &kept = gams_->bits.emplace(key, std::move(bits)).first->second;
@@ -2054,10 +2075,14 @@ uint64_t PageIndex::PageGroupsDecoded() const {
 	return recent_->decoded + (base_ ? base_->PageGroupsDecoded() : 0);
 }
 
-bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out, bool expected) const {
+bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out, bool expected,
+						 const ContentKey *given) const {
+	if (const PageIndex *part = PartOf(file)) {
+		return part->ReadPage(file, page, out, expected, part_key_.get());
+	}
 	PageLocation at;
 	if (base_ && !LocateOnce(file, page, at)) {
-		return base_->ReadPage(file, page, out, expected);
+		return base_->ReadPage(file, page, out, expected, given);
 	}
 	if (!base_ && !Locate(file, page, at, expected)) {
 		return false;
@@ -2071,7 +2096,7 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 		if (verify_checksums_ && families_[at.family].container) {
 			VerifyChecksum(out.data(), file, page, at.family);
 		}
-		DecryptPage(out.data(), file, page);
+		DecryptPage(out.data(), file, page, given);
 		return true;
 	}
 	// A block a resync found (trust_layout): decode its group, take the page's unit.
@@ -2081,13 +2106,14 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 		auto units = std::make_shared<std::vector<uint8_t>>();
 		size_t pass_index = 0;
 		if (!DecodeLocatedGroup(at, file, first, *units, nullptr, pass_index)) {
-			return ReadPage(file, page, out, expected);	 // the pass mapped by its headers: located again from the map
+			return ReadPage(file, page, out, expected,
+							given);	 // the pass mapped by its headers: located again from the map
 		}
 		group = std::move(units);
 		recent_->Keep(at.family, at.block, file, first, group);
 	}
 	std::memcpy(out.data(), group->data() + static_cast<size_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE, PAGE_SIZE);
-	DecryptPage(out.data(), file, page);
+	DecryptPage(out.data(), file, page, given);
 	return true;
 }
 
@@ -2314,6 +2340,10 @@ bool PageIndex::PrefetchNextBlock(uint16_t file, uint32_t first, PrefetchCursor 
 }
 
 void PageIndex::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cursor) const {
+	if (const PageIndex *part = PartOf(file)) {
+		part->PrefetchExtent(file, page, cursor);
+		return;
+	}
 	const uint32_t first = page - page % PAGES_PER_EXTENT;
 	if (PrefetchNextBlock(file, first, cursor)) {
 		return;
@@ -2358,12 +2388,16 @@ void PageIndex::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cur
 	}
 }
 
-bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool expected) const {
+bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool expected,
+						   const ContentKey *given) const {
+	if (const PageIndex *part = PartOf(file)) {
+		return part->ReadExtent(file, page, out, expected, part_key_.get());
+	}
 	const uint32_t first = page - page % PAGES_PER_EXTENT;
 	out.copied = false;	 // until its units are whole: a throw below leaves no extent taken for read
 	out.by_next_block = false;
 	if (ReadNextBlock(file, first, out)) {
-		DecryptUnits(out, false, 0);  // a block a resync found: never under strict_layout
+		DecryptUnits(out, false, 0, given);	 // a block a resync found: never under strict_layout
 		out.copied = true;
 		return true;
 	}
@@ -2371,7 +2405,7 @@ bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool e
 	if (base_ && !LocateOnce(file, first, at)) {
 		// The base's copy, the differential carrying none: `out` as it is, so the base takes the next extent of the
 		// chain it read the last from (review of #702: cleared here first, a scan of a differential took none).
-		return base_->ReadExtent(file, first, out, expected);
+		return base_->ReadExtent(file, first, out, expected, given);
 	}
 	out.file = file;
 	out.first = first;
@@ -2391,7 +2425,8 @@ bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool e
 		uint64_t next = ExtentCopy::NO_NEXT;
 		if (!DecodeLocatedGroup(at, file, first, out.units, &next, pass_index)) {
 			out.next_block = ExtentCopy::NO_NEXT;
-			return ReadExtent(file, page, out, expected);  // the pass mapped by its headers: located again from the map
+			return ReadExtent(file, page, out, expected,
+							  given);  // the pass mapped by its headers: located again from the map
 		}
 		out.pass = pass_index;
 		out.next_block = next;
@@ -2399,12 +2434,12 @@ bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool e
 	// Under strict_layout a container's units are checked as ReadPage checks a page read through it (the walked
 	// branch: a resync's block is never read under strict_layout); a plain family's are the server's bytes verbatim.
 	DecryptUnits(out, at.block == PageLocation::NO_BLOCK && verify_checksums_ && families_[at.family].container,
-				 at.family);
+				 at.family, given);
 	out.copied = true;
 	return true;
 }
 
-void PageIndex::DecryptUnits(ExtentCopy &out, bool verify, uint32_t family) const {
+void PageIndex::DecryptUnits(ExtentCopy &out, bool verify, uint32_t family, const ContentKey *given) const {
 	// Each unit decrypted as ReadPage decrypts its page; one that fails is said for that page alone, when it is read
 	// (a page that is not live never is, as ReadPage never decrypted one): a PageVerifyError as an unreadable page,
 	// any other (a page encrypted and no DEK found) as the FormatError it is.
@@ -2416,7 +2451,7 @@ void PageIndex::DecryptUnits(ExtentCopy &out, bool verify, uint32_t family) cons
 			if (verify) {
 				VerifyChecksum(unit, out.file, out.first + k, family);
 			}
-			DecryptPage(unit, out.file, out.first + k);
+			DecryptPage(unit, out.file, out.first + k, given);
 		} catch (PageVerifyError &e) {
 			out.failed[k] = e.what();
 			out.unreadable[k] = true;
@@ -2498,14 +2533,15 @@ void PageIndex::TakeEarlierPageKeyOf(const PageIndex &base) {
 	}
 }
 
-void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const {
+void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id, const ContentKey *given) const {
 	PutBackTornBits(page);
 	// The 96-byte header stays in clear: version 1, its flag saying the rest is encrypted; a zero unit
 	// (version 0) is no page.
 	if (page[0] != PAGE_HEADER_VERSION || !(page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH)) {
 		return;
 	}
-	if (!page_key_) {
+	const ContentKey *key = page_key_ ? page_key_.get() : given;
+	if (!key) {
 		// Review of 087: never ciphertext read as a page -- a TDE backup whose DEK the reader did not find (its
 		// SFIN and boot page in a layout it does not know, another version's) is refused by name.
 		const uint32_t id = static_cast<uint32_t>(page[32]) | static_cast<uint32_t>(page[33]) << 8 |
@@ -2536,7 +2572,7 @@ void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const {
 	if (either) {
 		std::memcpy(stored, page, PAGE_SIZE);
 	}
-	DecryptWhole(earlier ? *earlier_key_ : *page_key_, page);
+	DecryptWhole(earlier ? *earlier_key_ : *key, page);
 	if (either && !ChecksumHolds(page)) {
 		// Its flag does not say which of the two (a backup carrying no allocation page that would): its checksum does.
 		DecryptWhole(*earlier_key_, stored);
