@@ -764,6 +764,15 @@ heap. Since spec 099 (issue #536) the rest of what a stream holds in flight is a
 
 A drain discards what it reads and must not fail, so the parser's growth is not accounted there.
 
+**The chunk a scan is drained through is `BufferAllocator`'s too** (spec 102 D7): a scan materialised in a transaction
+and the rows of `INSERT … RETURNING` fill a `DataChunk` of the extension's own, whose strings were allocated uncounted.
+The backup reader's own chunks are not moved yet: part of their bytes is in its reservations (085 D17) already.
+
+**One allocator in the process** (spec 102 D1). A loadable extension carries its own copy of DuckDB, so
+`Allocator::DefaultAllocator()` in it is not the host's (on Linux a second jemalloc). The loadable's entry point calls
+`mssql::UseHostAllocator` before anything else, which points it at `DBConfig::default_allocator`, once a process; both
+allocators are kept for the process's life. Linked into DuckDB, the extension has the process's one and changes nothing.
+
 **What the catalog sends** is decided by one predicate, `MSSQLColumnInfo::ClientTranscodedPage`
 (type, collation name, the catalog's flag), used by `BuildReadExpression`,
 `BuildReturningExpression` and the 079 writer alike:

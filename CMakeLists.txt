@@ -148,6 +148,7 @@ set(EXTENSION_SOURCES
     src/mssql_extension.cpp
     src/mssql_secret.cpp
     src/mssql_connection_error.cpp
+    src/mssql_host_allocator.cpp
     src/mssql_reserved_bytes.cpp
     src/mssql_connection_info.cpp
     src/mssql_connection_string.cpp
