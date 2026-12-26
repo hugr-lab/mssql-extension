@@ -172,7 +172,18 @@ costs. It is for buffers, never for a value or a row.
     (`CacheLineAllocator`), which DuckDB does not promise: an adapter over its allocator keeps the 64 bytes.
   - The per-chunk arrays of a column (offsets, lengths, validity) come from the same allocator, a vector each (as built).
 - **D5 -- the write buffers.**
-  - `BCPWriter`'s accumulator, and the codecs' `EncodeToBcp`, `BCPRowEncoder` and the wire helpers over `WireBuffer`.
+  - `BCPWriter`'s accumulator, and the codecs' `EncodeToBcp`, `BCPRowEncoder` and the wire helpers over `HookedBuffer`
+    (D2b's), not `WireBuffer` (amended 2026-12-26). `stl_allocator` has a `construct` of its own, which clang's library
+    calls for every byte of an insert. Measured (`research/append_bench.cpp`), ns an append of 100 bytes with the
+    capacity kept:
+
+    | | macOS, clang | Linux, gcc 13 |
+    |---|---|---|
+    | `std::allocator` | 2.8 | 4.0 |
+    | an allocator shaped as `stl_allocator` | 11.9 | 3.7 |
+    | shaped as `HookedAllocator` | 2.8 | 3.7 |
+
+    One type also serves duckdb-tsql: without a hook it is `operator new`, with one it is what the caller counts by.
   - **A request is sent a frame at a time.** `BuildSqlBatchMultiPacket` and `BuildRpcMultiPacket` build every packet
     before the first is sent. One frame buffer, filled from the UTF-16 text or the RPC body, replaces the packets, the
     copy behind the headers and the joined message; a connection without TLS then sends a frame a call too, or a few. Of
@@ -225,7 +236,7 @@ costs. It is for buffers, never for a value or a row.
   - Decoded container blocks, the pass's windows and the log tail's blocks over D2b.
   - The cache entry's estimate is compared with the heap audit and corrected until it is within 20 percent.
   - What is kept across statements uses the instance's allocator and never a connection's reservation, as 099 has it.
-- **D9 -- duckdb-tsql's request.** W1 is D2 and D5: its `WireAllocator` is `duckdb::stl_allocator`. W2 (the size of the
+- **D9 -- duckdb-tsql's request.** W1 is D2 and D5: its `WireBuffer` is `HookedBuffer` (D5's amendment). W2 (the size of the
   rows before they are encoded, and what will be reserved) and W3 (a ceiling for the doubling) come with D5. W4 (a value
   decoded without a copy) is after them, measured first.
 - **D10 -- what stays outside, by name.** OpenSSL's memory (about 80 KB a connection; `CRYPTO_set_mem_functions` is the
@@ -238,6 +249,8 @@ costs. It is for buffers, never for a value or a row.
 - **DQ-1. When?** W1 to W3 were put off until after the release, together with spec 100. **Answer:** as proposed. PR 1 (D1,
   D7) and PR 2 (D6) before the release, since they close what is not counted at all. **And PR 3, the read buffers, before
   it too** (the owner, once the Linux numbers were in: `malloc` under the buffers keeps the most). The rest after it.
+  **Changed the same day:** the owner asked for the write buffers before the release too, for duckdb-tsql: W2 and W3 in a
+  PR of their own, then W1. A request sent a frame at a time (D5's second point) and W4 stay after it.
 - **DQ-2. The metadata cache: count it, or evict it too?** **Answer: evict it too**, in a PR of its own; first put after
   the release, then before it, once D6 alone was seen to need a cap. So D6 counts it first, and D6b limits it.
 - **DQ-3. A connection when the pool is full:** **refused** with a named out of memory, as proposed.
@@ -259,11 +272,13 @@ costs. It is for buffers, never for a value or a row.
    64 values of 1 MB ran out of memory instead of spilling. The cause: `ColumnDataCollection::Append` pins the chunk it
    fills up to 2048 rows; long strings go in by parts of 4 MB now (`SpillingRows`), an UPDATE's rows and RETURNING's too.
 5. **The metadata cache limited:** D6b.
-6. **PR 4, the write buffers:** D5, D9's W1 to W3.
+6. **PR 4, the write buffers,** in two: the rows' size before they are encoded and a ceiling for the growth (W2, W3; it
+   depends on nothing); then the encoders and `BCPWriter` over `HookedBuffer` (W1), after PR 3, whose type it is.
 7. **PR 5, the backup reader:** D8, and D7 for its chunks.
-8. W4, if measured worth it.
+8. A request sent a frame at a time (D5).
+9. W4, if measured worth it.
 
-Before the release: 1 to 5. After it: 6 to 8, then spec 100.
+Before the release: 1 to 6. After it: 7 to 9, then spec 100.
 
 Each PR from main, none stacked.
 
