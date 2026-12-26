@@ -324,12 +324,12 @@ std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &ope
 	return coverage.Covered() ? "recovered" : std::string();
 }
 
-bool LiveDeletedRows(const PageStore &store, const BootstrapTables &tables, const CatalogTable &t, int64_t &deleted) {
-	const std::string name = t.schema_name + "." + t.name;
-	const std::string what = name + "'s delete bitmap";
-	// As the scan reads it: a recovered page the log last laid out for no rows (a split root's interior page) is none
-	// of its data.
-	const columnstore::DeleteBitmap::PageReader read = [&](const SysAllocUnit &unit, const PagePointer &at, Page &out) {
+namespace {
+
+//! A page of a table's rows as the scan reads it, for `what`: a recovered page the log last laid out for no rows (a
+//! split root's interior page) is none of its data. `store` and `what` are to outlive it.
+columnstore::DeleteBitmap::PageReader CountedPages(const PageStore &store, const std::string &what) {
+	return [&store, &what](const SysAllocUnit &unit, const PagePointer &at, Page &out) {
 		const auto rowless = [&] {
 			return store.Recovered() &&
 				   store.Recovered()->Meta().rowless.count(RecoveredPages::Key(at.file, at.page)) != 0;
@@ -347,6 +347,121 @@ bool LiveDeletedRows(const PageStore &store, const BootstrapTables &tables, cons
 		}
 		return false;
 	};
+}
+
+//! The tuples of `p`'s delete bitmap in the rowgroups `live` (their rows by id).
+int64_t DeletedOf(const PageStore &store, const BootstrapTables &tables, const CatalogTable &t,
+				  const CatalogPartition &p, const std::unordered_map<int32_t, int64_t> &live, const std::string &name,
+				  const columnstore::DeleteBitmap::PageReader &read) {
+	int64_t deleted = 0;
+	columnstore::DeleteBitmap::ForEach(
+		store, tables, t.object_id, p.delete_bitmap, name, read, [&](int32_t rowgroup, uint32_t tuple) {
+			const auto rows = live.find(rowgroup);
+			// A tuple past the rowgroup's rows deletes nothing, as in the scan
+			// (RowgroupReader).
+			deleted += rows != live.end() && static_cast<int64_t>(tuple) < rows->second ? 1 : 0;
+		});
+	return deleted;
+}
+
+//! The rows of clustered columnstore `t` as the scan reads them, no value of one read.
+int64_t ColumnstoreRows(const PageStore &store, const BootstrapTables &tables, const CatalogTable &t) {
+	const std::string name = t.schema_name + "." + t.name;
+	const std::string what = name + "'s delete bitmap", delta_name = name + "'s delta store";
+	const auto read = CountedPages(store, what);
+	int64_t rows = 0;
+	for (const auto &p : t.partitions) {
+		std::unordered_map<int32_t, int64_t> live;	// the compressed rowgroups' rows
+		for (const auto &g : p.rowgroups) {
+			const auto state = static_cast<columnstore::RowgroupState>(g.state);
+			if (state == columnstore::RowgroupState::Compressed) {
+				if (g.rows < 0) {
+					throw FormatError("backup: " + name + " rowgroup " + std::to_string(g.id) + " has " +
+									  std::to_string(g.rows) + " rows");
+				}
+				live[g.id] = g.rows;
+				rows += g.rows;
+				continue;
+			}
+			if (g.delta_store == 0 ||
+				(state != columnstore::RowgroupState::Open && state != columnstore::RowgroupState::Closed)) {
+				continue;
+			}
+			if (g.layout >= t.layouts.size()) {
+				throw FormatError("backup: " + delta_name + " has no layout the catalog could check");
+			}
+			// Its rows are told by its records alone: the layout with no column.
+			RowsetLayout records;
+			records.table = delta_name;
+			records.compression = t.layouts[g.layout].compression;
+			ForEachRowsetRow(store, tables.InRowUnit(g.delta_store, delta_name), records,
+							 [&rows](const SystemRow &) { rows++; });
+		}
+		rows -= DeletedOf(store, tables, t, p, live, name, read);
+	}
+	return rows;
+}
+
+//! The pages of a table whose PFS byte says they may hold row versions that MayHoldUndone reads for its answer: past
+//! them the byte is the answer (a load that committed marks every page it wrote, a table's worth of them).
+constexpr size_t MARKED_PAGES_READ = 64;
+
+//! Whether a page of `u` may hold a row of a transaction `store` names aborted: of the pages recovery rebuilt and those
+//! whose copy's PFS byte says they may, the records are asked; past MARKED_PAGES_READ of the latter (`marked`, the
+//! table's so far), true.
+bool MayHoldUndone(ClientContext &context, const PageStore &store, const CatalogUnit &u, const std::string &what,
+				   size_t &marked) {
+	const RecoveredPages *recovered = store.Recovered();
+	const TaggedForm form = u.compression == 0 ? TaggedForm::FixedVar : TaggedForm::Compressed;
+	PageVersions versions;
+	Page page;
+	const auto holds = [&](uint16_t file, uint32_t number) {
+		if (!recovered || !recovered->Holds(RecoveredPages::Key(file, number))) {
+			if (!store.CopyHoldsVersions(file, number)) {
+				return false;
+			}
+			if (++marked > MARKED_PAGES_READ) {
+				return true;
+			}
+		}
+		// Not in use, another unit's by now, or of no rows: none of the table's.
+		if (store.Fetch(file, number, page) != PageState::Present || page.header.AllocationUnit() != u.unit.auid ||
+			page.header.type != static_cast<uint8_t>(PageType::Data) || page.header.level != 0) {
+			return false;
+		}
+		VersionResolver *resolver = versions.Of(page);
+		return resolver && resolver->PageHolds(page.bytes.data(), form, what.c_str());
+	};
+	// Its extents one by one, no list of its pages made (UnitPages: 8 bytes a page).
+	const AuPages chain = ReadUnitChain(store, u.unit);
+	for (const PagePointer &p : chain.single_pages) {
+		if (holds(p.file, p.page)) {
+			return true;
+		}
+	}
+	for (const auto &run : chain.extents) {
+		for (uint64_t e = run.first; e < static_cast<uint64_t>(run.first) + run.count; e++) {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
+				if (holds(run.file, static_cast<uint32_t>(e * PAGES_PER_EXTENT + k))) {
+					return true;
+				}
+			}
+		}
+	}
+	const std::vector<PagePointer> *formatted = recovered ? recovered->Formatted(u.unit.auid) : nullptr;
+	return formatted && std::any_of(formatted->begin(), formatted->end(),
+									[&](const PagePointer &p) { return holds(p.file, p.page); });
+}
+
+}  // namespace
+
+bool LiveDeletedRows(const PageStore &store, const BootstrapTables &tables, const CatalogTable &t, int64_t &deleted) {
+	const std::string name = t.schema_name + "." + t.name;
+	const std::string what = name + "'s delete bitmap";
+	const auto read = CountedPages(store, what);
 	deleted = 0;
 	try {
 		for (const auto &p : t.partitions) {
@@ -359,12 +474,7 @@ bool LiveDeletedRows(const PageStore &store, const BootstrapTables &tables, cons
 				}
 			}
 			if (replaced) {
-				columnstore::DeleteBitmap::ForEach(
-					store, tables, t.object_id, p.delete_bitmap, name, read, [&](int32_t rowgroup, uint32_t tuple) {
-						const auto rows = live.find(rowgroup);
-						// A tuple past the rowgroup's rows deletes nothing, as in the scan (RowgroupReader).
-						deleted += rows != live.end() && static_cast<int64_t>(tuple) < rows->second ? 1 : 0;
-					});
+				deleted += DeletedOf(store, tables, t, p, live, name, read);
 			}
 		}
 	} catch (FileChangedError &) {
@@ -373,6 +483,56 @@ bool LiveDeletedRows(const PageStore &store, const BootstrapTables &tables, cons
 		return false;
 	}
 	return true;
+}
+
+VersionedCount CountVersioned(ClientContext &context, const OpenedForStatement &opened,
+							  const std::shared_ptr<const RecoveredBackup> &stage, const PageStore &store,
+							  const BootstrapTables &tables, const CatalogTable &t, int64_t &rows) {
+	// What the scan reads the table from: its own recovered pages, or the backup's copy of them.
+	const PageStore *from = &store;
+	const BootstrapTables *catalog = &tables;
+	std::shared_ptr<const RecoveredTable> table;
+	if (stage) {
+		if (!stage->store || !stage->tables || !stage->store->Undone()) {
+			return VersionedCount::Catalog;
+		}
+		from = stage->store.get();
+		catalog = stage->tables.get();
+		table = StatementRecoveredTable(context, opened, stage, t);
+		if (table && table->store && CoverageOf(*stage, table.get(), t).Covered()) {
+			from = table->store.get();
+		} else if (opened.backup->IsLogVersion()) {
+			// A catalog table's pages are the stage's (pass 1); of any other the version has no state to judge it by,
+			// and the scan none to read.
+			const auto units = BaseUnitsOf(t);
+			if (units.empty() || !std::all_of(units.begin(), units.end(), [&](uint64_t unit) {
+					return stage->units.count(unit) && !stage->unrecoverable.count(unit);
+				})) {
+				return VersionedCount::Catalog;
+			}
+		}
+	}
+	if (!from->Undone()) {
+		return VersionedCount::Catalog;
+	}
+	try {
+		if (t.shape == TableShape::Columnstore) {
+			rows = ColumnstoreRows(*from, *catalog, t);
+			return rows < 0 ? VersionedCount::Unknown : VersionedCount::Counted;
+		}
+		const std::string what = t.schema_name + "." + t.name;
+		size_t marked = 0;
+		for (const auto &u : t.units) {
+			if (u.unit.type == 1 && u.index_id <= 1 && MayHoldUndone(context, *from, u, what, marked)) {
+				return VersionedCount::Unknown;
+			}
+		}
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &) {
+		return VersionedCount::Unknown;
+	}
+	return VersionedCount::Catalog;
 }
 
 bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,

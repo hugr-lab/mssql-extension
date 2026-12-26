@@ -1593,7 +1593,23 @@ log backups (R§8 phase 4 stays out).
   - *Checked.* `adr_chain` (14 tables: every row form, off-row values, columnstores, savepoints, DDL, transactions open
     across a log backup and a differential, the cleaner) and `adr_on`: every version equal to `RESTORE`, every pair of
     versions by `compare_feed.py`.
-  - *`row_count`* is not compared: the server's own depends on when its cleaner ran (measured: two runs, two answers).
+  - *`row_count`* is not compared with the server's, which depends on when its cleaner ran (measured: two runs, two
+    answers), but with the rows read (2026-12-26). Measured on 2019, 2022 and 2025: a rollback under accelerated
+    database recovery leaves the count kept with the rowset wrong until the cleaner has run, and not by the rows on the
+    pages alone (a clustered table of 60,000 rows with 62,300 on its pages: 59,302 on 2022 and 2025). The PFS byte's
+    0x80 (`sys.dm_db_page_info`'s PFS_HAS_VERSIONS) marks a page that may hold row versions; the cleaner takes it off.
+    All 8,741 pages with aborted rows of 346,307 read had it, and so does every page a load has just written. So, while
+    the state names aborted transactions (`CountVersioned`):
+    - a clustered columnstore's `row_count` is its compressed rowgroups' rows less its bitmaps' tuples, and its delta
+      stores' rows, each resolved: no segment is read;
+    - another table's is NULL when a page of it holds a row of one -- the marked pages asked, 64 at most (`heap_good`:
+      4,000,000 rows just loaded, none aborted, NULL), and those recovery rebuilt --, else the count as ever; an
+      indexed view's the same. An exact one would read the whole table: 850 MB took 0.06 s locally, and would take
+      minutes over a slow link.
+    What stays: the cleaner can leave a heap's count wrong for good, with no mark on its pages and no transaction named
+    (measured on 2022: rows inserted, then grown past their pages by an UPDATE, rolled back and cleaned: 1,364 for
+    2,000, `sys.partitions.rows` and a RESTORE's the same; a clustered table's was right). The listing gives the
+    server's count then.
   - *What the fresh review found* (2026-12-22, each fixed with a check): ADR turned on by a log of the chain over a base
     that never had it (the boot byte 0; `adr_on` had set it OFF first, which leaves 2) -- told by the log's change of the
     byte, `FuzzySummary::row_versions` --; a transaction open at a full's end that commits before the differential

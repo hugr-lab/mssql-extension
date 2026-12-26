@@ -165,11 +165,11 @@ bool RecoveryStatusIsSet(const RecoveredBackup &stage, const CatalogTable &t);
 //! columnstore's: its rowgroups' count, the rows its OPEN / CLOSED delta stores gained since, less those its delete
 //! bitmaps did; a bitmap that may have replaced rowgroups' tuples too (CatalogRowgroup::Replaced) read recovered
 //! (LiveDeletedRows), `exact` false when it cannot be. Under
-//! accelerated database recovery the counts are the server's own, aborted transactions' rows among them. False when
-//! recovery does not cover the table (its status not "recovered"), or when its count is not known: the catalog's count
-//! then stands. A sum below 0, a rowstore's too, is no count: `exact` false. A FormatError when a page the table's
-//! recovery needs cannot be read (LiveDeletedRowsUnderRecovery too): the listing gives no count then, and a
-//! WARNING.
+//! accelerated database recovery the counts are the server's own, aborted transactions' rows among them: CountVersioned
+//! goes first. False when recovery does not cover the table (its status not "recovered"), or when its count is not
+//! known: the catalog's count then stands. A sum below 0, a rowstore's too, is no count: `exact` false. A FormatError
+//! when a page the table's recovery needs cannot be read (LiveDeletedRowsUnderRecovery too): the listing gives no count
+//! then, and a WARNING.
 bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,
 					   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, int64_t &rows,
 					   bool &exact);
@@ -186,6 +186,21 @@ bool LiveDeletedRows(const PageStore &store, const BootstrapTables &tables, cons
 bool LiveDeletedRowsUnderRecovery(ClientContext &context, const OpenedForStatement &opened,
 								  const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t,
 								  int64_t &deleted);
+//! Accelerated database recovery: what a table's count in the catalog is worth while the backup names aborted
+//! transactions (PageStore::Undone), whose rows it may count, or not (measured: 59,302 of a clustered table's 62,300
+//! stored rows, 60,000 live).
+enum class VersionedCount : uint8_t {
+	Catalog,  // no aborted transaction's row is in the table: its count, and the log's changes to it, as the server's
+	Counted,  // a clustered columnstore's rows as the scan reads them: `rows`
+	Unknown,  // a page of the table may hold such a row, or one the count needs cannot be read: only a scan can tell
+};
+//! That of `t`, under `stage` as recovered, else (null) as `store` and `tables` have the backup's copy. A columnstore's
+//! delta stores and delete bitmaps are read (its compressed rowgroups' rows are in their catalog rows, resolved as
+//! those are); of any other table the pages recovery holds and those the PFS bytes mark, 64 of the marked at most (past
+//! them Unknown). Catalog is the server's count, which its version cleaner can leave wrong for a heap (spec 090).
+VersionedCount CountVersioned(ClientContext &context, const OpenedForStatement &opened,
+							  const std::shared_ptr<const RecoveredBackup> &stage, const PageStore &store,
+							  const BootstrapTables &tables, const CatalogTable &t, int64_t &rows);
 //! The status, in the backup whose log tail is `tail` and pages `pages`, of the table whose rows are in
 //! `units` (BaseUnitsOf the table: a user table's or a system one's, all described by the model), acted
 //! on as `mode` says: one that is not consistent gets one WARNING in duckdb_logs (warn) or is refused by

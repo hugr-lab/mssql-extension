@@ -360,7 +360,7 @@ SELECT schema_name, view_name, definition FROM mssql_backup_views('/backups/sale
 | `parent_object_id` | `INTEGER` | an internal table's parent (a queue, the table of an XML index), else NULL |
 | `shape` | `VARCHAR` | `heap`, `clustered` or `columnstore` |
 | `compression` | `VARCHAR` | `none`, `row`, `page`, `columnstore`, `columnstore_archive` (`level n` for a level the reader does not name); `mixed` when partitions differ |
-| `partition_count`, `row_count` | `INTEGER`, `BIGINT` | the row count the catalog keeps (`sys.partitions.rows`); NULL when a partition's count is negative (an upgraded database can hold one until `DBCC UPDATEUSAGE`). For a clustered columnstore it is its rowgroups' rows: the compressed rowgroups' less the rows their delete bitmaps delete, and the open and closed delta stores' (not the tombstones a REORGANIZE leaves until the tuple mover drops them, which `sys.partitions.rows` counts on SQL Server 2022) |
+| `partition_count`, `row_count` | `INTEGER`, `BIGINT` | the row count the catalog keeps (`sys.partitions.rows`); NULL when a partition's count is negative (an upgraded database can hold one until `DBCC UPDATEUSAGE`), or when rows of aborted transactions may be on its pages (accelerated database recovery). For a clustered columnstore it is its rowgroups' rows: the compressed rowgroups' less the rows their delete bitmaps delete, and the open and closed delta stores' (not the tombstones a REORGANIZE leaves until the tuple mover drops them, which `sys.partitions.rows` counts on SQL Server 2022) |
 | `created`, `modified` | `TIMESTAMP` | `sys.tables.create_date` / `modify_date` |
 | `decodable`, `reason` | `BOOLEAN`, `VARCHAR` | whether `mssql_backup_scan` reads the table, and why not (ROW and PAGE compression and clustered columnstores are read) |
 | `fuzzy_status`, `open_transactions`, `stale_transactions` | `VARCHAR`, `INTEGER`, `INTEGER` | `consistent`, `stale`, `dirty` or `stale+dirty` (see [A backup taken under writes](#a-backup-taken-under-writes)); the transactions whose open changes the table's page copies hold, and those whose finished changes they lack. Under `recovery := true`: `recovered`, `unrecoverable` or `unknown` (see below), `0`, `0` |
@@ -753,8 +753,14 @@ on its pages, and finds the row before them in its version store. Recovery, the 
 functions read such a database as `RESTORE` gives it, whatever the order of committed and aborted transactions over a
 table, also where ADR was turned on or off between two backups of the chain.
 
-`row_count` is approximate there. It may count rows of aborted transactions that the server's version cleaner has not
-removed yet; the server's own `sys.partitions.rows` changes when its cleaner has run. `SELECT count(*)` is exact.
+`row_count` is the catalog's count there, and that one is not always right: a rollback leaves it wrong until the
+server's version cleaner has run, and in a heap the cleaner itself can leave it wrong for good (measured on 2022: 1,364
+for 2,000 rows, `sys.partitions.rows` the same). A table with rows of aborted transactions on its pages has `row_count`
+NULL, an indexed view's too; a clustered columnstore's rows are counted instead. One of more than 64 pages (0.5 MB)
+loaded or rebuilt shortly before the backup (a log version's: the data backup it starts from) can be NULL without having
+any, when a transaction whose rows were left so was aborted: until the version cleaner has passed, which it had within a
+minute on 2022 and 2025 (20 tables just loaded: all NULL in a backup taken at once, none a minute later).
+`SELECT count(*)` is exact.
 
 A table recovery does not cover -- an internal table (an XML index's nodes, Query Store's), a clustered columnstore whose delete bitmap the tail changed -- is read as the
 backup copied it, in the copy's schema (an attached backup's entry describes it so), which is exact when the tail did

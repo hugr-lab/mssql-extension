@@ -180,3 +180,15 @@ query IIII
 SELECT count(*), sum(v), sum(length(s)), count(*) FILTER (s IS DISTINCT FROM first_s(id)) FROM mssql_backup_scan('test/data/backup/adr_columnstore/adr_columnstore_drop_full.bak', 'dbo', 'd_drop', fuzzy := 'error');
 ----
 3000	13504500	54393	0
+
+# row_count is the rows read: the delta stores' and the delete bitmaps' rows of aborted transactions left out (the
+# catalog counts them: 2385 of c_arch's 3000, 3300 of c_save's 2400)
+foreach table c_arch c_del c_key c_max c_mixed c_open c_part c_part_out c_save c_twice d_add d_bulk d_heap d_rebuild d_trunc
+
+query II
+SELECT (SELECT count(*) FROM bk.dbo.{table}) = (SELECT row_count FROM bk.tables() WHERE table_name = '{table}'),
+       (SELECT count(*) FROM bd.dbo.{table}) = (SELECT row_count FROM mssql_backup_tables('test/data/backup/adr_columnstore/adr_columnstore_full.bak', diff := 'test/data/backup/adr_columnstore/adr_columnstore_diff.bak', recovery := true) WHERE table_name = '{table}');
+----
+true	true
+
+endloop
