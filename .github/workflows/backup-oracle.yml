@@ -389,8 +389,9 @@ jobs:
     # rows, log, chain and lake -- compare_rows.sh's PARTS, each on a server of its own, with the change feed and the
     # census of log record kinds in chain's; lake's histories are apart from chain's for the time alone, as both apply
     # theirs to DuckLakes (spec 089 task 13). One leg doing the first four took 49-68 minutes in December 2026 (#835 raised its limit to
-    # 90); in #834's run, 2025's parts took 22, 20, 14 and 14 minutes, and the longest, 2017's reads, 27.
-    timeout-minutes: 60
+    # 90); in #834's run, 2025's parts took 22, 20, 14 and 14 minutes, and the longest, 2017's reads, 27. 2025's chain has
+    # grown since: 39-56 minutes in late December 2026, and past 60 with spec 090 C5's times (7 minutes) in #924's run.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

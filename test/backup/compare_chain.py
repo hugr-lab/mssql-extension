@@ -11,6 +11,17 @@ set). The path is the reader's (full_files / diff_files / log_files and their po
 too: RESTORE refuses one that does not follow. Exits 1 when the history has another number of versions than the
 members (a set left out of it, or one read twice), or a file of a path is no member's.
 
+times: times inside the history's log backups for RESTORE ... WITH STOPAT (spec 090 C5), one line each,
+`time|k|set:kind,...` -- the path of version k, whose log backup holds the time (the paths above). Up to `--count` of
+them, no two the same, and the same for the same files: from the log backups in turn, commits of the users' own
+transactions spread over each, the first's own time, 1/300 s before the second's, 1/300 s after the third's, and so on
+(another commit or offset where that gives a time twice). Only commits past the LastLSN
+of the path's data backup, 1/300 s or more after the log backup's first transaction begun or ended past it (RESTORE
+refuses a STOPAT before the data backup's end, 4335, which is up to some 1/300 s after its last log records' times:
+measured on 2017, 2019, 2022 and 2025), and with a transaction's begin or end later in the same log backup (so the log backup
+holds the stop). A transaction's name is its BEGIN's, whichever log backup holds that. Exits 1 when there are none, and
+says how many there were to choose from.
+
 warm: every version of the files read twice -- each in a DuckDB of its own (cold: built from its base), then all
 of them in order in one DuckDB (warm: a log version whose path holds a log backup before its own built over that
 version's redo stage, spec 090 C2b) -- with recovery := true: each version's tables and their statuses, and each
@@ -21,8 +32,11 @@ operation's extents), which may be built from its base. compare_rows.py compares
 on any difference or failure.
 """
 import argparse
+import datetime
 import json
 import os
+import re
+import struct
 import subprocess
 import sys
 
@@ -78,7 +92,8 @@ def read_sets(directory):
     return sets
 
 
-def paths(args):
+def history(args):
+    """The versions of the members' files (mssql_backup_snapshots), each with its path as [(set, kind), ...]."""
     sets = read_sets(args.dir)
     members = [m for m in args.members.split(",") if m]
     missing = [m for m in members if m not in sets]
@@ -98,7 +113,8 @@ def paths(args):
     listing = "[" + ", ".join(sql_string(f) for f in files) + "]"
     ok, results = run(args.duckdb, [
         "SELECT snapshot_id, backup_type, full_files, full_position, diff_files, diff_position, log_files, "
-        f"log_positions FROM mssql_backup_snapshots({listing}) ORDER BY snapshot_id"])
+        f"log_positions, last_lsn::VARCHAR AS last_lsn FROM mssql_backup_snapshots({listing}) "
+        "ORDER BY snapshot_id"])
     if not ok:
         sys.exit(f"compare_chain: mssql_backup_snapshots failed:\n{results}")
     versions = results[0] if results else []
@@ -121,7 +137,96 @@ def paths(args):
         for step in path:	# a striped backup's families are one set
             if step not in ordered:
                 ordered.append(step)
-        print(f"{v['snapshot_id']}|{v['backup_type']}|{','.join(m + ':' + kind for m, kind in ordered)}")
+        v["path"] = ordered
+    return sets, versions
+
+
+def path_text(v):
+    return ",".join(m + ":" + kind for m, kind in v["path"])
+
+
+def paths(args):
+    for v in history(args)[1]:
+        print(f"{v['snapshot_id']}|{v['backup_type']}|{path_text(v)}")
+    return 0
+
+
+# A datetime as the log's records hold it: 1/300 s of the day and days since 1900 (BEGIN_XACT @40, COMMIT_XACT and
+# ABORT_XACT @24), counted here in 1/300 s since 1900.
+DAY = 300 * 86400
+EPOCH = datetime.datetime(1900, 1, 1)
+TIME_AT = {"LOP_BEGIN_XACT": 40, "LOP_COMMIT_XACT": 24, "LOP_ABORT_XACT": 24}
+
+
+def tick_text(tick):
+    """The time as a datetime prints: its milliseconds rounded (.000, .003, .007)."""
+    seconds, thirds = divmod(tick, 300)
+    t = EPOCH + datetime.timedelta(seconds=seconds, milliseconds=(thirds * 10 + 1) // 3)
+    return t.strftime("%Y-%m-%d %H:%M:%S.") + f"{t.microsecond // 1000:03d}"
+
+
+def times(args):
+    sets, versions = history(args)
+    last_lsn = {}  # a data backup's set -> its LastLSN
+    for v in versions:
+        if v["backup_type"] != "log":
+            last_lsn[v["path"][-1][0]] = int(v["last_lsn"])
+    held = []  # per log version with any: (version, its commits' times)
+    names = {}  # transaction id -> its name, from the log backups read so far: one open across them commits in a later
+    for v in (v for v in versions if v["backup_type"] == "log"):
+        files, position = sets[v["path"][-1][0]]
+        listed = "[" + ", ".join(sql_string(os.path.join(args.dir, f)) for f in files) + "]"
+        ok, rows = run(args.duckdb, [
+            "SELECT operation AS op, lsn::VARCHAR AS lsn, hex(record) AS record, transaction_id AS id, name FROM "
+            f"mssql_backup_transaction_records({listed}, position := {position}) LEFT JOIN (SELECT transaction_id, any_value(name) AS name FROM "
+            f"mssql_backup_transactions({listed}, position := {position}) GROUP BY ALL) USING (transaction_id) "
+            "WHERE operation IN ('LOP_BEGIN_XACT', 'LOP_COMMIT_XACT', 'LOP_ABORT_XACT') ORDER BY lsn"])
+        if not ok:
+            sys.exit(f"compare_chain: the transactions of {v['path'][-1][0]}:\n{rows}")
+        base = max(last_lsn[m] for m, kind in v["path"] if kind != "log")
+        ends, past, commits = [], [], set()  # every begin and end, those past the data backup, the users' commits
+        for r in rows[0]:
+            ticks, days = struct.unpack_from("<Ii", bytes.fromhex(r["record"]), TIME_AT[r["op"]])
+            ends.append(days * DAY + ticks)
+            if int(r["lsn"]) > base:
+                past.append(ends[-1])
+            # The server's own transactions are named in camel case (SplitPage, Backup:CommitLogArchivePoint).
+            if r["name"]:
+                names[r["id"]] = r["name"]
+            name = names.get(r["id"])
+            if r["op"] == "LOP_COMMIT_XACT" and int(r["lsn"]) > base and name and not re.match(r"[A-Z]+[a-z]", name):
+                commits.add(ends[-1])
+        commits = sorted(t for t in commits if t - 1 >= min(past) and t + 1 <= max(ends))
+        if commits:
+            held.append((v, commits))
+    if not held:
+        sys.exit(f"compare_chain: no time to compare in the log backups of {args.members}")
+    print(f"compare_chain: {sum(len(c) for _, c in held)} commits in {len(held)} log backups to take {args.count} times "
+          "from", file=sys.stderr)
+    if len(held) > args.count:	# fewer times than log backups: from log backups spread over the history
+        held = [held[(2 * i + 1) * len(held) // (2 * args.count)] for i in range(args.count)]
+    # The log backups in turn, a time from each that has one left; each one's times spread over its commits.
+    share = [0] * len(held)
+    while sum(share) < args.count and any(n < len(c) for n, (_, c) in zip(share, held)):
+        for i, (_, commits) in enumerate(held):
+            if sum(share) < args.count and share[i] < len(commits):
+                share[i] += 1
+    picked = [(v, commits[(2 * i + 1) * len(commits) // (2 * n)]) for (v, commits), n in zip(held, share) for i in range(n)]
+    # Fewer commits than times (chain_fulls on a fast server: 2): the same ones again, a tick before and a tick after.
+    every = [(v, t) for v, commits in held for t in commits]
+    picked += (every * 2)[:args.count - len(picked)]
+    printed = set()
+    for i, (v, t) in enumerate(picked):
+        offset = (0, -1, 1)[i % 3]
+        # Two commits a tick apart give one time twice (t and t + 1 - 1): another commit of the log backup at the same
+        # offset then, one not picked before one that is, else another offset. None left: fewer times are printed, which
+        # compare_rows.sh counts.
+        taken = {c for w, c in picked if w is v and c != t}
+        others = sorted(next(c for w, c in held if w is v), key=lambda c: (c in taken, abs(c - t)))
+        at = next((c + o for o in (offset, 0, -1, 1) for c in others if c + o not in printed), None)
+        if at is not None:
+            printed.add(at)
+            print(f"{tick_text(at)}|{v['snapshot_id']}|{path_text(v)}")
     return 0
 
 
@@ -261,15 +366,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("paths")
-    p.add_argument("--duckdb", required=True)
-    p.add_argument("--dir", required=True, help="generate.sh's OUT: sets.txt, positions.txt, the files")
-    p.add_argument("--members", required=True, help="the history's sets, comma-separated (chains.txt)")
+    t = sub.add_parser("times")
+    for q in (p, t):
+        q.add_argument("--duckdb", required=True)
+        q.add_argument("--dir", required=True, help="generate.sh's OUT: sets.txt, positions.txt, the files")
+        q.add_argument("--members", required=True, help="the history's sets, comma-separated (chains.txt)")
+    t.add_argument("--count", type=int, required=True)
     w = sub.add_parser("warm")
     w.add_argument("--duckdb", required=True)
     w.add_argument("--versions", type=int, required=True)
     w.add_argument("files", help="every file of the history, comma-separated")
     args = parser.parse_args()
-    return paths(args) if args.command == "paths" else warm(args)
+    return {"paths": paths, "times": times, "warm": warm}[args.command](args)
 
 
 if __name__ == "__main__":

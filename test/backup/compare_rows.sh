@@ -511,6 +511,7 @@ done
 # differential, a RESTORE starting a new recovery fork (the log backup across its fork point is no version, so no member
 # of chains.txt's line), the new fork's full and log backup, a tail-log backup (spec 090 C4b); chain_damaged: a tail-log
 # backup WITH NO_TRUNCATE of a database whose data file is gone (HasIncompleteMetaData; C4b-2).
+# chain_savepoint: TRUNCATEs rolled back whole, and to a savepoint by a transaction open across a log backup.
 # versioned_chain: a chain under row versioning, REORGANIZE and SHRINKFILE. iam_moves: SHRINKFILE of two data files, their
 # tables' IAM pages moved.
 # Spec 089 task 13: each chain is also applied to DuckLakes (compare_apply.py apply: every step, the latest version alone,
@@ -520,7 +521,9 @@ done
 # time): load (under a workload), columnstore_rebuild, schema_changes, history_break, lob_changes, switch_in, lake_*.
 # in_memory_chain: memory-optimized tables along log backups, a differential and a second full (spec 101 part 2, B-3).
 # RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
-RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl chain_tombstones bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain torn_page versioned_chain iam_moves in_memory_chain}"
+RECOVERY_CHAIN_DEFAULT="${RECOVERY_CHAIN-1}"
+[ "${RECOVERY_CHAIN_DEFAULT}" = 1 ] || RECOVERY_CHAIN_DEFAULT=""	# given by the caller, or emptied by PARTS
+RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl chain_tombstones bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain torn_page versioned_chain iam_moves chain_savepoint in_memory_chain}"
 # Accelerated database recovery (2019 on): adr_chain, aborted transactions whose rows stay on the pages, two transactions
 # open across a log backup and a differential, the version cleaner; adr_on, it turned on and off between log backups.
 RECOVERY_CHAIN_ADR="${RECOVERY_CHAIN_ADR-adr_chain adr_on}"
@@ -531,6 +534,112 @@ lakes=""
 if [ -n "${RECOVERY_CHAIN}" ] && [ "${APPLY}" != 0 ]; then
 	lakes="$(mktemp -d "${TMPDIR:-/tmp}/compare_apply.XXXXXX")"
 fi
+# Spec 090 C5: chains read at times inside their log backups too (chain:times), against RESTORE ... WITH STOPAT: the times
+# compare_chain.py times takes from the logs, each restored along the path it names -- every log backup WITH RECOVERY,
+# STOPAT until the database is online (one with bulk-logged changes that ends before the time takes no STOPAT, 4341: it is
+# restored whole) -- and read as_of := the time. A time RESTORE refuses must be refused here for the
+# same: 4341, a log backup with bulk-logged changes -- no rows are compared then: all of bulk_logged's times, and any of
+# chain's in its BULK_LOGGED window. Any other refusal fails, 4335 too: a time before the
+# end of the path's data backup, which compare_chain.py leaves out. A chain with fewer times checked than asked for
+# fails, and so does one named here and not compared, unless RECOVERY_CHAIN was given.
+STOPAT_CHAIN="${STOPAT_CHAIN-chain:3 chain_fulls:3 chain_shapes:3 bulk_rows:3 versioned_chain:3 bulk_logged:3 chain_savepoint:6}"
+if [ -n "${RECOVERY_CHAIN_DEFAULT}" ]; then
+	for at in ${STOPAT_CHAIN}; do
+		case " ${RECOVERY_CHAIN} " in *" ${at%:*} "*) ;; *)
+			echo "ERROR: STOPAT_CHAIN: ${at%:*} is not a chain of RECOVERY_CHAIN" >&2
+			failed=$((failed + 1))
+			;;
+		esac
+	done
+fi
+drop_cmp() {
+	sql -Q "IF DB_ID('cmp') IS NOT NULL BEGIN ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp END" \
+		>/dev/null 2>&1 || sql -Q "IF DB_ID('cmp') IS NOT NULL DROP DATABASE cmp" >/dev/null 2>&1 || true
+}
+# Whether the reader refuses ${want} at time $1 as a stop inside a log backup with bulk-logged changes; its answer in listed.
+stopat_refused_here() {
+	! listed="$("${DUCKDB}" -no-agent -bail -c "SELECT count(*) FROM mssql_backup_tables(string_split('${chain_files}', ','), as_of := TIMESTAMP '$1', recovery := true)" 2>&1)" &&
+		grep -q "holds bulk-logged changes" <<<"${listed}"
+}
+# The chain ${want} (its files staged, chain, chain_files and moves set) at $1 times.
+compare_stopat() {
+	local at k path step previous restored refused listed online points=0 refusals=0 times
+	local -a steps
+	if ! times="$(python3 -I "${HERE}/compare_chain.py" times --duckdb "${DUCKDB}" --dir "${DIR}" --members "${chain}" --count "$1")"; then
+		echo "ERROR: ${want}: its times (above)" >&2
+		failed=$((failed + 1))
+		return
+	fi
+	while IFS='|' read -r at k path; do
+		echo ">> ${want} at ${at} (in version ${k}: ${path}, STOPAT)"
+		IFS=, read -r -a steps <<<"${path}"
+		refused=""
+		online=""
+		previous=""
+		for step in "${steps[@]}"; do
+			case "${step##*:}" in
+			full) restored="RESTORE DATABASE cmp FROM $(staged_from "${step%:*}"), REPLACE, NORECOVERY${moves}" ;;
+			diff) restored="RESTORE DATABASE cmp FROM $(staged_from "${step%:*}"), NORECOVERY" ;;
+			*) restored="RESTORE LOG cmp FROM $(staged_from "${step%:*}"), RECOVERY, STOPAT = '${at/ /T}'" ;;
+			esac
+			if ! restored="$(sql -Q "${restored}" 2>&1)"; then
+				# Too early to apply after the differential: nothing in it, as in the versions' own RESTOREs.
+				if [ "${previous}" = diff ] && grep -q "Msg 4326," <<<"${restored}"; then
+					previous=log
+					continue
+				fi
+				# A log backup with bulk-logged changes takes no STOPAT, one past its end either (4341, measured on 2019 and
+				# 2025): restored whole when the stop is in a later one of the path, as the reader says.
+				if [ "${step}" != "${path##*,}" ] && grep -q "Msg 4341," <<<"${restored}" && ! stopat_refused_here "${at}" &&
+					restored="$(sql -Q "RESTORE LOG cmp FROM $(staged_from "${step%:*}"), NORECOVERY" 2>&1)"; then
+					echo "   ${step%:*}, with bulk-logged changes, restored whole: mssql_backup_tables does not refuse the time for it"
+					previous=log
+					continue
+				fi
+				refused="$(grep -oE "Msg [0-9]+," <<<"${restored}" | head -1 | tr -dc 0-9)" || true
+				refused="${refused:-no message of the server}"
+				break
+			fi
+			previous="${step##*:}"
+			online="$(sql -h -1 -W -Q "SET NOCOUNT ON; SELECT DATABASEPROPERTYEX('cmp', 'Status')" 2>&1 | tr -d '[:space:]')" || true
+			[ "${online}" != ONLINE ] || break
+		done
+		if [ "${refused}" = 4335 ]; then
+			points=$((points + 1))
+			echo "ERROR: ${want} at ${at}: before the end of the path's data backup (4335), a time compare_chain.py times must not pick" >&2
+			failed=$((failed + 1))
+		elif [ "${refused}" = 4341 ]; then
+			points=$((points + 1))
+			if ! stopat_refused_here "${at}"; then
+				echo "ERROR: ${want} at ${at}: RESTORE refuses it (4341), mssql_backup_tables does not for that:" >&2
+				echo "${listed}" | tail -5 >&2
+				failed=$((failed + 1))
+			else
+				echo "   refused by both: bulk-logged changes (4341)"
+				refusals=$((refusals + 1))
+				compared=$((compared + 1))
+			fi
+		elif [ -n "${refused}" ] || [ "${online}" != ONLINE ]; then
+			points=$((points + 1))
+			echo "ERROR: RESTORE of ${want} WITH STOPAT = ${at} failed at ${step} (${refused:-the log backups end before it}):" >&2
+			echo "${restored}" | tail -5 >&2
+			failed=$((failed + 1))
+		else
+			points=$((points + 1))
+			if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --recovery --as-of "${at}" "${chain_files}"; then
+				compared=$((compared + 1))
+			else
+				failed=$((failed + 1))
+			fi
+		fi
+		drop_cmp
+	done <<<"${times}"
+	echo ">> ${want}: ${points} times checked WITH STOPAT, ${refusals} of them refused by both"
+	if [ "${points}" -lt "$1" ]; then
+		echo "ERROR: ${want}: ${points} times checked, not the $1 of STOPAT_CHAIN" >&2
+		failed=$((failed + 1))
+	fi
+}
 for want in ${RECOVERY_CHAIN}; do
 	chain="$(awk -F'|' -v n="${want}" '$1 == n { print $2 }' "${DIR}/chains.txt" 2>/dev/null || true)"
 	if [ -z "${chain}" ]; then
@@ -628,8 +737,7 @@ for want in ${RECOVERY_CHAIN}; do
 				failed=$((failed + 1))
 			fi
 		fi
-		sql -Q "IF DB_ID('cmp') IS NOT NULL BEGIN ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp END" \
-			>/dev/null 2>&1 || sql -Q "IF DB_ID('cmp') IS NOT NULL DROP DATABASE cmp" >/dev/null 2>&1 || true
+		drop_cmp
 	done <<<"${paths}"
 	echo ">> ${want}: ${versions} versions (${too_early} log backups too early after a differential), read again in order (warm)"
 	if python3 -I "${HERE}/compare_chain.py" warm --duckdb "${DUCKDB}" --versions "${versions}" "${chain_files}"; then
@@ -637,6 +745,9 @@ for want in ${RECOVERY_CHAIN}; do
 	else
 		failed=$((failed + 1))
 	fi
+	for at in ${STOPAT_CHAIN}; do
+		[ "${at%:*}" != "${want}" ] || compare_stopat "${at##*:}"
+	done
 	docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 	[ "${APPLY}" = 0 ] || rm -rf "${lakes:?}/${want}"
 done
