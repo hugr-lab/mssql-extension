@@ -536,8 +536,10 @@ RECOVERY_CHAIN_DEFAULT="${RECOVERY_CHAIN-1}"
 [ "${RECOVERY_CHAIN_DEFAULT}" = 1 ] || RECOVERY_CHAIN_DEFAULT=""	# given by the caller, or emptied by PARTS
 RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change added_files added_mem chain bulk_logged chain_open_ddl chain_tombstones bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain torn_page versioned_chain iam_moves chain_savepoint in_memory_chain}"
 # Accelerated database recovery (2019 on): adr_chain, aborted transactions whose rows stay on the pages, two transactions
-# open across a log backup and a differential, the version cleaner; adr_on, it turned on and off between log backups.
-RECOVERY_CHAIN_ADR="${RECOVERY_CHAIN_ADR-adr_chain adr_on}"
+# open across a log backup and a differential, the version cleaner; adr_on, it turned on and off between log backups;
+# adr_columnstore_chain and _bulk, clustered columnstores along a chain; adr_forget, a full between an aborted transaction
+# and the version cleaner.
+RECOVERY_CHAIN_ADR="${RECOVERY_CHAIN_ADR-adr_chain adr_on adr_columnstore_chain adr_columnstore_bulk adr_forget}"
 [ -z "${RECOVERY_CHAIN}" ] || [ "${VERSION}" -lt 2019 ] || RECOVERY_CHAIN="${RECOVERY_CHAIN} ${RECOVERY_CHAIN_ADR}"
 LAKE_CHAIN="${LAKE_CHAIN-load columnstore_rebuild schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes}"
 RECOVERY_CHAIN="${RECOVERY_CHAIN}${LAKE_CHAIN:+ ${LAKE_CHAIN}}"

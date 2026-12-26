@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_versions adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_versions adr_chain adr_on adr_columnstore adr_columnstore_chain adr_columnstore_bulk adr_forget in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -122,7 +122,12 @@
 # bitmaps, delta stores, a bulk load and DDL rolled back), a full and adr_columnstore_changes.sql's differential
 # (paired as adr_columnstore_over); adr_columnstore_drop.sql, one whose column an aborted transaction dropped, which SQL
 # Server itself cannot read afterwards (not run by default; 2025's of both committed under
-# test/data/backup/adr_columnstore); in_memory.sql, a database with a memory-optimized filegroup beside
+# test/data/backup/adr_columnstore); adr_columnstore_chain.sql and adr_columnstore_bulk.sql, log chains of clustered
+# columnstores under it, a table per case, the second's setting turned on, off and on and its loads under BULK_LOGGED;
+# adr_columnstore_log.sql, a small chain of the first's forms (not run by default; 2025's committed under
+# test/data/backup/adr_columnstore_log); adr_forget.sql, a full between an aborted transaction and the version cleaner
+# (spec 090: af_full, af_log1, af_full2, af_log2, af_diff, chained in chains.txt; 2025's committed under
+# test/data/backup/adr_forget); in_memory.sql, a database with a memory-optimized filegroup beside
 # disk-based tables, then in_memory_changes.sql's changes, a log backup and a differential (spec 101 part 2:
 # in_memory_full plain, in_memory_xpress compressed, in_memory_log, in_memory_diff paired as in_memory_over; every
 # version; 2025's committed under test/data/backup/in_memory); in_memory_alter.sql, rows
@@ -261,7 +266,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_versions adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_versions adr_chain adr_on adr_columnstore adr_columnstore_chain adr_columnstore_bulk adr_forget in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -1044,6 +1049,56 @@ for fixture in ${FIXTURES}; do
 		sets+=("ao_full|ao_full.bak" "ao_log1|ao_log1.trn" "ao_log2|ao_log2.trn" "ao_log3|ao_log3.trn"
 			"ao_log4|ao_log4.trn")
 		chains+=("adr_on|ao_full,ao_log1,ao_log2,ao_log3,ao_log4")
+		;;
+	adr_columnstore_chain | adr_columnstore_bulk)
+		# Spec 090: log chains of clustered columnstores under accelerated database recovery: adr_columnstore_chain, a
+		# table per case; adr_columnstore_bulk, the setting turned on, off and on, loads under BULK_LOGGED. Transactions
+		# open across backups in the background (adr_columnstore_open.sql), their output in /tmp.
+		kc_failed() {	# $1 = the step
+			echo "ERROR: the ${fixture} fixture failed at $1; the open transactions' logs:" >&2
+			docker exec "${CONTAINER}" sh -c 'cat /tmp/adr_columnstore_open_*.log' >&2 || true
+			exit 1
+		}
+		kc_open() {	# $1 = the dbo.go value they end at; the tables, *_com committed and *_rb rolled back
+			local at="$1" t ends
+			shift
+			for t in "$@"; do
+				ends=COMMIT
+				[[ "${t}" != *_rb ]] || ends=ROLLBACK
+				docker exec -d -e SQLCMDPASSWORD -e DB="bak_${fixture}" -e WHO="${t}" -e ENDS="${ends}" -e AT="${at}" "${CONTAINER}" \
+					sh -c 'log=$1; shift; "$@" >"${log}" 2>&1' sh "/tmp/adr_columnstore_open_${t}.log" \
+					"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/adr_columnstore_open.sql
+			done
+		}
+		if [ "${fixture}" = adr_columnstore_chain ]; then
+			kc_open 1 open_full_com open_full_rb
+			run_sql adr_columnstore_chain_p1.sql || kc_failed "kc_full, kc_log1"
+			kc_open 2 open_log_com open_log_rb load_open_com load_open_rb
+			run_sql adr_columnstore_chain_p2.sql || kc_failed "kc_log2 to kc_full2"
+			sets+=("kc_full|kc_full.bak" "kc_log1|kc_log1.trn" "kc_log2|kc_log2.trn" "kc_diff|kc_diff.bak"
+				"kc_log3|kc_log3.trn" "kc_log4|kc_log4.trn" "kc_log5|kc_log5.trn" "kc_diff2|kc_diff2.bak"
+				"kc_full2|kc_full2.bak")
+			chains+=("adr_columnstore_chain|kc_full,kc_log1,kc_log2,kc_diff,kc_log3,kc_log4,kc_log5,kc_diff2,kc_full2")
+		else
+			kc_open 1 load_open_com load_open_rb
+			run_sql adr_columnstore_bulk_p2.sql || kc_failed "kb_log2 to kb_full2"
+			sets+=("kb_full|kb_full.bak" "kb_log1|kb_log1.trn" "kb_log2|kb_log2.trn" "kb_log3|kb_log3.trn"
+				"kb_log4|kb_log4.trn" "kb_log5|kb_log5.trn" "kb_log6|kb_log6.trn" "kb_diff|kb_diff.bak"
+				"kb_full2|kb_full2.bak")
+			chains+=("adr_columnstore_bulk|kb_full,kb_log1,kb_log2,kb_log3,kb_log4,kb_log5,kb_log6,kb_diff,kb_full2")
+		fi
+		;;
+	adr_forget)
+		# Spec 090: a transaction the log after a full names by its LOP_FORGET_XACT alone.
+		run_sql adr_forget.sql
+		sets+=("af_full|af_full.bak" "af_log1|af_log1.trn" "af_full2|af_full2.bak" "af_log2|af_log2.trn" "af_diff|af_diff.bak")
+		chains+=("adr_forget|af_full,af_log1,af_full2,af_log2,af_diff")
+		;;
+	adr_columnstore_log)
+		# The small chain of adr_columnstore_chain's forms the SQL test reads (not run by default).
+		sets+=("kl_full|kl_full.bak" "kl_log1|kl_log1.trn" "kl_log2|kl_log2.trn" "kl_log3|kl_log3.trn"
+			"kl_log4|kl_log4.trn" "kl_diff|kl_diff.bak")
+		chains+=("adr_columnstore_log|kl_full,kl_log1,kl_log2,kl_log3,kl_log4,kl_diff")
 		;;
 	adr)
 		# Rows of aborted transactions under accelerated database recovery, resolved through their versions; then

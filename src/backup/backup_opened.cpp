@@ -1714,6 +1714,9 @@ RecoveryInput OpenedBackup::RecoveryInputOf(ClientContext &context) const {
 		auto undone = std::make_shared<UndoneTransactions>();
 		for (const FuzzySummary *summary : input.summaries) {
 			undone->Merge(summary->aborted.Undone());
+			for (uint64_t transaction : summary->aborted.Forgotten()) {
+				undone->Forget(transaction);  // its rows put back in the log, which recovery redoes
+			}
 		}
 		for (const auto &t : input.map->transactions) {
 			if (t.second.Open()) {
@@ -3178,6 +3181,12 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 				out->undone_transactions = bounds.undone;
 				for (const FuzzySummary *summary : input.summaries) {
 					undone_doubt = undone_doubt.empty() ? summary->aborted.Doubt() : undone_doubt;
+					if (undone_doubt.empty() && !out->pages.as_copied.empty() &&
+						!summary->aborted.Forgotten().empty()) {
+						undone_doubt =
+							"a system table is read as copied, its rows of aborted transactions the version cleaner "
+							"finished with not told";
+					}
 				}
 			}
 			if (undone_doubt.empty() && !versions_lost.empty()) {

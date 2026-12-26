@@ -1748,7 +1748,9 @@ flowchart BT
   pays one test of a pointer a page. Recovery (restore mode, a log version) redoes the tags with the rows -- a row's tag
   and the bytes it keeps are part of its record in the page model --, and recovers the version store as a table's rows
   are, between the catalog's first pass and its last (`PlanVersionStore`, `RecoveredBackup::versions`, spilled as a
-  table's pages are); the aborted transactions are the whole path's. The change functions put each page of a state in
+  table's pages are); the aborted transactions are the whole path's -- less, in a recovered state, those the version
+  cleaner has forgotten by its end (its reverts are redone, so a row still tagged with one is as committed), while a
+  copy read without recovery keeps them all as undone. The change functions put each page of a state in
   that state's rows before they compare it (`PutInState`; a moved row's first place kept beside it, `Page::moved`).
 - **Memory-optimized tables** (spec 101 part 2 step B-1) have no pages. `OpenedBackup` builds `InMemoryTables` once a
   backup, a cached stage: the checkpoint root its boot page names, with the DDL of the tail's LOP_HK records. A scan's

@@ -351,8 +351,9 @@ PageState CopyOf(const PageStore &pages, uint64_t key, Page &copy) {
 }  // namespace
 
 size_t FuzzySummary::FixedBytes(const FuzzySummary &summary) {
-	return sizeof(summary) + summary.aborted.Undone().MemoryBytes() + summary.version_bytes +
-		   summary.unlinked.size() * 64 + summary.transactions.size() * (sizeof(Transaction) + 48) +
+	return sizeof(summary) + summary.aborted.Undone().MemoryBytes() + summary.aborted.Forgotten().size() * 48 +
+		   summary.version_bytes + summary.unlinked.size() * 64 +
+		   summary.transactions.size() * (sizeof(Transaction) + 48) +
 		   summary.formatted.size() * (sizeof(uint64_t) + 2 * sizeof(void *)) +
 		   summary.formatted.bucket_count() * sizeof(void *);
 }

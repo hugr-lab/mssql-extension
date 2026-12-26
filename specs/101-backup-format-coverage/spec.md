@@ -1612,7 +1612,7 @@ Asked by the owner: every format and kind of backup read to the maximum. Sizes: 
 | 3a | a partial backup alone | -- | **done, E11** (its differential and logs too) | M |
 | 3b | a partial backup with the read-only filegroups' | -- | **done, E12** | M |
 | 3c | file / filegroup backups and their differentials in a history | left out with a WARNING beside a full; without the primary file refused | over a full, brought to one point by the logs | L |
-| 4 | a columnstore's log versions under ADR | not checked | a fixture with logs, compared with `RESTORE` | M |
+| 4 | a columnstore's log versions under ADR | -- | **done** (spec 090, *Clustered columnstores along a chain*) | M |
 
 **Stage 2 -- proposed:**
 

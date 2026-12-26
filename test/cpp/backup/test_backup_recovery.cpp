@@ -3321,8 +3321,9 @@ static void RowCompressionChecks() {
 	std::cout << "Rows put back and cleaned of their versions (accelerated database recovery)" << std::endl;
 	{
 		constexpr uint8_t CLEANUP = 0x1a;
-		RecoveryUnit clustered, heap;
+		RecoveryUnit clustered, heap, lob;
 		clustered.kind = RecoveryUnit::Kind::Clustered;
+		lob.kind = RecoveryUnit::Kind::Lob;
 		const std::string tag = Hex("010000000100fcffd61000000000");
 		auto tagged = [&](uint32_t v, uint8_t type) {
 			std::string r = IntRow(v);
@@ -3338,6 +3339,13 @@ static void RowCompressionChecks() {
 		Check(Redo(h, Row(log_op::REVERT_ROW, 0x01, 0, {Bytes()}), heap).empty() &&
 				  Redo(h, Row(log_op::REVERT_ROW, 0x01, 3, {AsBytes(IntRow(4))}), heap).empty() && Ints(h) == "-,2,-,4",
 			  "on a heap the slot stays, and one past the last is made: " + Ints(h));
+		// A LOB page's too, as the server empties a table's fragments: slot by slot, upwards (adr_columnstore_chain).
+		RecoveredPage l = DataPage({IntRow(1), IntRow(2), IntRow(3)});
+		bool emptied = true;
+		for (uint16_t slot = 0; slot < 3; slot++) {
+			emptied = emptied && Redo(l, Row(log_op::REVERT_ROW, 0x03, slot, {Bytes()}), lob).empty();
+		}
+		Check(emptied && Ints(l) == "-,-,-", "on a LOB page no slot moves: " + Ints(l));
 		Check(!Redo(p, Row(log_op::REVERT_ROW, CLUSTERED, 7, {AsBytes(IntRow(9))}), clustered).empty(),
 			  "a row put back past the page's slots: refused");
 
@@ -3361,6 +3369,12 @@ static void RowCompressionChecks() {
 			  "versions dropped, a ghost made a row again, an aborted insert's row removed with its slot: " + Ints(c));
 		RecoveredPage hc = rows_of();
 		Check(Redo(hc, strip(freed, 3), heap).empty() && Ints(hc) == "1,2,-,4", "on a heap no slot moves: " + Ints(hc));
+		// On a LOB page nor: a row removed, the others as they are.
+		BuiltRecord gone = Row(log_op::STRIP_VERSIONS, CLEANUP, 0, {{0x00}, {0x00}, {0x02}, Bytes(), Bytes()});
+		gone.bytes[48] = static_cast<uint8_t>(row + 14);
+		gone.bytes[52] = 1;
+		RecoveredPage lc = DataPage({IntRow(1), tagged(2, 0), IntRow(3)});
+		Check(Redo(lc, gone, lob).empty() && Ints(lc) == "1,-,3", "nor on a LOB page: " + Ints(lc));
 		RecoveredPage wrong = rows_of(), fewer = rows_of();
 		Check(!Redo(wrong, strip(freed + 1, 3), clustered).empty() && !Redo(fewer, strip(freed, 2), clustered).empty(),
 			  "bytes or rows other than the record counts: refused");

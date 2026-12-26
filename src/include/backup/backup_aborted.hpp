@@ -12,7 +12,9 @@
 #include "backup/backup_log_tail.hpp"
 #include "backup/backup_versions.hpp"
 
+#include <cstdint>
 #include <string>
+#include <unordered_set>
 
 namespace duckdb {
 namespace mssql {
@@ -29,6 +31,13 @@ public:
 	const UndoneTransactions &Undone() const {
 		return undone_;
 	}
+	//! Those the version cleaner had finished with by the log's end. Undone() still names them, for a page copied
+	//! before it came by; a state whose pages are redone to that end forgets them -- a row it left tagged with one is
+	//! committed (a transaction rolled back to a savepoint, then committed), its earlier version maybe gone with the
+	//! version store's page.
+	const std::unordered_set<uint64_t> &Forgotten() const {
+		return forgotten_;
+	}
 	//! Why the lists may not be whole (a record of a layout not met): the state's rows cannot be vouched for, and the
 	//! caller says so. Empty when they are.
 	const std::string &Doubt() const {
@@ -37,6 +46,7 @@ public:
 
 private:
 	UndoneTransactions undone_;
+	std::unordered_set<uint64_t> forgotten_;
 	std::string doubt_;
 };
 
