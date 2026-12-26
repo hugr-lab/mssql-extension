@@ -1,0 +1,141 @@
+# name: test/sql/integration/materialized_rows_spill.test
+# description: Spec 102 PR 3: rows held for a statement spill whatever their width; the read buffers are DuckDB's memory
+# group: [integration]
+#
+# REQUIRES: SQL Server 2022+ (GENERATE_SERIES). A scan in a transaction is held whole before it is served. DuckDB's
+# ColumnDataCollection pins the chunk it appends to until it has 2048 rows, so 64 values of 1 MB, one chunk of it, ran
+# out of a limit of 32 MB; the held rows of an UPDATE and of RETURNING are the same collection.
+
+require mssql
+
+require-env MSSQL_TEST_DSN
+
+require-env MSSQL_TEST_RUN
+
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS spilldb (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('spilldb', 'DROP TABLE IF EXISTS dbo.spill_wide; SELECT CAST(value AS int) AS id,
+	CONCAT(CAST(value AS varchar(max)), REPLICATE(CAST(''x'' AS varchar(max)), 1048576)) AS v
+	INTO dbo.spill_wide FROM GENERATE_SERIES(1, 64);
+	ALTER TABLE dbo.spill_wide ALTER COLUMN id int NOT NULL;
+	ALTER TABLE dbo.spill_wide ADD PRIMARY KEY (id)');
+
+# The connection's read buffer is there between statements.
+query I
+SELECT memory_usage_bytes >= 65536 FROM duckdb_memory() WHERE tag = 'ALLOCATOR';
+----
+true
+
+# A directory of one level, which DuckDB makes itself and removes: the runner's own, two levels down, was not there on
+# CI's Linux ("Failed to create directory"; operator_memory_limit.test met it too).
+statement ok
+SET temp_directory = 'mssql_spill_{MSSQL_TEST_RUN}.tmp';
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET memory_limit = '32MB';
+
+statement ok
+BEGIN;
+
+query III
+SELECT count(*), sum(length(v)), sum(CASE WHEN v LIKE id || 'x%' THEN 1 ELSE 0 END) FROM spilldb.dbo.spill_wide;
+----
+64	67108983	64
+
+query II
+SELECT count(*), sum(length(v)) FROM mssql_scan('spilldb', 'SELECT v FROM dbo.spill_wide');
+----
+64	67108983
+
+# RETURNING's rows, read back from the server and held until the statement's end.
+query I
+DELETE FROM spilldb.dbo.spill_wide WHERE id <= 40 RETURNING length(v) > 1048576;
+----
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+
+statement ok
+ROLLBACK;
+
+# An UPDATE's rows, held until their number says how they go, spill as well (they do not where DuckDB's optimizer is off:
+# the VALUES path holds them itself).
+statement ok
+SET memory_limit = '48MB';
+
+statement ok
+SET mssql_dml_pushdown = false;
+
+statement ok
+BEGIN;
+
+statement ok
+UPDATE spilldb.dbo.spill_wide SET v = 'y' || v;
+
+query II
+SELECT count(*), sum(CASE WHEN v LIKE 'y' || id || 'x%' THEN 1 ELSE 0 END) FROM spilldb.dbo.spill_wide;
+----
+64	64
+
+statement ok
+ROLLBACK;
+
+statement ok
+RESET mssql_dml_pushdown;
+
+statement ok
+RESET memory_limit;
+
+statement ok
+DROP TABLE spilldb.dbo.spill_wide;
+
+statement ok
+DETACH spilldb;
+
+# Nothing of it is held once the catalog and its connections are gone.
+query I
+SELECT memory_usage_bytes < 65536 FROM duckdb_memory() WHERE tag = 'ALLOCATOR';
+----
+true

@@ -29,6 +29,8 @@
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
+#include "mssql_pooled_memory.hpp"
 #include "mssql_storage.hpp"
 #include "query/mssql_simple_query.hpp"
 #include "tds/auth/auth_strategy_factory.hpp"
@@ -181,6 +183,16 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 	// connection refilled into the pool advertises the same APP_NAME().
 	const std::string app_name = ResolveAppName(*connection_info_);
 
+	// Spec 102 D4: a connection's read buffer is DuckDB's memory. The instance outlives the pool, which is this
+	// catalog's; the queries that hold a connection hold the instance.
+	auto &buffer_allocator = BufferAllocator::Get(GetDatabase());
+	const string catalog_name = context_name_;
+	const auto new_connection = [&buffer_allocator, catalog_name]() {
+		auto conn = std::make_shared<tds::TdsConnection>();
+		conn->SetMemory(std::make_shared<mssql::ConnectionMemory>(buffer_allocator, catalog_name));
+		return conn;
+	};
+
 	tds::ConnectionFactory factory;
 	switch (connection_info_->auth_method) {
 	case AuthMethod::AZURE_AD: {
@@ -212,15 +224,15 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 		auto tenant = connection_info_->azure_tenant_id;
 		auto connect_timeout = connect_timeout_;
 		DatabaseInstance *db = &GetDatabase();
-		factory = [db, host, port, database, app_name, tds_packet_size, utf8_support, vector_support, security,
-				   secret_name, tenant, connect_timeout]() -> std::shared_ptr<tds::TdsConnection> {
+		factory = [new_connection, db, host, port, database, app_name, tds_packet_size, utf8_support, vector_support,
+				   security, secret_name, tenant, connect_timeout]() -> std::shared_ptr<tds::TdsConnection> {
 			auto token_result = mssql::azure::AcquireToken(*db, secret_name, tenant, /*allow_interactive=*/false);
 			if (!token_result.success) {
 				throw ConnectionException("Azure AD token for secret '%s': %s", secret_name,
 										  token_result.error_message);
 			}
 			auto fedauth = mssql::azure::BuildFedAuthData(token_result.access_token);
-			auto conn = std::make_shared<tds::TdsConnection>();
+			auto conn = new_connection();
 			conn->SetRequestedPacketSize(tds_packet_size);
 			conn->SetRequestUtf8Support(utf8_support);
 			conn->SetRequestVectorSupport(vector_support);
@@ -262,15 +274,15 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 				exp = claims.exp;
 			}
 		}
-		factory = [host, port, database, token, app_name, tds_packet_size, utf8_support, vector_support, security,
-				   connect_timeout, exp]() -> std::shared_ptr<tds::TdsConnection> {
+		factory = [new_connection, host, port, database, token, app_name, tds_packet_size, utf8_support, vector_support,
+				   security, connect_timeout, exp]() -> std::shared_ptr<tds::TdsConnection> {
 			if (exp > 0 && mssql::azure::IsTokenExpired(exp, /*margin_seconds=*/0)) {
 				throw ConnectionException(
 					"Azure AD access token supplied at ATTACH expired at %s; a fixed token cannot "
 					"be refreshed -- DETACH and ATTACH with a new one",
 					mssql::azure::FormatTimestamp(exp));
 			}
-			auto conn = std::make_shared<tds::TdsConnection>();
+			auto conn = new_connection();
 			conn->SetRequestedPacketSize(tds_packet_size);
 			conn->SetRequestUtf8Support(utf8_support);
 			conn->SetRequestVectorSupport(vector_support);
@@ -297,8 +309,8 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 		// kinit-refreshed ticket is picked up on the next fill. (Spec 042.)
 		MSSQLConnectionInfo info_copy = *connection_info_;
 		auto connect_timeout = connect_timeout_;
-		factory = [info_copy, app_name, connect_timeout]() -> std::shared_ptr<tds::TdsConnection> {
-			auto conn = std::make_shared<tds::TdsConnection>();
+		factory = [new_connection, info_copy, app_name, connect_timeout]() -> std::shared_ptr<tds::TdsConnection> {
+			auto conn = new_connection();
 			conn->SetRequestedPacketSize(info_copy.tds_packet_size);
 			conn->SetRequestUtf8Support(info_copy.utf8_support);
 			conn->SetRequestVectorSupport(info_copy.vector_support);
@@ -374,9 +386,9 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 		auto vector_support = connection_info_->vector_support;
 		auto security = connection_info_->GetSecurity();
 		auto connect_timeout = connect_timeout_;
-		factory = [host, port, username, password, database, app_name, tds_packet_size, utf8_support, vector_support,
-				   security, connect_timeout]() -> std::shared_ptr<tds::TdsConnection> {
-			auto conn = std::make_shared<tds::TdsConnection>();
+		factory = [new_connection, host, port, username, password, database, app_name, tds_packet_size, utf8_support,
+				   vector_support, security, connect_timeout]() -> std::shared_ptr<tds::TdsConnection> {
+			auto conn = new_connection();
 			conn->SetRequestedPacketSize(tds_packet_size);
 			conn->SetRequestUtf8Support(utf8_support);
 			conn->SetRequestVectorSupport(vector_support);

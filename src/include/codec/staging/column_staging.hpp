@@ -199,44 +199,22 @@ const char *BoundaryStrategyName(BoundaryStrategy strategy);
 //! walk it from its start in blocks that are multiples of 64, so their wide loads
 //! are then aligned: an input 1 byte off a 64-byte boundary measured 5-23% slower
 //! on long ASCII values, on 7 CPUs. std::allocator gives only 16.
-template <class T>
-struct CacheLineAllocator {
-	using value_type = T;
-	static constexpr std::align_val_t ALIGNMENT{64};
+static constexpr size_t PAYLOAD_ALIGNMENT = 64;
 
-	CacheLineAllocator() = default;
-	template <class U>
-	CacheLineAllocator(const CacheLineAllocator<U> &) {	 // NOLINT: converting, as the allocator contract asks
-	}
-	T *allocate(std::size_t n) {
-		return static_cast<T *>(::operator new(n * sizeof(T), ALIGNMENT));
-	}
-	void deallocate(T *p, std::size_t) {
-		::operator delete(p, ALIGNMENT);
-	}
-	template <class U>
-	bool operator==(const CacheLineAllocator<U> &) const {
-		return true;
-	}
-	template <class U>
-	bool operator!=(const CacheLineAllocator<U> &) const {
-		return false;
-	}
-};
-
-//! `unsafe_vector`'s bounds checks off (see ColumnStaging::buffer), on a cache line.
-using PayloadBuffer = duckdb::vector<uint8_t, false, CacheLineAllocator<uint8_t>>;
-
-//! Spec 099 D1: what a stream's staging has told its owner it holds (StagingArena's, shared by its columns): a payload
-//! is reserved before it grows (ColumnStaging::GrowPayload); the rest -- a column's per-chunk arrays, a fixed column's
-//! payload, a shrink -- is reconciled once a result set and a chunk (StagingArena::Reconcile).
-struct StagingMemory {
-	mssql::MemoryHook *hook = nullptr;
-	idx_t reported = 0;
-};
+//! `unsafe_vector`'s bounds checks off (see ColumnStaging::buffer), its memory from the stream's hook (spec 102 D4).
+template <class T, size_t ALIGN = alignof(std::max_align_t)>
+using StagingVector = duckdb::vector<T, false, mssql::HookedAllocator<T, ALIGN>>;
+using PayloadBuffer = StagingVector<uint8_t, PAYLOAD_ALIGNMENT>;
 
 //! Per-column staging state for one chunk. Data + inlinable accessors only.
 struct ColumnStaging {
+	//! `memory`: what its buffers are allocated from (spec 102 D4); null: operator new. It outlives the column.
+	explicit ColumnStaging(mssql::MemoryHook *memory = nullptr)
+		: buffer(PayloadBuffer::allocator_type(memory)),
+		  offsets(mssql::HookedAllocator<uint32_t>(memory)),
+		  lengths(mssql::HookedAllocator<uint32_t>(memory)),
+		  validity_words(mssql::HookedAllocator<uint64_t>(memory)) {}
+
 	//===--------------------------------------------------------------------===//
 	// Column-invariant configuration (set once, after COLMETADATA)
 	//===--------------------------------------------------------------------===//
@@ -252,7 +230,7 @@ struct ColumnStaging {
 	//! retained past it.
 	uint8_t *direct_dst = nullptr;
 
-	//! These are `unsafe_vector`, i.e. duckdb::vector<T, false>, DELIBERATELY.
+	//! These are duckdb::vector<T, false>, as `unsafe_vector` is, DELIBERATELY.
 	//! The default duckdb::vector bounds-checks every operator[] **in release
 	//! builds too** (MemorySafety<true>::ENABLED is unconditionally true), which
 	//! would put a branch and a size() load on every AppendNull and every Var
@@ -266,11 +244,11 @@ struct ColumnStaging {
 	//! Var only: byte offset and byte length of each value inside `buffer`.
 	//! Length is always in BYTES, never code units — a fixed contract, because
 	//! the two differ for UTF-16 and mixing them is a silent corruption.
-	duckdb::unsafe_vector<uint32_t> offsets;
-	duckdb::unsafe_vector<uint32_t> lengths;
+	StagingVector<uint32_t> offsets;
+	StagingVector<uint32_t> lengths;
 
 	//! One bit per row, 1 = valid. Laid out exactly like duckdb::ValidityMask.
-	duckdb::unsafe_vector<uint64_t> validity_words;
+	StagingVector<uint64_t> validity_words;
 
 	//! Rows staged so far in this chunk.
 	idx_t count = 0;
@@ -287,9 +265,6 @@ struct ColumnStaging {
 	//! larger one is a corrupt length prefix; the backup reader raises it for a value of up to 2^31 - 1
 	//! bytes stored off row (spec 085 PR 3, DQ-46), within the offsets' 32 bits.
 	idx_t payload_cap = MAX_STAGING_PAYLOAD_BYTES;
-
-	//! Its arena's memory account (spec 099 D1); null: not accounted.
-	StagingMemory *memory = nullptr;
 
 	//! This column's provable worst case for a chunk (STAGING_PREALLOC_BUDGET_BYTES),
 	//! or 0 when it has none worth capping at: growth stops there.
@@ -624,8 +599,7 @@ public:
 			for (idx_t i = 0; i < column_count; i++) {
 				// unique_ptr elements: the row reader caches ColumnStaging
 				// pointers for a whole chunk, so addresses must not move.
-				columns_.push_back(make_uniq<ColumnStaging>());
-				columns_.back()->memory = &memory_;
+				columns_.push_back(make_uniq<ColumnStaging>(memory_));
 			}
 		}
 		peak_bytes_.assign(column_count, 0);
@@ -642,13 +616,12 @@ public:
 		return *columns_[idx];
 	}
 
-	//! Spec 099 D1: account the arena's buffers with `hook` (null: not accounted). Set before Configure.
+	//! What the columns' buffers are allocated from (spec 102 D4; null: operator new). Set before Configure; it
+	//! outlives the arena.
 	void SetMemoryHook(mssql::MemoryHook *hook) {
-		memory_.hook = hook;
+		D_ASSERT(columns_.empty());
+		memory_ = hook;
 	}
-	//! Tells the hook what the columns hold beyond what it was told (or gives back what they hold less): their
-	//! per-chunk arrays and fixed payloads after a Configure, a shrink after EndChunk. A payload's growth was told
-	//! before it was allocated (GrowPayload).
 	//! What the columns hold (their capacities).
 	idx_t HeldBytes() const {
 		idx_t held = 0;
@@ -656,18 +629,6 @@ public:
 			held += columns_[i]->HeldBytes();
 		}
 		return held;
-	}
-	void Reconcile() {
-		if (!memory_.hook) {
-			return;
-		}
-		const idx_t held = HeldBytes();
-		if (held > memory_.reported) {
-			memory_.hook->Grow(held - memory_.reported);
-		} else if (held < memory_.reported) {
-			memory_.hook->Shrink(memory_.reported - held);
-		}
-		memory_.reported = held;
 	}
 
 	//! Record this chunk's usage and apply the watermark policy.
@@ -702,7 +663,14 @@ public:
 			// again.
 			if (!col.payload_bounded && capacity > MIN_RETAINED_BYTES && capacity > peak * SHRINK_SLACK_FACTOR) {
 				const idx_t target = peak * 2 > MIN_RETAINED_BYTES ? peak * 2 : MIN_RETAINED_BYTES;
-				PayloadBuffer shrunk(target);
+				PayloadBuffer shrunk(col.buffer.get_allocator());
+				try {
+					shrunk.resize(target);
+				} catch (const std::exception &) {
+					// No room for it beside the old one: that one is kept. A shrink fails no statement.
+					peak_bytes_[i] = 0;
+					continue;
+				}
 				col.buffer.swap(shrunk);
 				col.payload_used = 0;
 				shrink_events_++;
@@ -741,8 +709,7 @@ public:
 
 private:
 	duckdb::vector<duckdb::unique_ptr<ColumnStaging>> columns_;
-	//! Spec 099 D1: the columns' memory account (each column points here: the arena does not move).
-	StagingMemory memory_;
+	mssql::MemoryHook *memory_ = nullptr;
 	duckdb::vector<idx_t> peak_bytes_;
 	idx_t chunks_since_evaluation_;
 	idx_t peak_payload_bytes_ = 0;

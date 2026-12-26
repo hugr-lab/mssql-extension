@@ -152,6 +152,8 @@ set(EXTENSION_SOURCES
     src/mssql_connection_info.cpp
     src/mssql_connection_string.cpp
     src/mssql_storage.cpp
+    src/mssql_pooled_memory.cpp
+    src/mssql_spilling_rows.cpp
     src/mssql_functions.cpp
     src/mssql_function_docs.cpp
     # Encoding utilities (in tds namespace)
