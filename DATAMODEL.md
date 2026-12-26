@@ -1959,7 +1959,9 @@ flowchart BT
   maps merged for the context (`MergeChainMaps`, with the carried pages taken as laid out -- `ChainMap`).
   A data file added since the data backup at the bottom (spec 101 E16, `AllocationMap::Added`) has no copy of a page
   below the log backup it came with (`MayHoldCopy`; its id may have been another file's), only the extents a log backup
-  carries: recovery lays out the rest. As a log backup carries such an extent and not always the PFS page that allocates
+  carries: recovery lays out the rest. So has a page past the end a file had in the data backup (`DataEnd`,
+  `SetDataBackup`): the file grew in the log, and what a full under a differential holds there is of before a shrink.
+  As a log backup carries such an extent and not always the PFS page that allocates
   it, recovery alone may ask for a page the copies call free (`PageStore::FetchForRedo`); readers get live pages only.
   A **point in time** (C5, `HistoryVersion::stop`) is a log version whose last log backup is opened with the record
   a STOPAT stops at for its LastLSN (`BackupSetHeader::whole_last_lsn` keeps its own), so every reader above stops

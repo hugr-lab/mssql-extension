@@ -95,11 +95,23 @@ public:
 	const AddedFiles &Added() const {
 		return added_;
 	}
-	//! Whether the index may be asked for a copy of the page: false for an added file's page no log backup carries.
-	bool MayHoldCopy(uint16_t file, uint32_t page) const {
-		auto a = added_.find(file);
-		return a == added_.end() || index_.InLogExtents(file, page, a->second);
+	//! A log version's: the map of the data backup it starts from, `base` its base's map (that one, or a log version's
+	//! of the same). It must outlive this one, as `index`'s base does. Before the map is shared.
+	void SetDataBackup(const AllocationMap &base) {
+		data_ = base.data_ ? base.data_ : &base;
 	}
+	//! Whether the index may be asked for a copy of the page: false for one no backup of a log version's path carries,
+	//! where that is no fault of theirs. An added file's (AddedFiles) that no log backup carries; and one past the end
+	//! the file had in the data backup (DataEnd), that neither a log backup nor that one's own passes carry: the file
+	//! grew in the log alone. (What a full under a differential holds there is of before the file was shrunk.) Below
+	//! that end the data backup carries every allocation page (E12): one it lacks is an error.
+	bool MayHoldCopy(uint16_t file, uint32_t page) const;
+	//! MayHoldCopy of the PFS page that says whether `page` is in use: false when only the log can.
+	bool HoldsPfsOf(uint16_t file, uint32_t page) const;
+	//! The end of the file's data in pages: its Size, or the end of its last allocated extent when that is later (the
+	//! Size is a lower bound). UINT64_MAX for a file that is not one of the map's, and when
+	//! the end cannot be told.
+	uint64_t DataEnd(uint16_t file) const;
 
 	//! The file's Size in pages as its header records it, or 0 when the file is not one of the map's.
 	//! A lower bound, not the end of the data: a backup can carry allocated extents past it (a header
@@ -120,6 +132,7 @@ private:
 	struct File {
 		uint16_t id = 0;
 		uint32_t size = 0;
+		uint64_t data_end = 0;	// DataEnd, once asked
 		//! Per GAM interval, its extents' bits (1 = free, as the GAM page holds them), read when the
 		//! interval is first asked about; empty until then.
 		std::vector<std::vector<uint8_t>> gam_free;
@@ -136,14 +149,15 @@ private:
 	uint8_t PfsByte(const File &file, uint32_t page) const;
 	//! Whether extent `extent` of `file` is GAM-free: its interval's GAM page read first if needed.
 	bool GamFree(const File &file, uint32_t extent) const;
-	//! The allocation page (file, page), of m_type `type`; FormatError naming `what` otherwise. Empty for an added
-	//! file's page with no copy (MayHoldCopy).
+	//! The allocation page (file, page), of m_type `type`; FormatError naming `what` otherwise. Empty for a
+	//! page no backup should carry (MayHoldCopy).
 	std::vector<uint8_t> ReadPage(uint16_t file, uint32_t page, uint8_t type, const char *what) const;
 
 	const PageIndex &index_;
 	std::vector<LeftOutFile> containers_left_out_;
 	std::map<uint16_t, LeftOutFile> left_out_;	// set before the map is shared
 	const AddedFiles added_;
+	const AllocationMap *data_ = nullptr;  // SetDataBackup
 	//! This map among every one made, so a thread's last answer is never another map's.
 	const uint64_t id_;
 	mutable std::vector<File> files_;  // the GAM intervals are filled in on demand, under lock_

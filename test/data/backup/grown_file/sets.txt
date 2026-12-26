@@ -1,0 +1,7 @@
+gf_full|gf_full.bak
+gf_log1|gf_log1.trn
+gf_log2|gf_log2.trn
+gf_log3|gf_log3.trn
+gf_log4|gf_log4.trn
+gf_diff|gf_diff.bak
+gf_log5|gf_log5.trn

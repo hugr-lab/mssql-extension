@@ -1584,6 +1584,18 @@ it made each of these unreadable:
 (63 MB), changed later in the log, left their table unrecovered at a log version ("changed by the tail with no copy to redo it over"). The log backup
 carries the loaded extents and each file's first one, with its first PFS page; the later PFS pages it does not carry, and the older copies call
 those pages free. `PageStore::FetchForRedo` gives recovery such a page as copied; the log's PFS records decide its allocation.
+Nor does any backup carry that later PFS page of a file that was shorter in the full and grew past it in the log (`grown_file`,
+review of #928): the load's rows were refused so, and every table with an extent that holds such a PFS page once a log
+backup carried the file's grown header ("page 3:8088 is live, and the backup carries no copy of it"). Past the
+end the file had in the data backup (`AllocationMap::DataEnd`: its Size, or its last allocated extent's end) a page has a
+copy only in a log backup's extents or in that backup's own passes (`MayHoldCopy`): an allocation page with none says that
+nothing is in use, and a reader that meets it in an extent passes it by; below that end it is still an error. What a full
+under a differential holds past the differential's end is of before a shrink, and is not asked for. A page the log
+changed whose PFS page is in no backup, and of which the log's PFS records say nothing, still leaves its table unrecovered.
+
+A live file listed as removed (SFIN flag 0x20) under an id used again was looked for and not met (2017, 2022): a file
+added in the same log interval takes another id, the removed one's only after the log backup, which does not list the removed
+file at all; and the server refuses to empty a file with bulk-changed extents before a log backup.
 
 **Compared** with RESTORE, every version and applied to a DuckLake: `added_files` on the four versions, `added_mem` on 2022 and
 2025 (on this Mac the 2017 image's server dies making any memory-optimized table; the lane compares it there). The striped differential was

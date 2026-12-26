@@ -335,7 +335,8 @@ public:
 	//! Fetch for recovery's redo (spec 101 E16). An extent a log backup carries was changed by an operation that logged
 	//! no page of it, and of a file's PFS pages the log backup carries the first alone: past 8,088 pages the older PFS
 	//! copy says nothing of the extent's pages. Such a page is given as copied; whether it is in use at the end the
-	//! log's PFS records tell recovery.
+	//! log's PFS records tell recovery. One whose PFS page is in no backup (AllocationMap::HoldsPfsOf) is Pending, not
+	//! "not live": a page the log changes and says nothing more of is then one recovery lacks, never one passed over.
 	PageState FetchForRedo(uint16_t file, uint32_t page, Page &out) const;
 	//! Read, with a page that is not live a FormatError too, naming `what` (the reader that needed it).
 	void ReadLive(uint16_t file, uint32_t page, Page &out, const char *what) const;
