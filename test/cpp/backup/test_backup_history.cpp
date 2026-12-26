@@ -375,8 +375,8 @@ int main() {
 				   log3 = Log("log3.trn", 23, At(7), 40, 60);
 		auto h = BuildHistory({a, main, b, log1, log2, log3});
 		Check(
-			h.versions.size() == 3 && h.versions[0].parts.empty() && h.versions[1].parts.size() == 2 &&
-				h.versions[1].parts[0].brought &&
+			h.versions.size() == 3 && h.skipped.empty() && h.versions[0].parts.empty() &&
+				h.versions[1].parts.size() == 2 && h.versions[1].parts[0].brought &&
 				PathOf(h, h.versions[1]) == std::vector<std::string>({"log1.trn", "log2.trn"}) &&
 				PathOf(h, h.versions[2]) == std::vector<std::string>({"log1.trn", "log2.trn", "log3.trn"}),
 			"a log version reads each file from its own backup, its path from the log that holds the oldest one's end");
@@ -406,12 +406,14 @@ int main() {
 		// Past a full whose log has a hole: the files' backups, no version of their own there.
 		const auto full = of(Backup("full.bak", BackupKind::Full, 9, At(0), 2), {1, 3, 4}, 1);
 		h = BuildHistory({full, a, main, b, log1, log2, log3});
-		Check(h.versions.size() == 3 && h.backups[h.versions[1].full].paths.front() == "main.bak" &&
-				  h.versions[1].parts.size() == 2 && h.versions[1].IsLog() && h.skipped.size() == 1 &&
-				  !Reason(h, "log1.trn").empty(),
-			  "a log backup past a hole is reached from the files' backups");
-		Check(BuildHistory({full, a, main, log1, log2, log3}).versions.size() == 1,
-			  "not when one of the files has none: no state of the whole database");
+		Check(
+			h.versions.size() == 3 && h.backups[h.versions[1].full].paths.front() == "main.bak" &&
+				h.versions[1].parts.size() == 2 && h.versions[1].IsLog() &&
+				PathOf(h, h.versions[1]) == std::vector<std::string>({"log1.trn", "log2.trn"}) && h.skipped.empty(),
+			"a log backup past a hole is reached from the files' backups, the one before it on its path not left out");
+		h = BuildHistory({full, a, main, log1, log2, log3});
+		Check(h.versions.size() == 1 && !Reason(h, "log1.trn").empty() && !Reason(h, "log3.trn").empty(),
+			  "not when one of the files has none: no state of the whole database, the log backups left out");
 		// A file added before the newest backup of the primary one, with no backup of its own. The path's first log
 		// backup does not list it: all that was written to it is on the path.
 		auto with_new = [](HistoryFamily b, bool present) {

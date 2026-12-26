@@ -393,7 +393,7 @@ The source tables a DuckLake follows, one row each: `status` (`live`; `empty`: m
 yet; `dropped`; `inactive`: gone at the source, its lake table kept), `mode`, `key_columns`, `applied_backup_set`,
 `lagging` and `reason`, `as_read`, `sorting` and `partitioning` as the lake has them now, whoever set them, and
 `history_table` with `history_since`, and `oldest_file_needed`, the oldest backup file needed to go on from the version the
-table holds.
+table holds (`NULL` where that is not known).
 
 ```sql
 FROM mssql_backup_import_status('lake');

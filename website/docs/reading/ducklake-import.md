@@ -439,7 +439,8 @@ A file is deleted only when the lake can go on without it. The lake needs:
 - a log backup that reaches past that full backup's beginning;
 - the full backup of every differential among these;
 - the files the version it holds is read from;
-- the backups that supply the read-only files a partial backup (`READ_WRITE_FILEGROUPS`) among these leaves out. A
+- the backups that supply the files another among these leaves out: a partial backup's (`READ_WRITE_FILEGROUPS`)
+  read-only ones, and those of file and filegroup backups taken at different times, with the log backups they need. A
   partial backup does not count as the last full one: the full backup before it stays until the next whole one. A
   filegroup's backup that is no version by itself is never deleted.
 
@@ -450,7 +451,9 @@ backup taken since.
 
 A table that is behind counts with the version it holds, and so does every import of the same lake, whatever its
 `parent_schema`. The files of a striped backup go together, and a file of several backups goes only when none of them is
-needed. `mssql_backup_import_status` names, for each table, the `oldest_file_needed`.
+needed. `mssql_backup_import_status` names, for each table, the `oldest_file_needed`; `NULL` where the version is read
+from a filegroup's backup that is no version by itself: the lake does not record when that one was taken, and it may be
+older than all the others.
 
 Before a file is deleted it is read again. One that holds a backup the lake has not applied (written over the old one, or
 appended to it), or that cannot be read, is kept, with a warning. A file the lake never applied is not looked at.

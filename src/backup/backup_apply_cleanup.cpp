@@ -218,7 +218,23 @@ std::vector<size_t> ImportedBackups::NeededFrom(size_t held) const {
 std::string ImportedBackups::OldestFileNeeded(const std::string &guid) const {
 	auto at = by_guid_.find(StringUtil::Lower(guid));
 	if (at != by_guid_.end()) {
-		for (const auto i : NeededFrom(at->second)) {
+		const auto needed = NeededFrom(at->second);
+		// A file a needed version reads that is no backup seen (a filegroup's, or its logs before the version's full:
+		// spec 101 E12, E15) may be older than them all, and nothing says when it was written: not known, then.
+		// (A log version's second file may be a stripe's as well as an earlier log backup: not told apart.)
+		std::set<std::string> seen;
+		for (const auto &b : backups_) {
+			seen.insert(b.own.begin(), b.own.end());
+		}
+		for (const auto i : needed) {
+			const auto &b = backups_[i];
+			if (!b.parts.empty() && ((b.kind == "log" && b.own.size() > 1) ||
+									 std::any_of(b.parts.begin(), b.parts.end(),
+												 [&](const std::string &file) { return !seen.count(file); }))) {
+				return std::string();
+			}
+		}
+		for (const auto i : needed) {
 			if (!backups_[i].own.empty()) {
 				return backups_[i].own.front();
 			}

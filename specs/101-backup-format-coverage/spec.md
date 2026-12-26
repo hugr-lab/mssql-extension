@@ -1650,6 +1650,14 @@ accelerated database recovery (2022 and 2025, a filegroup, the primary file and 
 transactions of 14,000 changed rows rolled back between every two, a file added): three versions of six tables, each
 equal to the whole backup's.
 
+**Left, from the review before the PR.** The automatic sweep passes over the files another backup supplies and those with
+a base of their own (E13): a large remote filegroup backup is read by its searches, not as parallel ranges.
+`mssql_backup_cleanup_old_files` keeps for good a log backup that only a file backup needs, a primary file's backup that
+is no version by itself, and a log backup listed with one of these: the import has not seen them as versions, and the
+WARNING gives another reason ("written over the one it held, or appended"). A log backup that a point in time alone goes
+through may still be named as left out. Under accelerated database recovery with BULK_LOGGED, the PFS page a log backup carries may be
+older than a file's own backup: `row_count` may then be a number where it should be NULL; the rows are not affected.
+
 **Not measured:** `RESTORE` of the same sequences (the whole backups stand for it), FILESTREAM containers. A
 memory-optimized filegroup is never backed up without PRIMARY (41347).
 

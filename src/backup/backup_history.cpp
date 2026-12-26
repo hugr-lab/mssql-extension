@@ -746,6 +746,8 @@ static void AddLogVersions(BackupHistory &history, const PartsFinder &finder) {
 	for (auto it = fulls.begin(); it != fulls.end();) {
 		it = it->second ? std::next(it) : fulls.erase(it);
 	}
+	// Those that are no version, each named unless a version's path goes through it.
+	std::vector<std::pair<size_t, HistorySkipped>> left;
 	for (size_t i = 0; i < backups; i++) {
 		const BackupSetHeader set = history.backups[i].set;
 		const std::string path = history.backups[i].Name();
@@ -753,9 +755,9 @@ static void AddLogVersions(BackupHistory &history, const PartsFinder &finder) {
 			continue;
 		}
 		if (set.HasForkPoint()) {
-			history.skipped.push_back({path, "a log backup across the recovery fork point at LSN " +
-												 set.fork_point_lsn.ToDecimal() +
-												 " (a restore): a state across a restore is not read yet"});
+			left.emplace_back(i, HistorySkipped{path, "a log backup across the recovery fork point at LSN " +
+														  set.fork_point_lsn.ToDecimal() +
+														  " (a restore): a state across a restore is not read yet"});
 			continue;
 		}
 		size_t base = HistoryVersion::NONE;
@@ -771,10 +773,11 @@ static void AddLogVersions(BackupHistory &history, const PartsFinder &finder) {
 		}
 		if (base == HistoryVersion::NONE) {
 			if (!AddFromFiles(history, finder, paths, fulls, i)) {
-				history.skipped.push_back({path,
-										   "a log backup no full or differential backup among the files reaches: "
-										   "none of its recovery fork ends at or before its LastLSN " +
-											   set.last_lsn.ToDecimal()});
+				left.emplace_back(i,
+								  HistorySkipped{path,
+												 "a log backup no full or differential backup among the files reaches: "
+												 "none of its recovery fork ends at or before its LastLSN " +
+													 set.last_lsn.ToDecimal()});
 			}
 			continue;
 		}
@@ -785,15 +788,24 @@ static void AddLogVersions(BackupHistory &history, const PartsFinder &finder) {
 		if (!paths.To(i, history.Last(history.versions[base]).set.last_lsn, v.logs)) {
 			if (!AddFromFiles(history, finder, paths, fulls, i)) {
 				const auto &after = history.backups[v.logs.front()];
-				history.skipped.push_back(
-					{path, "a log backup past a hole: no log backup among the files ends at LSN " +
-							   after.set.first_lsn.ToDecimal() + ", where \"" + after.Name() +
-							   "\" begins, and no full or differential backup lies between them"});
+				left.emplace_back(
+					i, HistorySkipped{path, "a log backup past a hole: no log backup among the files ends at LSN " +
+												after.set.first_lsn.ToDecimal() + ", where \"" + after.Name() +
+												"\" begins, and no full or differential backup lies between them"});
 			}
 			continue;
 		}
 		BringParts(history, finder, paths, v, set.last_lsn);
 		history.versions.push_back(std::move(v));
+	}
+	std::set<size_t> used;
+	for (const auto &v : history.versions) {
+		used.insert(v.logs.begin(), v.logs.end());
+	}
+	for (auto &skipped : left) {
+		if (!used.count(skipped.first)) {
+			history.skipped.push_back(std::move(skipped.second));
+		}
 	}
 	if (history.backups.size() > backups) {
 		// Every other backup of the primary data file too: a point in time may lie between two of them (PointAt).

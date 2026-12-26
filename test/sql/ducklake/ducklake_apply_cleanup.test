@@ -540,10 +540,11 @@ SELECT count(*) FROM mssql_backup_cleanup_old_files('parts_lake', cleanup_all :=
 ----
 0
 
+# Not the oldest of those listed: nothing says when pp_old_1 / _2 were taken
 query I
 SELECT DISTINCT parse_filename(oldest_file_needed) FROM mssql_backup_import_status('parts_lake') WHERE status = 'live';
 ----
-cl_pp_full.bak
+NULL
 
 # A whole full after the backup that supplies a needed one (by a change of the registry): that backup stays
 statement ok

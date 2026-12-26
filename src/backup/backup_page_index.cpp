@@ -2110,14 +2110,16 @@ bool SweepWhenWanted(const PageIndex &index, const std::vector<ExtentId> &wanted
 		return false;
 	}
 	if (index.HasParts()) {
-		// Spec 101 E12: the extents of a file another backup supplies are in none of the passes a sweep reads.
+		// Spec 101 E12, E13: the extents of a file another backup supplies are in none of the passes a sweep reads,
+		// those of a file with a base of its own in few of them. None left: no pass is wanted (an empty list would ask
+		// what was read alone).
 		std::vector<ExtentId> own;
 		for (const auto &extent : wanted) {
 			if (!index.Supplied(extent.file)) {
 				own.push_back(extent);
 			}
 		}
-		return sweeper(index, own);
+		return (!own.empty() || wanted.empty()) && sweeper(index, own);
 	}
 	return sweeper(index, wanted);
 }
