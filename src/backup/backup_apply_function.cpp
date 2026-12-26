@@ -3317,7 +3317,7 @@ StepWork PlanStepWork(ApplySession &session, const ApplyBindData &bind, ApplySta
 		const auto history_name_after = LakeTableName(bind.lake, r.lake_schema, m.history_table);
 		HistoryLog history_log(history_name_after, stamp);
 		// A comparison finds the source's changes of the step and what the copy has otherwise, not told apart.
-		// Read in doubt, the lake may hold two rows of a key the history has too.
+		// Loaded in doubt before a key was read once there, the lake may hold two rows of one, as the history does.
 		history_log.second_rows = r.as_read;
 		history_log.compared = m.at_q->as_read ? "'as_read'" : r.as_read ? "'as_read_healed'" : "'reload'";
 		if (m.keep_history) {

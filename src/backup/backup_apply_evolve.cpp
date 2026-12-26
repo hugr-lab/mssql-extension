@@ -503,8 +503,8 @@ std::vector<std::string> FillSql(const LakeTarget &lake, const std::string &sour
 }
 
 //! The live rows of a key after its first, as `l`, to delete whatever the mode: the source holds one of each, so
-//! another writer made them, or a reading in doubt did (D2). The one with the lowest rowid stays: DuckLake keeps a
-//! row's when it changes.
+//! another writer made them, or a load in doubt before a key was read once there (D2). The one with the lowest rowid
+//! stays: DuckLake keeps a row's when it changes.
 std::string SecondRowsOfKey(const std::string &name, const SourceTable &table) {
 	std::string key, order;
 	for (const auto &k : table.key) {
