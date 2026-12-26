@@ -292,6 +292,14 @@ def compare_indexes(c, db, name, arg, texts):
             c.check(where, field, o[field] or None, t[field])
 
 
+def holds_versions(db, arg):
+    """Accelerated database recovery: rows of aborted transactions may lie on the pages, counted by the server."""
+    listed = db.query(f"SELECT 1 AS n FROM mssql_backup_tables({arg}) WHERE table_name = 'persistent_version_store'")
+    if not listed:
+        return False
+    return int(db.query(f"SELECT count(*) AS n FROM mssql_backup_scan({arg}, 'sys', 'persistent_version_store')")[0]["n"]) > 0
+
+
 def compare_set(c, db, name, arg, texts):
     tables = db.query("SELECT schema_name, table_name, object_id::VARCHAR AS object_id, shape, "
                       "partition_count::VARCHAR AS partition_count, row_count::VARCHAR AS row_count, "
@@ -313,6 +321,7 @@ def compare_set(c, db, name, arg, texts):
                      "is_encrypted::VARCHAR AS is_encrypted, definition, reason, is_indexed::VARCHAR AS is_indexed, "
                      f"row_count::VARCHAR AS row_count FROM mssql_backup_views({arg})")
 
+    version_store = holds_versions(db, arg)
     ours = keyed(tables, "schema_name", "table_name")
     theirs = keyed(parse_golden(texts[f"{name}.tables.txt"]), "schema_name", "table_name")
     compare_keys(c, f"{name}: tables", ours, theirs)
@@ -328,6 +337,9 @@ def compare_set(c, db, name, arg, texts):
                 continue
             if field == "row_count" and o["in_memory"] == "true" and o["row_count"] is None:
                 c.skip(f"{where} row_count (a memory-optimized table: its rows not counted in the catalog)")
+                continue
+            if field == "row_count" and o["row_count"] is None and version_store:
+                c.skip(f"{where} row_count (accelerated database recovery: aborted transactions' rows may be on its pages)")
                 continue
             c.check(where, field, o[field], t[field])
         for field in ("created", "modified"):
@@ -375,7 +387,10 @@ def compare_set(c, db, name, arg, texts):
         c.check(where, "is_encrypted", flag(o["is_encrypted"]), t["is_encrypted"])
         if "is_indexed" in t:  # goldens made before task 16f have none
             c.check(where, "is_indexed", flag(o["is_indexed"]), t["is_indexed"])
-            c.check(where, "row_count", o["row_count"], t["row_count"])
+            if version_store and o["row_count"] is None and flag(o["is_indexed"]) == "1":
+                c.skip(f"{where} row_count (accelerated database recovery: aborted transactions' rows may be on its pages)")
+            else:
+                c.check(where, "row_count", o["row_count"], t["row_count"])
         c.check(where, "reason", o["reason"], None)
         if o["definition"] is None:
             c.check(where, "definition", (None, None), (t["definition_length"], t["definition_sha256"]))
@@ -432,11 +447,9 @@ def compare_set(c, db, name, arg, texts):
             c.check(where, "read", n is not None, True)
             c.skip(f"{where} rows (row_count unknown: a negative partition count or a sum past int64)")
             continue
-        if version_store:
-            # Accelerated database recovery: the count kept with a rowset is not put back by a rollback that leaves
-            # its rows on the pages (the server's own sys.partitions says it too), and the scan's is.
+        if version_store and r["table_name"] == "persistent_version_store":
             c.check(where, "read", n is not None, True)
-            c.skip(f"{where} rows (accelerated database recovery: the stored count keeps an aborted transaction's)")
+            c.skip(f"{where} rows (the version store: its stored count is not kept)")
             continue
         c.check(where, "rows", n, r["row_count"])
     # main() requires <set>.modules.txt beside .tables.txt.

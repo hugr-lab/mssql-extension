@@ -243,8 +243,9 @@ def main():
                         help="spec 090 restore mode: read with recovery := true, every table recovered equal to the "
                              "RESTOREd one row for row (a table recovery names unrecoverable is reported, not compared)")
     parser.add_argument("--row-counts-approximate", action="store_true",
-                        help="a listing's row_count that is not the server's is printed, not a difference: accelerated "
-                             "database recovery, whose aborted rows each side counts until its cleaner came by")
+                        help="accelerated database recovery, whose aborted rows the server counts until its cleaner "
+                             "came by: a listing's row_count is compared with the rows read, not with the server's, "
+                             "and may be NULL")
     parser.add_argument("--whole", default="",
                         help="tables (schema.table, comma-separated) the set must compare whole: listed, not skipped, "
                              "no column left out -- a version-gated cell that became unreadable fails, not passes with "
@@ -451,9 +452,15 @@ def main():
                                  "FROM sys.dm_db_column_store_row_group_physical_stats "
                                  f"WHERE object_id = OBJECT_ID(N'{object_name}') AND index_id = 1 AND state IN (1, 2, 3)")
                 ok, counted = session.query(f"SELECT n FROM mssql_scan('srv', {sql_string(count_sql)})")
-                if ok and t["row_count"] is not None and args.row_counts_approximate:
-                    if int(counted[0]["n"]) != int(t["row_count"]):
-                        print(f"  note    {where}: row_count {t['row_count']} here, {counted[0]['n']} on the server")
+                if ok and args.row_counts_approximate:
+                    # A heap's count the server's cleaner left wrong for good is the server's own (spec 090).
+                    kept = t["shape"] == "heap" and t["row_count"] is not None and int(t["row_count"]) == int(counted[0]["n"])
+                    if t["row_count"] is not None and int(t["row_count"]) != backup_rows and not kept:
+                        status = "DIFF"
+                        failures.append(f"{where}: row_count {t['row_count']}, {backup_rows} rows read")
+                    elif t["row_count"] is None:
+                        print(f"  note    {where}: row_count NULL here, {backup_rows} rows read, "
+                              f"{counted[0]['n']} on the server")
                 elif not ok or t["row_count"] is None or int(counted[0]["n"]) != int(t["row_count"]):
                     status = "DIFF"
                     failures.append(f"{where}: row_count {t['row_count']} here, "

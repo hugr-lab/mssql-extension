@@ -156,3 +156,39 @@ query II
 SELECT count(*), count(*) FILTER (v <> 1 OR s IS DISTINCT FROM first_s(id)) FROM bd.dbo.a_key_page;
 ----
 1500	0
+
+# row_count: NULL for a table whose pages hold rows of the aborted transactions, which the catalog's count may have
+# (1445 of a_heap's 1500) or not; the rows of one that has none, as one a rolled-back ALTER TABLE left alone. The same
+# through a differential under recovery
+query TII
+SELECT table_name, f.row_count, d.row_count
+FROM mssql_backup_tables('test/data/backup/adr/adr_full.bak') f
+JOIN mssql_backup_tables('test/data/backup/adr/adr_full.bak', diff := 'test/data/backup/adr/adr_diff.bak', recovery := true) d USING (schema_name, table_name)
+WHERE table_name IN ('a_heap', 'a_heap_row', 'a_key_page', 'a_twice', 'd_add', 'd_rebuild', 'd_trunc') ORDER BY 1;
+----
+a_heap	NULL	NULL
+a_heap_row	NULL	NULL
+a_key_page	NULL	NULL
+a_twice	NULL	NULL
+d_add	1500	1500
+d_rebuild	1500	1500
+d_trunc	1500	1500
+
+# Log versions, their pages the log's (adr_on): 1 before the rollbacks, 3 with their rows on the pages, 4 after the
+# server's version cleaner took them off
+foreach v 1 3 4
+
+query I
+SELECT string_agg(table_name || ' ' || coalesce(row_count::VARCHAR, 'NULL'), ', ' ORDER BY table_name)
+       = CASE {v} WHEN 1 THEN 'h 1200, u 1200, w 6000' WHEN 3 THEN 'h NULL, u NULL, w 6000' ELSE 'h 1029, u 1200, w 6000' END
+FROM mssql_backup_tables(['test/data/backup/adr_on/ao_full.bak', 'test/data/backup/adr_on/ao_log1.trn', 'test/data/backup/adr_on/ao_log2.trn', 'test/data/backup/adr_on/ao_log3.trn', 'test/data/backup/adr_on/ao_log4.trn'], version := {v}, recovery := true)
+WHERE table_name IN ('h', 'u', 'w');
+----
+true
+
+endloop
+
+query I
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/adr_on/ao_full.bak', 'test/data/backup/adr_on/ao_log1.trn', 'test/data/backup/adr_on/ao_log2.trn', 'test/data/backup/adr_on/ao_log3.trn', 'test/data/backup/adr_on/ao_log4.trn'], 'dbo', 'h', version := 4, recovery := true);
+----
+1029

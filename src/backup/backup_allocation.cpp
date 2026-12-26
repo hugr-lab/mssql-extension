@@ -21,6 +21,7 @@ namespace backup {
 static constexpr uint32_t PFS_INTERVAL = 8088;
 static constexpr size_t PFS_BYTES_AT = 100;
 static constexpr uint8_t PFS_ALLOCATED = 0x40;
+static constexpr uint8_t PFS_HAS_VERSIONS = 0x80;
 static constexpr uint16_t BOOT_FILE = 1;
 static constexpr uint32_t BOOT_PAGE = 9;
 static constexpr size_t PFS_CACHE_PAGES = 64;
@@ -263,6 +264,12 @@ bool AllocationMap::IsLive(uint16_t file, uint32_t page) const {
 		return index_.LocateOwn(file, page, location, true);
 	}
 	return ExtentAllocated(file, page) && (PfsByte(*f, page) & PFS_ALLOCATED) != 0;
+}
+
+bool AllocationMap::HoldsVersions(uint16_t file, uint32_t page) const {
+	constexpr uint8_t BOTH = PFS_ALLOCATED | PFS_HAS_VERSIONS;
+	auto f = Find(file);
+	return f && !IsAllocationPage(file, page) && ExtentAllocated(file, page) && (PfsByte(*f, page) & BOTH) == BOTH;
 }
 
 size_t AllocationMap::MemoryBytes() const {

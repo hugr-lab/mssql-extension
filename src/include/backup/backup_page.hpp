@@ -388,6 +388,11 @@ public:
 	const UndoneTransactions *Undone() const {
 		return undone_;
 	}
+	//! Whether page `file`:`page` as copied may hold row versions (AllocationMap::HoldsVersions): not to be asked of a
+	//! page recovery rebuilt, whose own records say.
+	bool CopyHoldsVersions(uint16_t file, uint32_t page) const {
+		return allocation_.HoldsVersions(file, page);
+	}
 	//! A row read as its page has it because its version was not found, or every row so because the aborted
 	//! transactions are not known: the first reason is kept, for the reader to say. Thread-safe.
 	void NoteUnresolved(const std::string &why) const;

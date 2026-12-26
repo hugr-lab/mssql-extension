@@ -113,6 +113,10 @@ public:
 	//! nothing allocated past the end of the data (measured on the lane's 2017-2025 sets of the samples' database, in
 	//! R2).
 	bool ExtentAllocated(uint16_t file, uint32_t page) const;
+	//! Accelerated database recovery: whether the PFS byte of live page `page` says it may hold row versions (0x80,
+	//! dm_db_page_info's PFS_HAS_VERSIONS). The server's version cleaner takes the bit off with the aborted
+	//! transactions' rows; a load that committed sets it too.
+	bool HoldsVersions(uint16_t file, uint32_t page) const;
 
 	size_t MemoryBytes() const;
 

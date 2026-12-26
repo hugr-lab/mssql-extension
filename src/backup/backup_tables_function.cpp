@@ -236,6 +236,13 @@ std::vector<Column> ViewColumns() {
 			{"scan_reason", LogicalType::VARCHAR}};
 }
 
+//! Where column `name` is among `columns`; their number when it is not.
+idx_t ColumnAt(const std::vector<Column> &columns, const std::string &name) {
+	return static_cast<idx_t>(
+		std::find_if(columns.begin(), columns.end(), [&name](const Column &c) { return name == c.name; }) -
+		columns.begin());
+}
+
 Value Text(const std::string &s) {
 	return Value(s);
 }
@@ -985,6 +992,10 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 			state->wants_tail = state->wants_tail || name == "fuzzy_status" || name == "open_transactions" ||
 								name == "stale_transactions" || name == "raw_status";
 		}
+	} else if (data.listing == Listing::Views) {
+		const column_t row_count = ColumnAt(ViewColumns(), "row_count");
+		state->wants_rows =
+			std::find(state->column_ids.begin(), state->column_ids.end(), row_count) != state->column_ids.end();
 	}
 	return std::move(state);
 }
@@ -1118,20 +1129,20 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 		if (data.listing == Listing::Tables && state.wants_rows) {
 			// Spec 090 (row counts): under recovery a recovered table's rows as RESTORE counts them; without it the
 			// catalog's, but a clustered columnstore's whose delete bitmap has to be read for them.
-			static const idx_t ROW_COUNT = [] {
-				const auto columns = TableColumns();
-				for (idx_t i = 0; i < columns.size(); i++) {
-					if (std::string(columns[i].name) == "row_count") {
-						return i;
-					}
-				}
-				return static_cast<idx_t>(columns.size());
-			}();
+			static const idx_t ROW_COUNT = ColumnAt(TableColumns(), "row_count");
 			int64_t rows = 0;
 			bool exact = true;
 			const CatalogTable &t = model.tables[state.next];
 			try {
-				if (ROW_COUNT < row.size() && state.stage) {
+				const VersionedCount versioned =
+					ROW_COUNT < row.size() && !t.memory_optimized
+						? CountVersioned(context, state.catalog->opened, state.stage, *state.catalog->pages->store,
+										 *state.catalog->tables, t, rows)
+						: VersionedCount::Catalog;
+				if (versioned != VersionedCount::Catalog) {
+					row[ROW_COUNT] =
+						versioned == VersionedCount::Counted ? Value::BIGINT(rows) : Value(LogicalType::BIGINT);
+				} else if (ROW_COUNT < row.size() && state.stage) {
 					if (RecoveredRowCount(context, state.catalog->opened, state.stage, t, rows, exact)) {
 						row[ROW_COUNT] = exact ? Value::BIGINT(rows) : Value(LogicalType::BIGINT);
 					} else if (t.row_count_known && !t.row_count_exact &&
@@ -1151,6 +1162,16 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 				// and throws, above.)
 				DUCKDB_LOG_WARNING(context, "%s: the rows of %s.%s are not counted: %s", FunctionName(data.listing),
 								   t.schema_name, t.name, e.what());
+				row[ROW_COUNT] = Value(LogicalType::BIGINT);
+			}
+		} else if (data.listing == Listing::Views && state.wants_rows) {
+			// An indexed view's rows are kept as a table's are: aborted transactions' among them.
+			const CatalogView &v = model.views[state.next];
+			const CatalogTable *stored = v.indexed ? model.FindIndexedView(v.schema_name, v.name) : nullptr;
+			int64_t rows = 0;
+			if (stored && CountVersioned(context, state.catalog->opened, state.stage, *state.catalog->pages->store,
+										 *state.catalog->tables, *stored, rows) == VersionedCount::Unknown) {
+				static const idx_t ROW_COUNT = ColumnAt(ViewColumns(), "row_count");
 				row[ROW_COUNT] = Value(LogicalType::BIGINT);
 			}
 		}
