@@ -1168,11 +1168,21 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 			// An indexed view's rows are kept as a table's are: aborted transactions' among them.
 			const CatalogView &v = model.views[state.next];
 			const CatalogTable *stored = v.indexed ? model.FindIndexedView(v.schema_name, v.name) : nullptr;
+			static const idx_t VIEW_ROW_COUNT = ColumnAt(ViewColumns(), "row_count");
 			int64_t rows = 0;
-			if (stored && CountVersioned(context, state.catalog->opened, state.stage, *state.catalog->pages->store,
-										 *state.catalog->tables, *stored, rows) == VersionedCount::Unknown) {
-				static const idx_t ROW_COUNT = ColumnAt(ViewColumns(), "row_count");
-				row[ROW_COUNT] = Value(LogicalType::BIGINT);
+			try {
+				// Its index is always clustered rowstore, so a count of its own (Counted, a columnstore's) never comes.
+				if (stored && CountVersioned(context, state.catalog->opened, state.stage, *state.catalog->pages->store,
+											 *state.catalog->tables, *stored, rows) == VersionedCount::Unknown) {
+					row[VIEW_ROW_COUNT] = Value(LogicalType::BIGINT);
+				}
+			} catch (FileChangedError &e) {
+				throw InvalidInputException("%s: %s", FunctionName(data.listing), e.what());
+			} catch (FormatError &e) {
+				// As a table's: a page its recovery needs cannot be read.
+				DUCKDB_LOG_WARNING(context, "%s: the rows of %s.%s are not counted: %s", FunctionName(data.listing),
+								   v.schema_name, v.name, e.what());
+				row[VIEW_ROW_COUNT] = Value(LogicalType::BIGINT);
 			}
 		}
 		EmitRow(output, count, state.column_ids, row);

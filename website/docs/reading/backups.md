@@ -756,9 +756,11 @@ table, also where ADR was turned on or off between two backups of the chain.
 `row_count` is the catalog's count there, and that one is not always right: a rollback leaves it wrong until the
 server's version cleaner has run, and in a heap the cleaner itself can leave it wrong for good (measured on 2022: 1,364
 for 2,000 rows, `sys.partitions.rows` the same). A table with rows of aborted transactions on its pages has `row_count`
-NULL, an indexed view's too; a clustered columnstore's rows are counted instead. One whose last load or rebuild was
-shortly before the backup, of more than 64 pages (0.5 MB), can be NULL without having any, when some transaction of the
-database was aborted. `SELECT count(*)` is exact.
+NULL, an indexed view's too; a clustered columnstore's rows are counted instead. One of more than 64 pages (0.5 MB)
+loaded or rebuilt shortly before the backup (a log version's: the data backup it starts from) can be NULL without having
+any, when a transaction whose rows were left so was aborted: until the version cleaner has passed, which it had within a
+minute on 2022 and 2025 (20 tables just loaded: all NULL in a backup taken at once, none a minute later).
+`SELECT count(*)` is exact.
 
 A table recovery does not cover -- an internal table (an XML index's nodes, Query Store's), a clustered columnstore whose delete bitmap the tail changed -- is read as the
 backup copied it, in the copy's schema (an attached backup's entry describes it so), which is exact when the tail did
