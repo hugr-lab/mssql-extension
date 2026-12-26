@@ -132,8 +132,8 @@ costs. It is for buffers, never for a value or a row.
 - **D1 -- one allocator in the process.** At load, once, the extension points its `Allocator::DefaultAllocatorReference()`
   at `DBConfig::default_allocator`, as duckdb-acl's `OneAllocator` does. The former one is kept alive, since what it gave
   out is freed through it: leaked on purpose, so that no static destroyed later frees through a dead object. The switch is
-  the first thing the load function does, under `std::call_once`. A build linked into DuckDB has one already, and nothing
-  happens. This closes gap 2 for every `DataChunk` and `Vector`, ours and those DuckDB's code makes inside the extension.
+  the first thing the loadable's entry point does, under `std::call_once`. It is not in the load code the two builds share:
+  one linked into DuckDB has the process's allocator already and must not change it. This closes gap 2 for every `DataChunk` and `Vector`, ours and those DuckDB's code makes inside the extension.
   It does not count them.
 - **D2 -- a buffer is allocated by `BufferAllocator`.** `mssql::WireBuffer`, a name for the vector above in one header,
   replaces the `std::vector` of each holder below, **and its reservation goes**: the same bytes must not be counted twice.
@@ -191,6 +191,11 @@ costs. It is for buffers, never for a value or a row.
 - **D7 -- chunks that can hold long values.** Our `DataChunk`s over `Allocator::Get` / `DefaultAllocator` (about 25 places)
   keep their string heaps outside the pool. Those that take a user's values are initialized with
   `BufferAllocator::Get(context)`, as DuckDB's pipeline does; those of fixed-width keys stay.
+  - **The TDS paths' four in PR 1; the backup reader's in PR 5, with its reservations** (found while building PR 1). Its
+    reservations cover part of these bytes already ("staged and then cast: twice", `2 * values` for a columnstore), so
+    moved alone they would be counted twice.
+  - A chunk that is kept is sized to its rows: `INSERT … RETURNING` keeps one per batch until the statement ends, and a
+    batch of five columns is 200 rows, not a vector's 2048.
 - **D8 -- the backup reader.**
   - The read-ahead windows leave `thread_local` for the opened statement, a set per task, from `BufferAllocator`. A
     `thread_local` cannot hold an instance's allocator: it outlives the instance.
@@ -227,11 +232,14 @@ costs. It is for buffers, never for a value or a row.
 ## Tasks
 
 1. **Linux:** done, above. Repeated after each PR, the loadable build in a stock DuckDB.
-2. **PR 1:** D1, D7.
+2. **PR 1:** D1, D7 for the TDS paths' chunks.
 3. **PR 2:** D6.
-4. **PR 3, the read buffers:** D3, D4.
+4. **PR 3, the read buffers:** D3, D4. **And wide values in a scan materialised in a transaction** (the owner, 2026-12-26):
+   64 values of 1 MB run out of memory, under `memory_limit = '128MB'` too, where the collection should spill; it was so
+   before this spec. To be verified first; what the code suggests is that `ColumnDataCollection::Append` fills its chunks
+   up to 2048 rows whatever the size of ours, and holds a chunk's blocks pinned while it does.
 5. **PR 4, the write buffers:** D5, D9's W1 to W3.
-6. **PR 5, the backup reader:** D8.
+6. **PR 5, the backup reader:** D8, and D7 for its chunks.
 7. **PR 6, the metadata cache evicted:** D6b, its design agreed first.
 8. W4, if measured worth it.
 
