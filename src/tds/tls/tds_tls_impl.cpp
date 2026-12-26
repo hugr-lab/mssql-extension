@@ -98,6 +98,10 @@ struct TlsImplContext {
 	//! before leaves EAGAIN there, which Receive read as one more timeout and
 	//! the caller waited forever (issue #456).
 	bool peer_eof = false;
+	//! The SO_RCVTIMEO the socket was last given, in ms; -1 for none yet. A scan reads every packet with
+	//! the same timeout, and setting it again each time was 8-9% of a read's CPU (profiled 2026-12-24).
+	//! Nothing else sets the option on this socket; a new socket (WrapSocket) and Close forget it.
+	int socket_recv_timeout_ms = -1;
 
 	// Spec 074: the certificate policy Initialize() was given, and the name the
 	// certificate is matched against (resolved in WrapSocket, kept for messages).
@@ -789,6 +793,7 @@ bool TlsImpl::WrapSocket(int socket_fd, const std::string &hostname) {
 	}
 
 	ctx_->socket_fd = socket_fd;
+	ctx_->socket_recv_timeout_ms = -1;
 
 	// The SNI FIRST: it reads the option's own value from expected_host, which the verification step
 	// then overwrites with the name it settled on.
@@ -1091,16 +1096,20 @@ ssize_t TlsImpl::ReceiveOnce(uint8_t *buffer, size_t max_length, int timeout_ms,
 	// because poll() may return "ready" for TLS protocol data while the actual
 	// application-level response has not yet arrived, causing SSL_read() to
 	// block indefinitely.
-	if (timeout_ms > 0) {
+	// Only when it differs from what the socket already has: the option stays set, and a scan's reads
+	// all ask for the same one. A call that failed is not remembered, so the next read tries again.
+	if (timeout_ms > 0 && timeout_ms != ctx_->socket_recv_timeout_ms) {
 #ifdef _WIN32
 		DWORD tv = static_cast<DWORD>(timeout_ms);
-		setsockopt(ctx_->socket_fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
+		const int set =
+			setsockopt(ctx_->socket_fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
 #else
 		struct timeval tv;
 		tv.tv_sec = timeout_ms / 1000;
 		tv.tv_usec = (timeout_ms % 1000) * 1000;
-		setsockopt(ctx_->socket_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		const int set = setsockopt(ctx_->socket_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 #endif
+		ctx_->socket_recv_timeout_ms = set == 0 ? timeout_ms : -1;
 	}
 
 	ClearOpenSSLErrors();
@@ -1201,6 +1210,7 @@ void TlsImpl::Close() {
 	ctx_->initialized = false;
 	ctx_->handshake_complete = false;
 	ctx_->socket_fd = -1;
+	ctx_->socket_recv_timeout_ms = -1;
 	ctx_->peer_eof = false;
 	ctx_->last_error.clear();
 	ctx_->last_error_code = 0;
