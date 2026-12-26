@@ -330,7 +330,13 @@ void CTASExecutionState::RunDDL(ClientContext &context, const string &sql) {
 	// mssql_ctas_drop_on_failure is the undo (see ExecuteBCPInsert). In single-
 	// connection mode the catalog runs it on the transaction's pinned connection
 	// instead, as it does any catalog DDL there (issue #419).
-	catalog->ExecuteDDL(context, sql, single_connection);
+	try {
+		catalog->ExecuteDDL(context, sql, single_connection);
+	} catch (...) {
+		NoteTableChanged(context);	// the server may have run it: a connection lost before its answer
+		throw;
+	}
+	NoteTableChanged(context);
 }
 
 bool CTASExecutionState::ProbeExists(ClientContext &context, const tds::Request &sql, const char *what) {
@@ -427,6 +433,8 @@ void CTASExecutionState::AttemptCleanup(ClientContext &context) {
 	// is never reached on the pinned connection: single-connection mode sets
 	// drop_on_failure = false, ROLLBACK being the undo.)
 	AttemptCleanupNoContext();
+	// Not in the context-free one: the destructor runs it, and the catalog may be gone by then.
+	InvalidateCache();
 }
 
 void CTASExecutionState::AttemptCleanupNoContext() noexcept {
@@ -502,6 +510,13 @@ void CTASExecutionState::InvalidateCache() {
 		// Only invalidate the specific schema's table list, not the entire cache
 		catalog->InvalidateSchemaTableSet(target.schema_name);
 		DebugLog(2, "Catalog cache invalidated for schema '%s'", target.schema_name.c_str());
+	}
+}
+
+void CTASExecutionState::NoteTableChanged(ClientContext &context) {
+	InvalidateCache();
+	if (catalog) {
+		catalog->NoteTransactionChange(context, target.schema_name);
 	}
 }
 

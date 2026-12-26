@@ -40,20 +40,39 @@ SELECT count(*) FROM duckdb_tables() WHERE database_name = 'cex' AND schema_name
 statement ok
 SELECT mssql_exec('cex', 'CREATE VIEW dbo.CtasExistView AS SELECT 1 AS v');
 
-# A view holds the name: TableExists says so. IF NOT EXISTS skips...
-statement ok
-CREATE TABLE IF NOT EXISTS cex.dbo.CtasExistView AS SELECT 2 AS v;
-
-query I
-SELECT * FROM mssql_scan('cex', 'SELECT v FROM dbo.CtasExistView');
-----
-1
-
-# ...and a plain CTAS is refused by the extension's own check, not the server.
+# A plain CTAS is refused by the extension's own check, not the server...
 statement error
 CREATE TABLE cex.dbo.CtasExistView AS SELECT 2 AS v;
 ----
 CTAS failed: table
+
+# ...and the catalog knows the view from then on.
+query I
+SELECT v FROM cex.dbo.CtasExistView;
+----
+1
+
+# Another one, for IF NOT EXISTS.
+statement ok
+SELECT mssql_exec('cex', 'DROP VIEW dbo.CtasExistView');
+
+statement ok
+SELECT mssql_invalidate_cache('cex');
+
+statement ok
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'cex' AND schema_name = 'dbo';
+
+statement ok
+SELECT mssql_exec('cex', 'CREATE VIEW dbo.CtasExistView AS SELECT 1 AS v');
+
+# A view holds the name: TableExists says so. IF NOT EXISTS skips, and the catalog knows the view.
+statement ok
+CREATE TABLE IF NOT EXISTS cex.dbo.CtasExistView AS SELECT 2 AS v;
+
+query I
+SELECT v FROM cex.dbo.CtasExistView;
+----
+1
 
 # A name with ] and . is found through QUOTENAME.
 statement ok

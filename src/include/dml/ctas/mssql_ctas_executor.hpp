@@ -214,8 +214,11 @@ struct CTASExecutionState {
 	//! than `catalog`, which may already be gone.
 	void AttemptCleanupNoContext() noexcept;
 
-	// Invalidate catalog cache after successful DDL
+	// Forget the schema's names and tables in the shared cache
 	void InvalidateCache();
+	//! After each DDL statement, not only once the CTAS has succeeded: a load that fails leaves the table there, and
+	//! its name, looked up when the statement was planned, was kept as absent.
+	void NoteTableChanged(ClientContext &context);
 
 	// Log observability metrics
 	void LogMetrics() const;
