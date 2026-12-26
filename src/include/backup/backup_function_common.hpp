@@ -158,14 +158,34 @@ std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &ope
 //! unless its own recovery gives a unit up, or the copy describes it otherwise, #813) only the recovery says (review of
 //! #743).
 bool RecoveryStatusIsSet(const RecoveredBackup &stage, const CatalogTable &t);
-//! Spec 090 (row counts): a rowstore table's rows as RESTORE ... WITH RECOVERY counts them (sys.partitions), into
-//! `rows`: each in-row rowset's count as the log last set it (the final catalog's rcrows, `t.row_count`), the rows a
-//! LOP_HOBT_DELTA logged after that, and the rows the table's records inserted and deleted after it, undone ones taken
-//! back -- `t` recovered alone to count them (RecoveredTableOf). False when recovery does not make it exact (its
-//! status not "recovered"), for a clustered columnstore (its rowgroups count it), or when its count is not known: the
-//! catalog's count then stands.
+//! Spec 090 (row counts): a table's rows as RESTORE ... WITH RECOVERY counts them (sys.partitions; a clustered
+//! columnstore's live rows), into `rows`: each in-row rowset's count as the log last set it (the final catalog's
+//! rcrows, `t.row_count`), the rows a LOP_HOBT_DELTA logged after that, and the rows the table's records inserted and
+//! deleted after it, undone ones taken back -- `t` recovered alone to count them (RecoveredTableOf). A clustered
+//! columnstore's: its rowgroups' count, the rows its OPEN / CLOSED delta stores gained since, less those its delete
+//! bitmaps did; a bitmap that may have replaced rowgroups' tuples too (CatalogRowgroup::Replaced) read recovered
+//! (LiveDeletedRows), `exact` false when it cannot be. Under
+//! accelerated database recovery the counts are the server's own, aborted transactions' rows among them. False when
+//! recovery does not cover the table (its status not "recovered"), or when its count is not known: the catalog's count
+//! then stands. A sum below 0, a rowstore's too, is no count: `exact` false. A FormatError when a page the table's
+//! recovery needs cannot be read (LiveDeletedRowsUnderRecovery too): the listing gives no count then, and a
+//! WARNING.
 bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,
-					   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, int64_t &rows);
+					   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, int64_t &rows,
+					   bool &exact);
+//! The tuples of clustered columnstore `t`'s live compressed rowgroups in the delete bitmaps of its partitions with
+//! replaced rowgroups (CatalogTable::row_count_exact), counted from the bitmaps' records in `store`, into `deleted`.
+//! Without recovery approximate for a backup taken under writes, as every count then (DeleteBitmap::ForEach). False
+//! when a page of one cannot be read; a file that changed is thrown (FileChangedError). A tuple past its rowgroup's
+//! rows is not counted: it deletes nothing (RowgroupReader).
+bool LiveDeletedRows(const PageStore &store, const BootstrapTables &tables, const CatalogTable &t, int64_t &deleted);
+//! LiveDeletedRows under recovery where RecoveredRowCount gives no count and the catalog's stands (the review of #922):
+//! `t`'s own recovered pages where recovery covers it, else its pages as the backup copied them, read over `stage`:
+//! approximate then for a backup taken under writes, as without recovery.
+//! False too for a table of a log version that recovery does not cover: its copy is its base's, of another time.
+bool LiveDeletedRowsUnderRecovery(ClientContext &context, const OpenedForStatement &opened,
+								  const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t,
+								  int64_t &deleted);
 //! The status, in the backup whose log tail is `tail` and pages `pages`, of the table whose rows are in
 //! `units` (BaseUnitsOf the table: a user table's or a system one's, all described by the model), acted
 //! on as `mode` says: one that is not consistent gets one WARNING in duckdb_logs (warn) or is refused by

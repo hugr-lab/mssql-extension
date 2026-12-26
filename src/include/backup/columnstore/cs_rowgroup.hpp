@@ -59,6 +59,11 @@ public:
 	//! tuple below 0.
 	static DeleteBitmap Read(const PageStore &store, const BootstrapTables &tables, int32_t object_id,
 							 uint64_t rowset_id, const std::string &what, const PageReader &read_page = nullptr);
+	//! Its records one by one, none held: (rowgroup, tuple), in its pages' order, one twice where
+	//! a page split while the backup copied it (Read keeps it once). As Read otherwise.
+	static void ForEach(const PageStore &store, const BootstrapTables &tables, int32_t object_id, uint64_t rowset_id,
+						const std::string &what, const PageReader &read_page,
+						const std::function<void(int32_t rowgroup, uint32_t tuple)> &tuple_of);
 	//! The deleted tuples of rowgroup `rowgroup`, ascending, each once.
 	const std::vector<uint32_t> &Of(int32_t rowgroup) const;
 	size_t Count() const {

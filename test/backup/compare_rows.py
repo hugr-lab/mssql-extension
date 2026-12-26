@@ -439,12 +439,17 @@ def main():
             if in_memory and t["row_count"] is not None:
                 status = "DIFF"
                 failures.append(f"{where}: row_count {t['row_count']}, where a memory-optimized table's is not known")
-            if args.recovery and t["shape"] != "columnstore" and not in_memory:
+            if args.recovery and not in_memory:
                 # Spec 090 (row counts): under recovery the listing's row_count is RESTORE's (sys.partitions), the
                 # count the log last set plus the rows changed after it -- not the catalog's as copied.
                 object_name = (tsql_ident(schema) + "." + tsql_ident(table)).replace("'", "''")
                 count_sql = ("SELECT CAST(COALESCE(SUM(row_count), 0) AS bigint) AS n FROM sys.dm_db_partition_stats "
                              f"WHERE object_id = OBJECT_ID(N'{object_name}') AND index_id IN (0, 1)")
+                if t["shape"] == "columnstore":
+                    # A REORGANIZE's tombstones are in dm_db_partition_stats (up to 2022): its live rowgroups instead.
+                    count_sql = ("SELECT CAST(COALESCE(SUM(total_rows - COALESCE(deleted_rows, 0)), 0) AS bigint) AS n "
+                                 "FROM sys.dm_db_column_store_row_group_physical_stats "
+                                 f"WHERE object_id = OBJECT_ID(N'{object_name}') AND index_id = 1 AND state IN (1, 2, 3)")
                 ok, counted = session.query(f"SELECT n FROM mssql_scan('srv', {sql_string(count_sql)})")
                 if ok and t["row_count"] is not None and args.row_counts_approximate:
                     if int(counted[0]["n"]) != int(t["row_count"]):
@@ -452,7 +457,7 @@ def main():
                 elif not ok or t["row_count"] is None or int(counted[0]["n"]) != int(t["row_count"]):
                     status = "DIFF"
                     failures.append(f"{where}: row_count {t['row_count']} here, "
-                                    f"{counted[0]['n'] if ok else counted} on the server (sys.dm_db_partition_stats)")
+                                    f"{counted[0]['n'] if ok else counted} on the server")
             # _mssql_rid (D8): one per row; a heap row's is 0x00 ‖ its %%physloc%% (its original place:
             # the server answers a forwarded row's stub, E1§3).
             ok, rid = session.query(f"SELECT count(DISTINCT _mssql_rid) AS rids FROM {scan}")

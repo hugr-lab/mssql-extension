@@ -157,3 +157,130 @@ endloop
 
 statement ok
 DETACH br
+
+# Clustered columnstores: rows inserted into a delta store there was (cs_delta) and one made in the tail (cs_new_delta),
+# deleted through a delete bitmap (cs_bitmap, cs_bitmap_split), after the count the log last set. The catalog as copied
+# gives cs_delta 2000, cs_new_delta 5000, cs_bitmap 5000, cs_bitmap_split 11988. sys.partitions is no measure of such a table (a REORGANIZE's tombstones count there
+# up to 2022): compare_rows.py takes the live rowgroups' rows less the deleted ones.
+statement ok
+ATTACH 'test/data/backup/columnstore_window/columnstore_window_full.bak' AS cw (TYPE mssql_backup, recovery true);
+
+query TI
+SELECT table_name, row_count FROM cw.tables() WHERE type = 'U' AND shape = 'columnstore' ORDER BY 1;
+----
+cs_bitmap	4900
+cs_bitmap_split	8988
+cs_bulk	110000
+cs_delta	2250
+cs_new_delta	5100
+cs_open	2000
+cs_open_bulk	0
+cs_reorg	5000
+cs_reorg_big	60000
+cs_static	5100
+
+foreach t cs_bitmap cs_bitmap_split cs_bulk cs_delta cs_new_delta cs_open cs_open_bulk cs_reorg cs_reorg_big cs_static
+
+query I
+SELECT (SELECT count(*) FROM cw.dbo.{t}) = (SELECT row_count FROM cw.tables() WHERE table_name = '{t}');
+----
+true
+
+endloop
+
+statement ok
+DETACH cw
+
+# At the chain's last versions: a delta store open across log backups, a delete bitmap's rows, some of them deleted by a
+# transaction open at one (c13).
+statement ok
+ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS ch (TYPE mssql_backup, history true, recovery true);
+
+foreach t cci cci_bm cci_ds
+
+foreach v 17 18 19 20 21
+
+query I
+SELECT (SELECT count(*) FROM ch.dbo.{t} AT (VERSION => {v})) = (SELECT row_count FROM ch.tables(version := {v}) WHERE table_name = '{t}');
+----
+true
+
+endloop
+
+endloop
+
+statement ok
+DETACH ch
+
+# Two rowgroups merged into a third: their deleted rows are in the delete bitmap until the server drops the tombstones,
+# so the listing counts the live rowgroups' tuples in it (LiveDeletedRows), as copied and under recovery; a scan is
+# planned with an estimate, the live rowgroups' rows.
+query III
+SELECT (SELECT row_count FROM mssql_backup_tables('test/data/backup/moves/moves_full.bak', diff := 'test/data/backup/moves/moves_diff.bak') WHERE table_name = 'n_merge'),
+       (SELECT row_count FROM mssql_backup_tables('test/data/backup/moves/moves_full.bak', diff := 'test/data/backup/moves/moves_diff.bak', recovery := true) WHERE table_name = 'n_merge'),
+       (SELECT count(*) FROM mssql_backup_scan('test/data/backup/moves/moves_full.bak', 'dbo', 'n_merge', diff := 'test/data/backup/moves/moves_diff.bak'));
+----
+1333	1333	1333
+
+query II
+EXPLAIN SELECT id FROM mssql_backup_scan('test/data/backup/moves/moves_full.bak', 'dbo', 'n_merge', diff := 'test/data/backup/moves/moves_diff.bak');
+----
+physical_plan	<REGEX>:.*1,?333 rows.*
+
+# chain_tombstones (SQL Server 2017; the review of #922): rowgroups merged by a REORGANIZE, at version 2 their tombstones
+# there, at version 3 dropped. t_live: the bitmap holds a live rowgroup's 10 tuples and none of the replaced ones'. t_both:
+# 400 of a replaced rowgroup's, 7 of a live one's. t_neg: at version 3 the count of its bitmap the log last set, 1000, is
+# above the 500 rows left (the deletes of those tuples logged after it), so the catalog's sum is below 0.
+statement ok
+ATTACH 'test/data/backup/chain_tombstones/ct_*.[bt][ar][kn]' AS ct (TYPE mssql_backup, history true, recovery true);
+
+foreach v 1 2 3 4
+
+foreach t t_live t_both t_neg
+
+query I
+SELECT (SELECT count(*) FROM ct.dbo.{t} AT (VERSION => {v})) = (SELECT row_count FROM ct.tables(version := {v}) WHERE table_name = '{t}');
+----
+true
+
+endloop
+
+endloop
+
+query TI
+SELECT table_name, row_count FROM ct.tables(version := 2) WHERE type = 'U' ORDER BY 1;
+----
+t_both	4593
+t_live	4990
+t_neg	500
+
+query TI
+SELECT table_name, row_count FROM ct.tables(version := 3) WHERE type = 'U' ORDER BY 1;
+----
+t_both	4593
+t_live	4990
+t_neg	500
+
+statement ok
+DETACH ct
+
+# The differential's own, without recovery: no tombstone left.
+query TI
+SELECT table_name, row_count FROM mssql_backup_tables('test/data/backup/chain_tombstones/ct_full.bak', diff := 'test/data/backup/chain_tombstones/ct_diff.bak') WHERE type = 'U' ORDER BY 1;
+----
+t_both	4593
+t_live	4990
+t_neg	500
+
+# A table recovery does not cover: a backup of some of a filegroup's files (partial's pa_merged), cs_4's rowset beginning in
+# the file left out and its delete bitmap in the one that is there, 400 tuples of replaced rowgroups in it and 7 of the
+# live one. Under recovery too the bitmap is read and the count listed (the review of #922); cs_1's bitmap is left out.
+query TTII
+SELECT r.table_name, r.fuzzy_status, r.row_count, c.row_count
+FROM mssql_backup_tables('test/data/backup/partial/pa_merged.bak', recovery := true) r
+JOIN mssql_backup_tables('test/data/backup/partial/pa_merged.bak') c USING (schema_name, table_name)
+WHERE r.table_name IN ('cs_1', 'cs_4', 'cs_5') ORDER BY 1;
+----
+cs_1	consistent	NULL	NULL
+cs_4	consistent	4593	4593
+cs_5	recovered	4593	4593

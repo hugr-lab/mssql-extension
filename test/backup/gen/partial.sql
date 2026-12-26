@@ -21,6 +21,8 @@
 --   pa_cross_1       a partial backup before that, every file in it
 --   pa_cross_2       one after it, without that filegroup
 --   pa_cross_3       a full, two rows changed since
+-- and of a fourth, bak_partial_merged, columnstores with rowgroups a REORGANIZE replaced, over a filegroup of two files:
+--   pa_merged        the primary file and the second of the two, copy-only
 -- Synthetic rows only (spec 085 T4). Written for every version (no GENERATE_SERIES).
 SET NOCOUNT ON;
 GO
@@ -163,4 +165,40 @@ UPDATE bak_partial_crossed.dbo.t_cross SET v = 'later' WHERE id IN (101, 103);
 GO
 BACKUP DATABASE bak_partial_crossed TO DISK = '$(DIR)/pa_cross_3.bak'
 	WITH FORMAT, INIT, COMPRESSION, COPY_ONLY, NAME = 'pa_cross_3';
+GO
+-- pa_merged: clustered columnstores whose rowgroups a REORGANIZE merged, the replaced ones still there with 400 tuples in
+-- the delete bitmap beside 7 of the live one (4,593 rows a table), over two files of a filegroup, one of them in the
+-- backup (spec 090 row counts, the review of #922). A table takes its extents from both in turn: on 2025 cs_4's rowset
+-- begins in the file left out, so recovery does not cover it, and its bitmap lies in the one the backup holds (on 2017
+-- and 2022, too, some table's did).
+IF DB_ID('bak_partial_merged') IS NOT NULL DROP DATABASE bak_partial_merged;
+GO
+CREATE DATABASE bak_partial_merged ON PRIMARY (NAME = 'pg', FILENAME = '/var/opt/mssql/data/bak_partial_merged.mdf'),
+	FILEGROUP fg (NAME = 'pg_1', FILENAME = '/var/opt/mssql/data/bak_partial_merged_1.ndf', SIZE = 2MB),
+	(NAME = 'pg_2', FILENAME = '/var/opt/mssql/data/bak_partial_merged_2.ndf', SIZE = 2MB)
+	LOG ON (NAME = 'pg_log', FILENAME = '/var/opt/mssql/data/bak_partial_merged_log.ldf');
+ALTER DATABASE bak_partial_merged SET RECOVERY FULL;
+GO
+USE bak_partial_merged;
+GO
+DECLARE @i int = 1, @s nvarchar(max);
+WHILE @i <= 5
+BEGIN
+	SET @s = N'CREATE TABLE dbo.t (id int NOT NULL, v int NOT NULL, INDEX c CLUSTERED COLUMNSTORE) ON fg;
+		INSERT INTO dbo.t SELECT i, i % 7 FROM bak_partial.dbo.n WHERE i <= 2000;
+		ALTER INDEX c ON dbo.t REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+		INSERT INTO dbo.t SELECT 10000 + i, i % 7 FROM bak_partial.dbo.n;
+		ALTER INDEX c ON dbo.t REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+		DELETE FROM dbo.t WHERE id <= 400;
+		ALTER INDEX c ON dbo.t REORGANIZE;
+		DELETE FROM dbo.t WHERE id BETWEEN 10001 AND 10007;';
+	SET @s = REPLACE(@s, N'dbo.t ', CONCAT(N'dbo.cs_', @i, N' '));
+	EXEC (@s);
+	SET @i += 1;
+END;
+CHECKPOINT;
+GO
+USE master;
+BACKUP DATABASE bak_partial_merged FILE = 'pg', FILE = 'pg_2' TO DISK = '$(DIR)/pa_merged.bak'
+	WITH FORMAT, INIT, COMPRESSION, COPY_ONLY, NAME = 'pa_merged';
 GO

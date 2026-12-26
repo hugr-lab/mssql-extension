@@ -64,11 +64,11 @@ std::unique_ptr<BlobBytes> OpenSegmentBlob(const BlobPageFetch &fetch, uint64_t 
 
 }  // namespace
 
-DeleteBitmap DeleteBitmap::Read(const PageStore &store, const BootstrapTables &tables, int32_t object_id,
-								uint64_t rowset_id, const std::string &what, const PageReader &read_page) {
-	DeleteBitmap bitmap;
+void DeleteBitmap::ForEach(const PageStore &store, const BootstrapTables &tables, int32_t object_id, uint64_t rowset_id,
+						   const std::string &what, const PageReader &read_page,
+						   const std::function<void(int32_t rowgroup, uint32_t tuple)> &tuple_of) {
 	if (rowset_id == 0) {
-		return bitmap;
+		return;
 	}
 	const SysRowset &rowset = RowsetOf(tables, object_id, rowset_id, what);
 	RowsetLayout layout = tables.LayoutOf(object_id, rowset);
@@ -100,9 +100,16 @@ DeleteBitmap DeleteBitmap::Read(const PageStore &store, const BootstrapTables &t
 			if (tuple < 0) {
 				throw FormatError("backup: " + layout.table + " holds tuple " + std::to_string(tuple));
 			}
-			bitmap.deleted_[rowgroup].push_back(static_cast<uint32_t>(tuple));
+			tuple_of(rowgroup, static_cast<uint32_t>(tuple));
 		});
 	}
+}
+
+DeleteBitmap DeleteBitmap::Read(const PageStore &store, const BootstrapTables &tables, int32_t object_id,
+								uint64_t rowset_id, const std::string &what, const PageReader &read_page) {
+	DeleteBitmap bitmap;
+	ForEach(store, tables, object_id, rowset_id, what, read_page,
+			[&bitmap](int32_t rowgroup, uint32_t tuple) { bitmap.deleted_[rowgroup].push_back(tuple); });
 	for (auto &d : bitmap.deleted_) {
 		std::sort(d.second.begin(), d.second.end());
 		d.second.erase(std::unique(d.second.begin(), d.second.end()), d.second.end());

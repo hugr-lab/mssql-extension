@@ -18,3 +18,4 @@ pa_moved_2|pa_moved_2.bak
 pa_cross_1|pa_cross_1.bak
 pa_cross_2|pa_cross_2.bak
 pa_cross_3|pa_cross_3.bak
+pa_merged|pa_merged.bak
