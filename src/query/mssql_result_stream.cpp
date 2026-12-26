@@ -315,17 +315,16 @@ struct PhaseTimer {
 
 }  // namespace
 
-void MSSQLResultStream::InFlightMemory::Grow(size_t bytes) {
-	std::string why;
-	if (!reserved_.TryHold(held_ + bytes, why)) {
-		throw OutOfMemoryException(
-			"MSSQL: reading from '%s' needs %s in flight for the rows being decoded, more than DuckDB's memory_limit "
-			"(%s) leaves: a row's values are read whole, never cut short, so this query needs a higher memory_limit "
-			"(%s)",
-			context_name_, StringUtil::BytesToHumanReadableString(held_ + bytes),
-			StringUtil::BytesToHumanReadableString(buffers_.GetMaxMemory()), why);
-	}
-	held_ += bytes;
+MSSQLResultStream::InFlightMemory::InFlightMemory(BufferManager &buffers, std::string context_name)
+	: PooledMemory(buffers.GetBufferAllocator()), buffers_(buffers), context_name_(std::move(context_name)) {}
+
+std::string MSSQLResultStream::InFlightMemory::Refusal(size_t bytes, size_t held, const std::string &why) const {
+	return StringUtil::Format(
+		"MSSQL: reading from '%s' needs %s in flight for the rows being decoded, more than DuckDB's memory_limit "
+		"(%s) leaves: a row's values are read whole, never cut short, so this query needs a higher memory_limit "
+		"(%s)",
+		context_name_, StringUtil::BytesToHumanReadableString(held + bytes),
+		StringUtil::BytesToHumanReadableString(buffers_.GetMaxMemory()), why);
 }
 
 void MSSQLResultStream::AccountMemory(BufferManager &buffers, uint64_t budget, idx_t threads) {
@@ -1002,8 +1001,10 @@ void MSSQLResultStream::DrainAfterCancel() {
 	// Enable skip mode - ROW tokens skipped without parsing values (much faster)
 	parser_.SetSkipMode(true);
 	// Spec 099 D1: what a drain reads is discarded, and a drain must not fail -- it runs from the destructor too, where
-	// a refusal would end the process: the parser's growth is not accounted from here on.
-	parser_.SetMemoryHook(nullptr);
+	// a refusal would end the process: the parser's growth is not refused from here on.
+	if (memory_) {
+		memory_->NeverRefuse();
+	}
 
 	int read_count = 0;
 	int token_count = 0;
@@ -1085,7 +1086,9 @@ void MSSQLResultStream::DrainRemainingTokens() {
 	// Similar to DrainAfterCancel but without sending ATTENTION signal.
 	// SQL Server is already sending the remaining data — we just consume it.
 	parser_.SetSkipMode(true);
-	parser_.SetMemoryHook(nullptr);	 // spec 099 D1: as DrainAfterCancel's
+	if (memory_) {
+		memory_->NeverRefuse();	 // spec 099 D1: as DrainAfterCancel's
+	}
 
 	auto start = std::chrono::steady_clock::now();
 	auto timeout = std::chrono::milliseconds(cancel_timeout_ms_);

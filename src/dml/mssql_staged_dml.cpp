@@ -10,7 +10,9 @@
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "mssql_counters.hpp"
+#include "mssql_reserved_bytes.hpp"
 #include "query/mssql_identifier.hpp"
 #include "query/mssql_query_hints.hpp"
 #include "query/mssql_result_stream.hpp"
@@ -498,13 +500,15 @@ void MSSQLStagedDml::ReadReturned(ClientContext &context) {
 		list += (i ? ", " : "") + mssql::QuoteIdentifier(OutName(i));
 	}
 	const auto sql = "SELECT " + list + " FROM " + mssql::QuoteIdentifier(out_name_);
-	returned_ = make_uniq<ColumnDataCollection>(context, target_.returning_types);
+	mssql::SpillingRows returned(context, target_.returning_types);
 	try {
 		// The statement's own connection, held by it: "pinned" to the stream so
 		// the stream never releases it.
 		MSSQLResultStream stream(stage_.GetConnectionPtr(), sql, target_.catalog_name, target_.client_transcode,
 								 target_.geometry_as, weak_ptr<tds::ConnectionPool>(), true,
 								 target_.query_timeout_seconds);
+		stream.AccountMemory(BufferManager::GetBufferManager(context), mssql::OperatorBudget(context),
+							 context.db->NumberOfThreads());
 		if (!stream.Initialize()) {
 			throw IOException("reading the RETURNING rows failed");
 		}
@@ -540,10 +544,11 @@ void MSSQLStagedDml::ReadReturned(ClientContext &context) {
 				}
 			}
 			out.SetChildCardinality(count);
-			returned_->Append(out);
+			returned.Append(out);
 		}
 		// The server's notices, and a datetime2(7) value read as NULL (spec 093 D8).
 		stream.SurfaceWarnings(context);
+		returned_ = returned.Finish();
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
 		stage_.FailAndThrow(context,
@@ -614,17 +619,18 @@ void MSSQLStageSwitch::Sink(ClientContext &context, DataChunk &chunk) {
 	}
 	if (!held_) {
 		// The context's allocator, so a large hold spills like any collection.
-		held_ = make_uniq<ColumnDataCollection>(context, chunk.GetTypes());
+		held_ = make_uniq<mssql::SpillingRows>(context, chunk.GetTypes());
 	}
 	held_->Append(chunk);
 	if (held_->Count() <= threshold_) {
 		return;
 	}
 	staged_ = make_uniq<MSSQLStagedDml>(context, target_);
-	for (auto &held_chunk : held_->Chunks()) {
+	const auto rows = held_->Finish();
+	held_.reset();
+	for (auto &held_chunk : rows->Chunks()) {
 		staged_->Execute(context, held_chunk);
 	}
-	held_.reset();
 }
 
 idx_t MSSQLStageSwitch::FinalizeStaged(ClientContext &context) {
@@ -635,10 +641,11 @@ void MSSQLStageSwitch::Replay(const std::function<void(DataChunk &)> &send) {
 	if (!held_) {
 		return;
 	}
-	for (auto &held_chunk : held_->Chunks()) {
+	const auto rows = held_->Finish();
+	held_.reset();
+	for (auto &held_chunk : rows->Chunks()) {
 		send(held_chunk);
 	}
-	held_.reset();
 }
 
 }  // namespace duckdb

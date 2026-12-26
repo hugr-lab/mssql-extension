@@ -35,6 +35,7 @@
 #include "duckdb/storage/statistics/node_statistics.hpp"
 #include "mssql_function_docs.hpp"
 #include "mssql_functions.hpp"	// For backward compatibility with MSSQLCatalogScanBindData
+#include "mssql_spilling_rows.hpp"
 #include "query/mssql_identifier.hpp"
 #include "query/mssql_query_executor.hpp"
 #include "query/mssql_query_hints.hpp"
@@ -759,7 +760,7 @@ static void MaterializeScan(ClientContext &context, const MSSQLCatalogScanBindDa
 	// opposite. The ClientContext overload defaults to BUFFER_MANAGER_ALLOCATOR.
 	// The chunk below is one DataChunk, but its strings are the server's values,
 	// of any length: BufferAllocator (spec 102 D7), as the chunk of a pipeline.
-	result.materialized = make_uniq<ColumnDataCollection>(context, chunk_types);
+	mssql::SpillingRows rows_held(context, chunk_types);
 	DataChunk chunk;
 	chunk.Initialize(BufferAllocator::Get(context), chunk_types);
 	// What Execute's first call does for its own output chunk.
@@ -783,13 +784,14 @@ static void MaterializeScan(ClientContext &context, const MSSQLCatalogScanBindDa
 				continue;
 			}
 		}
-		result.materialized->Append(chunk);
+		rows_held.Append(chunk);
 		total += rows;
 	}
 	result.result_stream->SurfaceWarnings(context);
 	// Closing the stream is what releases the connection back to Idle. Without
 	// it the drain would have read every row and still deadlocked the next scan.
 	result.result_stream.reset();
+	result.materialized = rows_held.Finish();
 	result.materialized->InitializeScan(result.materialized_scan);
 	MSSQL_SCAN_DEBUG_LOG(1, "TableScanInitGlobal: materialized %llu row(s), connection released",
 						 (unsigned long long)total);
