@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 #include "duckdb/common/types.hpp"
@@ -45,8 +46,29 @@ public:
 	// @param columns Column metadata for type information (target columns)
 	// @param column_mapping Optional mapping: mapping[target_idx] = source_idx, or -1 for NULL
 	//                       If nullptr, assumes 1:1 positional mapping
+	// @param max_capacity Spec 102 D9: the buffer is not grown past it on a guess -- the room reserved before the
+	//                     rows are encoded, the doubling --, only for rows that need it (a chunk encoded
+	//                     value by value then grows as a vector does, doubling). A caller that has made room by
+	//                     EstimateRowBytes passes the buffer's capacity; its own reserve must then double, or a
+	//                     buffer that chunks are appended to is copied at every chunk.
 	static void EncodeChunk(vector<uint8_t> &buffer, DataChunk &chunk, const vector<mssql::BCPColumnMetadata> &columns,
-							const vector<int32_t> *column_mapping = nullptr);
+							const vector<int32_t> *column_mapping = nullptr,
+							size_t max_capacity = std::numeric_limits<size_t>::max());
+
+	//! Spec 102 D9: the bytes each row of `chunk` takes encoded, before it is: `row_bytes` is filled with one number a
+	//! row. A string is counted by its value and its wire type (an nvarchar's UTF-16 at most twice its UTF-8 bytes, a
+	//! UTF-8 varchar's or a binary's its bytes, a geometry's MS-SSCLRT at most half again its WKB and 27), a
+	//! sql_variant at its most (8016), a vector at four bytes an element, an INTERVAL by its longest text, anything
+	//! else at 24, each with 20 of framing (the codec sizes a value's room at its worst case before it trims it). Meant
+	//! to be enough for every row; one past it still encodes, and the buffer grows. False when every column is of the
+	//! last kind: the rows are of one width, and it is counted wide. No value is read but a string's length.
+	static bool EstimateRowBytes(DataChunk &chunk, const vector<mssql::BCPColumnMetadata> &columns,
+								 const vector<int32_t> *column_mapping, vector<idx_t> &row_bytes);
+
+	//! Spec 102 D9: the capacity EncodeChunk gives a buffer of `size` bytes in `capacity` before it encodes `rows`
+	//! rows: `capacity` when it has the room. For short values in wide columns it is more than EstimateRowBytes says.
+	static size_t CapacityFor(size_t size, size_t capacity, idx_t rows, const vector<mssql::BCPColumnMetadata> &columns,
+							  size_t max_capacity = std::numeric_limits<size_t>::max());
 
 	// Encode a complete row from DataChunk into buffer
 	// Iterates columns and calls type-specific encoders
