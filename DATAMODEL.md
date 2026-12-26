@@ -2340,6 +2340,8 @@ the caller's transaction. The steps come from `PlanSteps` (`backup_apply_steps`,
   from another import's by it everywhere: a commit of another import is another writer's. Statements take
   `Schema` (`lake.crm.dbo`), DuckLake's functions and snapshot log `SchemaPath` (`crm.dbo`). Tables are listed through the
   catalog, by their schema's parent.
+- **A backup file is deleted by what it holds, not by its name** (`backup_apply_cleanup`, PR 3). The registries of every
+  import in the lake choose the candidates; each file's sets are read again, past the file cache, before it goes.
 
 **The tables (PR 2b, `mirror`; `backup_apply_tables`).** A step plans each table from the source's listings at Q
 (`mssql_backup_tables`, `mssql_backup_indexes` under recovery) and the registry's `tables` / `columns`:

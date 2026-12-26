@@ -72,7 +72,8 @@ src/
                         # tables in mirror -- made and loaded a commit each, then moved by key or rid -- and mssql_backup_import_status;
                         # PR 2d: the modes, and _history, keep_history's log of a step's row changes, <table>__history;
                         # PR 5: _target, LakeTarget: where in the lake an import is, the root or a parent_schema;
-                        # PR 4: _layout, a table's sort, partitions and options as the lake has them, and schema_only),
+                        # PR 4: _layout, a table's sort, partitions and options as the lake has them, and schema_only; PR 3: _cleanup, the backup
+                        # files no import of the lake needs -- mssql_backup_cleanup_old_files),
                         # backup_info_function / _tables_function (+ _function_common; mssql_backup_indexes since spec 089 PR 1b, over
                         # backup_indexes: sysidxstats / sysiscols as sys.indexes / sys.index_columns, D4's PickRowKey); mssql_backup_catalog is
                         # the scan's (schema sys).

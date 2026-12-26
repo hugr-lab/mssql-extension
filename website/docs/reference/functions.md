@@ -389,7 +389,8 @@ SELECT version, statement FROM mssql_backup_apply_plan('bk', 'lake');
 The source tables a DuckLake follows, one row each: `status` (`live`; `empty`: made by `schema_only`, no version loaded
 yet; `dropped`; `inactive`: gone at the source, its lake table kept), `mode`, `key_columns`, `applied_backup_set`,
 `lagging` and `reason`, `as_read`, `sorting` and `partitioning` as the lake has them now, whoever set them, and
-`history_table` with `history_since`.
+`history_table` with `history_since`, and `oldest_file_needed`, the oldest backup file needed to go on from the version the
+table holds.
 
 ```sql
 FROM mssql_backup_import_status('lake');
@@ -409,6 +410,22 @@ SELECT snapshot_id FROM mssql_backup_lake_snapshot('lake', TIMESTAMP '2026-12-22
 ```
 
 An import made under a `parent_schema` is asked for with the same `parent_schema := 'crm'`.
+
+### mssql_backup_cleanup_old_files()
+
+Delete the backup files `mssql_backup_apply` is done with: those no import of the lake needs to go on. One row per file:
+`path` and `backup_finish_date`, the newest backup's in it.
+[Which files are needed](../reading/ducklake-import.md#deleting-backup-files-the-lake-no-longer-needs).
+
+**Signature:** `mssql_backup_cleanup_old_files(lake VARCHAR, older_than := TIMESTAMPTZ | cleanup_all := BOOLEAN [, dry_run := BOOLEAN, parent_schema := VARCHAR]) -> TABLE(path VARCHAR, backup_finish_date TIMESTAMP)`
+
+```sql
+FROM mssql_backup_cleanup_old_files('lake', older_than := now() - INTERVAL 30 DAY, dry_run := true);
+CALL mssql_backup_cleanup_old_files('lake', older_than := now() - INTERVAL 30 DAY);
+```
+
+`dry_run := true` lists the files and deletes none. Without it every file listed is deleted, whatever `WHERE` or `LIMIT`
+the query has, and the call is refused inside a transaction. The lake may be attached read-only.
 
 ### Authentication Test Functions
 

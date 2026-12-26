@@ -29,7 +29,7 @@ namespace backup {
 
 constexpr const char *REGISTRY_SCHEMA = "__mssql_backup";
 //! The registry's layout, in `config` (key 'registry_version'): what a later build reads to add what it lacks.
-constexpr int64_t REGISTRY_VERSION = 5;
+constexpr int64_t REGISTRY_VERSION = 6;
 
 //! `lake`.__mssql_backup.`table`, quoted.
 std::string RegistryTable(const LakeTarget &lake, const std::string &table);

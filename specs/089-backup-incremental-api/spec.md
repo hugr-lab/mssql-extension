@@ -879,6 +879,36 @@ those of a lake applied with every file.
 
 `mssql_backup_import_status` names, per table, the oldest file still needed by the same rule.
 
+**As built (PR 3, 2026-12-24)**, `backup_apply_cleanup`:
+
+- An import is one parent's (PR 5). `parent_schema` names whose files are listed; a file goes only when **every**
+  import of the lake is done with it. One whose registry is not whole refuses the call.
+- The files the version held is read from are needed too: a version may be read over a full before the last passed.
+- Every file is needed while no version is applied, or when a version held is not in `imports`.
+- A needed differential's base is needed, whatever full came between: a RESTORE of an older full makes it the base
+  again. LSNs are compared within one recovery fork only.
+- Where the import has passed copy-only fulls alone (an availability group's secondary makes no others), the last of
+  them counts. After one plain full, everything from it on stays until the next plain full.
+- After a RESTORE, a version held of another recovery fork than the last full passed: that full may not be the next
+  differential's base, so every file stays until a full of the new fork has been passed.
+- A file that cannot be deleted holds back no other; it is named in a WARNING, and the call fails when none could be.
+- An object store's files go in one request, and one by one when that fails, by `RemoveFile`: httpfs's `FileExists`
+  answers false for any failure, so `TryRemoveFile` would call a file deleted that could not be reached. An object that
+  cannot be opened is kept with a WARNING, for the same reason.
+- The registry's paths are names, never patterns: one with `?`, `*` or `[` whose file is gone stands for no other.
+- Refused inside the caller's transaction, `dry_run` aside: a ROLLBACK brings no file back.
+- All files are read before the first goes: a backup written over one in between is deleted with it (documented).
+- **Not known**: a differential over an older full, made after a RESTORE of it and not applied yet, when a later full
+  is applied already. The documentation says to apply first, then clean up. Nor is a RESTORE of which no later backup
+  could be applied.
+- The registry chooses the candidates, the file decides: its sets are read again before it goes. One written over,
+  appended to, holding another database's backup, or that does not read is kept, with a WARNING. The other files of a
+  striped backup stay with it.
+- `older_than` is a TIMESTAMPTZ, as DuckLake's; it is compared with the server's clock in the session's time zone.
+- `imports` still names a deleted file. Remote files are looked for by one listing per folder.
+- The registry's layout is 6: `imports.expired` is gone. A lake of layout 5 is refused, as of any earlier one: apply into
+  another lake. `mssql_backup_import_status` leaves `oldest_file_needed` NULL for a later layout.
+
 **Operations missing, after PR 3** (in this order; each its own PR):
 1. reload one table from the backup: a table another writer changed can today only be put right in a new lake
    (`foreign_writes := 'ignore'` goes on, the difference may stay);

@@ -137,10 +137,10 @@ FROM ducklake_snapshots('lake') WHERE snapshot_id = (SELECT max(snapshot_id) FRO
 true
 
 # The registry: a row a version, the head at version 3 after three commits.
-query ITT
-SELECT count(*), bool_and(role = 'snapshot'), bool_and(NOT expired) FROM lake.__mssql_backup.imports;
+query IT
+SELECT count(*), bool_and(role = 'snapshot') FROM lake.__mssql_backup.imports;
 ----
-3	true	true
+3	true
 
 query TTI
 SELECT key, value = getvariable('v3')::VARCHAR, commits FROM lake.__mssql_backup.config ORDER BY key;

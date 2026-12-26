@@ -75,6 +75,9 @@ public:
 	//! what tells them apart, duckdb_schemas(), lists every attached catalog. `schema`: that schema's alone.
 	std::set<std::pair<std::string, std::string>> LakeNames(const LakeTarget &lake, bool views,
 															const std::string &schema = std::string());
+	//! The parents of the imports in the lake `catalog`, as the open transaction sees them: every schema at its root
+	//! that has a registry's schema under it, and empty for an import at the root.
+	std::vector<std::string> ImportParents(const std::string &catalog, const std::string &registry_schema);
 
 	void Begin();
 	void Commit();

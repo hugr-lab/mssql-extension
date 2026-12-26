@@ -1,0 +1,107 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB MSSQL Extension
+//
+// backup/backup_apply_cleanup.hpp
+//
+// Spec 089 PR 3: the backup files mssql_backup_apply is done with. An import needs the last full backup, not copy-only,
+// that the version it holds has passed, every backup after it, those backups' bases, the logs that reach past its
+// FirstLSN, and the files the version itself is read from. What a file holds is asked of the file: its name may have
+// been written over. [DuckDB]
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "backup/backup_apply_session.hpp"
+#include "backup/backup_apply_target.hpp"
+
+#include <cstdint>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace duckdb {
+class ClientContext;
+
+namespace mssql {
+namespace backup {
+
+//! A row of `imports`: a backup set the import applied, passed over or is loading.
+struct ImportedBackup {
+	std::string guid;
+	std::string kind;  // full / differential / log
+	bool copy_only = false;
+	//! Its finish, the server's clock; NO_FINISH: not recorded.
+	static constexpr int64_t NO_FINISH = -1;
+	int64_t finish_micros = NO_FINISH;
+	//! 25 digits each, so that they compare as text.
+	std::string first_lsn;
+	std::string last_lsn;
+	//! Its recovery fork, and a differential's base, as GUIDs in lower case.
+	std::string fork;
+	std::string base;
+	//! Every file its version is read from, and those of them that hold this set: a log version lists the logs before
+	//! it too, and a file is the first version's that lists it.
+	std::vector<std::string> path;
+	std::vector<std::string> own;
+};
+
+//! What one import of a lake has seen and still needs.
+class ImportedBackups {
+public:
+	//! The import's registry read; refused when it is not whole or of another build's layout.
+	ImportedBackups(ApplySession &session, const LakeTarget &lake, const char *function);
+
+	const std::string &Family() const {
+		return family_;
+	}
+	//! The backups, oldest state first.
+	const std::vector<ImportedBackup> &Backups() const {
+		return backups_;
+	}
+	//! The backup of set `guid`, or null: the import has not seen it.
+	const ImportedBackup *Find(const std::string &guid) const;
+	//! Whether the import still needs the backup, for the version of its head or of a table that lags. One it has not
+	//! seen is needed unless it ended before every full backup it goes on from: an import begun over later files.
+	bool Needs(const ImportedBackup &backup) const;
+	//! The oldest file needed to go on from the version `guid`; empty when it is not known.
+	std::string OldestFileNeeded(const std::string &guid) const;
+
+private:
+	static constexpr size_t NONE = static_cast<size_t>(-1);
+	//! The last full backup, not copy-only, that the version `held` (an index) has passed; a copy-only one where no
+	//! other was; or NONE, also where that full is of another recovery fork than `held`: a RESTORE came between.
+	size_t FullPassed(size_t held) const;
+	//! Whether going on from a version that has passed `full` (or none) needs `backup`, its own path aside.
+	bool NeededAfter(size_t full, const ImportedBackup &backup) const;
+	//! The backups needed to go on from `held`.
+	std::vector<size_t> NeededFrom(size_t held) const;
+
+	std::string family_;
+	std::vector<ImportedBackup> backups_;
+	std::map<std::string, size_t> by_guid_;
+	bool needs_all_ = false;
+	std::set<std::string> needed_;
+	std::vector<size_t> fulls_;	 // FullPassed of each version held
+};
+
+//! A file no import of the lake needs, and the finish of the newest backup in it (the server's clock).
+struct DoneFile {
+	std::string path;
+	int64_t finish_micros;
+};
+
+//! The files the import `lake` names that no import of the lake needs and that are there, every backup in them finished
+//! before `older_than` (null: whatever their age). A file whose content is not what the registry says of it -- another
+//! backup written over it or appended, one that does not read -- is kept and named in a WARNING.
+std::vector<DoneFile> FilesDone(ClientContext &context, ApplySession &session, const LakeTarget &lake,
+								const int64_t *older_than, const char *function);
+
+//! Deletes `files`; gives those that went. One that cannot be deleted holds back no other and is named in a WARNING;
+//! an error when none could be.
+std::vector<DoneFile> RemoveDone(ClientContext &context, ApplySession &session, const std::vector<DoneFile> &files,
+								 const char *function);
+
+}  // namespace backup
+}  // namespace mssql
+}  // namespace duckdb

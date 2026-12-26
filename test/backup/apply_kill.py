@@ -15,6 +15,8 @@ accumulate with its history. Checked:
   - with --late: files of an older part of the history put into its folder while an apply runs, the ATTACH checking it
     by itself (spec 090 C6), so the source's version numbers move under the steps: the versions applied are the
     reference's ones from the first on that was there, each equal to it;
+  - with --late too: mssql_backup_cleanup_old_files with one file it may not delete (here for the file permissions, which
+    no SQL test can set): the others go, it is named, and the call fails once nothing else is left;
   - the kills fell inside the work: runs killed after a commit of theirs and before the last version, and under
     `per_table` one between two loads. Where a kill falls is chance, so runs past --kills are killed until they did, up to
     six times --kills; still missed, it is a warning on GitHub's runners and a failure elsewhere. (Whether a kill hit a
@@ -347,6 +349,59 @@ def late_files(args):
     return len(failures)
 
 
+def undeletable_file(args):
+    """mssql_backup_cleanup_old_files over a file whose directory is read-only."""
+    if os.name == "nt" or os.geteuid() == 0:
+        print("apply_kill: a file that cannot be deleted: not checked, this user may delete every file")
+        return 0
+    first, *others = args.late_names.split(",")
+    with tempfile.TemporaryDirectory(prefix="apply_cleanup.") as directory:
+        folders = {n: os.path.join(directory, "source", n) for n in ("closed", "open")}
+        for folder in folders.values():
+            os.makedirs(folder)
+        for f in glob.glob(args.late):
+            shutil.copy(f, folders["closed" if os.path.basename(f) == first else "open"])
+        run = Run(argparse.Namespace(duckdb=args.duckdb, source=os.path.join(directory, "source", "*", "*.[bt][ar][kn]")),
+                  directory, "per_table", 0, [])
+        undisturbed(run, "lake")
+        log = os.path.join(directory, "log.json")
+        clean = (f"SET memory_limit = '4GB';\n{run.attach('lake', 'lake', True)}SET logging_storage = 'memory'; CALL enable_logging(level := 'warning');\n"
+                 f"COPY (SELECT parse_filename(path) AS file FROM mssql_backup_cleanup_old_files('lake', cleanup_all := true)) "
+                 f"TO {sql_string(log + '.rows')} (FORMAT json, ARRAY true);\n"
+                 f"COPY (SELECT message FROM duckdb_logs) TO {sql_string(log)} (FORMAT json, ARRAY true);\n")
+
+        def cleaned():
+            done = subprocess.run([args.duckdb, "-no-init", "-bail", "-batch", "-c", clean], capture_output=True, text=True)
+            if done.returncode:
+                raise RuntimeError(done.stderr.strip()[-600:])
+            with open(log + ".rows", encoding="utf-8") as rows, open(log, encoding="utf-8") as said:
+                return sorted(r["file"] for r in json.load(rows)), said.read()
+
+        failures = []
+        os.chmod(folders["closed"], 0o500)
+        try:
+            gone, said = cleaned()
+            if gone != sorted(others) or any(os.path.exists(os.path.join(folders["open"], n)) for n in others):
+                failures.append(f"{gone} listed, {sorted(others)} were to go")
+            if first not in said or "could not be deleted" not in said:
+                failures.append(f"no warning names {first}")
+            try:
+                cleaned()
+                failures.append("nothing could be deleted, and no error")
+            except RuntimeError as error:
+                if "no file could be deleted" not in str(error):
+                    raise
+        finally:
+            os.chmod(folders["closed"], 0o700)
+        gone, _ = cleaned()
+        if gone != [first]:
+            failures.append(f"{gone} listed once {first} could be deleted")
+    for f in failures:
+        print(f"  FAIL cleanup: {f}")
+    print(f"apply_kill: a file that cannot be deleted: {len(failures)} failures", flush=True)
+    return len(failures)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--duckdb", required=True)
@@ -369,6 +424,7 @@ def main():
         failures += one_way(args, "atomic", 1000, names, rng)[0]
     if args.late:
         failures += late_files(args)
+        failures += undeletable_file(args)
     sys.exit(1 if failures else 0)
 
 
