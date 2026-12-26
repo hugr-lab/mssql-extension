@@ -27,6 +27,7 @@
 #include "dml/mssql_session_stage.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "mssql_spilling_rows.hpp"
 
 #include <functional>
 
@@ -192,7 +193,7 @@ public:
 private:
 	const MSSQLStagedDmlTarget &target_;
 	idx_t threshold_;
-	unique_ptr<ColumnDataCollection> held_;
+	unique_ptr<mssql::SpillingRows> held_;
 	unique_ptr<MSSQLStagedDml> staged_;
 };
 

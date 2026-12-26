@@ -58,7 +58,7 @@ public:
 
 	MSSQLStagedDml staged;
 	//! MSSQLStagedDmlTarget::hold_until_finalize: the rows, until Finalize.
-	unique_ptr<ColumnDataCollection> held;
+	unique_ptr<mssql::SpillingRows> held;
 	idx_t rows = 0;
 	//! Spec 080 PR 2b: the RETURNING rows, and where the source is in them.
 	unique_ptr<ColumnDataCollection> returned;

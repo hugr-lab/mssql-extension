@@ -198,7 +198,7 @@ public:
 		payload_budget_ = budget;
 	}
 
-	//! Spec 099 D1: account the staging with `hook` (null: not accounted); before Configure.
+	//! What the staging is allocated from (spec 102 D4; null: operator new); before Configure.
 	void SetMemoryHook(mssql::MemoryHook *hook) {
 		arena_.SetMemoryHook(hook);
 	}

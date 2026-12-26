@@ -3,6 +3,7 @@
 #include <chrono>
 #include <memory>
 #include <string>
+#include "mssql_memory_hook.hpp"
 #include "tds/tds_platform.hpp"
 #include "tds/tls/tds_tls_context.hpp"
 #include "tds_packet.hpp"
@@ -123,6 +124,11 @@ public:
 	// Reading whole frames at a time and consuming through a cursor removes both.
 	void SetReceiveFraming(uint32_t packet_size, uint32_t frames);
 
+	//! What the receive buffer is allocated from (spec 102 D4; null: operator new). Before Connect. It may refuse
+	//! until SetReceiveFraming has sized the buffer -- the connection is then not opened --, never after: a cancel
+	//! reads through it.
+	void SetMemory(std::shared_ptr<mssql::MemoryHook> memory);
+
 private:
 	// TDS 7.x: the TLS handshake inside PRELOGIN packets (EnableTls, TlsFraming::PreloginWrapped).
 	bool HandshakeInPreloginPackets(uint8_t &packet_id, int timeout_ms, const TlsOptions &tls_options);
@@ -147,7 +153,8 @@ private:
 	//
 	// A completed packet only advances the cursor; the tail is compacted to the
 	// front once, when the cursor has caught up with the end (spec 055).
-	std::vector<uint8_t> receive_buffer_;
+	std::shared_ptr<mssql::MemoryHook> memory_;	 // the buffer's; declared before it, so it outlives it
+	mssql::HookedBuffer receive_buffer_;
 	size_t receive_len_ = 0;
 	size_t receive_pos_ = 0;
 

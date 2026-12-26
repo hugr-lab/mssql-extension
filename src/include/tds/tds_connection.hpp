@@ -321,6 +321,11 @@ public:
 		security_ = security;
 	}
 
+	// What the socket's receive buffer is allocated from (TdsSocket::SetMemory). Before Connect.
+	void SetMemory(std::shared_ptr<mssql::MemoryHook> memory) {
+		socket_->SetMemory(std::move(memory));
+	}
+
 	// True only if this connection asked for UTF8SUPPORT and the server acked it,
 	// i.e. UTF-8-collation columns arrive as UTF-8 rather than transcoded UTF-16.
 	bool UTF8SupportAcked() const {

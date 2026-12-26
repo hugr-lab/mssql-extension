@@ -56,14 +56,8 @@ void TokenParser::ReserveFor(size_t length) {
 	if (buffer_.size() + length <= capacity) {
 		return;
 	}
-	const size_t next = std::max(buffer_.size() + length, capacity * 2);
-	if (memory_) {
-		memory_->Grow(next);  // the new buffer whole, the old one beside it while it is copied; throws to refuse
-	}
-	buffer_.reserve(next);
-	if (memory_ && capacity > 0) {
-		memory_->Shrink(capacity);
-	}
+	// The new buffer whole, the old one beside it while it is copied. DuckDB's refusal throws, the buffer as it was.
+	buffer_.reserve(std::max(buffer_.size() + length, capacity * 2));
 }
 
 void TokenParser::Feed(const uint8_t *data, size_t length) {
@@ -99,13 +93,19 @@ void TokenParser::ReleaseRawRow(size_t keep) {
 	const size_t capacity = buffer_.capacity();
 	const size_t target = std::max<size_t>(buffer_.size() * 2, size_t(RETAINED_BYTES));
 	if (capacity > keep && buffer_.size() < capacity / 4 && target < capacity) {
-		std::vector<uint8_t> kept;
-		kept.reserve(target);
+		mssql::HookedBuffer kept(buffer_.get_allocator());
+		try {
+			kept.reserve(target);
+		} catch (const std::exception &) {
+			// Under a low limit there may be no room for it beside the old one; what is left alone may have some.
+			try {
+				kept.reserve(buffer_.size());
+			} catch (const std::exception &) {
+				return;	 // kept as it was: the next growth or the chunk's heap says what does not fit
+			}
+		}
 		kept.insert(kept.end(), buffer_.begin(), buffer_.end());
 		buffer_.swap(kept);
-		if (memory_) {
-			memory_->Shrink(capacity - buffer_.capacity());
-		}
 	}
 }
 
