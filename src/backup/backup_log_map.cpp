@@ -88,7 +88,7 @@ void LogMapBuilder::Add(const LogRecord &r) {
 		}
 		t.last = r.lsn;
 		t.records++;
-		t.forgets += r.op == log_op::FORGET_XACT;
+		t.forgets += r.op == log_op::FORGET_XACT && r.context == log_context::ABORTED_CLEANED;
 	}
 	if (IsRowCountRecord(r)) {
 		// Spec 090 (row counts): pass 1 reads it among the allocation records, for it names no

@@ -41,7 +41,9 @@ struct LogTransaction {
 	//! Its newest record, and how many it wrote.
 	Lsn last;
 	uint64_t records = 0;
-	//! Those of them that are FORGET_XACT (accelerated database recovery).
+	//! Those of them that are the version cleaner's FORGET_XACT (accelerated database recovery; ABORTED_CLEANED). One
+	//! of another context (LCX_TRY_TRANSITION_TO_NON_CTR) says its transaction is about to be undone on its pages:
+	//! open.
 	uint64_t forgets = 0;
 
 	//! With no end in the tail. Not one the tail only forgets: it ended before the tail, the version cleaner done with
