@@ -27,6 +27,7 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "mssql_function_docs.hpp"
 #include "mssql_storage.hpp"
 #include "query/mssql_ddl_detect.hpp"
@@ -1230,7 +1231,7 @@ static void BindDescribedScan(ClientContext &context, const char *function, MSSQ
 		MSSQL_FN_DEBUG_LOG(1, "MSSQLScanBind: in a transaction — draining to release the pinned connection");
 		auto collection = make_shared_ptr<ColumnDataCollection>(context, bind_data.return_types);
 		DataChunk chunk;
-		chunk.Initialize(Allocator::Get(context), bind_data.return_types);
+		chunk.Initialize(BufferAllocator::Get(context), bind_data.return_types);  // spec 102 D7: counted
 		idx_t total = 0;
 		for (;;) {
 			chunk.Reset();
@@ -1543,7 +1544,7 @@ unique_ptr<GlobalTableFunctionState> MSSQLScanInitGlobal(ClientContext &context,
 			// (issue #239 / #316, issue #380).
 			auto collection = make_uniq<ColumnDataCollection>(context, bind_data.return_types);
 			DataChunk chunk;
-			chunk.Initialize(Allocator::Get(context), bind_data.return_types);
+			chunk.Initialize(BufferAllocator::Get(context), bind_data.return_types);  // spec 102 D7: counted
 			idx_t total = 0;
 			for (;;) {
 				chunk.Reset();

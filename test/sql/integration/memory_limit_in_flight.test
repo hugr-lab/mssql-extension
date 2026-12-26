@@ -58,6 +58,43 @@ SELECT count(*), sum(length(c1) + length(c2) + length(c3) + length(c4) + length(
 ----
 4096	41943040
 
+# 100 MB of rows drained first, in a transaction (its one connection must be free for the next scan): they are spilled
+# past the limit, the chunk they are drained through being counted too (spec 102 D7).
+statement ok
+BEGIN;
+
+query II
+SELECT count(*), sum(length(v)) FROM mssql_scan('memdb', 'SELECT CAST(CONCAT(value,
+	REPLICATE(''x'', 2000)) AS varchar(2010)) AS v FROM GENERATE_SERIES(1, 50000)');
+----
+50000	100238894
+
+statement ok
+COMMIT;
+
+# INSERT ... RETURNING keeps its rows until the statement ends, in chunks counted since spec 102 D7, each of its batch's
+# size (200 rows here): chunks of a vector's capacity would count 42 MB for these 5 MB.
+statement ok
+CREATE TABLE memdb.dbo.mem_returning (a INTEGER, b VARCHAR, c VARCHAR, d VARCHAR, e VARCHAR);
+
+statement ok
+INSERT INTO memdb.dbo.mem_returning SELECT range::INTEGER, 'b', 'c', 'd', 'e' FROM range(60000) RETURNING a, b, c, d, e;
+
+# Rows past the limit: out of memory by its type, nothing inserted, the connection good for the next statement.
+statement error
+INSERT INTO memdb.dbo.mem_returning SELECT range::INTEGER, repeat('b', 8000), repeat('c', 8000), 'd', 'e'
+	FROM range(4000) RETURNING a, b, c;
+----
+Out of Memory Error
+
+query I
+SELECT count(*) FROM memdb.dbo.mem_returning;
+----
+60000
+
+statement ok
+DROP TABLE memdb.dbo.mem_returning;
+
 # One value of 64 MB: past what 32 MB leaves, refused by name, never cut short.
 statement error
 SELECT length(v) FROM mssql_scan('memdb', 'SELECT REPLICATE(CAST(''x'' AS varchar(max)), 67108864) AS v');
