@@ -117,3 +117,57 @@ EXEC dbo.many 401, 420;
 BACKUP LOG bak_fileparts TO DISK = '$(DIR)/fl_p_log.trn' WITH FORMAT, INIT, COMPRESSION;
 BACKUP DATABASE bak_fileparts TO DISK = '$(DIR)/fl_p_whole.bak' WITH FORMAT, INIT, COMPRESSION, COPY_ONLY;
 GO
+
+-- Files added between the files' backups: the path starts with a log backup that lists neither.
+--   fl_n_a       FILEGROUP fg_a
+--   fl_n_log_1
+-- then PRIMARY and fg_a each get a second file, tables created and altered, so the catalog goes on in PRIMARY's
+--   fl_n_1, fl_n_2   FILE n1, n2
+--   fl_n_a_diff  FILEGROUP fg_a, a differential over fl_n_a: its new file whole
+--   fl_n_log_2   fl_n_whole (copy-only) the same state whole
+CREATE DATABASE bak_filenew ON PRIMARY (NAME = 'n1', FILENAME = '/var/opt/mssql/data/fl_new_n1.mdf'),
+	FILEGROUP fg_a (NAME = 'na1', FILENAME = '/var/opt/mssql/data/fl_new_a1.ndf', SIZE = 2MB)
+	LOG ON (NAME = 'nl', FILENAME = '/var/opt/mssql/data/fl_new_nl.ldf');
+ALTER DATABASE bak_filenew SET RECOVERY FULL;
+GO
+USE bak_filenew;
+GO
+CREATE TABLE dbo.t_a (id int NOT NULL PRIMARY KEY, v varchar(100) NOT NULL) ON fg_a;
+INSERT INTO dbo.t_a SELECT TOP (3000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 'a' FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+CREATE PROCEDURE dbo.many @from int, @to int AS
+BEGIN
+	DECLARE @i int = @from, @sql nvarchar(max);
+	WHILE @i <= @to
+	BEGIN
+		SET @sql = CONCAT('CREATE TABLE dbo.many_', @i, ' (id int NOT NULL PRIMARY KEY, a_column_', @i, ' varchar(50) NULL, b int NULL, c datetime2 NULL); INSERT INTO dbo.many_', @i, ' (id, b) VALUES (1, ', @i, ')');
+		EXEC sys.sp_executesql @sql; SET @i += 1;
+	END;
+END;
+GO
+EXEC dbo.many 1, 100;
+BACKUP DATABASE bak_filenew TO DISK = 'NUL' WITH COMPRESSION;
+BACKUP DATABASE bak_filenew FILEGROUP = 'fg_a' TO DISK = '$(DIR)/fl_n_a.bak' WITH FORMAT, INIT, COMPRESSION;
+UPDATE dbo.t_a SET v = 'one' WHERE id % 10 = 1;
+BACKUP LOG bak_filenew TO DISK = '$(DIR)/fl_n_log_1.trn' WITH FORMAT, INIT, COMPRESSION;
+ALTER DATABASE bak_filenew ADD FILE (NAME = 'n2', FILENAME = '/var/opt/mssql/data/fl_new_n2.ndf', SIZE = 256MB) TO FILEGROUP [PRIMARY];
+ALTER DATABASE bak_filenew ADD FILE (NAME = 'na2', FILENAME = '/var/opt/mssql/data/fl_new_a2.ndf', SIZE = 64MB) TO FILEGROUP fg_a;
+GO
+EXEC dbo.many 101, 250;
+DECLARE @i int = 1, @sql nvarchar(max);
+WHILE @i <= 100
+BEGIN
+	SET @sql = CONCAT('ALTER TABLE dbo.many_', @i, ' ADD d1_', @i, ' int NULL, d2_', @i, ' int NULL, d3_', @i, ' int NULL, d4_', @i, ' int NULL');
+	EXEC sys.sp_executesql @sql; SET @i += 1;
+END;
+CREATE TABLE dbo.t_new (id int NOT NULL PRIMARY KEY, v varchar(100) NOT NULL) ON fg_a;
+INSERT INTO dbo.t_new SELECT id, CONCAT('new ', id) FROM dbo.t_a;
+BACKUP DATABASE bak_filenew FILE = 'n1' TO DISK = '$(DIR)/fl_n_1.bak' WITH FORMAT, INIT, COMPRESSION;
+UPDATE dbo.t_a SET v = 'two' WHERE id % 10 = 2; UPDATE dbo.t_new SET v = 'two' WHERE id % 10 = 2;
+BACKUP DATABASE bak_filenew FILE = 'n2' TO DISK = '$(DIR)/fl_n_2.bak' WITH FORMAT, INIT, COMPRESSION;
+BACKUP DATABASE bak_filenew FILEGROUP = 'fg_a' TO DISK = '$(DIR)/fl_n_a_diff.bak' WITH FORMAT, INIT, COMPRESSION, DIFFERENTIAL;
+UPDATE dbo.t_a SET v = 'three' WHERE id % 10 = 3; UPDATE dbo.t_new SET v = 'three' WHERE id % 10 = 3;
+EXEC dbo.many 251, 255;
+BACKUP LOG bak_filenew TO DISK = '$(DIR)/fl_n_log_2.trn' WITH FORMAT, INIT, COMPRESSION;
+BACKUP DATABASE bak_filenew TO DISK = '$(DIR)/fl_n_whole.bak' WITH FORMAT, INIT, COMPRESSION, COPY_ONLY;
+GO

@@ -412,6 +412,43 @@ int main() {
 			  "a log backup past a hole is reached from the files' backups");
 		Check(BuildHistory({full, a, main, log1, log2, log3}).versions.size() == 1,
 			  "not when one of the files has none: no state of the whole database");
+		// A file added before the newest backup of the primary one, with no backup of its own. The path's first log
+		// backup does not list it: all that was written to it is on the path.
+		auto with_new = [](HistoryFamily b, bool present) {
+			DatabaseFile f = b.set.files.back();
+			f.file_id = 5;
+			f.logical_name = "f5";
+			f.unique_id.bytes[0] = 5;
+			f.present = present;
+			b.set.files.push_back(f);
+			return b;
+		};
+		auto listing = [&](HistoryFamily l) {
+			const uint8_t first = static_cast<uint8_t>(l.set.first_lsn.block);
+			return of(std::move(l), {1, 3, 4}, first);
+		};
+		const auto old1 = listing(log1), old2 = listing(log2);
+		const auto newer = with_new(of(Backup("newer.bak", BackupKind::Full, 14, At(6), 50), {1}, 49), false);
+		h = BuildHistory({full, a, main, b, newer, old1, old2, log3});
+		Check(h.versions.size() == 3 && h.backups[h.versions[2].full].paths.front() == "newer.bak" &&
+				  h.versions[2].parts.size() == 2 && h.versions[2].logs.size() == 3,
+			  "a file the path's first log backup does not list is all in the log");
+		auto in_primary = newer;
+		in_primary.set.files.back().filegroup_id = 1;
+		Check(BuildHistory({full, a, main, b, in_primary, old1, old2, log3}).versions.size() == 2,
+			  "nor is one of PRIMARY enough so: the catalog's copies point into it");
+		Check(BuildHistory({full, a, main, b, newer, with_new(old1, true), old2, log3}).versions.size() == 2,
+			  "one it lists is not");
+		// The filegroup's differential carries it whole, with no base of its own.
+		auto diff = with_new(of(Backup("a_diff.bak", BackupKind::Differential, 15, At(6), 55), {3}, 54), true);
+		for (auto &f : diff.set.files) {
+			f.differential_base_guid = f.file_id == 3 ? a.set.backup_set_guid : f.differential_base_guid;
+		}
+		diff.set.differential_base_guid = a.set.backup_set_guid;
+		h = BuildHistory({full, a, main, b, newer, diff, with_new(old1, true), old2, log3});
+		Check(h.versions.size() == 3 && h.versions[2].parts.size() == 2 && h.versions[2].parts[1].diff &&
+				  h.versions[2].parts[1].files == std::vector<uint32_t>({3, 5}),
+			  "a file added since a filegroup's backup is in its differential");
 		// Points in time: the files by the stop, which none of them may end past.
 		auto stop_at = [](uint8_t lsn) {
 			return [lsn](const HistoryBackup &log, const Lsn &, Lsn &stop) {

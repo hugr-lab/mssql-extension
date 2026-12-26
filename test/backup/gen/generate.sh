@@ -1170,7 +1170,9 @@ for fixture in ${FIXTURES}; do
 			"fl_b|fl_b.bak" "fl_log_3|fl_log_3.trn" "fl_whole_3|fl_whole_3.bak" "fl_a_diff|fl_a_diff.bak"
 			"fl_log_4|fl_log_4.trn" "fl_whole_4|fl_whole_4.bak" "fl_a_2|fl_a_2.bak" "fl_log_5|fl_log_5.trn"
 			"fl_whole_5|fl_whole_5.bak"
-			"fl_p_1|fl_p_1.bak" "fl_p_2|fl_p_2.bak" "fl_p_log|fl_p_log.trn" "fl_p_whole|fl_p_whole.bak")
+			"fl_p_1|fl_p_1.bak" "fl_p_2|fl_p_2.bak" "fl_p_log|fl_p_log.trn" "fl_p_whole|fl_p_whole.bak"
+			"fl_n_a|fl_n_a.bak" "fl_n_log_1|fl_n_log_1.trn" "fl_n_1|fl_n_1.bak" "fl_n_2|fl_n_2.bak"
+			"fl_n_a_diff|fl_n_a_diff.bak" "fl_n_log_2|fl_n_log_2.trn" "fl_n_whole|fl_n_whole.bak")
 		;;
 	adr_columnstore_drop)
 		# An aborted DROP COLUMN of a clustered columnstore, which a restored database cannot read (see the script).

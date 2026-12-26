@@ -240,6 +240,10 @@ struct OpenPagesOptions {
 	const AllocationMap *base_allocation = nullptr;
 	//! And its backup set, set with it: a data file it does not list was added since (spec 101 E16).
 	const BackupSetHeader *base_set = nullptr;
+	//! And the data backup under it all, `base` or below it on a log version's path, with its allocation: a data file
+	//! it holds copies of was not added since, though a log backup between does not list it.
+	const BackupSetHeader *data_set = nullptr;
+	const AllocationMap *data_allocation = nullptr;
 	//! Spec 101 E12: the files the backup leaves out that others supply. Must outlive the pages.
 	std::vector<SuppliedFiles> parts;
 	//! Spec 101 E15: some of them are of another time than the backup, for a log version to bring to one: its copies

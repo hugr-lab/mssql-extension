@@ -925,19 +925,22 @@ the whole database after it lies over several backups: its full and each of thos
 file whose base it is.
 
 Files or filegroups backed up one by one (`FILEGROUP = …` in turn, a night each) are brought to one point by the log
-backups, as `RESTORE` brings them. Give them and the log backups as a history: each log backup's version reads the primary
-data file from its newest backup and every other file from the newest of its own that ends by that version's end, a file's
-differential over its base included, and applies the log to each from where its backup ended. `part_files` lists them:
+backups, as `RESTORE` brings them. Give them and the log backups as a history: where no full or differential backup of
+the whole database reaches a log backup without a hole, its version reads the primary data file from its newest backup
+and every other file from the newest of its own that ends by that version's end, a file's differential over its base
+included, and applies the log to each from where its backup ended. `part_files` lists them:
 
 ```sql
 SELECT snapshot_id, full_files, part_files, log_files FROM mssql_backup_snapshots('/backups/sales/*');
 ```
 
 The log backups must run without a hole from the one that holds the end of the oldest of these backups. A file whose
-backups the log does not reach is left out, its tables named as above; a later backup of it, or the missing log backup,
-joins at the next refresh. The primary data file's backup by itself is a version with only its own files. A point in time
-(`snapshot_time`, `as_of`) takes the backups that end by it. The change functions want `start_version` for a version whose
-full is a backup of the primary data file alone and is no version itself.
+backups the log does not reach is left out, its tables named as above; a later backup of it, or the missing log
+backup, joins at the next refresh. Beside a full backup of the whole database such a version is not made at all: the
+log backup is left out with a WARNING. A file outside PRIMARY added since the oldest of the backups needs none of its
+own: the log has all of it. The primary data file's backup by itself is a version with only its own files. A point in
+time (`snapshot_time`, `as_of`) takes the backups that end by it. The change functions want `start_version` for a
+version whose full is a backup of the primary data file alone and is no version itself.
 
 ## Attaching a backup
 

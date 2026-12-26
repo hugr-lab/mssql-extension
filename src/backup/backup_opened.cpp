@@ -1111,20 +1111,38 @@ static void RequireCatalog(const OpenedHeaders &headers) {
 	}
 }
 
+//! By the unique id where both have one: a file's id is given again once the file is removed.
+static bool SameFile(const DatabaseFile &a, const DatabaseFile &b) {
+	return a.type == b.type && a.file_id == b.file_id &&
+		   (a.unique_id.IsZero() || b.unique_id.IsZero() || a.unique_id.bytes == b.unique_id.bytes);
+}
+
+//! Whether the data backup under a log version's path holds copies of `file`'s pages, its own or a part's (E12).
+static bool CarriedBelow(const DatabaseFile &file, const OpenPagesOptions &options) {
+	if (!options.data_set || !options.data_allocation ||
+		options.data_allocation->LeftOut(static_cast<uint16_t>(file.file_id))) {
+		return false;
+	}
+	const auto &files = options.data_set->files;
+	return std::any_of(files.begin(), files.end(),
+					   [&](const DatabaseFile &f) { return !f.marked_removed && SameFile(f, file); });
+}
+
 //! Spec 101 E16: whether a data file a log backup lists was added to the database after the data backup its version
 //! starts from -- the version below does not list it, or it was added on the path up to it --, and `with`, the index of
 //! the log backup it came with (`own`: this one's). By its unique id: a file's id is given again once the file is
-//! removed.
+//! removed. Not one that data backup, or a file's backup beside it (E15), carries: the path of file backups of
+//! different times starts before the newest, so its first log backups may not list a file they hold copies of.
 static bool AddedSince(const DatabaseFile &file, const OpenPagesOptions &options, const PageIndex *own,
 					   const PageIndex *&with) {
 	if (!options.base_set || !options.base_allocation) {
 		return false;
 	}
+	if (CarriedBelow(file, options)) {
+		return false;
+	}
 	const auto &below = options.base_set->files;
-	if (std::none_of(below.begin(), below.end(), [&](const DatabaseFile &f) {
-			return f.type == file.type && f.file_id == file.file_id &&
-				   (f.unique_id.IsZero() || file.unique_id.IsZero() || f.unique_id.bytes == file.unique_id.bytes);
-		})) {
+	if (std::none_of(below.begin(), below.end(), [&](const DatabaseFile &f) { return SameFile(f, file); })) {
 		with = own;
 		return true;
 	}
@@ -1300,6 +1318,20 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	// By id, as a pass orders its extents.
 	index_options.data_files = data_files;
 	std::sort(index_options.data_files.begin(), index_options.data_files.end());
+	if (log_extents && options.data_set) {
+		// Spec 101 E15: and those the data backup holds that this log backup does not list, added to the database after
+		// it, or lists as removed: the copies of the catalog's pages are of that backup's time and may point there, and
+		// a point in time may be from before the removal.
+		for (const auto &file : options.data_set->files) {
+			if (file.type == 'D' && file.file_id != 0 && file.file_id <= 32767 && !file.marked_removed &&
+				CarriedBelow(file, options) &&
+				std::none_of(set.files.begin(), set.files.end(), [&](const DatabaseFile &f) {
+					return f.type == 'D' && !f.marked_removed && f.file_id == file.file_id;
+				})) {
+				data_files.push_back(static_cast<uint16_t>(file.file_id));
+			}
+		}
+	}
 	// Spec 087: an uncompressed TDE backup -- a data file's SFIN names its DEK (D10), and no family is a
 	// container (the server decrypts pages before it compresses them, E4c) -- is indexed with its DEK from the
 	// start, and never from its encrypted allocation bitmaps (review of 087).
@@ -1595,6 +1627,12 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep, bool pages_o
 			options.base_allocation = base_->Pages().allocation.get();
 			options.base_set = &base_->Headers().Set();
 			options.log_extents = IsLogVersion();
+			const OpenedBackup *data = base_.get();
+			while (data->IsLogVersion()) {
+				data = data->base_.get();
+			}
+			options.data_set = &data->Headers().Set();
+			options.data_allocation = data->Pages().allocation.get();
 		}
 		options.as_part = pages_only;
 		const std::string path = headers_->Path(headers_->families.front()->file);

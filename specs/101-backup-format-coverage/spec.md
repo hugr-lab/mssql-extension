@@ -1615,7 +1615,16 @@ by L's end, of the same family and fork. They are `HistoryPart`s with `brought` 
   its page's LSN, as over any fuzzy backup, so each file takes the records after its own copy.
 - A backup the log does not reach is dropped and its files stay left out (E11). The base alone is a version, of its files.
 - **Past a hole** after a full, or with no full, a version is built from the files' backups alone (`AddFromFiles`), and
-  only when every file is there: with less the log backup is left out with its WARNING, as before.
+  only when every file is there: with less the log backup is left out with its WARNING, as before. A file with no backup
+  is there when the path's first log backup does not list it: it was added on the path, which holds all of it (E16); not one of PRIMARY, for the
+  catalog is read from the copies first and they point into it. A newer backup of another file may shorten the path to log
+  backups that list it: the log backup is then left out with its WARNING, though older ones would do.
+- **A file added between the files' backups.** One a filegroup got since its backup is carried whole by the filegroup's
+  differential, with no base GUID (2017 to 2025), and is taken from there. A log version's first log backups may not
+  list a file whose own backup, taken later, is among its parts: it is not one of E16's added files, whose copies are the
+  log backups' alone, and every map of the path has it, for the catalog's copies may point into it (an IAM chain of a base
+  table did on the four versions, and the version was refused by name). So has one the log backup lists as removed: a point
+  in time before its removal reads its tables (refused before).
 - **A point in time**: the backups that end by the stop. Carried to the files read again at a refresh while each file still
   has a backup by it (`CarryPoint`).
 - **TDE**: each brought backup's pages are under the DEK its own log's last VLF names (`LatestLogKey`), which may be
@@ -1635,7 +1644,11 @@ an open transaction undone, a table dropped and one created between the files' b
 a file added), over the first backups, a file differential, a second filegroup backup, and past a hole; points in time
 against a whole backup and its logs, and the row changes between versions against those between whole backups (2017 and
 2025); strict layout (2017). Under TDE, compressed at the default size, with `REGENERATE` between two of them too (2017 and
-2022; 2017's small one committed, `ft_logs_*` of `file_diff_tde`). A two-file PRIMARY's 420 tables and their columns.
+2022; 2017's small one committed, `ft_logs_*` of `file_diff_tde`). A two-file PRIMARY's 420 tables and their columns;
+the same where PRIMARY and a filegroup each got a file between the files' backups (`fl_n_*`, the four versions). Under
+accelerated database recovery (2022 and 2025, a filegroup, the primary file and another filegroup backed up in turn with
+transactions of 14,000 changed rows rolled back between every two, a file added): three versions of six tables, each
+equal to the whole backup's.
 
 **Not measured:** `RESTORE` of the same sequences (the whole backups stand for it), FILESTREAM containers. A
 memory-optimized filegroup is never backed up without PRIMARY (41347).

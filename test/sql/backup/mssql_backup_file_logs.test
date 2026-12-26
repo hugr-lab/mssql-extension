@@ -204,6 +204,42 @@ SELECT (SELECT count(*) FROM h.dbo.t_a),
 statement ok
 DETACH h;
 
+# Files added between the files' backups (fl_n_*): PRIMARY's second one, which the path's first log backup does not list and
+# the catalog's copies point into, and a filegroup's, which its differential carries whole and nothing else does.
+foreach strict false true
+
+foreach f n_a.bak,n_log_1.trn n_a.bak,n_a_diff.bak,n_log_1.trn n_a.bak,n_a_diff.bak
+
+query IIIIII
+WITH l AS (SELECT * FROM mssql_backup_columns(fl(replace('{f}', ',', ' ') || ' n_1.bak n_2.bak n_log_2.trn'), version := 2,
+                                              recovery := true, strict_layout := {strict})),
+     w AS (SELECT * FROM mssql_backup_columns(fl('n_whole.bak'), recovery := true))
+SELECT (SELECT count(*) FROM l) = (SELECT count(*) FROM w), (SELECT count(*) FROM (FROM l EXCEPT ALL FROM w)), *
+FROM (SELECT count(*), count(*) FILTER (v = 'one') FROM mssql_backup_scan(
+          fl(replace('{f}', ',', ' ') || ' n_1.bak n_2.bak n_log_2.trn'), 'dbo', 't_a', version := 2, recovery := true,
+          strict_layout := {strict})),
+     (SELECT count(*), count(*) FILTER (v IN ('two', 'three')) FROM mssql_backup_scan(
+          fl(replace('{f}', ',', ' ') || ' n_1.bak n_2.bak n_log_2.trn'), 'dbo', 't_new', version := 2, recovery := true,
+          strict_layout := {strict}));
+----
+true	0	3000	300	3000	600
+
+foreach t t_a t_new many_3 many_255
+
+query I
+SELECT count(*) FROM (
+    FROM mssql_backup_scan(fl(replace('{f}', ',', ' ') || ' n_1.bak n_2.bak n_log_2.trn'), 'dbo', '{t}', version := 2,
+                           recovery := true, strict_layout := {strict})
+    EXCEPT ALL FROM mssql_backup_scan(fl('n_whole.bak'), 'dbo', '{t}', recovery := true));
+----
+0
+
+endloop
+
+endloop
+
+endloop
+
 # A backup of one of the primary filegroup's two files: its system tables are partly in the other, so its log is read
 # with no table names (the pages and allocation units as they are).
 foreach f file_logs/fl_p_1 file_diff/fp_1
