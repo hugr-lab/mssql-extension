@@ -372,6 +372,14 @@ public:
 	//! Accelerated database recovery: the transactions whose rows are on the pages and not the database's
 	//! (backup_versions.hpp), kept by reference; none when `undone` is null or empty. Set before the store is shared.
 	void UseUndone(const UndoneTransactions *undone);
+	//! The database keeps row versions (UseUndone was given a list, an empty one too): a row an aborted transaction
+	//! moved may lie in another form than before, whether or not that transaction is still named.
+	bool RowVersions() const {
+		return row_versions_;
+	}
+	void NoteRowVersions() {
+		row_versions_ = true;
+	}
 	const UndoneTransactions *Undone() const {
 		return undone_;
 	}
@@ -410,6 +418,7 @@ private:
 	const RecoveredPages *recovered_;
 	bool log_version_copy_ = false;
 	const UndoneTransactions *undone_ = nullptr;
+	bool row_versions_ = false;
 	mutable std::mutex unresolved_lock_;
 	mutable std::string unresolved_;
 };

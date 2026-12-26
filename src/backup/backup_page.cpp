@@ -80,6 +80,7 @@ PageStore::PageStore(const PageIndex &index, const AllocationMap &allocation, co
 
 void PageStore::UseUndone(const UndoneTransactions *undone) {
 	undone_ = undone && !undone->Empty() ? undone : nullptr;
+	row_versions_ = row_versions_ || undone;
 }
 
 void PageStore::NoteUnresolved(const std::string &why) const {

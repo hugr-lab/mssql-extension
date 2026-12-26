@@ -16,6 +16,7 @@
 #include "backup/backup_opened.hpp"
 #include "backup/backup_scan_internal.hpp"
 #include "backup/backup_schema_changes.hpp"
+#include "backup/backup_versions.hpp"
 #include "backup/columnstore/cs_catalog.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
@@ -445,10 +446,12 @@ private:
 //! the version the state has (no row where it has none), without version tags --, so that two states of a page compare
 //! as any other database's: a version the server cleaned is no change, a row whose transaction committed since is one.
 //! A page whose rows no longer fit 8 KB is laid out in 64 KB (Page::bytes), which not every page reader takes.
-//! True always; nothing done where the state undoes no transaction. `compression` is its layout's. A version not
-//! found, or a page its rows no longer fit, is a FormatError naming `what`: a change listed from the row as
-//! it lies would be a change no transaction made.
-bool PutInState(Page &page, int compression, const std::string &what);
+//! True always; nothing done where the state undoes no transaction and the page holds no copy a moved row has left
+//! (VersionResolver::Left), which is no row either. `store` is what the page was read from, `versions` the
+//! caller's, kept from a page to the next (the pages it reads beside them), `compression` is its
+//! layout's. A version not found, or a page its rows no longer fit, is a FormatError naming `what`: a change listed
+//! from the row as it lies would be a change no transaction made.
+bool PutInState(const PageStore &store, PageVersions &versions, Page &page, int compression, const std::string &what);
 
 }  // namespace backup
 }  // namespace mssql

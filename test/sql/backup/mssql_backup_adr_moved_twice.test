@@ -1,0 +1,50 @@
+# name: test/sql/backup/mssql_backup_adr_moved_twice.test
+# description: a heap's row an aborted transaction moved a second time, its copy at the place before left on the page: it is read once
+# group: [mssql]
+#
+# test/backup/gen/adr_chain*.sql on SQL Server 2019, its first full and last differential as the oracle lane made them
+# once (2026-12-25): which rows are left so depends on when the server's version cleaner ran, so another run may have
+# none. The transaction moved ids 479 and 539 of dbo.hr from pages 1:2320 to 1:2479 and 1:2496 and was rolled back; the
+# log holds no delete of the copies on 1:2320, which no stub names. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '16GB';
+
+statement ok
+ATTACH 'test/data/backup/adr_moved_twice/ac_*.bak' AS h (TYPE mssql_backup, history true, fuzzy 'error');
+
+statement ok
+ATTACH 'test/data/backup/adr_moved_twice/ac_*.bak' AS r (TYPE mssql_backup, history true, recovery true, fuzzy 'error');
+
+query IIII
+SELECT 'as copied', count(*), count(DISTINCT id), count(DISTINCT _mssql_rid) FROM mssql_backup_scan('h', 'dbo', 'hr')
+UNION ALL
+SELECT 'recovered', count(*), count(DISTINCT id), count(DISTINCT _mssql_rid) FROM mssql_backup_scan('r', 'dbo', 'hr')
+ORDER BY 1;
+----
+as copied	1260	1260	1260
+recovered	1260	1260	1260
+
+# the rows as they were before the rollback, each at its first place: 1:603:25 and 1:603:28
+query IIII
+SELECT id, v, s, hex(_mssql_rid) FROM mssql_backup_scan('r', 'dbo', 'hr') WHERE id IN (479, 539) ORDER BY id;
+----
+479	1	again	005B02000001001900
+539	1	again	005B02000001001C00
+
+# the change functions, which refused the table for two rows of one place
+query II
+SELECT change_type, count(*) FROM mssql_backup_table_changes('r', 'dbo', 'hr', start_version := 1, end_version := 2) GROUP BY ALL ORDER BY ALL;
+----
+delete	336
+insert	396
+update_postimage	864
+update_preimage	864
+
+# they add up: 1,200 rows, less the deleted, with the inserted
+query I
+SELECT (SELECT count(*) FROM h.dbo.hr AT (VERSION => 1)) - 336 + 396;
+----
+1260

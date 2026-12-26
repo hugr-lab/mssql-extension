@@ -289,21 +289,25 @@ const std::vector<uint8_t> *VersionResolver::KeptPage(uint16_t file, uint32_t pa
 	return &kept_.front().second;
 }
 
-bool VersionResolver::IsHere(const RecordPlace &home, const RecordPlace *place, TaggedForm form, ResolvedRecord &out) {
-	const std::string at = "the row's first place " + std::to_string(home.file) + ":" + std::to_string(home.page) +
-						   ":" + std::to_string(home.slot);
-	std::string why = "where the record lies is not said";
-	const std::vector<uint8_t> *page = place ? KeptPage(home.file, home.page, why) : nullptr;
+const uint8_t *VersionResolver::RecordAt(const RecordPlace &at, bool &read, std::string &why) {
+	const std::vector<uint8_t> *page = KeptPage(at.file, at.page, why);
+	read = page != nullptr;
 	if (!page) {
-		return Missing(out, VersionMissing::Unreadable, at + " is not read: " + why);
+		return nullptr;
 	}
 	const size_t slots = ReadPageHeader(page->data()).slot_count;
-	const size_t offset = home.slot < slots && PAGE_HEADER_BYTES + 2 * slots <= PAGE_SIZE
-							  ? U16(page->data() + PAGE_SIZE - 2 - 2u * home.slot)
+	const size_t offset = at.slot < slots && PAGE_HEADER_BYTES + 2 * slots <= PAGE_SIZE
+							  ? U16(page->data() + PAGE_SIZE - 2 - 2u * at.slot)
 							  : 0;
-	RecordPlace named;
-	if (offset >= PAGE_HEADER_BYTES && offset + STUB_BYTES <= PAGE_SIZE - 2 * slots) {
-		const uint8_t *stub = page->data() + offset;
+	return offset >= PAGE_HEADER_BYTES && offset + STUB_BYTES <= PAGE_SIZE - 2 * slots ? page->data() + offset
+																					   : nullptr;
+}
+
+bool VersionResolver::StubAt(const RecordPlace &home, TaggedForm form, RecordPlace &named, std::string &why) {
+	bool read = false;
+	const uint8_t *stub = RecordAt(home, read, why);
+	named = RecordPlace();
+	if (stub) {
 		const uint8_t type = form == TaggedForm::Compressed ? (*stub >> 2) & 7 : (*stub >> 1) & 7;
 		if (type == (form == TaggedForm::Compressed ? CD_TYPE_STUB : RECORD_FORWARDING_STUB)) {
 			named.page = U32(stub + 1);
@@ -311,11 +315,62 @@ bool VersionResolver::IsHere(const RecordPlace &home, const RecordPlace *place, 
 			named.slot = U16(stub + 7);
 		}
 	}
+	return read;
+}
+
+bool VersionResolver::IsHere(const RecordPlace &home, const RecordPlace *place, TaggedForm form, ResolvedRecord &out) {
+	std::string why = "where the record lies is not said";
+	RecordPlace named;
+	if (!place || !StubAt(home, form, named, why)) {
+		return Missing(out, VersionMissing::Unreadable,
+					   "the row's first place " + std::to_string(home.file) + ":" + std::to_string(home.page) + ":" +
+						   std::to_string(home.slot) + " is not read: " + why);
+	}
 	if (named == *place) {
 		return true;
 	}
 	out.outcome = ResolvedRecord::Outcome::NoRow;  // the row moved on, or is gone from the heap
 	return false;
+}
+
+bool VersionResolver::Left(const RecordPlace &home, const RecordPlace &place, TaggedForm form) {
+	std::string why;
+	RecordPlace named;
+	if (!StubAt(home, form, named, why) || named == place) {
+		return false;
+	}
+	if (named == RecordPlace()) {
+		return true;  // the row is back at its first place, or gone
+	}
+	bool read = false;
+	const uint8_t *record = RecordAt(named, read, why);
+	if (!record) {
+		return false;
+	}
+	RecordPlace back;
+	try {
+		const uint8_t *page = kept_.front().second.data();	// RecordAt's: the record ends before its slot array
+		const size_t limit = static_cast<size_t>(page + PAGE_SIZE - 2 * ReadPageHeader(page).slot_count - record);
+		if (form == TaggedForm::Compressed) {
+			ReadCdBytes(record, limit, "a moved row's record", cd_);
+			if (cd_.kind != CdRecord::Kind::Forwarded && ((cd_.header >> 2) & 7) != CD_TYPE_GHOST_FORWARDED) {
+				return false;
+			}
+			cd_.BackPointer(back.page, back.file, back.slot);
+		} else {
+			const RecordView r = ReadRecordBytes(record, limit, 0, "a moved row's record");
+			if ((r.Type() != RECORD_FORWARDED && !r.GhostForwarded()) || !r.var_count) {
+				return false;
+			}
+			const ByteReader b = r.Var(r.var_count - 1, "a back pointer");
+			back.page = b.U32(2);
+			back.file = b.U16(6);
+			back.slot = b.U16(8);
+		}
+	} catch (const FormatError &) {
+		return false;  // no record of a row: whoever reads that page says so
+	}
+	return back == home;
 }
 
 bool VersionResolver::StoreRow(uint16_t file, uint32_t page_id, uint16_t slot, uint64_t transaction, const char *what,
@@ -555,13 +610,22 @@ VersionResolver *PageVersions::Of(const Page &page) {
 	if (!page.versions) {
 		return nullptr;
 	}
-	if (store_ != page.versions) {
-		store_ = page.versions;
+	return &ResolverOf(*page.versions);
+}
+
+VersionResolver &PageVersions::ResolverOf(const PageStore &store) {
+	if (store_ != &store) {
+		static const UndoneTransactions NONE;
+		store_ = &store;
 		resolver_.reset();
-		pages_.reset(new StorePages(*store_));
-		resolver_.reset(new VersionResolver(*store_->Undone(), *pages_));
+		pages_.reset(new StorePages(store));
+		resolver_.reset(new VersionResolver(store.Undone() ? *store.Undone() : NONE, *pages_));
 	}
-	return resolver_.get();
+	return *resolver_;
+}
+
+bool PageVersions::Left(const PageStore &store, const RecordPlace &home, const RecordPlace &place, TaggedForm form) {
+	return store.RowVersions() && ResolverOf(store).Left(home, place, form);
 }
 
 }  // namespace backup

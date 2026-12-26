@@ -784,7 +784,7 @@ private:
 			throw FormatError("backup: page " + item.page.ToString() + " of " + name +
 							  " is no longer a data page of the table on its second read");
 		}
-		PutInState(page, layout.compression, name);
+		PutInState(store, versions, page, layout.compression, name);
 		have = true;
 		page_ci.present = false;
 		if (layout.compression == 2 && (page.header.type_flags & 0x80)) {
@@ -811,6 +811,7 @@ private:
 	}
 
 	Page page;
+	PageVersions versions;
 	bool have = false;
 	std::vector<bool> needed;
 	CdRecord cd;

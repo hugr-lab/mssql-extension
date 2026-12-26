@@ -1590,6 +1590,16 @@ log backups (R§8 phase 4 stays out).
     Under recovery the recovered state's own doubt decides, not the copy's. *Open:* a doubt met after the open (an index
     listing's, a view definition's rows) is said by the next statement over the cached backup, not by the one that met it.
 
+  - *A row read twice* (2026-12-25, found by the oracle lane on 2019: `adr_chain`'s `dbo.hr`, 1,262 rows for 1,260 at
+    versions 7 and 8). A copy a moved row had left was read beside the row: 085's `research/adr/README.md`, *A live
+    forwarded record no stub names*. The scan and the change functions pass over it (`VersionResolver::Left`), with
+    recovery and without; the two files are the sample `adr_moved_twice`.
+    A page such a copy lies on may not be written by the step at all, so the change functions would pass over it and
+    list the row as inserted at its new place, or miss its delete. The row's first place is written by every move, so
+    the two states' stubs are compared there, and the place either names on a page passed over is read
+    (`KeepUnwrittenPlaces`). Checked once by hiding that page's writes from the reader (two false inserts without it,
+    none with it); no fixture has such a step.
+
 ## Rules
 
 Log-format facts are E3§6 and 085's log-tail reader: sector parity, record header, opcodes, contexts,
