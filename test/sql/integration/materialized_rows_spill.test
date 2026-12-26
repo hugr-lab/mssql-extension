@@ -10,6 +10,8 @@ require mssql
 
 require-env MSSQL_TEST_DSN
 
+require-env MSSQL_TEST_RUN
+
 statement ok
 ATTACH '{MSSQL_TEST_DSN}' AS spilldb (TYPE mssql);
 
@@ -25,6 +27,11 @@ query I
 SELECT memory_usage_bytes >= 65536 FROM duckdb_memory() WHERE tag = 'ALLOCATOR';
 ----
 true
+
+# A directory of one level, which DuckDB makes itself and removes: the runner's own, two levels down, was not there on
+# CI's Linux ("Failed to create directory"; operator_memory_limit.test met it too).
+statement ok
+SET temp_directory = 'mssql_spill_{MSSQL_TEST_RUN}.tmp';
 
 statement ok
 SET threads = 1;
