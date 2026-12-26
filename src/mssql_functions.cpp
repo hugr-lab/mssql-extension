@@ -1024,7 +1024,8 @@ static void BindDescribedScan(ClientContext &context, const char *function, MSSQ
 	// its own DDL is not the shared shapes' to see, nor its describes theirs to
 	// keep); never for a prepared scan (whose handle is the point).
 	uint64_t cache_epoch = 0;
-	bool shapes_shared = !bind_data.prepared;
+	// Nor under mssql_catalog_cache_ttl = -1, which trusts nothing an earlier statement read.
+	bool shapes_shared = !bind_data.prepared && LoadCatalogCacheTTL(context) >= 0;
 	if (shapes_shared && in_transaction) {
 		auto metadata = MSSQLTransaction::Get(context, mssql_catalog).TryMetadata();
 		shapes_shared = !metadata || !metadata->HasChanged();

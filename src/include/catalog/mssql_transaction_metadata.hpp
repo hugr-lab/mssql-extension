@@ -7,6 +7,7 @@
 #include <string>
 #include <utility>
 
+#include "catalog/mssql_metadata_pool.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/unique_ptr.hpp"
@@ -14,6 +15,7 @@
 namespace duckdb {
 
 class MSSQLMetadataCache;
+class MSSQLSchemaEntry;
 class MSSQLTableEntry;
 
 //===----------------------------------------------------------------------===//
@@ -45,7 +47,9 @@ class MSSQLTransactionMetadata {
 public:
 	//! `shared_epoch`: the shared cache's invalidation epoch when this
 	//! transaction first needed metadata of its own (issue #383).
-	MSSQLTransactionMetadata(unique_ptr<MSSQLMetadataCache> cache, uint64_t shared_epoch);
+	//! `memory`: where what this keeps, `cache` included, is counted.
+	MSSQLTransactionMetadata(unique_ptr<MSSQLMetadataCache> cache, shared_ptr<mssql::TransactionMemory> memory,
+							 uint64_t shared_epoch);
 	~MSSQLTransactionMetadata();
 
 	MSSQLTransactionMetadata(const MSSQLTransactionMetadata &) = delete;
@@ -54,6 +58,9 @@ public:
 	//! The transaction's own metadata cache: loads made on its pinned
 	//! connection land here, never in the catalog's shared cache.
 	MSSQLMetadataCache &Cache();
+	const shared_ptr<mssql::TransactionMemory> &Memory() const {
+		return memory_;
+	}
 
 	//! A table entry this transaction loaded itself, or null.
 	shared_ptr<MSSQLTableEntry> FindEntry(const string &schema, const string &table);
@@ -63,9 +70,6 @@ public:
 	//! the name already, that one is returned and `entry` dropped.
 	shared_ptr<MSSQLTableEntry> AddEntry(const string &schema, const string &table, shared_ptr<MSSQLTableEntry> entry);
 	void MarkAbsent(const string &schema, const string &table);
-	//! A schema whose whole table listing this transaction loaded itself.
-	bool IsSchemaListed(const string &schema);
-	void MarkSchemaListed(const string &schema);
 
 	//! This transaction changed the table / the schema / (with an empty schema)
 	//! possibly anything: stop trusting the shared cache for it, and forget what
@@ -107,10 +111,13 @@ private:
 	using Key = std::pair<string, string>;
 
 	std::mutex lock_;
+	const shared_ptr<mssql::TransactionMemory> memory_;
 	unique_ptr<MSSQLMetadataCache> cache_;
+	//! The schema entries `entries_` point into: they outlive the query that bound them, and another connection may
+	//! drop the schema meanwhile.
+	std::map<const MSSQLSchemaEntry *, shared_ptr<MSSQLSchemaEntry>> schemas_;
 	std::map<Key, shared_ptr<MSSQLTableEntry>> entries_;
 	std::set<Key> absent_;
-	std::set<string> listed_schemas_;
 	bool all_changed_ = false;
 	bool locally_changed_ = false;
 	std::set<string> changed_schemas_;

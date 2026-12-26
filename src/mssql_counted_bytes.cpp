@@ -1,35 +1,12 @@
 #include "mssql_counted_bytes.hpp"
 #include "duckdb/common/extension_type_info.hpp"
-#include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
-#include "duckdb/main/database.hpp"
-#include "duckdb/storage/buffer/buffer_pool.hpp"
 
 namespace duckdb {
 namespace mssql {
 
-shared_ptr<CountedPool> CountedPool::Get(DatabaseInstance &db) {
-	return db.GetObjectCache().GetOrCreate<CountedPool>(ObjectType(), db.GetBufferPool());
-}
-
-idx_t CountedPool::Count(idx_t bytes) {
-	const idx_t limit = pool_.GetMaxMemory() / LIMIT_SHARE;
-	idx_t before = counted_.load();
-	idx_t taken;
-	do {
-		taken = before < limit ? MinValue<idx_t>(bytes, limit - before) : 0;
-	} while (!counted_.compare_exchange_weak(before, before + taken));
-	pool_.UpdateUsedMemory(MemoryTag::EXTENSION, NumericCast<int64_t>(taken));
-	return taken;
-}
-
-void CountedPool::Release(idx_t bytes) {
-	counted_ -= bytes;
-	pool_.UpdateUsedMemory(MemoryTag::EXTENSION, -NumericCast<int64_t>(bytes));
-}
-
-CountedBytes::CountedBytes(CountedBytes &&other) noexcept : pool_(std::move(other.pool_)), bytes_(other.bytes_) {
+CountedBytes::CountedBytes(CountedBytes &&other) noexcept : account_(std::move(other.account_)), bytes_(other.bytes_) {
 	other.bytes_ = 0;
 }
 
@@ -43,7 +20,7 @@ CountedBytes &CountedBytes::operator=(const CountedBytes &other) {
 CountedBytes &CountedBytes::operator=(CountedBytes &&other) noexcept {
 	if (this != &other) {
 		Release();
-		pool_ = std::move(other.pool_);
+		account_ = std::move(other.account_);
 		bytes_ = other.bytes_;
 		other.bytes_ = 0;
 	}
@@ -54,16 +31,23 @@ CountedBytes::~CountedBytes() {
 	Release();
 }
 
-void CountedBytes::Count(const shared_ptr<CountedPool> &pool, idx_t bytes) {
-	Release();
-	bytes_ = pool->Count(bytes);
-	pool_ = pool;
+void CountedBytes::Count(const shared_ptr<MemoryAccount> &account, idx_t bytes) {
+	if (account_ != account) {
+		account->Take(bytes);
+		Release();
+		account_ = account;
+	} else if (bytes > bytes_) {
+		account->Take(bytes - bytes_);
+	} else {
+		account->Give(bytes_ - bytes);
+	}
+	bytes_ = bytes;
 }
 
 void CountedBytes::Release() {
-	if (pool_) {
-		pool_->Release(bytes_);
-		pool_.reset();
+	if (account_) {
+		account_->Give(bytes_);
+		account_.reset();
 	}
 	bytes_ = 0;
 }

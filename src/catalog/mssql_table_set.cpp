@@ -37,9 +37,24 @@ MSSQLTableSet::MSSQLTableSet(MSSQLSchemaEntry &schema)
 // Entry Access
 //===----------------------------------------------------------------------===//
 
+shared_ptr<MSSQLTableEntry> MSSQLTableSet::LiveEntry(EntrySlot &slot) const {
+	return schema_.GetMSSQLCatalog().GetMetadataCache().Expired(slot.loaded_at) ? nullptr : slot.entry->Get();
+}
+
+bool MSSQLTableSet::ListingHolds(const std::atomic<bool> &flag) const {
+	using clock = std::chrono::steady_clock;
+	return flag.load() &&
+		   !schema_.GetMSSQLCatalog().GetMetadataCache().Expired(clock::time_point(clock::duration(listed_at_.load())));
+}
+
+bool MSSQLTableSet::KnownAbsentLocked(const string &name) const {
+	auto it = absent_tables_.find(name);
+	return it != absent_tables_.end() && !schema_.GetMSSQLCatalog().GetMetadataCache().Expired(it->second);
+}
+
 optional_ptr<CatalogEntry> MSSQLTableSet::GetEntry(ClientContext &context, const string &name) {
 	CATALOG_DEBUG(2, "GetEntry('%s.%s')", schema_.name.c_str(), name.c_str());
-	if (!context.transaction.IsAutoCommit()) {
+	if (schema_.GetMSSQLCatalog().UsesTransactionMetadata(context)) {
 		return GetEntryInTransaction(context, name);
 	}
 
@@ -50,15 +65,17 @@ optional_ptr<CatalogEntry> MSSQLTableSet::GetEntry(ClientContext &context, const
 	// Invalidate moves entries_ to nothing, our anchor still holds the entry
 	// for the rest of this query.
 	shared_ptr<MSSQLTableEntry> anchored;
+	bool known = false;	 // a table we know, its entry dropped or expired: built again below, whatever the lists say
 
 	// 1. Check cached entries (fast path)
 	{
 		std::lock_guard<std::mutex> lock(entry_mutex_);
 		auto it = entries_.find(name);
 		if (it != entries_.end()) {
-			CATALOG_DEBUG(2, "  -> cache hit for '%s'", name.c_str());
-			anchored = it->second;	// shared_ptr copy under lock — refcount inc
-		} else if (attempted_tables_.find(name) != attempted_tables_.end()) {
+			anchored = LiveEntry(it->second);  // shared_ptr copy under lock — refcount inc
+			known = !anchored;
+			CATALOG_DEBUG(2, "  -> %s '%s'", known ? "dropped or expired:" : "cache hit for", name.c_str());
+		} else if (KnownAbsentLocked(name)) {
 			CATALOG_DEBUG(2, "  -> already attempted, not found");
 			return nullptr;
 		}
@@ -72,38 +89,39 @@ optional_ptr<CatalogEntry> MSSQLTableSet::GetEntry(ClientContext &context, const
 	}
 
 	// 2. If fully loaded and not found, table doesn't exist
-	if (is_fully_loaded_.load()) {
+	if (!known && ListingHolds(is_fully_loaded_)) {
 		CATALOG_DEBUG(2, "  -> fully loaded, table not found");
 		return nullptr;
 	}
 
 	// 3. Check table filter — filtered-out tables return not found
-	{
+	if (!known) {
 		auto &catalog = schema_.GetMSSQLCatalog();
 		auto &filter = catalog.GetCatalogFilter();
 		if (filter.HasTableFilter() && !filter.MatchesTable(name)) {
 			CATALOG_DEBUG(2, "  -> filtered out by table_filter");
 			std::lock_guard<std::mutex> elock(entry_mutex_);
-			attempted_tables_.insert(name);
+			absent_tables_[name] = std::chrono::steady_clock::now();
 			return nullptr;
 		}
 	}
 
 	// 4. Check names list — if names loaded and name not in list, table doesn't exist
 	//    This avoids an expensive round trip to SQL Server for nonexistent tables
-	if (names_loaded_.load()) {
+	if (!known && ListingHolds(names_loaded_)) {
 		std::lock_guard<std::mutex> nlock(names_mutex_);
 		// Issue #178 review: RE-CHECK the flag under the lock. The unlocked read
 		// above can see TRUE while a concurrent Invalidate() (flag already
 		// stored false, names clear pending on this mutex) is about to empty
 		// the set — treating "flag true + empty set" as authoritative would
-		// poison attempted_tables_ with a permanent negative for an existing
+		// poison absent_tables_ with a permanent negative for an existing
 		// table. Invalidate stores the flag BEFORE clearing, so a false read
 		// here reliably routes us to the load path instead.
 		if (names_loaded_.load() && known_table_names_.find(name) == known_table_names_.end()) {
 			CATALOG_DEBUG(2, "  -> not in known_table_names_ (%zu names loaded)", known_table_names_.size());
 			std::lock_guard<std::mutex> elock(entry_mutex_);
-			attempted_tables_.insert(name);
+			using clock = std::chrono::steady_clock;
+			absent_tables_[name] = clock::time_point(clock::duration(listed_at_.load()));  // as old as the listing
 			return nullptr;
 		}
 	}
@@ -115,15 +133,7 @@ optional_ptr<CatalogEntry> MSSQLTableSet::GetEntry(ClientContext &context, const
 	CATALOG_DEBUG(1, "  -> loading columns for '%s.%s' (single table)", schema_.name.c_str(), name.c_str());
 	shared_ptr<MSSQLTableEntry> loaded;
 	if (LoadSingleEntry(context, name, &loaded)) {
-		if (loaded) {
-			anchored = std::move(loaded);
-		} else {
-			std::lock_guard<std::mutex> lock(entry_mutex_);
-			auto it = entries_.find(name);
-			if (it != entries_.end()) {
-				anchored = it->second;	// shared_ptr copy under lock
-			}
-		}
+		anchored = std::move(loaded);
 	}
 	if (anchored) {
 		MSSQLBindAnchors::For(context, schema_.GetMSSQLCatalog()).AnchorTable(anchored);
@@ -137,20 +147,25 @@ optional_ptr<CatalogEntry> MSSQLTableSet::GetEntry(ClientContext &context, const
 
 void MSSQLTableSet::ScanBuilt(ClientContext &context, const std::function<void(CatalogEntry &)> &callback) {
 	vector<shared_ptr<MSSQLTableEntry>> snapshot;
+	bool dropped = false;
 	{
 		std::lock_guard<std::mutex> lock(entry_mutex_);
-		for (const auto &pair : entries_) {
-			snapshot.push_back(pair.second);
+		for (auto &pair : entries_) {
+			if (pair.second.shown) {  // else a listing never shows it, so no oid filter has seen its oid
+				snapshot.push_back(LiveEntry(pair.second));
+				dropped = dropped || !snapshot.back();
+			}
 		}
+	}
+	if (dropped) {
+		Scan(context, callback);
+		return;
 	}
 	// Anchored as Scan anchors them: the catalog walker reads them after this returns.
 	auto &bind_anchors = MSSQLBindAnchors::For(context, schema_.GetMSSQLCatalog());
 	auto &stats_provider = schema_.GetMSSQLCatalog().GetStatisticsProvider();
 	const string schema_name = schema_.name.GetIdentifierName();
 	for (auto &entry_ptr : snapshot) {
-		if (!entry_ptr->ShownInListing()) {
-			continue;  // a listing never shows it, so no oid filter has seen its oid
-		}
 		// As the listing does, so the storage info does not ask the server per table.
 		stats_provider.PreloadRowCount(schema_name, entry_ptr->name.GetIdentifierName(),
 									   entry_ptr->GetApproxRowCount());
@@ -161,7 +176,7 @@ void MSSQLTableSet::ScanBuilt(ClientContext &context, const std::function<void(C
 
 void MSSQLTableSet::Scan(ClientContext &context, const std::function<void(CatalogEntry &)> &callback) {
 	CATALOG_DEBUG(1, "Scan('%s') — bulk loading all table metadata", schema_.name.c_str());
-	if (!context.transaction.IsAutoCommit()) {
+	if (schema_.GetMSSQLCatalog().UsesTransactionMetadata(context)) {
 		ScanInTransaction(context, callback);
 		return;
 	}
@@ -173,29 +188,7 @@ void MSSQLTableSet::Scan(ClientContext &context, const std::function<void(Catalo
 	auto &catalog = schema_.GetMSSQLCatalog();
 	auto &cache = catalog.GetMetadataCache();
 	auto &pool = catalog.GetConnectionPool();
-
 	catalog.EnsureCacheLoaded(context);
-	std::string why;
-	mssql::LoginContextScope login_scope(&context);	 // issue #481
-	auto connection = pool.Acquire(-1, &why);
-	if (!connection) {
-		throw IOException("Failed to acquire connection for table scan: " + why);
-	}
-
-	// Load all tables + columns for this schema in one bulk query (or from cache if already loaded)
-	try {
-		cache.LoadAllTableMetadata(context, *connection, schema_.name.GetIdentifierName());
-	} catch (...) {
-		pool.Release(std::move(connection));
-		throw;
-	}
-
-	pool.Release(std::move(connection));
-
-	// Build entries from fully-loaded cache and pre-populate statistics.
-	// Pre-populating statistics avoids 200K+ individual DMV queries when
-	// duckdb_tables() calls GetStorageInfo() on each table entry.
-	auto &stats_provider = catalog.GetStatisticsProvider();
 
 	// Issue #178 review: three passes so the table-set locks (names_mutex_ /
 	// entry_mutex_) are NEVER held while blocking on the cache-wide mutex —
@@ -204,32 +197,59 @@ void MSSQLTableSet::Scan(ClientContext &context, const std::function<void(Catalo
 	// the full round trip.
 
 	// Pass A: snapshot which entries already exist (brief entry_mutex_ hold).
-	std::unordered_set<string> have_entries;
+	// Held from here, so that none is dropped between the passes.
+	unordered_map<string, shared_ptr<MSSQLTableEntry>> have_entries;
 	{
 		std::lock_guard<std::mutex> lock(entry_mutex_);
-		for (const auto &pair : entries_) {
-			have_entries.insert(pair.first);
+		for (auto &pair : entries_) {
+			auto entry = LiveEntry(pair.second);
+			if (entry) {
+				have_entries.emplace(pair.first, std::move(entry));
+			}
 		}
 	}
 
-	// Pass B: walk the cache under ONLY the cache mutex. Collect the name list,
-	// preload statistics, and COPY metadata for tables that need new entries
+	std::string why;
+	mssql::LoginContextScope login_scope(&context);	 // issue #481
+	auto connection = pool.Acquire(-1, &why);
+	if (!connection) {
+		throw IOException("Failed to acquire connection for table scan: " + why);
+	}
+
+	// Pass B: all tables + columns for this schema in one bulk query, or from the cache, walked under ONLY the cache
+	// mutex. Collect the name list, preload statistics (which avoids 200K+ individual DMV queries when
+	// duckdb_tables() calls GetStorageInfo() on each table entry), and COPY metadata for tables that need new entries
 	// (CreateTableEntry copies it anyway, so this adds no asymptotic cost).
+	auto &stats_provider = catalog.GetStatisticsProvider();
+	const string schema_name = schema_.name.GetIdentifierName();
 	vector<string> names_list;
 	vector<MSSQLTableMetadata> to_create;
-	cache.ForEachTableInSchema(
-		schema_.name.GetIdentifierName(), [&](const string &table_name, const MSSQLTableMetadata &table_meta) {
-			// A slot a lookup by another spelling of the name, or of a function's name, left in
-			// the shared map: the listing's own slot for the object is there too, or will be.
-			if (!table_meta.ShownInListing()) {
-				return;
-			}
-			stats_provider.PreloadRowCount(schema_.name.GetIdentifierName(), table_name, table_meta.approx_row_count);
-			names_list.push_back(table_name);
-			if (have_entries.find(table_name) == have_entries.end()) {
-				to_create.push_back(table_meta);
-			}
-		});
+	MSSQLMetadataPins pins;
+	bool loaded = false;
+	std::chrono::steady_clock::time_point listed_at;
+	try {
+		listed_at = cache.ListTables(context, *connection, schema_name, pins, loaded,
+									 [&](const string &table_name, const MSSQLTableMetadata &kept) {
+										 // A slot a lookup by another spelling of the name, or of a function's name,
+										 // left in the shared map: the listing's own slot for the object is there too,
+										 // or will be.
+										 if (!kept.ShownInListing()) {
+											 return;
+										 }
+										 stats_provider.PreloadRowCount(schema_name, table_name, kept.approx_row_count);
+										 names_list.push_back(table_name);
+										 if (have_entries.find(table_name) == have_entries.end()) {
+											 to_create.emplace_back();
+											 MSSQLMetadataCache::Read(kept, to_create.back());
+										 }
+									 });
+	} catch (...) {
+		pool.Release(std::move(connection));
+		throw;
+	}
+	pool.Release(std::move(connection));
+	auto &bind_anchors = MSSQLBindAnchors::For(context, catalog);
+	bind_anchors.AnchorColumns(std::move(pins), loaded);
 
 	// Pass C: fill entries_/known_table_names_ under names_mutex_ + entry_mutex_
 	// (taken in GetEntry's step-4 nesting order: names before entry). We collect
@@ -244,41 +264,59 @@ void MSSQLTableSet::Scan(ClientContext &context, const std::function<void(Catalo
 	// call's callback (anchored, stale-but-consistent listing) but persist
 	// nothing — the next bind reloads fresh metadata.
 	vector<shared_ptr<MSSQLTableEntry>> snapshot;
-	{
-		std::lock_guard<std::mutex> nlock(names_mutex_);
-		std::lock_guard<std::mutex> lock(entry_mutex_);
-		const bool epoch_clean = invalidation_epoch_.load() == epoch_at_start;
+	vector<shared_ptr<MSSQLTableEntry>> added;	// of the snapshot, those the pool has from here
+	try {
+		{
+			std::lock_guard<std::mutex> nlock(names_mutex_);
+			std::lock_guard<std::mutex> lock(entry_mutex_);
+			const bool epoch_clean = invalidation_epoch_.load() == epoch_at_start;
 
-		for (auto &table_meta : to_create) {
-			auto entry = CreateTableEntry(table_meta);
-			if (!entry) {
-				continue;
+			for (auto &table_meta : to_create) {
+				auto entry = CreateTableEntry(table_meta, catalog.GetMetadataPool());
+				if (!entry) {
+					continue;
+				}
+				if (epoch_clean) {
+					// Spec 052 T007: emplace-only (winner wins on race vs
+					// LoadSingleEntry). C++11-compatible pair access (CLAUDE.md
+					// ODR rule: no structured bindings).
+					const auto created = entry.get();
+					snapshot.push_back(PublishEntryLocked(std::move(entry), table_meta.columns_last_refresh));
+					if (snapshot.back().get() == created) {
+						added.push_back(snapshot.back());
+					}
+				} else {
+					snapshot.push_back(std::move(entry));
+				}
+			}
+			for (const auto &table_name : names_list) {
+				auto had = have_entries.find(table_name);
+				if (had != have_entries.end()) {
+					// Invalidated between the passes or not: the table is in the listing just read, and the
+					// epoch guard below keeps the flags unpublished.
+					snapshot.push_back(had->second);
+				}
 			}
 			if (epoch_clean) {
-				// Spec 052 T007: emplace-only (winner wins on race vs
-				// LoadSingleEntry). C++11-compatible pair access (CLAUDE.md
-				// ODR rule: no structured bindings).
-				auto insert_result = entries_.emplace(entry->name, std::move(entry));
-				snapshot.push_back(insert_result.first->second);
-			} else {
-				snapshot.push_back(std::move(entry));
-			}
-		}
-		for (const auto &table_name : names_list) {
-			if (have_entries.find(table_name) != have_entries.end()) {
-				auto it = entries_.find(table_name);
-				if (it != entries_.end()) {
-					snapshot.push_back(it->second);
+				known_table_names_.clear();	 // a listing read again after the TTL may have lost some
+				known_table_names_.insert(names_list.begin(), names_list.end());
+				// A slot with no entry whose table the listing has not: dropped on the server. Left, it would never be
+				// filled, and every listing would find it wanting and read the catalog again. Not one found since the
+				// listing was read: a table created meanwhile.
+				for (auto it = entries_.begin(); it != entries_.end();) {
+					const bool gone = it->second.shown && it->second.loaded_at <= listed_at &&
+									  known_table_names_.find(it->first) == known_table_names_.end() &&
+									  !LiveEntry(it->second);
+					it = gone ? entries_.erase(it) : std::next(it);
 				}
-				// else: invalidated between passes — omit from this listing;
-				// the epoch guard below keeps the flags unpublished.
 			}
 		}
-		if (epoch_clean) {
-			for (const auto &table_name : names_list) {
-				known_table_names_.insert(table_name);
-			}
-		}
+	} catch (const OutOfMemoryException &) {
+		// Spec 102 D6b: a listing that does not fit gives back what it added, and nothing that was there before. Kept,
+		// it would leave the next statement, however small, no memory either.
+		bind_anchors.NoteAdded(added);
+		bind_anchors.DropAdded();
+		throw;
 	}
 
 	// Spec 052 (Option D): anchor each entry in the per-ClientContext
@@ -290,7 +328,7 @@ void MSSQLTableSet::Scan(ClientContext &context, const std::function<void(Catalo
 	// into BindAnchors, a concurrent Invalidate between phase 1 and phase 2
 	// turns those pointers into UAFs (ASan-caught in CI scenario 6 against
 	// duckdb_tables.cpp:111).
-	auto &bind_anchors = MSSQLBindAnchors::For(context, schema_.GetMSSQLCatalog());
+	bind_anchors.NoteAdded(added);
 
 	// Phase 2: callback runs outside entry_mutex_. Snapshot holds shared_ptr
 	// so entries cannot disappear even if Invalidate() retires them mid-loop;
@@ -309,6 +347,7 @@ void MSSQLTableSet::Scan(ClientContext &context, const std::function<void(Catalo
 	{
 		std::lock_guard<std::mutex> llock(load_mutex_);
 		if (invalidation_epoch_.load() == epoch_at_start) {
+			listed_at_.store(listed_at.time_since_epoch().count());
 			names_loaded_.store(true);
 			is_fully_loaded_.store(true);
 		}
@@ -333,6 +372,7 @@ bool MSSQLTableSet::LoadSingleEntry(ClientContext &context, const string &name,
 	// re-check the cache after the owner finishes; on cache hit they return
 	// the owner's entry without a redundant fetch.
 	uint64_t epoch_at_start;
+	bool known = false;
 	{
 		std::unique_lock<std::mutex> lock(entry_mutex_);
 		load_cv_.wait(lock, [this, &name]() { return loads_in_progress_.find(name) == loads_in_progress_.end(); });
@@ -341,12 +381,16 @@ bool MSSQLTableSet::LoadSingleEntry(ClientContext &context, const string &name,
 		// when an Invalidate cleared entries_ in between, and answered "does not exist".
 		auto loaded_it = entries_.find(name);
 		if (loaded_it != entries_.end()) {
-			if (out_entry) {
-				*out_entry = loaded_it->second;
+			auto live = LiveEntry(loaded_it->second);
+			if (live) {
+				if (out_entry) {
+					*out_entry = std::move(live);
+				}
+				return true;
 			}
-			return true;
+			known = true;
 		}
-		if (attempted_tables_.find(name) != attempted_tables_.end()) {
+		if (!known && KnownAbsentLocked(name)) {
 			return false;
 		}
 		// Take the load slot. From here we are the sole fetcher for `name`.
@@ -364,53 +408,64 @@ bool MSSQLTableSet::LoadSingleEntry(ClientContext &context, const string &name,
 	std::exception_ptr propagated;
 	shared_ptr<MSSQLTableEntry> fetched_entry;
 	bool table_exists = false;
+	std::chrono::steady_clock::time_point loaded_at;
 
 	try {
-		std::string why;
-		mssql::LoginContextScope login_scope(&context);	 // issue #481
-		auto connection = pool.Acquire(-1, &why);
-		if (!connection) {
-			throw IOException("Failed to acquire connection for table loading: " + why);
-		}
 		// Issue #178 review: metadata is COPIED out of the cache under its
 		// mutex (see GetTableMetadata contract) — the old raw-pointer return
 		// was dereferenced here after the lock was released, racing
 		// Refresh/LoadAllTableMetadata/TTL reloads that free the map node.
 		MSSQLTableMetadata table_meta;
-		bool found = false;
-		try {
-			found = cache.GetTableMetadata(context, *connection, schema_.name.GetIdentifierName(), name, table_meta);
-		} catch (...) {
+		// Spec 102 D6b: a dropped entry whose columns are still here takes no connection.
+		bool found = known && cache.TryGetLoadedTableMetadata(schema_.name.GetIdentifierName(), name, table_meta);
+		if (!found) {
+			std::string why;
+			mssql::LoginContextScope login_scope(&context);	 // issue #481
+			auto connection = pool.Acquire(-1, &why);
+			if (!connection) {
+				throw IOException("Failed to acquire connection for table loading: " + why);
+			}
+			try {
+				found =
+					cache.GetTableMetadata(context, *connection, schema_.name.GetIdentifierName(), name, table_meta);
+			} catch (...) {
+				pool.Release(std::move(connection));
+				throw;
+			}
 			pool.Release(std::move(connection));
-			throw;
 		}
-		pool.Release(std::move(connection));
 
 		if (found) {
 			table_exists = true;
-			fetched_entry = CreateTableEntry(table_meta);
+			loaded_at = table_meta.columns_last_refresh;
+			fetched_entry = CreateTableEntry(table_meta, catalog.GetMetadataPool());
 		}
 	} catch (...) {
 		propagated = std::current_exception();
 	}
 
-	// Publish results + release the load slot. attempted_tables_ is set on
-	// success and on confirmed-not-exists; on exception it is NOT set so the
-	// next caller retries the fetch.
+	// Publish results + release the load slot. absent_tables_ is set on
+	// confirmed-not-exists; on exception it is NOT set so the next caller
+	// retries the fetch.
 	//
 	// Issue #178 review: publication is epoch-guarded. If an Invalidate()
 	// landed after our snapshot, emplacing would resurrect a pre-invalidation
-	// entry (and a stale not-exists verdict would poison attempted_tables_).
+	// entry (and a stale not-exists verdict would poison absent_tables_).
 	// On a dirty epoch nothing is persisted; the fetched entry is still handed
 	// to THIS caller via out_entry, and the next bind reloads fresh metadata.
 	{
 		std::unique_lock<std::mutex> lock(entry_mutex_);
 		const bool epoch_clean = invalidation_epoch_.load() == epoch_at_start;
 		if (epoch_clean && table_exists && fetched_entry) {
-			entries_.emplace(fetched_entry->name, fetched_entry);
-			attempted_tables_.insert(name);
+			try {
+				fetched_entry = PublishEntryLocked(std::move(fetched_entry), loaded_at);
+				absent_tables_.erase(name);
+			} catch (...) {
+				propagated = std::current_exception();	// no memory for the slot; the load slot goes back all the same
+			}
 		} else if (epoch_clean && !propagated && !table_exists) {
-			attempted_tables_.insert(name);
+			entries_.erase(name);  // one we knew, dropped on the server since
+			absent_tables_[name] = std::chrono::steady_clock::now();
 		}
 		loads_in_progress_.erase(name);
 	}
@@ -423,6 +478,29 @@ bool MSSQLTableSet::LoadSingleEntry(ClientContext &context, const string &name,
 		*out_entry = std::move(fetched_entry);
 	}
 	return table_exists;
+}
+
+shared_ptr<MSSQLTableEntry> MSSQLTableSet::PublishEntryLocked(shared_ptr<MSSQLTableEntry> entry,
+															  std::chrono::steady_clock::time_point loaded_at) {
+	const string name = entry->name.GetIdentifierName();
+	auto &pool = schema_.GetMSSQLCatalog().GetMetadataPool();
+	auto it = entries_.find(name);
+	if (it != entries_.end()) {
+		auto live = LiveEntry(it->second);
+		if (live) {
+			return live;
+		}
+		entry->oid = it->second.oid;
+	}
+	EntrySlot slot;
+	slot.oid = entry->oid;
+	slot.shown = entry->ShownInListing();
+	slot.loaded_at = loaded_at;
+	slot.counted.Count(pool, sizeof(EntrySlot) + sizeof(string) + mssql::HeapBytes(name) +
+								 sizeof(mssql::Kept<MSSQLTableEntry>) + 8 * sizeof(void *));
+	slot.entry = make_uniq<mssql::Kept<MSSQLTableEntry>>(pool, entry, entry->MemoryBytes(), loaded_at);
+	entries_[name] = std::move(slot);
+	return entry;
 }
 
 bool MSSQLTableSet::IsLoaded() const {
@@ -443,7 +521,7 @@ void MSSQLTableSet::Invalidate() {
 	{
 		std::lock_guard<std::mutex> elock(entry_mutex_);
 		entries_.clear();
-		attempted_tables_.clear();
+		absent_tables_.clear();
 	}
 	{
 		std::lock_guard<std::mutex> nlock(names_mutex_);
@@ -472,7 +550,7 @@ void MSSQLTableSet::InvalidateEntry(const string &name) {
 	{
 		std::lock_guard<std::mutex> elock(entry_mutex_);
 		entries_.erase(name);
-		attempted_tables_.erase(name);
+		absent_tables_.erase(name);
 	}
 	{
 		std::lock_guard<std::mutex> nlock(names_mutex_);
@@ -520,26 +598,30 @@ optional_ptr<CatalogEntry> MSSQLTableSet::GetEntryInTransaction(ClientContext &c
 	}
 
 	// 2. The shared entries -- committed state -- unless this transaction
-	//    changed the table: then they describe what it replaced.
-	if (!metadata.IsChanged(schema_name, name)) {
+	//    changed the table: then they describe what it replaced. Not under
+	//    mssql_catalog_cache_ttl = -1, which trusts nothing an earlier statement read.
+	const bool use_shared = !catalog.MetadataPerStatement() && !metadata.IsChanged(schema_name, name);
+	if (use_shared) {
 		shared_ptr<MSSQLTableEntry> shared;
 		bool known_absent = false;
+		bool known = false;	 // it exists, as in GetEntry
 		{
 			std::lock_guard<std::mutex> lock(entry_mutex_);
 			auto it = entries_.find(name);
 			if (it != entries_.end()) {
-				shared = it->second;
+				shared = LiveEntry(it->second);
+				known = !shared;
 			} else {
-				known_absent = attempted_tables_.find(name) != attempted_tables_.end();
+				known_absent = KnownAbsentLocked(name);
 			}
 		}
 		if (shared) {
 			return anchor(shared);
 		}
-		if (known_absent || is_fully_loaded_.load()) {
+		if (known_absent || (!known && ListingHolds(is_fully_loaded_))) {
 			return nullptr;
 		}
-		if (names_loaded_.load()) {
+		if (!known && ListingHolds(names_loaded_)) {
 			std::lock_guard<std::mutex> nlock(names_mutex_);
 			if (names_loaded_.load() && known_table_names_.find(name) == known_table_names_.end()) {
 				return nullptr;
@@ -560,10 +642,10 @@ optional_ptr<CatalogEntry> MSSQLTableSet::GetEntryInTransaction(ClientContext &c
 	//    (issue #383) -- served without a round trip. The entry built from it goes
 	//    into THIS transaction's layer, not entries_ (review of #386): an
 	//    entry built inside a transaction lives and dies with it.
-	if (!metadata.IsChanged(schema_name, name)) {
+	if (use_shared) {
 		MSSQLTableMetadata cached_meta;
 		if (catalog.GetMetadataCache().TryGetLoadedTableMetadata(schema_name, name, cached_meta)) {
-			auto entry = CreateTableEntry(cached_meta);
+			auto entry = CreateTableEntry(cached_meta, metadata.Memory());
 			if (entry) {
 				return anchor(metadata.AddEntry(schema_name, name, std::move(entry)));
 			}
@@ -586,7 +668,7 @@ optional_ptr<CatalogEntry> MSSQLTableSet::GetEntryInTransaction(ClientContext &c
 		metadata.MarkAbsent(schema_name, name);
 		return nullptr;
 	}
-	auto entry = CreateTableEntry(table_meta);
+	auto entry = CreateTableEntry(table_meta, metadata.Memory());
 	if (!entry) {
 		return nullptr;
 	}
@@ -603,15 +685,19 @@ void MSSQLTableSet::ScanInTransaction(ClientContext &context, const std::functio
 	// nothing in the schema. Re-checked after the snapshot: an Invalidate
 	// racing it may have cleared entries_ half-way, and then the listing is the
 	// transaction's own below.
-	if (!metadata.IsSchemaChanged(schema_name) && is_fully_loaded_.load()) {
+	if (!catalog.MetadataPerStatement() && !metadata.IsSchemaChanged(schema_name) && ListingHolds(is_fully_loaded_)) {
 		vector<shared_ptr<MSSQLTableEntry>> snapshot;
+		bool dropped = false;
 		{
 			std::lock_guard<std::mutex> lock(entry_mutex_);
-			for (const auto &pair : entries_) {
-				snapshot.push_back(pair.second);
+			for (auto &pair : entries_) {
+				if (pair.second.shown) {
+					snapshot.push_back(LiveEntry(pair.second));
+					dropped = dropped || !snapshot.back();
+				}
 			}
 		}
-		if (is_fully_loaded_.load()) {
+		if (!dropped && is_fully_loaded_.load()) {
 			for (auto &entry : snapshot) {
 				anchors.AnchorTable(entry);
 				callback(*entry);
@@ -622,27 +708,32 @@ void MSSQLTableSet::ScanInTransaction(ClientContext &context, const std::functio
 
 	// The transaction's own listing, on its pinned connection.
 	catalog.EnsureCacheLoaded(context);
-	if (!metadata.IsSchemaListed(schema_name)) {
-		auto connection = ConnectionProvider::GetConnection(context, catalog);
-		try {
-			metadata.Cache().LoadAllTableMetadata(context, *connection, schema_name);
-		} catch (...) {
-			ConnectionProvider::ReleaseConnection(context, catalog, std::move(connection));
-			throw;
-		}
-		ConnectionProvider::ReleaseConnection(context, catalog, std::move(connection));
-		metadata.MarkSchemaListed(schema_name);
-	}
 	vector<MSSQLTableMetadata> tables;
-	metadata.Cache().ForEachTableInSchema(schema_name, [&](const string &, const MSSQLTableMetadata &table_meta) {
-		if (table_meta.ShownInListing()) {	// as MSSQLTableSet::Scan
-			tables.push_back(table_meta);
-		}
-	});
+	MSSQLMetadataPins pins;	 // none: its cache keeps every column
+	bool loaded = false;
+	auto connection = ConnectionProvider::GetConnection(context, catalog);
+	try {
+		metadata.Cache().ListTables(context, *connection, schema_name, pins, loaded,
+									[&](const string &, const MSSQLTableMetadata &table_meta) {
+										if (table_meta.ShownInListing()) {	// as MSSQLTableSet::Scan
+											tables.push_back(table_meta);
+										}
+									});
+	} catch (...) {
+		ConnectionProvider::ReleaseConnection(context, catalog, std::move(connection));
+		throw;
+	}
+	ConnectionProvider::ReleaseConnection(context, catalog, std::move(connection));
 	for (auto &table_meta : tables) {
 		auto entry = metadata.FindEntry(schema_name, table_meta.name);
 		if (!entry) {
-			auto created = CreateTableEntry(table_meta);
+			shared_ptr<MSSQLTableEntry> created;
+			try {
+				created = CreateTableEntry(table_meta, metadata.Memory());
+			} catch (const OutOfMemoryException &) {
+				metadata.Cache().Invalidate();	// as in Scan; the entries stay, for the transaction binds to them
+				throw;
+			}
 			if (!created) {
 				continue;
 			}
@@ -653,7 +744,8 @@ void MSSQLTableSet::ScanInTransaction(ClientContext &context, const std::functio
 	}
 }
 
-shared_ptr<MSSQLTableEntry> MSSQLTableSet::CreateTableEntry(const MSSQLTableMetadata &metadata) {
+shared_ptr<MSSQLTableEntry> MSSQLTableSet::CreateTableEntry(const MSSQLTableMetadata &metadata,
+															const shared_ptr<mssql::MemoryAccount> &account) {
 	// An entry is built only from metadata whose columns AND key are loaded
 	// (spec 084 D5): a listing can copy a slot another thread's single-table
 	// load has emptied and not refilled yet. Every caller treats null as "not
@@ -665,7 +757,9 @@ shared_ptr<MSSQLTableEntry> MSSQLTableSet::CreateTableEntry(const MSSQLTableMeta
 	// owned via shared_ptr from the moment of construction. Required for
 	// enable_shared_from_this to work in MSSQLTableEntry::GetScanFunction's
 	// bind-data anchor (shared_from_this()).
-	return make_shared_ptr<MSSQLTableEntry>(schema_.catalog, schema_, metadata);
+	auto entry = make_shared_ptr<MSSQLTableEntry>(schema_.catalog, schema_, metadata);
+	entry->CountMemory(account);
+	return entry;
 }
 
 }  // namespace duckdb

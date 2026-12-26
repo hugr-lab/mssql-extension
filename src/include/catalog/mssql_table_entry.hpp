@@ -41,10 +41,10 @@ bool MSSQLReportsNativeTypes(Catalog &catalog);
 //===----------------------------------------------------------------------===//
 // MSSQLTableEntry - DuckDB table entry for SQL Server table/view
 //
-// Inherits enable_shared_from_this (spec 052) so GetScanFunction can anchor
-// this entry into the bind data via shared_from_this() — the bind data's
-// shared_ptr keeps the entry alive through query execute even if
-// MSSQLTableSet::Invalidate() races concurrently.
+// Owned by shared_ptr. Bind data and operators hold a raw pointer: what keeps
+// the entry alive until QueryEnd, through an Invalidate or an eviction on any
+// thread, is MSSQLBindAnchors. A plan kept past its query (a prepared
+// statement) is always bound again: the catalog reports no version.
 //===----------------------------------------------------------------------===//
 
 class MSSQLTableEntry : public TableCatalogEntry, public enable_shared_from_this<MSSQLTableEntry> {
@@ -146,6 +146,11 @@ public:
 		return index_kind_;
 	}
 
+	//! What this entry keeps, itself included.
+	idx_t MemoryBytes() const;
+	//! Count that in `account` until the last holder lets the entry go (spec 102 D6).
+	void CountMemory(const shared_ptr<mssql::MemoryAccount> &account);
+
 	// Get parent MSSQL catalog
 	MSSQLCatalog &GetMSSQLCatalog();
 
@@ -196,9 +201,7 @@ private:
 	// acquire publication flag its lock-free readers check (spec 052).
 	mutable std::atomic<bool> pk_loaded_{false};
 	mutable mssql::RowIdKeyInfo pk_info_;
-	//! Spec 102 D6: this entry's memory, counted in DuckDB's pool until the last holder (the table set, a bound plan)
-	//! lets it go.
-	idx_t MemoryBytes() const;
+	//! Spec 102 D6: see CountMemory.
 	mssql::CountedBytes counted_;
 };
 

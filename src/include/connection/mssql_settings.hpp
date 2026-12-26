@@ -84,6 +84,8 @@ MSSQLPoolConfig LoadPoolConfig(ClientContext &context);
 
 // Load catalog cache TTL setting (0 = manual refresh only)
 int64_t LoadCatalogCacheTTL(ClientContext &context);
+//! mssql_catalog_cache_limit as given; empty when unset.
+string LoadCatalogCacheLimit(ClientContext &context);
 
 // Load query timeout setting (0 = no timeout)
 int LoadQueryTimeout(ClientContext &context);

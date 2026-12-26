@@ -3,59 +3,32 @@
 //
 // mssql_counted_bytes.hpp
 //
-// Spec 102 D6: memory an object of the extension's keeps, counted in DuckDB's buffer pool for as long as the object
-// lives, so that DuckDB's operators see less room and spill sooner. It never refuses, unlike ReservedBytes: what is
-// counted is there already. Nor can DuckDB evict it, so an instance's objects count up to a share of memory_limit and
-// the rest goes uncounted: past the limit every statement would fail, a refresh of the cache among them.
-// A member of the object it counts, so that whatever drops the object gives the bytes back. A copy of the object counts
-// nothing until it is told to: it is another object, and most copies live for one call. Not thread-safe; released on
-// any thread.
+// Spec 102 D6: memory the extension's own long-lived objects keep, counted within DuckDB's memory_limit (tag EXTENSION)
+// while the object lives. Not every allocation: an object's owner says what it keeps, once, and the count goes with it.
+//
+// A copy counts nothing until it is told to: it is another object's memory, usually a statement's short-lived one.
 //===----------------------------------------------------------------------===//
 
 #pragma once
 
-#include <atomic>
 #include <string>
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/typedefs.hpp"
-#include "duckdb/storage/object_cache.hpp"
 
 namespace duckdb {
 
-class BufferPool;
-class DatabaseInstance;
 struct LogicalType;
 
 namespace mssql {
 
-//! What the objects of one DuckDB instance count, all attached catalogs together; kept in its ObjectCache.
-class CountedPool : public ObjectCacheEntry {
+//! Whose memory is counted, and within what: the catalogs' shared cache (MetadataPool) or one transaction's metadata
+//! (TransactionMemory).
+class MemoryAccount {
 public:
-	//! The part of memory_limit they may count: a quarter.
-	static constexpr idx_t LIMIT_SHARE = 4;
-
-	explicit CountedPool(BufferPool &pool) : pool_(pool) {}
-	static shared_ptr<CountedPool> Get(DatabaseInstance &db);
-
-	//! Counts what of `bytes` still fits the share, and says how much that was: what Release is to give back.
-	idx_t Count(idx_t bytes);
-	void Release(idx_t bytes);
-
-	static string ObjectType() {
-		return "mssql_counted_pool";
-	}
-	string GetObjectType() override {
-		return ObjectType();
-	}
-	//! Not to be evicted: it is the count.
-	optional_idx GetEstimatedCacheMemory() const override {
-		return optional_idx();
-	}
-
-private:
-	//! The instance's own, never a connection's: it outlives every catalog, and what a statement holds of one.
-	BufferPool &pool_;
-	std::atomic<idx_t> counted_{0};
+	virtual ~MemoryAccount() = default;
+	//! Reserves `bytes`, or throws an OutOfMemoryException that says what to do, nothing taken.
+	virtual void Take(idx_t bytes) = 0;
+	virtual void Give(idx_t bytes) = 0;
 };
 
 class CountedBytes {
@@ -67,8 +40,8 @@ public:
 	CountedBytes &operator=(CountedBytes &&other) noexcept;
 	~CountedBytes();
 
-	//! `bytes` counted in `pool`, as far as they fit it, in place of what this counted before.
-	void Count(const shared_ptr<CountedPool> &pool, idx_t bytes);
+	//! `bytes` counted in `account` in place of what this counted before. When refused, what it held stays.
+	void Count(const shared_ptr<MemoryAccount> &account, idx_t bytes);
 	idx_t Bytes() const {
 		return bytes_;
 	}
@@ -76,7 +49,7 @@ public:
 private:
 	void Release();
 
-	shared_ptr<CountedPool> pool_;
+	shared_ptr<MemoryAccount> account_;
 	idx_t bytes_ = 0;
 };
 

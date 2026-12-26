@@ -1,0 +1,345 @@
+# name: test/sql/catalog/metadata_cache_limit.test
+# description: spec 102 D6 / D6b -- the attached catalogs' metadata counted within memory_limit, and mssql_catalog_cache_limit
+# group: [mssql]
+
+require mssql
+
+require-env MSSQL_TEST_DSN
+
+statement ok
+SET threads = 1;
+
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS metamake (TYPE mssql, table_filter '^no_such_table$');
+
+# A dozen tables of 1000 columns: about 300 KB of metadata each, as much again and more of its entry.
+statement ok
+SELECT mssql_exec('metamake', 'DECLARE @t int = 0, @i int, @q nvarchar(max);
+	WHILE @t < 12 BEGIN
+		SET @q = N''DROP TABLE IF EXISTS dbo.meta_wide_'' + CONVERT(nvarchar(9), @t) + N''; CREATE TABLE dbo.meta_wide_'' + CONVERT(nvarchar(9), @t) + N'' (id int'';
+		SET @i = 1;
+		WHILE @i < 1000 BEGIN SET @q += N'', a_column_with_a_long_name_'' + CONVERT(nvarchar(9), @i) + N'' varchar(50)''; SET @i += 1; END;
+		SET @q += N'')''; EXEC(@q); SET @t += 1; END');
+
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS metawide (TYPE mssql, table_filter '^meta_wide_');
+
+query I
+SELECT memory_usage_bytes < 200000 FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+true
+
+query I
+SELECT count(*) FROM metawide.dbo.meta_wide_0;
+----
+0
+
+query I
+SELECT memory_usage_bytes BETWEEN 600000 AND 3000000 FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+true
+
+# Read again after an invalidation, ten times: what is replaced is given back.
+loop i 0 10
+
+statement ok
+SELECT mssql_invalidate_cache('metawide');
+
+statement ok
+SELECT count(*) FROM metawide.dbo.meta_wide_0;
+
+endloop
+
+query I
+SELECT memory_usage_bytes BETWEEN 600000 AND 3000000 FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+true
+
+# No limit set: everything read is kept.
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 'metawide';
+----
+12000
+
+query I
+SELECT memory_usage_bytes > 6000000 FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+true
+
+statement ok
+CREATE TEMP TABLE before_drop AS
+	SELECT table_name, table_oid FROM duckdb_tables() WHERE database_name = 'metawide';
+
+# A second catalog counts with the first, and with a limit the least recently used of both goes at once.
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS metatwo (TYPE mssql, table_filter '^meta_wide_1$');
+
+statement ok
+SELECT count(*) FROM metatwo.dbo.meta_wide_1;
+
+statement ok
+SET mssql_catalog_cache_limit = '2MB';
+
+query I
+SELECT memory_usage_bytes < 2000000 FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+true
+
+# A dropped table is there: by its name, in a transaction too, and in a listing under the oid it had.
+query I
+SELECT count(a_column_with_a_long_name_7) FROM metawide.dbo.meta_wide_0;
+----
+0
+
+statement ok
+BEGIN;
+
+query I
+SELECT count(a_column_with_a_long_name_7) FROM metawide.dbo.meta_wide_1;
+----
+0
+
+statement ok
+COMMIT;
+
+query II
+SELECT count(*), count(*) FILTER (WHERE a.table_oid = b.table_oid)
+FROM before_drop b JOIN duckdb_tables() a USING (table_name) WHERE a.database_name = 'metawide';
+----
+12	12
+
+statement error
+SELECT * FROM metawide.dbo.meta_wide_99;
+----
+does not exist
+
+# A listing larger than the limit is whole, and trimmed once it ends.
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 'metawide';
+----
+12000
+
+query I
+SELECT memory_usage_bytes < 2000000 FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+true
+
+statement ok
+SELECT mssql_refresh_cache('metawide');
+
+query I
+SELECT memory_usage_bytes < 2000000 FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+true
+
+# A reload of dropped tables that fails forgets none of them.
+statement ok
+SET mssql_catalog_cache_limit = '0%';
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'metawide';
+----
+12
+
+statement ok
+SET mssql_test_fail_metadata_after_rows = 5;
+
+statement error
+SELECT * FROM metawide.dbo.meta_wide_3;
+----
+injected metadata failure
+
+statement error
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'metawide';
+----
+injected metadata failure
+
+statement ok
+SET mssql_test_fail_metadata_after_rows = 0;
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'metawide';
+----
+12
+
+query I
+SELECT count(*) FROM metawide.dbo.meta_wide_3;
+----
+0
+
+# A percentage follows memory_limit.
+statement ok
+SET mssql_catalog_cache_limit = '10%';
+
+statement ok
+SET memory_limit = '1GB';
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 'metawide';
+----
+12000
+
+query I
+SELECT memory_usage_bytes > 6000000 FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+true
+
+statement ok
+SET memory_limit = '32MB';
+
+query I
+SELECT count(*) FROM metawide.dbo.meta_wide_0;
+----
+0
+
+query I
+SELECT memory_usage_bytes < 3300000 FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+true
+
+# What the setting takes.
+foreach bad ten 101% -5MB none 10
+
+statement error
+SET mssql_catalog_cache_limit = '{bad}';
+----
+takes a size ('256MB') or a percentage of memory_limit ('10%')
+
+endloop
+
+statement error
+SET mssql_catalog_cache_limit = '';
+----
+RESET it for no limit
+
+# With no limit, metadata memory_limit has no room for is refused, and says what to do; the catalog stays usable.
+statement ok
+RESET mssql_catalog_cache_limit;
+
+statement ok
+SELECT mssql_invalidate_cache('metawide');
+
+query I
+SELECT count(*) FROM metawide.dbo.meta_wide_3;
+----
+0
+
+statement ok
+SET memory_limit = '6MB';
+
+statement error
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 'metawide';
+----
+Set mssql_catalog_cache_limit
+
+# The refused listing gave back what it had added, not the table read before it: the server is not asked for it.
+statement ok
+SET mssql_test_fail_metadata_after_rows = 1;
+
+query I
+SELECT count(*) FROM metawide.dbo.meta_wide_3;
+----
+0
+
+statement error
+SELECT count(*) FROM metawide.dbo.meta_wide_4;
+----
+injected metadata failure
+
+statement ok
+SET mssql_test_fail_metadata_after_rows = 0;
+
+query I
+SELECT count(*) FROM metawide.dbo.meta_wide_0;
+----
+0
+
+# Read one by one until no more fits: the way out still runs.
+loop t 1 12
+
+statement maybe
+SELECT count(*) FROM metawide.dbo.meta_wide_{t};
+----
+Set mssql_catalog_cache_limit
+
+endloop
+
+statement ok
+SELECT mssql_invalidate_cache('metawide');
+
+query I
+SELECT count(*) FROM metawide.dbo.meta_wide_11;
+----
+0
+
+statement ok
+SET memory_limit = '64MB';
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'metawide';
+----
+12
+
+# What a transaction reads for itself keeps to the operator budget. A refusal leaves its connection usable.
+statement ok
+SELECT mssql_invalidate_cache('metawide');
+
+statement ok
+SET operator_memory_limit = '3MB';
+
+statement ok
+BEGIN;
+
+query I
+SELECT count(*) FROM metawide.dbo.meta_wide_0;
+----
+0
+
+statement ok
+COMMIT;
+
+statement ok
+SELECT mssql_invalidate_cache('metawide');
+
+statement ok
+BEGIN;
+
+statement error
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 'metawide';
+----
+operator_memory_limit gives it
+
+statement ok
+ROLLBACK;
+
+statement ok
+RESET operator_memory_limit;
+
+statement ok
+BEGIN;
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 'metawide';
+----
+12000
+
+statement ok
+ROLLBACK;
+
+statement ok
+SELECT mssql_exec('metamake', 'DECLARE @i int = 0, @q nvarchar(max);
+	WHILE @i < 12 BEGIN SET @q = N''DROP TABLE dbo.meta_wide_'' + CONVERT(nvarchar(9), @i); EXEC(@q); SET @i += 1; END');
+
+statement ok
+DETACH metawide;
+
+statement ok
+DETACH metatwo;
+
+statement ok
+DETACH metamake;
+
+query I
+SELECT memory_usage_bytes < 100000 FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+true

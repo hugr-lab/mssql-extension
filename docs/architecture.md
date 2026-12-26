@@ -272,7 +272,8 @@ gate widening this further (spec 061).
 ### Catalog Cache
 | Setting | Default | Description |
 |---|---|---|
-| `mssql_catalog_cache_ttl` | 0 | Metadata TTL in seconds (0 = manual refresh) |
+| `mssql_catalog_cache_ttl` | 0 | Metadata TTL in seconds (0 = manual refresh, -1 = read by every statement) |
+| `mssql_catalog_cache_limit` | unset | What all attached catalogs' metadata may keep: `'10%'` of `memory_limit` or `'256MB'` |
 | `mssql_metadata_timeout` | 300 | Metadata query timeout in seconds (0 = no timeout) |
 
 ### Statistics

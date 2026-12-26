@@ -23,6 +23,7 @@
 #pragma once
 
 #include <mutex>
+#include <unordered_set>
 #include <vector>
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -30,9 +31,14 @@
 namespace duckdb {
 
 class MSSQLTableEntry;
+struct MSSQLTableColumns;
 class MSSQLSchemaEntry;
 class ClientContext;
 class MSSQLCatalog;
+
+namespace mssql {
+class MetadataPool;
+}
 
 class MSSQLBindAnchors : public ClientContextState {
 public:
@@ -49,6 +55,12 @@ public:
 	// MSSQLSchemaEntry::LookupEntry and MSSQLCatalog::LookupSchema.
 	void AnchorTable(shared_ptr<MSSQLTableEntry> entry);
 	void AnchorSchema(shared_ptr<MSSQLSchemaEntry> entry);
+	//! Spec 102 D6b: the columns a listing reads, held until QueryEnd (MSSQLMetadataPins); `loaded`: by this query.
+	void AnchorColumns(vector<shared_ptr<MSSQLTableColumns>> columns, bool loaded);
+	//! Table entries this query's listing put in the pool, held in `entries` or anchored.
+	void NoteAdded(const std::vector<shared_ptr<MSSQLTableEntry>> &entries);
+	//! A listing that does not fit: what this query's listings added leaves the pool, what was there before stays.
+	void DropAdded();
 
 	//! How many schemas this query's system-catalog scan asks for (MSSQLCatalog::GetSchemasForScan),
 	//! so a filtered lookup can budget across all of them (MSSQLSchemaEntry::Scan). Unset when no
@@ -76,6 +88,10 @@ private:
 	mutable std::mutex mutex_;
 	std::vector<shared_ptr<MSSQLTableEntry>> table_anchors_;
 	std::vector<shared_ptr<MSSQLSchemaEntry>> schema_anchors_;
+	std::vector<shared_ptr<MSSQLTableColumns>> column_anchors_;
+	std::unordered_set<const MSSQLTableColumns *> anchored_columns_;  // those in column_anchors_
+	std::unordered_set<const void *> added_;  // the entries and columns this query's listings added, all held
+	shared_ptr<mssql::MetadataPool> pool_;	  // the catalog's: trimmed at QueryEnd of what this query held
 	optional_idx schemas_in_scan_;
 	bool listing_failed_ = false;
 };
