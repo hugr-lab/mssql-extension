@@ -9,8 +9,9 @@
 // With mssql_catalog_cache_limit set, what passes it is dropped: the expired (mssql_catalog_cache_ttl) first, then the
 // least recently used. Unset, only the expired are. Reserving
 // drops nothing else: what memory_limit has no room for without them is refused.
-// What a query holds is never dropped: it would free nothing and be read again. So a listing larger than the
-// limit stays whole until its query ends, and is trimmed then (MSSQLBindAnchors::QueryEnd).
+// What a query holds is never evicted (a refused listing gives up what it added, Drop): it would free nothing and be
+// read again. So a listing larger than the limit stays whole until its query ends, and is trimmed then
+// (MSSQLBindAnchors::QueryEnd).
 //
 // Lock order: any lock of ours, then the pool's. The pool destroys nothing under its own.
 //===----------------------------------------------------------------------===//
@@ -78,7 +79,7 @@ public:
 	void Give(idx_t bytes) override;
 	//! Drops the expired and what passes the limit; false when what is left still does (in use, or names, which stay).
 	bool Trim();
-	//! Drops these values, in use or not: what a refused listing had added.
+	//! Drops these values, in use or not: what a refused listing had added. Who holds one reads it on (Kept::Get).
 	void Drop(const std::unordered_set<const void *> &values);
 	idx_t Held() const {
 		return held_.load();
@@ -146,13 +147,20 @@ public:
 	Kept(const Kept &) = delete;
 	Kept &operator=(const Kept &) = delete;
 
-	//! The value, now the most recently used; null once dropped.
+	//! The value, now the most recently used; null once dropped, unless somebody holds it still: a listing that has
+	//! pinned its tables reads every one, whatever another query's refused listing drops meanwhile
+	//! (MetadataPool::Drop).
 	shared_ptr<T> Get() {
 		std::lock_guard<std::mutex> guard(pool_->lock_);
 		if (value_) {
 			pool_->TouchLocked(*this);
+			return value_;
 		}
-		return value_;
+		auto held = dropped_.lock();
+		if (!held) {
+			dropped_.reset();
+		}
+		return held;
 	}
 
 private:
@@ -163,11 +171,17 @@ private:
 		return value_.get();
 	}
 	std::shared_ptr<void> TakeValue() override {
+		// Only of one in use: the object's memory is not freed while a weak_ptr names it (make_shared_ptr), and an
+		// evicted one's is to be.
+		if (InUse()) {
+			dropped_ = value_;
+		}
 		return std::make_shared<shared_ptr<T>>(std::move(value_));
 	}
 
 	const shared_ptr<MetadataPool> pool_;
 	shared_ptr<T> value_;
+	weak_ptr<T> dropped_;  // value_, when dropped in use
 };
 
 //! What one transaction read for itself of one catalog -- an explicit one, or a statement under mssql_catalog_cache_ttl

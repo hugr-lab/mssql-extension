@@ -265,6 +265,7 @@ void MSSQLTableSet::Scan(ClientContext &context, const std::function<void(Catalo
 	// nothing — the next bind reloads fresh metadata.
 	vector<shared_ptr<MSSQLTableEntry>> snapshot;
 	vector<shared_ptr<MSSQLTableEntry>> added;	// of the snapshot, those the pool has from here
+	bool complete = true;						// every table listed has its slot
 	try {
 		{
 			std::lock_guard<std::mutex> nlock(names_mutex_);
@@ -274,6 +275,7 @@ void MSSQLTableSet::Scan(ClientContext &context, const std::function<void(Catalo
 			for (auto &table_meta : to_create) {
 				auto entry = CreateTableEntry(table_meta, catalog.GetMetadataPool());
 				if (!entry) {
+					complete = false;
 					continue;
 				}
 				if (epoch_clean) {
@@ -349,7 +351,8 @@ void MSSQLTableSet::Scan(ClientContext &context, const std::function<void(Catalo
 		if (invalidation_epoch_.load() == epoch_at_start) {
 			listed_at_.store(listed_at.time_since_epoch().count());
 			names_loaded_.store(true);
-			is_fully_loaded_.store(true);
+			// A table listed without a slot is found by its name and loaded; under this flag it would not exist.
+			is_fully_loaded_.store(complete);
 		}
 	}
 }
