@@ -109,7 +109,7 @@ void MSSQLSchemaEntry::ScanUnguarded(ClientContext &context, SchemaScanInfo &inf
 			// The count loaded with the entry, as a listing preloads it: else duckdb_tables()'s
 			// storage info asks the server once per table (measured). Not in a transaction,
 			// which reads the entry's own count and must not write the shared statistics.
-			if (context.transaction.IsAutoCommit()) {
+			if (!GetMSSQLCatalog().UsesTransactionMetadata(context)) {
 				auto &table = entry->Cast<MSSQLTableEntry>();
 				stats_provider.PreloadRowCount(schema_name, table.name.GetIdentifierName(), table.GetApproxRowCount());
 			}
@@ -117,8 +117,9 @@ void MSSQLSchemaEntry::ScanUnguarded(ClientContext &context, SchemaScanInfo &inf
 		}
 		return;
 	}
-	// An oid is given to an entry when it is built and a rebuilt entry gets a new one, so an
-	// entry not built yet cannot carry the oid asked for: the built ones are the whole answer.
+	// An oid is given to an entry when it is built, and one built again after an invalidation gets
+	// a new one, so an entry not built yet cannot carry the oid asked for: the built ones are the
+	// whole answer. (One the pool dropped keeps its oid: MSSQLTableSet::ScanBuilt.)
 	// Not in a transaction, whose entries come from its own metadata layer, nor under a cache TTL,
 	// past which a listing reloads what the built entries may no longer match.
 	if (!info.filter->GetName() && info.filter->GetOid() && context.transaction.IsAutoCommit() &&
@@ -163,13 +164,21 @@ SimilarCatalogEntry MSSQLSchemaEntry::GetSimilarEntry(CatalogTransaction transac
 		// what the transaction holds, not of whether it exists; asking
 		// existence pinned a pool of one's only connection, and opened a server
 		// transaction, to build a suggestion (review of #417).
+		//
+		// Under mssql_catalog_cache_ttl = -1 the names are read for this
+		// statement alone, into its transaction's layer; the connection is chosen
+		// as above.
 		bool own = false;
-		if (!context.transaction.IsAutoCommit()) {
+		optional_ptr<MSSQLMetadataCache> kept_in = &shared;
+		if (catalog.UsesTransactionMetadata(context)) {
 			auto &transaction = MSSQLTransaction::Get(context, catalog);
 			auto &metadata = transaction.Metadata(context);
+			if (catalog.MetadataPerStatement()) {
+				kept_in = &metadata.Cache();
+			}
 			own = transaction.HasPinnedConnection() &&
 				  (metadata.IsSchemaChanged(schema_name) ||
-				   (catalog.GetConnectionLimit() <= 1 && !shared.TryGetTableNames(schema_name, names)));
+				   (catalog.GetConnectionLimit() <= 1 && !kept_in->TryGetTableNames(schema_name, names)));
 			if (own) {
 				auto &cache = metadata.Cache();
 				if (!cache.TryGetTableNames(schema_name, names)) {
@@ -185,7 +194,7 @@ SimilarCatalogEntry MSSQLSchemaEntry::GetSimilarEntry(CatalogTransaction transac
 				}
 			}
 		}
-		if (!own && !shared.TryGetTableNames(schema_name, names)) {
+		if (!own && !kept_in->TryGetTableNames(schema_name, names)) {
 			std::string why;
 			mssql::LoginContextScope login_scope(transaction.context);	// issue #481
 			auto connection = catalog.GetConnectionPool().Acquire(-1, &why);
@@ -193,13 +202,13 @@ SimilarCatalogEntry MSSQLSchemaEntry::GetSimilarEntry(CatalogTransaction transac
 				throw IOException("Failed to acquire connection for table names: " + why);
 			}
 			try {
-				shared.LoadAllTableNames(context, *connection);
+				kept_in->LoadAllTableNames(context, *connection);
 			} catch (...) {
 				catalog.GetConnectionPool().Release(std::move(connection));
 				throw;
 			}
 			catalog.GetConnectionPool().Release(std::move(connection));
-			shared.TryGetTableNames(schema_name, names);
+			kept_in->TryGetTableNames(schema_name, names);
 		}
 	} catch (const InterruptException &) {
 		throw;

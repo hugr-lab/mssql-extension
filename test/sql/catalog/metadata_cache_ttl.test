@@ -1,0 +1,273 @@
+# name: test/sql/catalog/metadata_cache_ttl.test
+# description: mssql_catalog_cache_ttl reaches the tables and listings already read; -1 reads them for every statement
+# group: [mssql]
+
+require mssql
+
+require-env MSSQL_TEST_DSN
+
+# Another client.
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS ttlother (TYPE mssql, table_filter '^no_such_table$');
+
+statement ok
+SELECT mssql_exec('ttlother', 'DROP TABLE IF EXISTS dbo.ttl_a, dbo.ttl_b, dbo.ttl_c; CREATE TABLE dbo.ttl_a (id int); CREATE TABLE dbo.ttl_b (id int)');
+
+# remote_pushdown off: a statement sent whole may not read the table's columns from the cache at all.
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS ttlcat (TYPE mssql, remote_pushdown false, table_filter '^ttl_');
+
+# One cache for all connections: no value of a session's own.
+statement error
+SET SESSION mssql_catalog_cache_ttl = 5;
+----
+can only be set globally
+
+statement error
+SET SESSION mssql_catalog_cache_limit = '10%';
+----
+can only be set globally
+
+statement error
+SET mssql_catalog_cache_ttl = -2;
+----
+0 (no expiry) or -1
+
+# 0: what was read stays.
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'ttlcat' ORDER BY 1;
+----
+ttl_a
+ttl_b
+
+query I
+SELECT count(*) FROM ttlcat.dbo.ttl_a;
+----
+0
+
+statement ok
+SELECT mssql_exec('ttlother', 'ALTER TABLE dbo.ttl_a ADD added int; CREATE TABLE dbo.ttl_c (id int); DROP TABLE dbo.ttl_b');
+
+statement error
+SELECT count(added) FROM ttlcat.dbo.ttl_a;
+----
+"added" not found
+
+statement error
+SELECT count(*) FROM ttlcat.dbo.ttl_c;
+----
+does not exist
+
+# Within a TTL, still what was read.
+statement ok
+SET mssql_catalog_cache_ttl = 3600;
+
+statement error
+SELECT count(added) FROM ttlcat.dbo.ttl_a;
+----
+"added" not found
+
+# Past a TTL, all three changes show: the column, the new table, the dropped one.
+statement ok
+SET mssql_catalog_cache_ttl = 1;
+
+sleep 1500 milliseconds
+
+query I
+SELECT count(added) FROM ttlcat.dbo.ttl_a;
+----
+0
+
+query I
+SELECT count(*) FROM ttlcat.dbo.ttl_c;
+----
+0
+
+statement error
+SELECT count(*) FROM ttlcat.dbo.ttl_b;
+----
+does not exist
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'ttlcat' ORDER BY 1;
+----
+ttl_a
+ttl_c
+
+# -1: the next statement sees every change.
+statement ok
+SET mssql_catalog_cache_ttl = -1;
+
+loop i 0 3
+
+statement ok
+SELECT mssql_exec('ttlother', 'ALTER TABLE dbo.ttl_a ADD more_{i} int; CREATE TABLE dbo.ttl_b (id int)');
+
+query I
+SELECT count(more_{i}) FROM ttlcat.dbo.ttl_a;
+----
+0
+
+query I
+SELECT count(*) FROM ttlcat.dbo.ttl_a x JOIN ttlcat.dbo.ttl_a y ON x.more_{i} = y.more_{i} JOIN ttlcat.dbo.ttl_b b ON b.id = x.id;
+----
+0
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'ttlcat' ORDER BY 1;
+----
+ttl_a
+ttl_b
+ttl_c
+
+statement ok
+SELECT mssql_exec('ttlother', 'DROP TABLE dbo.ttl_b');
+
+statement error
+SELECT count(*) FROM ttlcat.dbo.ttl_b;
+----
+does not exist
+
+endloop
+
+# Nothing is kept between statements.
+query I
+SELECT memory_usage_bytes < 100000 FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+true
+
+# DDL and DML through the catalog.
+statement ok
+CREATE TABLE ttlcat.dbo.ttl_b (id INTEGER PRIMARY KEY, v INTEGER);
+
+statement ok
+CREATE TABLE IF NOT EXISTS ttlcat.dbo.ttl_b (id INTEGER);
+
+statement ok
+INSERT INTO ttlcat.dbo.ttl_b VALUES (1, 10), (2, 20);
+
+statement ok
+UPDATE ttlcat.dbo.ttl_b SET v = v + 1 WHERE id = 1;
+
+statement ok
+CREATE OR REPLACE TABLE ttlcat.dbo.ttl_c AS SELECT * FROM ttlcat.dbo.ttl_b;
+
+query II
+SELECT * FROM ttlcat.dbo.ttl_c ORDER BY id;
+----
+1	11
+2	20
+
+statement ok
+ALTER TABLE ttlcat.dbo.ttl_b ADD COLUMN w INTEGER;
+
+query III
+SELECT * FROM ttlcat.dbo.ttl_b ORDER BY id;
+----
+1	11	NULL
+2	20	NULL
+
+# An explicit transaction keeps what it read to its end.
+statement ok
+BEGIN;
+
+query I
+SELECT count(*) FROM ttlcat.dbo.ttl_a;
+----
+0
+
+statement ok con2
+SELECT mssql_exec('ttlother', 'ALTER TABLE dbo.ttl_a ADD unseen int');
+
+statement error
+SELECT count(unseen) FROM ttlcat.dbo.ttl_a;
+----
+"unseen" not found
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(unseen) FROM ttlcat.dbo.ttl_a;
+----
+0
+
+# One statement reads a table once however often it names it: the schema list, the table, and its scans.
+statement ok
+CREATE TEMP TABLE acquired AS SELECT acquire_count AS n FROM mssql_pool_stats('ttlcat');
+
+query I
+SELECT count(*) FROM ttlcat.dbo.ttl_b;
+----
+2
+
+statement ok
+CREATE TEMP TABLE acquired_once AS SELECT acquire_count - (SELECT n FROM acquired) AS n, acquire_count AS upto FROM mssql_pool_stats('ttlcat');
+
+query I
+SELECT count(*) FROM (SELECT id FROM ttlcat.dbo.ttl_b UNION ALL SELECT id FROM ttlcat.dbo.ttl_b UNION ALL SELECT id FROM ttlcat.dbo.ttl_b);
+----
+6
+
+# Two more scans, and nothing else.
+query I
+SELECT acquire_count - (SELECT upto FROM acquired_once) - (SELECT n FROM acquired_once) FROM mssql_pool_stats('ttlcat');
+----
+2
+
+# A row count is the statement's own too, whichever way the listing went before.
+query I
+SELECT estimated_size FROM duckdb_tables() WHERE database_name = 'ttlcat' AND table_name = 'ttl_b';
+----
+2
+
+statement ok con2
+SELECT mssql_exec('ttlother', 'INSERT INTO dbo.ttl_b (id, v) SELECT TOP 500 100 + ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 0 FROM sys.all_columns');
+
+query I
+SELECT estimated_size FROM duckdb_tables() WHERE database_name = 'ttlcat' AND table_name LIKE '%_b';
+----
+502
+
+# The shape of a raw query is read again too.
+query I
+SELECT count(*) FROM mssql_scan('ttlcat', 'SELECT * FROM dbo.ttl_a');
+----
+0
+
+statement ok
+SELECT mssql_exec('ttlother', 'ALTER TABLE dbo.ttl_a ADD last_one int');
+
+query I
+SELECT count(last_one) FROM mssql_scan('ttlcat', 'SELECT * FROM dbo.ttl_a');
+----
+0
+
+statement ok
+SELECT mssql_refresh_cache('ttlcat');
+
+statement error
+SELECT mssql_preload_catalog('ttlcat');
+----
+nothing to preload into
+
+# Back at 0, nothing read before is served.
+statement ok
+SET mssql_catalog_cache_ttl = 0;
+
+query I
+SELECT count(last_one) FROM ttlcat.dbo.ttl_a;
+----
+0
+
+statement ok
+RESET mssql_catalog_cache_ttl;
+
+statement ok
+SELECT mssql_exec('ttlother', 'DROP TABLE IF EXISTS dbo.ttl_a, dbo.ttl_b, dbo.ttl_c');
+
+statement ok
+DETACH ttlcat;
+
+statement ok
+DETACH ttlother;

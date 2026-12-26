@@ -130,7 +130,10 @@ MSSQLTableEntry::MSSQLTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, c
 		}
 		pk_loaded_.store(true, std::memory_order_release);
 	}
-	counted_.Count(catalog.Cast<MSSQLCatalog>().GetCountedPool(), MemoryBytes());
+}
+
+void MSSQLTableEntry::CountMemory(const shared_ptr<mssql::MemoryAccount> &account) {
+	counted_.Count(account, MemoryBytes());
 }
 
 idx_t MSSQLTableEntry::MemoryBytes() const {
@@ -251,6 +254,12 @@ TableStorageInfo MSSQLTableEntry::GetStorageInfo(ClientContext &context) {
 
 	auto &mssql_catalog = GetMSSQLCatalog();
 	auto &mssql_schema = GetMSSQLSchema();
+
+	// Under mssql_catalog_cache_ttl = -1 the entry is this statement's own, and so is its count; a cached one is older.
+	if (mssql_catalog.MetadataPerStatement()) {
+		info.cardinality = approx_row_count_.load(std::memory_order_relaxed);
+		return info;
+	}
 
 	// Fast path: use cached approx_row_count if available (e.g. from BulkLoadAll / preload)
 	// This avoids acquiring a connection + DMV query per table during SHOW ALL TABLES

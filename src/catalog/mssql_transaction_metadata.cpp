@@ -1,12 +1,14 @@
 #include "catalog/mssql_transaction_metadata.hpp"
 
 #include "catalog/mssql_metadata_cache.hpp"
+#include "catalog/mssql_schema_entry.hpp"
 #include "catalog/mssql_table_entry.hpp"
 
 namespace duckdb {
 
-MSSQLTransactionMetadata::MSSQLTransactionMetadata(unique_ptr<MSSQLMetadataCache> cache, uint64_t shared_epoch)
-	: cache_(std::move(cache)), shared_epoch_(shared_epoch) {}
+MSSQLTransactionMetadata::MSSQLTransactionMetadata(unique_ptr<MSSQLMetadataCache> cache,
+												   shared_ptr<mssql::TransactionMemory> memory, uint64_t shared_epoch)
+	: memory_(std::move(memory)), cache_(std::move(cache)), shared_epoch_(shared_epoch) {}
 
 MSSQLTransactionMetadata::~MSSQLTransactionMetadata() = default;
 
@@ -30,6 +32,8 @@ shared_ptr<MSSQLTableEntry> MSSQLTransactionMetadata::AddEntry(const string &sch
 	std::lock_guard<std::mutex> guard(lock_);
 	Key key(schema, table);
 	absent_.erase(key);
+	auto &schema_entry = entry->GetMSSQLSchema();
+	schemas_.emplace(&schema_entry, schema_entry.shared_from_this());
 	// Emplace-only: two threads of one transaction loading the same table keep
 	// the first entry, so both bind to one object.
 	auto result = entries_.emplace(key, std::move(entry));
@@ -41,23 +45,12 @@ void MSSQLTransactionMetadata::MarkAbsent(const string &schema, const string &ta
 	absent_.insert(Key(schema, table));
 }
 
-bool MSSQLTransactionMetadata::IsSchemaListed(const string &schema) {
-	std::lock_guard<std::mutex> guard(lock_);
-	return listed_schemas_.count(schema) > 0;
-}
-
-void MSSQLTransactionMetadata::MarkSchemaListed(const string &schema) {
-	std::lock_guard<std::mutex> guard(lock_);
-	listed_schemas_.insert(schema);
-}
-
 void MSSQLTransactionMetadata::MarkChanged(const string &schema, const string &table) {
 	std::lock_guard<std::mutex> guard(lock_);
 	if (schema.empty()) {
 		all_changed_ = true;
 		entries_.clear();
 		absent_.clear();
-		listed_schemas_.clear();
 		cache_->Invalidate();
 		return;
 	}
@@ -69,7 +62,6 @@ void MSSQLTransactionMetadata::MarkChanged(const string &schema, const string &t
 		for (auto it = absent_.begin(); it != absent_.end();) {
 			it = it->first == schema ? absent_.erase(it) : std::next(it);
 		}
-		listed_schemas_.erase(schema);
 		cache_->InvalidateSchema(schema);
 		return;
 	}
@@ -77,9 +69,8 @@ void MSSQLTransactionMetadata::MarkChanged(const string &schema, const string &t
 	changed_tables_.insert(key);
 	entries_.erase(key);
 	absent_.erase(key);
-	// The listing may have been taken before the table was created or dropped.
-	listed_schemas_.erase(schema);
 	cache_->InvalidateTable(schema, table);
+	// The listing may have been taken before the table was created or dropped.
 	cache_->InvalidateSchemaTableList(schema);
 }
 
@@ -88,7 +79,6 @@ void MSSQLTransactionMetadata::MarkChangedLocally() {
 	locally_changed_ = true;
 	entries_.clear();
 	absent_.clear();
-	listed_schemas_.clear();
 	cache_->Invalidate();
 }
 

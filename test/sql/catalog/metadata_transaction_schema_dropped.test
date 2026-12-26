@@ -1,0 +1,80 @@
+# name: test/sql/catalog/metadata_transaction_schema_dropped.test
+# description: A transaction's own table entry outlives the query that bound it: the schema entry it points into must too,
+# description: though another connection drops the schema and makes it again meanwhile (a read of freed memory before)
+# group: [mssql]
+
+require mssql
+
+require-env MSSQL_TEST_DSN
+
+require-env MSSQL_TEST_RUN
+
+statement ok
+ATTACH '${MSSQL_TEST_DSN}' AS tsd (TYPE mssql);
+
+statement ok
+CREATE SCHEMA tsd.tsd_{MSSQL_TEST_RUN};
+
+statement ok
+CREATE TABLE tsd.tsd_{MSSQL_TEST_RUN}.t (id INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO tsd.tsd_{MSSQL_TEST_RUN}.t VALUES (1, 'old');
+
+# The columns are in the shared cache, no entry is: the transaction builds its own from them and asks the server nothing
+# (reading the catalog there it would hold a lock DROP SCHEMA waits for).
+statement ok
+SELECT mssql_invalidate_cache('tsd');
+
+statement ok
+SELECT mssql_preload_catalog('tsd');
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+EXPLAIN SELECT * FROM tsd.tsd_{MSSQL_TEST_RUN}.t;
+
+statement ok con2
+DROP TABLE tsd.tsd_{MSSQL_TEST_RUN}.t;
+
+statement ok con2
+DROP SCHEMA tsd.tsd_{MSSQL_TEST_RUN};
+
+statement ok con2
+CREATE SCHEMA tsd.tsd_{MSSQL_TEST_RUN};
+
+statement ok con2
+CREATE TABLE tsd.tsd_{MSSQL_TEST_RUN}.t (id INTEGER, v VARCHAR);
+
+statement ok con2
+INSERT INTO tsd.tsd_{MSSQL_TEST_RUN}.t VALUES (2, 'new');
+
+# The entry the transaction holds, whose schema entry the catalog dropped.
+query IT con1
+SELECT * FROM tsd.tsd_{MSSQL_TEST_RUN}.t;
+----
+2	new
+
+query IT con1
+SELECT schema_name = 'tsd_{MSSQL_TEST_RUN}', table_name FROM duckdb_tables() WHERE database_name = 'tsd' AND schema_name LIKE 'tsd_%';
+----
+true	t
+
+# Its refusal reads the schema's name through the entry.
+statement error con1
+SELECT rowid FROM tsd.tsd_{MSSQL_TEST_RUN}.t;
+----
+<REGEX>:.*tsd_.*
+
+statement ok con1
+ROLLBACK;
+
+statement ok
+DROP TABLE tsd.tsd_{MSSQL_TEST_RUN}.t;
+
+statement ok
+DROP SCHEMA tsd.tsd_{MSSQL_TEST_RUN};
+
+statement ok
+DETACH tsd;

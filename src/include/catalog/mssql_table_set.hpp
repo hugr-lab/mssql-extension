@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "catalog/mssql_metadata_cache.hpp"
+#include "catalog/mssql_metadata_pool.hpp"
 #include "duckdb/catalog/catalog_entry.hpp"
 
 namespace duckdb {
@@ -50,7 +51,8 @@ public:
 	// Scan all entries (loads all tables if not already fully loaded)
 	void Scan(ClientContext &context, const std::function<void(CatalogEntry &)> &callback);
 
-	// The entries already built, loading nothing (an oid filter's answer, MSSQLSchemaEntry::Scan)
+	// The entries built before (an oid filter's answer, MSSQLSchemaEntry::Scan), loading nothing unless the
+	// pool dropped some: then the whole listing, which gives them their oids again
 	void ScanBuilt(ClientContext &context, const std::function<void(CatalogEntry &)> &callback);
 
 	//===----------------------------------------------------------------------===//
@@ -92,9 +94,11 @@ private:
 	void ScanInTransaction(ClientContext &context, const std::function<void(CatalogEntry &)> &callback);
 
 	// Create table entry from metadata
-	// Spec 052: returns shared_ptr — entries co-owned by entries_ map and any
-	// in-flight bind data anchor (MSSQLCatalogScanBindData::table_entry_anchor_).
-	shared_ptr<MSSQLTableEntry> CreateTableEntry(const MSSQLTableMetadata &metadata);
+	// Spec 052: returns shared_ptr — entries co-owned by entries_ map and the
+	// anchors of the queries bound to them (MSSQLBindAnchors).
+	// Its memory is counted in `account` (spec 102 D6), refused with an error that says what to do.
+	shared_ptr<MSSQLTableEntry> CreateTableEntry(const MSSQLTableMetadata &metadata,
+												 const shared_ptr<mssql::MemoryAccount> &account);
 
 	//===----------------------------------------------------------------------===//
 	// Member Variables
@@ -123,8 +127,30 @@ private:
 	// Spec 052: shared_ptr (was unique_ptr) so retired entries can flow into
 	// MSSQLCatalog::table_graveyard_ on Invalidate() while in-flight binders
 	// retain validity. Insertion is emplace-only (winner wins on race).
-	unordered_map<string, shared_ptr<MSSQLTableEntry>> entries_;
-	std::unordered_set<string> attempted_tables_;  // Tables we've tried to load (including non-existent)
+	//
+	// Spec 102 D6b: the instance's pool holds the entries and may drop one. Its slot stays: the table is known to
+	// exist, and the entry built again keeps the oid duckdb_tables() showed. (Its row count is the metadata's again:
+	// what NoteRowsDeleted took off the estimate is lost.) An entry past the cache TTL is built again the same way.
+	struct EntrySlot {
+		unique_ptr<mssql::Kept<MSSQLTableEntry>> entry;
+		idx_t oid = 0;
+		bool shown = true;	// MSSQLTableEntry::ShownInListing
+		std::chrono::steady_clock::time_point loaded_at;
+		mssql::CountedBytes counted;
+	};
+	//! The slot's entry; null when it was dropped or is past the TTL.
+	shared_ptr<MSSQLTableEntry> LiveEntry(EntrySlot &slot) const;
+	//! Puts a built entry in its slot, unless a live one is there; the entry to use. entry_mutex_ held.
+	shared_ptr<MSSQLTableEntry> PublishEntryLocked(shared_ptr<MSSQLTableEntry> entry,
+												   std::chrono::steady_clock::time_point loaded_at);
+	//! Whether the last full listing still answers for what is not in it: `flag` (names_loaded_, is_fully_loaded_), and
+	//! the TTL.
+	bool ListingHolds(const std::atomic<bool> &flag) const;
+	//! A name looked up and not found, within the TTL. entry_mutex_ held.
+	bool KnownAbsentLocked(const string &name) const;
+	unordered_map<string, EntrySlot> entries_;
+	std::atomic<std::chrono::steady_clock::rep> listed_at_{0};	// when the listing the flags stand for was read
+	unordered_map<string, std::chrono::steady_clock::time_point> absent_tables_;  // looked up and not found, and when
 
 	// Spec 052 singleflight: per-table load coordination so concurrent
 	// first-loads of the same table issue only ONE SQL Server round trip.

@@ -220,7 +220,20 @@ A statement sent to the server whole (an aggregate, a join, an `ORDER BY` …, [
 SELECT mssql_invalidate_cache('db', 'dbo', 'MyTable');  -- one table
 SELECT mssql_invalidate_cache('db');                    -- the whole catalog
 SET mssql_catalog_cache_ttl = 3600;                     -- or: reload metadata older than an hour
+SET mssql_catalog_cache_ttl = -1;                       -- or: read it for every statement
 ```
+
+### "the metadata of the attached catalogs … does not fit memory_limit"
+
+The columns of every table read from an attached catalog are kept for later statements and count within DuckDB's `memory_limit`: about 26 KB for a table of 26 columns. A listing of a database with thousands of tables (`duckdb_columns()`, a UI's schema tree) can need hundreds of megabytes. Let the catalogs keep less, or keep the tables you do not use out of the catalog:
+
+```sql
+SET mssql_catalog_cache_limit = '10%';   -- drop the least recently used tables past a tenth of memory_limit
+SELECT mssql_invalidate_cache('db');     -- drop what is kept now
+ATTACH '...' AS db (TYPE mssql, schema_filter '^sales$');
+```
+
+A listing is held whole until its query ends, so it has to fit `memory_limit` even with a cache limit set.
 
 ### Slow Query Performance
 

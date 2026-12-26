@@ -1,6 +1,7 @@
-// Spec 102 D6: CountedBytes -- what the metadata cache keeps, counted in DuckDB's pool while the object lives, copied
-// for nothing, moved with it. No SQL Server.
+// Spec 102 D6 / D6b: CountedBytes -- what the metadata cache keeps, counted in DuckDB's pool while the object lives --,
+// and MetadataPool, which drops it past mssql_catalog_cache_limit or once expired. No SQL Server.
 #include "catalog/mssql_metadata_cache.hpp"
+#include "catalog/mssql_metadata_pool.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/enums/memory_tag.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -29,18 +30,41 @@ static idx_t ExtensionBytes(DatabaseInstance &db) {
 	return 0;
 }
 
+static const idx_t MB = 1 << 20;
+
+struct Value1 {
+	mssql::CountedBytes counted;
+};
+using Kept1 = mssql::Kept<Value1>;
+using std::chrono::steady_clock;
+
+static unique_ptr<Kept1> Keep(const shared_ptr<mssql::MetadataPool> &pool, idx_t bytes, int age_seconds = 0) {
+	auto value = make_shared_ptr<Value1>();
+	value->counted.Count(pool, bytes);
+	return make_uniq<Kept1>(pool, std::move(value), bytes, steady_clock::now() - std::chrono::seconds(age_seconds));
+}
+
+static bool Refused(const shared_ptr<mssql::MetadataPool> &pool, idx_t bytes, const char *says) {
+	mssql::CountedBytes counted;
+	try {
+		counted.Count(pool, bytes);
+	} catch (OutOfMemoryException &e) {
+		return string(e.what()).find(says) != string::npos && counted.Bytes() == 0;
+	}
+	return false;
+}
+
 int main() {
 	DuckDB duck(nullptr);
 	auto &db = *duck.instance;
 	db.GetBufferPool().SetLimit(1ull << 30, "");
-	auto pool = mssql::CountedPool::Get(db);
-	CHECK(pool == mssql::CountedPool::Get(db));	 // one an instance
-	const idx_t MB = 1 << 20;
+	auto pool = mssql::MetadataPool::Get(db);
+	CHECK(pool == mssql::MetadataPool::Get(db));  // one an instance
 	const idx_t base = ExtensionBytes(db);
 	{
 		mssql::CountedBytes one;
 		one.Count(pool, 3 * MB);
-		CHECK(ExtensionBytes(db) == base + 3 * MB);
+		CHECK(ExtensionBytes(db) == base + 3 * MB && pool->Held() == 3 * MB);
 		one.Count(pool, 2 * MB);  // in place of the 3
 		CHECK(ExtensionBytes(db) == base + 2 * MB);
 
@@ -81,18 +105,70 @@ int main() {
 	}
 	CHECK(ExtensionBytes(db) == base);
 
-	// Up to a quarter of memory_limit, the rest uncounted; what was counted is what goes back.
+	// Unset: nothing goes, and what memory_limit has no room for is refused, what was held kept.
 	{
 		db.GetBufferPool().SetLimit(40 * MB, "");
-		mssql::CountedBytes first, second, third;
-		first.Count(pool, 7 * MB);
-		second.Count(pool, 7 * MB);
-		CHECK(second.Bytes() == 3 * MB);
-		third.Count(pool, 7 * MB);
-		CHECK(third.Bytes() == 0 && ExtensionBytes(db) == base + 10 * MB);
-		first = mssql::CountedBytes();	// room again
-		third.Count(pool, 7 * MB);
-		CHECK(third.Bytes() == 7 * MB && ExtensionBytes(db) == base + 10 * MB);
+		auto first = Keep(pool, 20 * MB);
+		CHECK(pool->Trim());
+		CHECK(Refused(pool, 30 * MB, "Set mssql_catalog_cache_limit"));
+		CHECK(first->Get() && pool->Held() == 20 * MB && ExtensionBytes(db) == base + 20 * MB);
+		// But an expired one gives way.
+		pool->Configure("", 60);
+		auto expired = Keep(pool, 10 * MB, 61);
+		mssql::CountedBytes more;
+		more.Count(pool, 15 * MB);
+		CHECK(first->Get() && !expired->Get() && pool->Held() == 35 * MB);
+		pool->Configure("", 0);
+	}
+	CHECK(ExtensionBytes(db) == base && pool->Held() == 0);
+
+	// A limit: the least recently used goes, the expired before it, what is in use stays.
+	{
+		auto a = Keep(pool, 4 * MB), b = Keep(pool, 4 * MB), c = Keep(pool, 4 * MB, 100), d = Keep(pool, 4 * MB);
+		CHECK(a->Get() && c->Get());  // b is the least recently used, then d
+		pool->SetLimit("12MiB");
+		CHECK(a->Get() && !b->Get() && c->Get() && d->Get() && pool->Held() == 12 * MB);
+		pool->Configure("8MiB", 60);  // c has expired, though d was used before it
+		CHECK(a->Get() && !c->Get() && d->Get());
+		{
+			auto in_use = a->Get();
+			CHECK(d->Get());
+			pool->SetLimit("0%");
+			CHECK(!d->Get() && a->Get() && pool->Held() == 4 * MB && !pool->Trim());
+		}
+		CHECK(pool->Trim() && !a->Get() && pool->Held() == 0);
+		pool->Configure("", 0);
+	}
+	// A value whose slot is gone stays counted while a query holds it.
+	{
+		auto kept = Keep(pool, 4 * MB);
+		auto held = kept->Get();
+		kept.reset();
+		CHECK(pool->Held() == 4 * MB);
+		held.reset();
+		CHECK(pool->Held() == 0);
+	}
+	// A percentage follows memory_limit; and under a limit memory_limit still refuses: reserving drops the expired
+	// alone.
+	{
+		pool->SetLimit("100%");
+		CHECK(pool->Trim());
+		pool->SetLimit("50%");
+		auto a = Keep(pool, 9 * MB), b = Keep(pool, 9 * MB);
+		CHECK(pool->Trim() && a->Get());
+		db.GetBufferPool().SetLimit(20 * MB, "");
+		CHECK(pool->Trim() && a->Get() && !b->Get());
+		CHECK(Refused(pool, 30 * MB, "Lower mssql_catalog_cache_limit") && a->Get());
+		pool->SetLimit("");
+	}
+	for (const char *bad : {"%", "101%", "-1%", "x%", "ten", "-1", "none", "10"}) {
+		bool refused = false;
+		try {
+			pool->SetLimit(bad);
+		} catch (InvalidInputException &) {
+			refused = true;
+		}
+		CHECK(refused);
 	}
 	CHECK(ExtensionBytes(db) == base);
 
