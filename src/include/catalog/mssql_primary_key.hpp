@@ -93,6 +93,9 @@ struct RowIdKeyInfo {
 	// Build rowid type from columns
 	void ComputeRowIdType();
 
+	//! Spec 102 D6: what the key keeps on the heap.
+	idx_t MemoryBytes() const;
+
 	//! Spec 076 W2: the discovery statement, parameterised on @s / @t, so the
 	//! catalog can send it in the same batch as the table's metadata and read
 	//! its rows off the third result set (after the object row and the columns,

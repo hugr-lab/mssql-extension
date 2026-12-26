@@ -445,6 +445,12 @@ classDiagram
     note for TokenCache "Spec 047 FR-012:<br/>two DatabaseInstances<br/>sharing a secret name<br/>do NOT alias"
 ```
 
+- **What the cache and the table entries keep is counted in DuckDB's pool** (spec 102 D6, tag `EXTENSION`), never refused, up to
+  a quarter of `memory_limit` for the instance (`mssql::CountedPool`): DuckDB cannot evict it, and past the limit every
+  statement would fail, `mssql_refresh_cache` too. The count is a member of the object it counts (`mssql::CountedBytes`
+  in `MSSQLTableMetadata` and `MSSQLTableEntry`), so whatever drops the object gives it back -- a whole-catalog
+  invalidation, a table's reload, a transaction's layer at its end, the last plan holding an entry --; a copy counts
+  nothing until a cache keeps it. The bytes are an estimate, about a tenth below the heap measured.
 - `MSSQLMetadataCache` is incremental and lazy. `GetTableMetadata` **copies** the metadata out under the cache mutex — the previous raw-pointer return escaped the lock and raced `Refresh` / bulk reloads freeing the map node (issue #178 review finding).
 - **Locking invariant (issue #178)**: ONE cache-wide `mutex_` guards `schemas_` and everything reachable through it (tables, columns, load states), plus `state_` / `database_collation_`. Loads hold it across their SQL round trip so partial state is never visible — concurrent metadata loads serialize by design. `ttl_seconds_` / `metadata_timeout_ms_` are atomics (written per-lookup by `EnsureCacheLoaded`, read by loaders mid-query while the mutex is held). The pre-#178 split (`mutex_` for Refresh/HasSchema, `schemas_mutex_` for everything else) let `Refresh()` free the whole map under a reader — TSan-confirmed UAF.
 - `MSSQLStatisticsProvider` returns stats by value; no raw-pointer hand-out.

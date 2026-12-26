@@ -196,6 +196,10 @@ private:
 	// acquire publication flag its lock-free readers check (spec 052).
 	mutable std::atomic<bool> pk_loaded_{false};
 	mutable mssql::RowIdKeyInfo pk_info_;
+	//! Spec 102 D6: this entry's memory, counted in DuckDB's pool until the last holder (the table set, a bound plan)
+	//! lets it go.
+	idx_t MemoryBytes() const;
+	mssql::CountedBytes counted_;
 };
 
 }  // namespace duckdb

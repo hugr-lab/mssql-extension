@@ -130,6 +130,20 @@ MSSQLTableEntry::MSSQLTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, c
 		}
 		pk_loaded_.store(true, std::memory_order_release);
 	}
+	counted_.Count(catalog.Cast<MSSQLCatalog>().GetCountedPool(), MemoryBytes());
+}
+
+idx_t MSSQLTableEntry::MemoryBytes() const {
+	idx_t bytes = sizeof(MSSQLTableEntry) + MSSQLColumnInfo::MemoryBytes(mssql_columns_) + pk_info_.MemoryBytes();
+	// The column list: DuckDB's definitions in a vector it grew by doubling, and for each its name in a map and its
+	// place among the physical ones.
+	const idx_t count = columns_.LogicalColumnCount();
+	bytes += NextPowerOfTwo(count) * (sizeof(ColumnDefinition) + sizeof(idx_t));
+	for (const auto &col : columns_.Logical()) {
+		bytes += sizeof(Identifier) + sizeof(column_t) + 4 * sizeof(void *);
+		bytes += 2 * mssql::HeapBytes(col.Name().GetIdentifierName()) + mssql::HeapBytes(col.Type());
+	}
+	return bytes;
 }
 
 MSSQLTableEntry::~MSSQLTableEntry() = default;

@@ -365,6 +365,11 @@ public:
 	// Get metadata cache
 	MSSQLMetadataCache &GetMetadataCache();
 
+	//! Spec 102 D6: where the cache's tables and the table entries count their memory; the instance's.
+	const shared_ptr<mssql::CountedPool> &GetCountedPool() const {
+		return counted_pool_;
+	}
+
 	// Get statistics provider
 	MSSQLStatisticsProvider &GetStatisticsProvider();
 	//! Spec 081: the declared types of `columns :=` this catalog's unsafe scans
@@ -751,6 +756,7 @@ private:
 	// lock() during a racing teardown at most defers ~ConnectionPool to that
 	// release call, never past it.
 	shared_ptr<tds::ConnectionPool> connection_pool_;
+	shared_ptr<mssql::CountedPool> counted_pool_;			   // GetCountedPool; set by the constructor
 	unique_ptr<MSSQLMetadataCache> metadata_cache_;			   // Metadata cache
 	unique_ptr<MSSQLStatisticsProvider> statistics_provider_;  // Statistics provider
 	//! Spec 079 PR E2: the shapes of the statements remote pushdown sends.
