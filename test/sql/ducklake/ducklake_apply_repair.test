@@ -532,6 +532,64 @@ SELECT count(*) FROM mssql_backup_apply('src', 'accumulate', repair := '*');
 ----
 0
 
+# ---- an archive's lake table dropped and made again with its columns: compared in place, with a WARNING ----
+
+query I
+SELECT count(*) > 0 FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NOT NULL;
+----
+true
+
+statement ok
+CREATE TABLE accumulate.dbo.k2 AS FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NULL AND id <> 1500;
+
+statement ok
+DROP TABLE accumulate.dbo.k;
+
+statement ok
+ALTER TABLE accumulate.dbo.k2 RENAME TO k;
+
+statement ok
+CALL enable_logging(level = 'warning', storage = 'memory');
+
+query II
+SELECT tables_changed, rows_inserted FROM mssql_backup_apply('src', 'accumulate', repair := 'dbo.k');
+----
+1	1
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%made the lake table of dbo.k again%its mode ''accumulate'' kept%';
+----
+1
+
+statement ok
+CALL disable_logging();
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NULL EXCEPT ALL SELECT id, v, note FROM src.dbo.k)), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k EXCEPT ALL SELECT id, v, note FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NULL));
+----
+0	0
+
+# ---- the source's columns are not the registry's, or are of other types: each says its own reason ----
+
+statement ok
+CREATE TEMP TABLE held AS SELECT object_id, max(column_id) AS column_id FROM accumulate.__mssql_backup.columns WHERE object_id = (SELECT object_id FROM accumulate.__mssql_backup.tables WHERE table_name = 'k') AND lake_type IS NOT NULL GROUP BY ALL;
+
+statement ok
+UPDATE accumulate.__mssql_backup.columns SET lake_type = 'BLOB' WHERE (object_id, column_id) IN (SELECT (object_id, column_id) FROM held);
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'accumulate', repair := 'dbo.k');
+----
+other types than it was loaded with
+
+statement ok
+DELETE FROM accumulate.__mssql_backup.columns WHERE (object_id, column_id) IN (SELECT (object_id, column_id) FROM held);
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'accumulate', repair := 'dbo.k');
+----
+other columns at the version it holds than the registry records
+
 # ---- under a parent_schema ----
 
 statement ok
