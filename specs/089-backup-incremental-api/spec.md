@@ -963,8 +963,8 @@ changes no choice made before, and applies no version for them to take effect at
   `_mssql_rid` where there is none. One thing it does not do: with a key it deletes rows whose key the backup lacks and
   updates the matched ones, so a **second row of the same key**, which only another writer can make, would stay. Repair
   keeps the row of a key with the lowest `rowid` (DuckLake keeps a row's when it changes) and deletes the rest first. Done
-  in `CompareSql` itself, unlogged (but for a table read as it is, whose own loads may hold two), so a step's comparison
-  (D7) gains it too.
+  in `CompareSql` itself, unlogged (but for a table read as it is, whose loads by an earlier build may hold two), so a
+  step's comparison (D7) gains it too.
 - **R5 -- the history is not written.** `<table>__history` tells the source's changes, and the other writer's were never
   in it. The repaired table is again what the history says; repair rows would make a replay of it wrong. What a repair did
   is in the lake's snapshot (`ducklake_table_changes`), under a commit message of its own. *Not repaired*: old values that
@@ -1622,7 +1622,9 @@ is applied by D7's comparison at each step that lists it: correct, slower)
      as read). Copies taken while a page split can hold a row twice: the lake has it once, and a change set that takes one
      of the two away would delete the live row. The price is one read of the table a step while it stays unrecoverable.
    - **Of a key the copies hold twice, one row is taken, of the lowest `_mssql_rid`**: an arbitrary one of the two, the
-     old values or the new. A table with no key keeps both.
+     old values or the new. A table with no key keeps both. Of a table read in doubt (`unknown`, below) too: one not
+     clustered on its key can hold an aborted transaction's row of it beside the committed one (question 4 of #935's
+     review). Keys are compared by their bytes: two spellings equal under the collation alone stay two until it heals.
    - Its columns, key and indexes are the copy's (`recovery := false`), its name the version's.
    - **A log version is not read as it is**: its pages are those of its full or differential, so the table lags under
      `as_read` too, until a full or differential. So does a table made in the tail, which has no copy.

@@ -89,7 +89,7 @@ std::string SourceRowsAt(const std::string &source, const SourceTable &table, in
 	std::string sql = "(SELECT *, r._mssql_rid FROM mssql_backup_scan(" + SQLString::ToString(source) + ", " +
 					  SQLString::ToString(schema) + ", " + SQLString::ToString(name) + ", " + at +
 					  ", recovery := " + (table.as_copied ? "false" : "true") + ", fuzzy := 'ignore') AS r";
-	if (table.as_copied && !table.key.empty()) {
+	if (!table.key.empty()) {
 		std::string key;
 		for (const auto &k : table.key) {
 			key += (key.empty() ? "" : ", ") + Column("r", k.duckdb_name);
