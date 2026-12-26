@@ -48,6 +48,9 @@ public:
 	//! The cause of what a comparison (D7) finds, a SQL expression: 'as_read' where Q's rows are the backup's copy
 	//! (D2), 'as_read_healed' where the lake's were; the source's changes of the step are among them.
 	std::string compared = "'reload'";
+	//! A comparison logs the second rows of a key it deletes: the applier itself may have loaded them, not another
+	//! writer.
+	bool second_rows = false;
 
 private:
 	std::string name_;

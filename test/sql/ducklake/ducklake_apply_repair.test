@@ -1,0 +1,853 @@
+# name: test/sql/ducklake/ducklake_apply_repair.test
+# description: Spec 089, repair: a table another writer changed put back to the version it holds -- rows deleted, changed, added, given another key, a second row of a key -- in every mode, with a key and without; the steps after it equal to those of a lake never touched; other tables' foreign writes still refused
+# group: [ducklake]
+#
+# test/data/backup/chain_fulls: k has a key, h (a heap) none; no later version changes the rows 1500 - 1504 written here.
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+ATTACH 'test/data/backup/chain_fulls/cf_*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+SET VARIABLE v3 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 3);
+
+
+# ---- mirror ----
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/rp_mirror.ducklake' AS mirror (DATA_PATH '{TEST_DIR}/rp_mirror/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'mirror', until := getvariable('v3'), modes := MAP {'dbo.k': 'mirror', 'dbo.h': 'mirror'});
+
+# A table nobody changed: nothing is written, no snapshot made
+
+statement ok
+SET VARIABLE s = (SELECT max(snapshot_id) FROM ducklake_snapshots('mirror'));
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'mirror', repair := '*');
+----
+0
+
+query I
+SELECT max(snapshot_id) = getvariable('s') FROM ducklake_snapshots('mirror');
+----
+true
+
+statement ok
+DELETE FROM mirror.dbo.k WHERE id = 1500;
+
+statement ok
+UPDATE mirror.dbo.k SET v = -1 WHERE id = 1501;
+
+statement ok
+INSERT INTO mirror.dbo.k (id, v, note) SELECT id, v, note FROM mirror.dbo.k WHERE id = 1502;
+
+statement ok
+INSERT INTO mirror.dbo.k (id, v, note) VALUES (1503, -3, 'another row of the key'), (9001, 1, 'new');
+
+statement ok
+UPDATE mirror.dbo.k SET id = 9004 WHERE id = 1504;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM mirror.dbo.k EXCEPT ALL SELECT id, v, note FROM src.dbo.k AT (VERSION => 3))), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM mirror.dbo.k));
+----
+5	3
+
+statement ok
+DELETE FROM mirror.dbo.h WHERE id = 1500;
+
+statement ok
+UPDATE mirror.dbo.h SET v = -1 WHERE id = 1501;
+
+statement ok
+INSERT INTO mirror.dbo.h (id, v, note) SELECT id, v, note FROM mirror.dbo.h WHERE id = 1502;
+
+statement ok
+INSERT INTO mirror.dbo.h (id, v, note) VALUES (1503, -3, 'another row of the key'), (9001, 1, 'new');
+
+statement ok
+UPDATE mirror.dbo.h SET id = 9004 WHERE id = 1504;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM mirror.dbo.h EXCEPT ALL SELECT id, v, note FROM src.dbo.h AT (VERSION => 3))), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.h AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM mirror.dbo.h));
+----
+5	3
+
+# Both were written: one named alone is refused, and nothing is repaired
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'mirror', repair := ['dbo.k']);
+----
+dbo.h
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM mirror.dbo.k EXCEPT ALL SELECT id, v, note FROM src.dbo.k AT (VERSION => 3))), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM mirror.dbo.k));
+----
+5	3
+
+# Rows added: the deleted one and the one of another key; updated: the changed one; deleted: the new one, the one of
+# another key, and a row of each key there twice. The row that stays of a key may be the wrong one: then updated too.
+# A table with no key pairs rows by their values and _mssql_rid: the counts are of the implementation, not checked.
+
+query TIII
+SELECT transition, r.rows_added, r.rows_updated BETWEEN 1 AND 2, r.rows_deleted FROM (SELECT transition, unnest(tables_repaired) AS r FROM mssql_backup_apply('src', 'mirror', repair := ['dbo.k', 'dbo.h'])) WHERE r.table_name = 'dbo.k';
+----
+repair	2	true	4
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM mirror.dbo.k EXCEPT ALL SELECT id, v, note FROM src.dbo.k AT (VERSION => 3))), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM mirror.dbo.k));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM mirror.dbo.h EXCEPT ALL SELECT id, v, note FROM src.dbo.h AT (VERSION => 3))), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.h AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM mirror.dbo.h));
+----
+0	0
+
+# No version applied by it; the steps after it find nothing foreign, and end at the source's newest
+
+query I
+SELECT count(*) FROM mirror.__mssql_backup.imports WHERE role = 'snapshot';
+----
+3
+
+query II
+SELECT count(*), sum(len(foreign_snapshots)) FROM mssql_backup_apply('src', 'mirror');
+----
+4	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM mirror.dbo.k EXCEPT ALL SELECT id, v, note FROM src.dbo.k)), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k EXCEPT ALL SELECT id, v, note FROM mirror.dbo.k));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM mirror.dbo.h EXCEPT ALL SELECT id, v, note FROM src.dbo.h)), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.h EXCEPT ALL SELECT id, v, note FROM mirror.dbo.h));
+----
+0	0
+
+# ---- accumulate ----
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/rp_accumulate.ducklake' AS accumulate (DATA_PATH '{TEST_DIR}/rp_accumulate/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'accumulate', until := getvariable('v3'), modes := MAP {'dbo.k': 'accumulate', 'dbo.h': 'accumulate'});
+
+statement ok
+DELETE FROM accumulate.dbo.k WHERE id = 1500;
+
+statement ok
+UPDATE accumulate.dbo.k SET v = -1 WHERE id = 1501;
+
+statement ok
+INSERT INTO accumulate.dbo.k (id, v, note) SELECT id, v, note FROM accumulate.dbo.k WHERE id = 1502;
+
+statement ok
+INSERT INTO accumulate.dbo.k (id, v, note) VALUES (1503, -3, 'another row of the key'), (9001, 1, 'new');
+
+statement ok
+UPDATE accumulate.dbo.k SET id = 9004 WHERE id = 1504;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NULL EXCEPT ALL SELECT id, v, note FROM src.dbo.k AT (VERSION => 3))), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NULL));
+----
+5	3
+
+statement ok
+DELETE FROM accumulate.dbo.h WHERE id = 1500;
+
+statement ok
+UPDATE accumulate.dbo.h SET v = -1 WHERE id = 1501;
+
+statement ok
+INSERT INTO accumulate.dbo.h (id, v, note) SELECT id, v, note FROM accumulate.dbo.h WHERE id = 1502;
+
+statement ok
+INSERT INTO accumulate.dbo.h (id, v, note) VALUES (1503, -3, 'another row of the key'), (9001, 1, 'new');
+
+statement ok
+UPDATE accumulate.dbo.h SET id = 9004 WHERE id = 1504;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM accumulate.dbo.h WHERE _mssql_deleted_at IS NULL EXCEPT ALL SELECT id, v, note FROM src.dbo.h AT (VERSION => 3))), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.h AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM accumulate.dbo.h WHERE _mssql_deleted_at IS NULL));
+----
+5	3
+
+# Both were written: one named alone is refused, and nothing is repaired
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'accumulate', repair := ['dbo.k']);
+----
+dbo.h
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NULL EXCEPT ALL SELECT id, v, note FROM src.dbo.k AT (VERSION => 3))), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NULL));
+----
+5	3
+
+# Rows added: the deleted one and the one of another key; updated: the changed one; deleted: the new one, the one of
+# another key, and a row of each key there twice. The row that stays of a key may be the wrong one: then updated too.
+# A table with no key pairs rows by their values and _mssql_rid: the counts are of the implementation, not checked.
+
+query TIII
+SELECT transition, r.rows_added, r.rows_updated BETWEEN 1 AND 2, r.rows_deleted FROM (SELECT transition, unnest(tables_repaired) AS r FROM mssql_backup_apply('src', 'accumulate', repair := ['dbo.k', 'dbo.h'])) WHERE r.table_name = 'dbo.k';
+----
+repair	2	true	4
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NULL EXCEPT ALL SELECT id, v, note FROM src.dbo.k AT (VERSION => 3))), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NULL));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM accumulate.dbo.h WHERE _mssql_deleted_at IS NULL EXCEPT ALL SELECT id, v, note FROM src.dbo.h AT (VERSION => 3))), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.h AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM accumulate.dbo.h WHERE _mssql_deleted_at IS NULL));
+----
+0	0
+
+# The other writer's rows were never the source's: deleted, not kept as archived
+
+query I
+SELECT count(*) FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NOT NULL AND id >= 1500;
+----
+0
+
+# No version applied by it; the steps after it find nothing foreign, and end at the source's newest
+
+query I
+SELECT count(*) FROM accumulate.__mssql_backup.imports WHERE role = 'snapshot';
+----
+3
+
+query II
+SELECT count(*), sum(len(foreign_snapshots)) FROM mssql_backup_apply('src', 'accumulate');
+----
+4	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NULL EXCEPT ALL SELECT id, v, note FROM src.dbo.k)), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k EXCEPT ALL SELECT id, v, note FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NULL));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM accumulate.dbo.h WHERE _mssql_deleted_at IS NULL EXCEPT ALL SELECT id, v, note FROM src.dbo.h)), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.h EXCEPT ALL SELECT id, v, note FROM accumulate.dbo.h WHERE _mssql_deleted_at IS NULL));
+----
+0	0
+
+# ---- the history: the source's changes alone, which replay to the rows (R5) ----
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/rp_hist.ducklake' AS hist (DATA_PATH '{TEST_DIR}/rp_hist/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'hist', until := getvariable('v3'), keep_history := ['dbo.k']);
+
+statement ok
+CREATE TEMP TABLE logged AS FROM hist.dbo.k__history;
+
+statement ok
+DELETE FROM hist.dbo.k WHERE id = 1500;
+
+statement ok
+UPDATE hist.dbo.k SET v = -1 WHERE id = 1501;
+
+statement ok
+INSERT INTO hist.dbo.k (id, v, note) SELECT id, v, note FROM hist.dbo.k WHERE id = 1502;
+
+statement ok
+INSERT INTO hist.dbo.k (id, v, note) VALUES (1503, -3, 'another row of the key'), (9001, 1, 'new');
+
+statement ok
+UPDATE hist.dbo.k SET id = 9004 WHERE id = 1504;
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'hist', repair := 'dbo.*');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM hist.dbo.k EXCEPT ALL SELECT id, v, note FROM src.dbo.k AT (VERSION => 3))), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM hist.dbo.k));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM hist.dbo.k__history) = (SELECT count(*) FROM logged), count(*) > 0 FROM logged;
+----
+true	true
+
+# ---- columns another writer changed, a table dropped (R7) ----
+
+statement ok
+ALTER TABLE hist.dbo.k ADD COLUMN mine INTEGER;
+
+statement ok
+ALTER TABLE hist.dbo.h DROP COLUMN note;
+
+statement ok
+DROP TABLE hist.dbo.r;
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'hist', repair := ['dbo.k', 'dbo.h', 'dbo.r']);
+
+query T
+SELECT string_agg(column_name, ',' ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'hist' AND schema_name = 'dbo' AND table_name = 'k';
+----
+id,v,note
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM hist.dbo.k EXCEPT ALL SELECT id, v, note FROM src.dbo.k AT (VERSION => 3))), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM hist.dbo.k));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM hist.dbo.h EXCEPT ALL SELECT id, v, note FROM src.dbo.h AT (VERSION => 3))), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.h AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM hist.dbo.h));
+----
+0	0
+
+query I
+SELECT count(*) FROM (FROM hist.dbo.r EXCEPT ALL FROM src.dbo.r AT (VERSION => 3));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM hist.dbo.r) = (SELECT count(*) FROM src.dbo.r AT (VERSION => 3));
+----
+true
+
+query II
+SELECT count(*), sum(len(foreign_snapshots)) FROM mssql_backup_apply('src', 'hist');
+----
+4	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM hist.dbo.k EXCEPT ALL SELECT id, v, note FROM src.dbo.k)), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k EXCEPT ALL SELECT id, v, note FROM hist.dbo.k));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM hist.dbo.h EXCEPT ALL SELECT id, v, note FROM src.dbo.h)), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.h EXCEPT ALL SELECT id, v, note FROM hist.dbo.h));
+----
+0	0
+
+# An archive's rows are in no backup: with its columns changed it is refused, not made anew
+
+statement ok
+ALTER TABLE accumulate.dbo.k ADD COLUMN mine INTEGER;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'accumulate', repair := 'dbo.k');
+----
+dbo.k
+
+# ---- refusals ----
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'mirror', repair := 'dbo.k', until := getvariable('v3'));
+----
+is not given with it
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'mirror', repair := 'dbo.k', step := 'latest');
+----
+is not given with it
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'mirror', repair := 'dbo.k', tables := ['dbo.k']);
+----
+is not given with it
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'mirror', repair := 'dbo.k', schema_only := true);
+----
+is not given with it
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'mirror', repair := 'dbo.k', modes := MAP {'dbo.k': 'mirror'});
+----
+is not given with it
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'mirror', repair := 'dbo.k', keep_history := ['dbo.k']);
+----
+is not given with it
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'mirror', repair := 'dbo.nosuch');
+----
+dbo.nosuch
+
+# No version applied when the option's value is missing
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'mirror', repair := NULL);
+----
+repair is NULL
+
+# The version held is not in the history attached (its files gone)
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/rp_lost.ducklake' AS lost (DATA_PATH '{TEST_DIR}/rp_lost/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'lost', until := getvariable('v3'));
+
+statement ok
+ATTACH 'test/data/backup/chain_fulls/cf_[fd][ui][lf][lf]2.bak' AS late (TYPE mssql_backup, history true, recovery true);
+
+statement error
+SELECT * FROM mssql_backup_apply('late', 'lost', repair := 'dbo.k');
+----
+which is not in the history attached
+
+# ---- a write put back by its writer: nothing differs, and the next step would refuse it all the same ----
+
+statement ok
+UPDATE hist.dbo.k SET v = v + 1 WHERE id = 1501;
+
+statement ok
+UPDATE hist.dbo.k SET v = v - 1 WHERE id = 1501;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'hist', repair := 'dbo.h');
+----
+dbo.k
+
+query ITT
+SELECT tables_changed, tables_repaired::VARCHAR, tables_skipped::VARCHAR FROM mssql_backup_apply('src', 'hist', repair := '*');
+----
+0	[{'table_name': dbo.k, 'rows_added': 0, 'rows_updated': 0, 'rows_deleted': 0}]	[]
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'hist');
+----
+0
+
+# Its own history written by another: repair leaves it, and says so; 'ignore' accepts it, recorded with the head
+
+statement ok
+UPDATE hist.dbo.k__history SET v = -5;
+
+statement ok
+UPDATE hist.dbo.k SET v = -5 WHERE id = 1501;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'hist', repair := 'dbo.k');
+----
+does not put it back
+
+query III
+SELECT rows_updated, rows_inserted + rows_deleted, len(foreign_snapshots) FROM mssql_backup_apply('src', 'hist', repair := 'dbo.k', foreign_writes := 'ignore');
+----
+1	0	1
+
+query I
+SELECT len(foreign_snapshots) FROM hist.__mssql_backup.imports i JOIN mssql_backup_snapshots('src') s USING (backup_set_guid) WHERE s.snapshot_id = 7;
+----
+1
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'hist', repair := '*');
+----
+0
+
+# ---- dry_run: the statements, nothing written ----
+
+statement ok
+DELETE FROM hist.dbo.k WHERE id = 1500;
+
+query II
+SELECT count(*) FILTER (statement LIKE 'MERGE INTO %'), bool_and(transition = 'repair') FROM mssql_backup_apply('src', 'hist', repair := 'dbo.k', dry_run := true);
+----
+1	true
+
+query I
+SELECT count(*) FROM hist.dbo.k WHERE id = 1500;
+----
+0
+
+query I
+SELECT count(*) > 3 FROM mssql_backup_apply_plan('src', 'hist', repair := 'dbo.k');
+----
+true
+
+# ---- beside another writer, and two at once: whatever came first, the table ends as the source's ----
+
+concurrentloop i 0 3
+
+onlyif i=2
+statement ok
+INSERT INTO hist.dbo.k (id, v, note) VALUES (9100, 1, 'beside a repair');
+
+skipif i=2
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'hist', repair := 'dbo.k', conflict_retries := 20);
+
+endloop
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'hist', repair := 'dbo.k');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM hist.dbo.k EXCEPT ALL SELECT id, v, note FROM src.dbo.k)), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k EXCEPT ALL SELECT id, v, note FROM hist.dbo.k));
+----
+0	0
+
+# ---- an archive's lake table dropped: made anew under its mode, the deleted rows it kept gone ----
+
+statement ok
+ALTER TABLE accumulate.dbo.k DROP COLUMN mine;
+
+statement ok
+DROP TABLE accumulate.dbo.h;
+
+query II
+SELECT tables_changed, rows_inserted = (SELECT count(*) FROM src.dbo.h) FROM mssql_backup_apply('src', 'accumulate', repair := '*');
+----
+1	true
+
+query I
+SELECT count(*) FROM accumulate.dbo.h WHERE _mssql_deleted_at IS NOT NULL;
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM accumulate.dbo.h WHERE _mssql_deleted_at IS NULL EXCEPT ALL SELECT id, v, note FROM src.dbo.h)), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.h EXCEPT ALL SELECT id, v, note FROM accumulate.dbo.h WHERE _mssql_deleted_at IS NULL));
+----
+0	0
+
+query I
+SELECT count(*) FROM mssql_backup_apply('src', 'accumulate', repair := '*');
+----
+0
+
+# ---- under a parent_schema ----
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/rp_parent.ducklake' AS nested (DATA_PATH '{TEST_DIR}/rp_parent/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'nested', parent_schema := 'erp', until := getvariable('v3'));
+
+statement ok
+DELETE FROM nested.erp.dbo.k WHERE id = 1500;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'nested', parent_schema := 'erp');
+----
+puts the table back
+
+statement ok
+DROP TABLE nested.erp.dbo.h;
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'nested', parent_schema := 'erp');
+----
+repair := ['dbo.h']
+
+statement error
+SELECT * FROM mssql_backup_apply('src', 'nested', repair := '*');
+----
+holds no version yet
+
+statement ok
+CREATE TEMP TABLE repaired AS FROM mssql_backup_apply('src', 'nested', parent_schema := 'erp', repair := '*');
+
+query II
+SELECT tables_changed, snapshot_id = (SELECT max(snapshot_id) FROM ducklake_snapshots('nested')) FROM repaired;
+----
+2	true
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.k AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM nested.erp.dbo.k)), (SELECT count(*) FROM (SELECT id, v, note FROM src.dbo.h AT (VERSION => 3) EXCEPT ALL SELECT id, v, note FROM nested.erp.dbo.h));
+----
+0	0
+
+query II
+SELECT count(*), sum(len(foreign_snapshots)) FROM mssql_backup_apply('src', 'nested', parent_schema := 'erp');
+----
+4	0
+
+# ---- the whole comparison of a step (D7) removes a second row of a key too, and logs it in no history ----
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/rp_lost2.ducklake' AS lost2 (DATA_PATH '{TEST_DIR}/rp_lost2/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'lost2', until := getvariable('v3'), modes := MAP {'dbo.k': 'accumulate'}, keep_history := ['dbo.k']);
+
+statement ok
+INSERT INTO lost2.dbo.k (id, v, note) VALUES (1503, -3, 'another row of the key');
+
+query T
+SELECT string_agg(transition, ',' ORDER BY version) FROM mssql_backup_apply('late', 'lost2', foreign_writes := 'ignore');
+----
+lost_base,step
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, v, note FROM lost2.dbo.k WHERE _mssql_deleted_at IS NULL EXCEPT ALL SELECT id, v, note FROM late.dbo.k)), (SELECT count(*) FROM (SELECT id, v, note FROM late.dbo.k EXCEPT ALL SELECT id, v, note FROM lost2.dbo.k WHERE _mssql_deleted_at IS NULL));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM lost2.dbo.k WHERE id = 1503), (SELECT count(*) FROM lost2.dbo.k__history WHERE id = 1503 AND v = -3);
+----
+1	0
+
+# ---- retain: another writer's row is deleted whatever its date, and a kept one is left ----
+
+statement ok
+ATTACH 'test/data/backup/lake_modes/lm_*.[bt][ar][kn]' AS modes (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/rp_retain.ducklake' AS retained (DATA_PATH '{TEST_DIR}/rp_retain/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('modes', 'retained', tables := ['dbo.dated'], retain := MAP {'dbo.dated': {'column': 'at', 'older_than': INTERVAL 1 DAY}});
+
+statement ok
+CREATE TEMP TABLE dated AS FROM retained.dbo.dated;
+
+query I
+SELECT count(*) > 0 FROM dated WHERE _mssql_deleted_at IS NOT NULL;
+----
+true
+
+statement ok
+INSERT INTO retained.dbo.dated SELECT * REPLACE (id + 100000 AS id, TIMESTAMP '1990-01-01' AS "at") FROM retained.dbo.dated WHERE _mssql_deleted_at IS NULL LIMIT 1;
+
+statement ok
+DELETE FROM retained.dbo.dated WHERE _mssql_deleted_at IS NULL AND id < 100000 AND rowid % 2 = 0;
+
+query I
+SELECT rows_deleted FROM mssql_backup_apply('modes', 'retained', repair := 'dbo.dated');
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM (FROM dated EXCEPT ALL FROM retained.dbo.dated)), (SELECT count(*) FROM (FROM retained.dbo.dated EXCEPT ALL FROM dated));
+----
+0	0
+
+# ---- a name an older table of the source had too; a lake table of another schema than the source's; what a table made
+# anew keeps: its history, its sort, its place ----
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/rp_names.ducklake' AS names (DATA_PATH '{TEST_DIR}/rp_names/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('modes', 'names', keep_history := '*', sorting := MAP {'dbo.dated': 'id DESC'});
+
+query II
+SELECT count(*) FILTER (status = 'live'), count(*) FILTER (status <> 'live') > 0 FROM names.__mssql_backup.tables WHERE schema_name = 'dbo' AND table_name = 'rr';
+----
+1	true
+
+statement ok
+CREATE TEMP TABLE status AS SELECT object_id, lake_schema, lake_table, status, sorting, partitioning, history_table, reason FROM mssql_backup_import_status('names');
+
+statement ok
+CREATE TEMP TABLE mover AS FROM names.dbo.mover;
+
+statement ok
+CREATE TEMP TABLE rr AS FROM names.dbo.rr;
+
+query I
+SELECT count(*) > 0 FROM rr;
+----
+true
+
+statement ok
+DELETE FROM names.dbo.rr;
+
+query II
+SELECT tables_changed, rows_inserted = (SELECT count(*) FROM rr) FROM mssql_backup_apply('modes', 'names', repair := 'dbo.rr');
+----
+1	true
+
+statement ok
+ALTER TABLE names.dbo.mover ADD COLUMN x INTEGER;
+
+query I
+SELECT tables_changed FROM mssql_backup_apply('modes', 'names', repair := 'other.mover');
+----
+1
+
+statement ok
+DROP TABLE names.dbo.mover;
+
+statement ok
+DROP TABLE names.dbo.dated;
+
+# Its name taken meanwhile, by a view or in another case
+
+statement ok
+CREATE VIEW names.dbo.dated AS SELECT 1 AS x;
+
+statement error
+SELECT * FROM mssql_backup_apply('modes', 'names', repair := '*');
+----
+another writer's table or view holds its lake name
+
+statement ok
+DROP VIEW names.dbo.dated;
+
+query I
+SELECT tables_changed FROM mssql_backup_apply('modes', 'names', repair := '*');
+----
+2
+
+query I
+SELECT count(*) FROM (FROM names.dbo.mover EXCEPT ALL FROM mover);
+----
+0
+
+query I
+SELECT count(*) FROM (FROM mover EXCEPT ALL FROM names.dbo.mover);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT object_id, lake_schema, lake_table, status, sorting, partitioning, history_table, reason FROM mssql_backup_import_status('names') EXCEPT ALL FROM status);
+----
+0
+
+query T
+SELECT sorting FROM mssql_backup_import_status('names') WHERE table_name = 'dated';
+----
+id DESC
+
+# A table kept that the source dropped, gone from the lake: no repair of it, and none refused for it
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/rp_gone.ducklake' AS gone (DATA_PATH '{TEST_DIR}/rp_gone/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('modes', 'gone', modes := MAP {'*': 'accumulate'});
+
+statement ok
+DROP TABLE gone.dbo.gone;
+
+statement ok
+DELETE FROM gone.dbo.dated WHERE _mssql_deleted_at IS NULL;
+
+statement error
+SELECT * FROM mssql_backup_apply('modes', 'gone', repair := 'dbo.gone');
+----
+cannot be repaired: the source dropped it
+
+query I
+SELECT tables_changed FROM mssql_backup_apply('modes', 'gone', repair := 'dbo.dated');
+----
+1
+
+# ---- a table that lags is put back to its own version; one read as copied is not repaired ----
+
+statement ok
+CREATE MACRO damaged(f, l) AS TABLE (
+SELECT unhex(replace(h, rec, rec[1:44] || '7F' || rec[47:])) AS content
+FROM (SELECT upper(hex(content)) AS h FROM read_blob(f)), (SELECT upper(hex(record)) AS rec FROM mssql_backup_transaction_records(f) WHERE lsn = l));
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/open_tail/open_tail_base.bak')) TO '{TEST_DIR}/rp_ot_1.bak' (FORMAT blob);
+
+statement ok
+COPY (FROM damaged('test/data/backup/open_tail/open_tail_full.bak', 44000000066400009)) TO '{TEST_DIR}/rp_ot_2.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/open_tail/open_tail_diff.bak')) TO '{TEST_DIR}/rp_ot_3.bak' (FORMAT blob);
+
+statement ok
+ATTACH '{TEST_DIR}/rp_ot_*.bak' AS ot (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+SET VARIABLE o2 = (SELECT backup_set_guid FROM mssql_backup_snapshots('ot') WHERE snapshot_id = 2);
+
+foreach policy skip as_read
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/rp_{policy}.ducklake' AS {policy} (DATA_PATH '{TEST_DIR}/rp_{policy}/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('ot', '{policy}', until := getvariable('o2'), unrecoverable := '{policy}');
+
+statement ok
+DELETE FROM {policy}.dbo.changed WHERE rowid % 5 = 0;
+
+endloop
+
+statement ok
+SET VARIABLE why = (SELECT reason FROM mssql_backup_import_status('skip') WHERE table_name = 'changed');
+
+query II
+SELECT tables_changed, rows_inserted > 0 FROM mssql_backup_apply('ot', 'skip', repair := 'dbo.changed');
+----
+1	true
+
+# Made anew, it still lags, for the reason it did
+
+statement ok
+DROP TABLE skip.dbo.changed;
+
+query I
+SELECT tables_changed FROM mssql_backup_apply('ot', 'skip', repair := 'dbo.changed');
+----
+1
+
+query II
+SELECT reason = getvariable('why'), lagging FROM mssql_backup_import_status('skip') WHERE table_name = 'changed';
+----
+true	true
+
+query I
+SELECT count(*) FROM (FROM skip.dbo.changed EXCEPT ALL FROM ot.dbo.changed AT (VERSION => 1));
+----
+0
+
+query I
+SELECT count(*) FROM (FROM ot.dbo.changed AT (VERSION => 1) EXCEPT ALL FROM skip.dbo.changed);
+----
+0
+
+query I
+SELECT v.snapshot_id FROM mssql_backup_import_status('skip') s JOIN mssql_backup_snapshots('ot') v ON v.backup_set_guid = s.applied_backup_set WHERE table_name = 'changed';
+----
+1
+
+statement error
+SELECT * FROM mssql_backup_apply('ot', 'as_read', repair := 'dbo.changed');
+----
+cannot be repaired: its rows are the backup's copies
+
+statement error
+SELECT * FROM mssql_backup_apply('ot', 'as_read', repair := '*');
+----
+not repaired: its rows are the backup's copies
+
+foreach policy skip as_read
+
+statement ok
+SELECT * FROM mssql_backup_apply('ot', '{policy}', foreign_writes := 'ignore');
+
+query I
+SELECT count(*) FROM (FROM {policy}.dbo.changed EXCEPT ALL FROM ot.dbo.changed);
+----
+0
+
+query I
+SELECT count(*) FROM (FROM ot.dbo.changed EXCEPT ALL FROM {policy}.dbo.changed);
+----
+0
+
+endloop

@@ -502,11 +502,34 @@ std::vector<std::string> FillSql(const LakeTarget &lake, const std::string &sour
 			" WHEN MATCHED AND " + ValuesDiffer(filled, "l", "s") + " THEN UPDATE SET " + SetList(filled, "s")};
 }
 
+//! The live rows of a key after its first, as `l`, to delete whatever the mode: the source holds one of each, so
+//! another writer made them, or a reading in doubt did (D2). The one with the lowest rowid stays: DuckLake keeps a
+//! row's when it changes.
+std::string SecondRowsOfKey(const std::string &name, const SourceTable &table) {
+	std::string key, order;
+	for (const auto &k : table.key) {
+		key += (key.empty() ? "" : ", ") + Column("g", k.lake_name);
+		order += (order.empty() ? "" : ", ") + Column("t", k.lake_name);
+	}
+	return name + " AS l WHERE l.rowid IN (SELECT t.rowid FROM " + name + " AS t JOIN (SELECT " + key + " FROM " +
+		   name + " AS g WHERE true" + AndLive(table, "g") + " GROUP BY " + key + " HAVING count(*) > 1) AS g ON " +
+		   KeyMatch(table.key, "t", "g") + " WHERE true" + AndLive(table, "t") +
+		   " QUALIFY row_number() OVER (PARTITION BY " + order + " ORDER BY t.rowid) > 1)";
+}
+
 std::vector<std::string> CompareSql(const LakeTarget &lake, const std::string &source, int64_t version,
 									const SourceTable &table, const RegisteredTable &registered,
-									const TableEvolution &evolution, bool kept_key, const HistoryLog *log) {
+									const TableEvolution &evolution, bool kept_key, const HistoryLog *log,
+									bool same_version) {
 	const auto name = LakeTableName(lake, registered.lake_schema, registered.lake_table);
 	const auto from = SourceRowsAt(source, table, version);
+	// The lake's live rows the source lacks.
+	auto remove = [&](const std::string &gone) -> std::vector<std::string> {
+		if (same_version) {
+			return {"DELETE FROM " + name + " AS l WHERE " + gone + AndLive(table, "l")};
+		}
+		return RemoveRowsSql(name, table, gone, false);
+	};
 	const bool keyless = table.key.empty();
 	const auto columns = JoinIds(LakeColumnNames(table));
 	const auto values = JoinIds(LakeColumnNames(table), "s");
@@ -555,11 +578,16 @@ std::vector<std::string> CompareSql(const LakeTarget &lake, const std::string &s
 		const auto key = KeyMatch(table.key, "l", "s", NamesOf::LAKE, NamesOf::SOURCE);
 		const auto gone = "NOT EXISTS (SELECT 1 FROM " + from + " WHERE " + key + ")";
 		std::vector<std::string> sql;
+		const auto second_rows = SecondRowsOfKey(name, table);
+		if (log && log->second_rows) {
+			sql.push_back(log->Removed("delete", log->compared, second_rows));
+		}
+		sql.push_back("DELETE FROM " + second_rows);
 		log_into(sql, name + " AS l WHERE " + gone,
 				 name + " AS l JOIN (SELECT " + LakeSelectList(table, "s") + " FROM " + from + ") AS s ON " +
 					 KeyMatch(table.key, "l", "s"),
 				 from + " WHERE NOT EXISTS (SELECT 1 FROM " + name + " AS l WHERE " + key + AndLive(table, "l") + ")");
-		for (auto &s : RemoveRowsSql(name, table, gone, false)) {
+		for (auto &s : remove(gone)) {
 			sql.push_back(std::move(s));
 		}
 		sql.push_back("MERGE INTO " + name + " AS l USING (SELECT " + LakeSelectList(table, "s") + " FROM " + from +
@@ -569,17 +597,21 @@ std::vector<std::string> CompareSql(const LakeTarget &lake, const std::string &s
 		return sql;
 	}
 	// The columns a row is told by: those the lake holds values of. A VARIANT is left out: Parquet changes its tags
-	// (T7), so equal values can hash apart.
+	// (T7), so equal values can hash apart. Of the version held it is told by its text: a table of nothing else would
+	// be loaded again though nothing differs.
 	auto holds = [&](int32_t id) { return !evolution.filled.count(id) || evolution.converted.count(id); };
-	const auto told =
-		Only(table, [&](const SourceColumn &c) { return holds(c.column_id) && c.lake_type != "VARIANT"; });
+	const auto told = Only(
+		table, [&](const SourceColumn &c) { return holds(c.column_id) && (same_version || c.lake_type != "VARIANT"); });
 	if (told.columns.empty()) {
 		return ReloadSql(lake, source, version, table, registered, log);
 	}
 	std::string lake_hash, source_hash, key_columns, lake_keys, source_keys;
 	for (const auto &c : told.columns) {
-		lake_hash += (lake_hash.empty() ? "" : ", ") + Column("t", c.lake_name);
-		source_hash += (source_hash.empty() ? "" : ", ") + LakeValueExpression(c, "s");
+		auto hashed = [&](const std::string &value) {
+			return c.lake_type == "VARIANT" ? "CAST(" + value + " AS VARCHAR)" : value;
+		};
+		lake_hash += (lake_hash.empty() ? "" : ", ") + hashed(Column("t", c.lake_name));
+		source_hash += (source_hash.empty() ? "" : ", ") + hashed(LakeValueExpression(c, "s"));
 	}
 	// The leftovers by the new key, where the lake holds it.
 	bool by_key = !keyless;
@@ -638,7 +670,7 @@ std::vector<std::string> CompareSql(const LakeTarget &lake, const std::string &s
 				 LakeSelectList(table, "s") + ", s." + RID + " AS __mssql_rid FROM " + from +
 				 ") AS s ON s.__mssql_rid = p.rid",
 			 from + " WHERE NOT EXISTS (SELECT 1 FROM " + Id(PAIRS_TABLE) + " AS p WHERE p.rid = s." + RID + ")");
-	for (auto &s : RemoveRowsSql(name, table, gone, false)) {
+	for (auto &s : remove(gone)) {
 		sql.push_back(std::move(s));
 	}
 	sql.push_back("MERGE INTO " + name + " AS l USING (SELECT " + LakeSelectList(table, "s") + ", s." + RID +

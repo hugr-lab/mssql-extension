@@ -96,10 +96,13 @@ std::vector<std::string> FillSql(const LakeTarget &lake, const std::string &sour
 //! or by the rid of a table keyless before and after; a pair
 //! found is only a proposal -- its values are compared and set. `log`: the table's history, given the changes first,
 //! cause HistoryLog::compared; a value of a column added in the step is none, one of a column of another type is told
-//! by the older value, compared in both types.
+//! by the older value, compared in both types. By the key, a second live row of one is deleted first, unlogged (another
+//! writer made it) unless HistoryLog::second_rows. `same_version`: the lake holds `version` already (repair), so a live
+//! row the source lacks is another writer's too, and is deleted in every mode.
 std::vector<std::string> CompareSql(const LakeTarget &lake, const std::string &source, int64_t version,
 									const SourceTable &table, const RegisteredTable &registered,
-									const TableEvolution &evolution, bool kept_key, const HistoryLog *log = nullptr);
+									const TableEvolution &evolution, bool kept_key, const HistoryLog *log = nullptr,
+									bool same_version = false);
 
 }  // namespace backup
 }  // namespace mssql

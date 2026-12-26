@@ -129,8 +129,10 @@ void ReadLakeLayouts(ApplySession &session, const LakeTarget &lake, std::vector<
 		meta + ".ducklake_sort_info i" + table + " JOIN " + meta +
 		".ducklake_sort_expression e ON e.sort_id = i.sort_id AND e.table_id = i.table_id WHERE i.end_snapshot IS NULL "
 		"GROUP BY ALL"));
+	const auto present = session.LakeNames(lake, false);
 	for (auto &t : tables) {
-		if (!t.InLake()) {
+		// One another writer dropped has the layout the registry kept: it is made again with it (repair).
+		if (!t.InLake() || !present.count({t.lake_schema, t.lake_table})) {
 			continue;
 		}
 		auto of = [&](const TableLayouts &layouts) {

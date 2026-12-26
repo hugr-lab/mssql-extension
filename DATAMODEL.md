@@ -2398,6 +2398,10 @@ the caller's transaction. The steps come from `PlanSteps` (`backup_apply_steps`,
   it is compared with Q at every step, and the first version that recovers it puts it right. `ReadingOf` says which
   statuses read how. The registry row's mark goes then; the version's `imports` row keeps `tables_as_read` and
   `tables_healed` for good, and a history logs such comparisons as `as_read` and `as_read_healed`. A log version has no copies of its own: the table lags there.
+- **A repair compares at the version held** (`repair := [...]`, `PlanRepair`): the same comparison as D7's, but the lake's
+  live rows are supposed to be that version's already, so whatever differs is another writer's: a row the source lacks is
+  deleted, never archived, and nothing goes to the history. It has no `imports` row; it moves the head row's
+  `checked_through`, which is one snapshot for the whole lake, so it must account for every table's foreign writes.
 - **The tables that lag and move by the feed go last, by their own P**: a P's recovered state is held only while its tables run.
 
 ```mermaid
