@@ -29,8 +29,9 @@ std::string LakeSelectList(const SourceTable &table, const std::string &qualifie
 //! The source's rows of the table at `version`, to read FROM, as `s`. One read as is (SourceTable::as_read) comes from
 //! mssql_backup_scan: without recovery under the name its copy has when its pages are the copies. A key comes once --
 //! two copies of a page split while the backup ran can both hold it, and in doubt a table not clustered on it can hold
-//! an aborted transaction's row of it beside the committed one. Compared by its bytes: two spellings of a key equal
-//! under its collation alone stay two.
+//! an aborted transaction's row of it beside the committed one. The one of the lowest _mssql_rid stays, which
+//! may be the aborted one: the first version that recovers the table puts it right. Compared by its bytes: two
+//! spellings of a key equal under its collation alone stay two.
 std::string SourceRowsAt(const std::string &source, const SourceTable &table, int64_t version);
 //! The key's columns equal in `a` and `b`, each a relation with the lake's column names, or the source's.
 enum class NamesOf { LAKE, SOURCE };
