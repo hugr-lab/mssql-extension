@@ -107,8 +107,9 @@ std::vector<std::string> CompareSql(const LakeTarget &lake, const std::string &s
 //! mssql_backup_compare's side of CompareSql at the version the lake holds: the count of the live rows of lake table
 //! `name` that are a key's after its first, which a repair deletes before all else.
 std::string CountSecondRowsSql(const std::string &name, const SourceTable &table);
-//! `count`: the live rows of the lake a repair takes for one of the source's, and how many of them it would update, in
-//! one row; `before` and `after` around it (empty: nothing). `second_rows`: the table has such rows, left out.
+//! `count`: the source's rows, how many of them a repair takes a live row of the lake for, and how many of those it
+//! would update, in one row; `before` and `after` around it (empty: nothing). `second_rows`: the table has such rows,
+//! left out.
 struct MatchedRows {
 	std::string before;
 	std::string count;

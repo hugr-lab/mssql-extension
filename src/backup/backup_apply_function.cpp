@@ -475,6 +475,8 @@ std::vector<ForeignWrite> ImportedForeignWrites(ApplySession &session, const Lak
 enum class ForeignPolicy { REFUSE, IGNORE };
 
 struct ApplyBindData : public TableFunctionData {
+	//! The function called, which the errors of the checks others share name.
+	const char *function = APPLY;
 	std::string source;
 	LakeTarget lake;
 	StepOptions options;
@@ -884,7 +886,7 @@ void RequireUsableRegistry(ApplySession &session, const ApplyBindData &bind, con
 		throw InvalidInputException(
 			"%s: the lake's registry (schema %s) is of layout %lld, made by an earlier build; this one reads layout "
 			"%lld: apply into another lake",
-			APPLY, bind.lake.SchemaLabel(REGISTRY_SCHEMA), static_cast<long long>(registry.version),
+			bind.function, bind.lake.SchemaLabel(REGISTRY_SCHEMA), static_cast<long long>(registry.version),
 			static_cast<long long>(REGISTRY_VERSION));
 	}
 	if (registry.exists) {
@@ -892,14 +894,14 @@ void RequireUsableRegistry(ApplySession &session, const ApplyBindData &bind, con
 			"%s: the lake's registry (schema %s) lacks a table of imports, config, tables, columns, history_columns, "
 			"views: it was "
 			"dropped or renamed (or made by a build before spec 089 PR 2c); put it back, or apply into another lake",
-			APPLY, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
+			bind.function, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
 	}
 	if (HasApplierSnapshots(session, bind.lake)) {
 		throw InvalidInputException(
 			"%s: the lake holds snapshots mssql_backup_apply committed, but no registry (schema %s): it was dropped or "
 			"renamed. The applier does not make it again over a lake it applied (every version would be applied from "
 			"the first); put it back, or apply into another lake",
-			APPLY, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
+			bind.function, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
 	}
 	if (warned) {
 		return;	 // a step tried again
@@ -915,31 +917,31 @@ void RequireUsableRegistry(ApplySession &session, const ApplyBindData &bind, con
 		session.Warn(StringUtil::Format(
 			"%s: the lake holds imports under a parent_schema (%s); this call, which gives none, starts another "
 			"at the lake's root",
-			APPLY, imports[0][0].ToString()));
+			bind.function, imports[0][0].ToString()));
 	}
 	if (!bind.lake.parent.empty() && imports[0][1].GetValue<int64_t>() > 0) {
 		session.Warn(StringUtil::Format(
 			"%s: the lake holds an import at its root; this call, which gives parent_schema := '%s', starts another "
 			"under that schema",
-			APPLY, bind.lake.parent));
+			bind.function, bind.lake.parent));
 	}
 }
 
 //! A registry follows one database: a version of another (a lake fed from two sources) is refused.
-void RequireSameSource(const RegistryState &registry, const SourceVersion &q) {
+void RequireSameSource(const ApplyBindData &bind, const RegistryState &registry, const SourceVersion &q) {
 	if (!registry.source_family.empty() && q.family != registry.source_family) {
 		throw InvalidInputException(
 			"%s: the lake's registry follows the backups of database %s (family GUID %s); version %lld of the "
 			"source is of database %s (family GUID %s)",
-			APPLY, registry.source_database, registry.source_family, static_cast<long long>(q.number), q.database_name,
-			q.family);
+			bind.function, registry.source_database, registry.source_family, static_cast<long long>(q.number),
+			q.database_name, q.family);
 	}
 }
 
 //! Nothing to apply: a source holding no version of the registry's database is refused -- another database's backups
 //! all older than the head plan no step, and would read as a lake up to date. Not its newest version: a history keeps
 //! a database recreated under its name (another family GUID), which a step refuses only once it is planned.
-void RequireSourceOfRegistry(const RegistryState &registry, const ApplyState &state) {
+void RequireSourceOfRegistry(const ApplyBindData &bind, const RegistryState &registry, const ApplyState &state) {
 	if (registry.source_family.empty() || state.versions.empty()) {
 		return;
 	}
@@ -948,7 +950,7 @@ void RequireSourceOfRegistry(const RegistryState &registry, const ApplyState &st
 			return;
 		}
 	}
-	RequireSameSource(registry, state.versions.back());
+	RequireSameSource(bind, registry, state.versions.back());
 }
 
 void Initialize(ClientContext &context, const ApplyBindData &bind, ApplyState &state) {
@@ -3778,7 +3780,7 @@ TableScope ScopeOf(const ApplyBindData &bind, const RegistryState &registry) {
 	}
 	if (bind.scope_given && !(bind.scope == registry.scope)) {
 		throw InvalidInputException("%s: the lake's registry follows %s, fixed at its first step; this call gives %s",
-									APPLY, registry.scope.Describe(), bind.scope.Describe());
+									bind.function, registry.scope.Describe(), bind.scope.Describe());
 	}
 	return registry.scope;
 }
@@ -3810,7 +3812,7 @@ SchemaWork PlanSchema(ApplySession &session, const ApplyBindData &bind, ApplySta
 	const auto &registry = state.registry;
 	const auto scope = ScopeOf(bind, registry);
 	const auto steps = Plan(state, bind.options);
-	RequireSourceOfRegistry(registry, state);
+	RequireSourceOfRegistry(bind, registry, state);
 	if (steps.empty()) {
 		RequireJsonTypeApplied(bind, registry);
 	}
@@ -3823,7 +3825,7 @@ SchemaWork PlanSchema(ApplySession &session, const ApplyBindData &bind, ApplySta
 		return work;
 	}
 	const auto &q = *work.q;
-	RequireSameSource(registry, q);
+	RequireSameSource(bind, registry, q);
 	const auto registered =
 		registry.complete ? ReadRegisteredTables(session, bind.lake) : std::vector<RegisteredTable>();
 	RequireModeTables(session, bind, state, steps, scope, registered, work.q);
@@ -4219,7 +4221,7 @@ RepairWork PlanRepair(ApplySession &session, const ApplyBindData &bind, const Ap
 		throw InvalidInputException("%s: the lake %s holds no version yet: there is nothing to repair", APPLY,
 									bind.lake.catalog);
 	}
-	RequireSourceOfRegistry(registry, state);
+	RequireSourceOfRegistry(bind, registry, state);
 	const auto registered = ReadRegisteredTables(session, bind.lake);
 	for (const auto &key : bind.repair) {
 		bool found = false;
@@ -4433,7 +4435,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 	const auto scope = ScopeOf(bind, state.registry);
 	auto steps = Plan(state, bind.options);
 	if (steps.empty()) {
-		RequireSourceOfRegistry(state.registry, state);
+		RequireSourceOfRegistry(bind, state.registry, state);
 		RequireJsonTypeApplied(bind, state.registry);
 		RequireModesApplied(session, bind, state);
 	}
@@ -4446,7 +4448,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 	int32_t number = 0;
 	for (const auto &step : steps) {
 		const auto &q = state.versions[step.q];
-		RequireSameSource(state.registry, q);
+		RequireSameSource(bind, state.registry, q);
 		state.registry.rules = registry.rules;	// what the commits before it record
 		state.rules = RulesOf(bind, registry);
 		state.registry.histories = registry.histories;
@@ -4594,14 +4596,14 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 				scope = ScopeOf(bind, state.registry);
 				const auto steps = Plan(state, bind.options);
 				if (steps.empty()) {
-					RequireSourceOfRegistry(state.registry, state);
+					RequireSourceOfRegistry(bind, state.registry, state);
 					RequireJsonTypeApplied(bind, state.registry);
 					RequireModesApplied(session, bind, state);
 					session.Rollback();
 					return false;
 				}
 				step = steps.front();
-				RequireSameSource(state.registry, state.versions[step.q]);
+				RequireSameSource(bind, state.registry, state.versions[step.q]);
 				const auto registered =
 					state.registry.complete ? ReadRegisteredTables(session, bind.lake) : std::vector<RegisteredTable>();
 				RequireModeTables(session, bind, state, steps, scope, registered);
@@ -5164,6 +5166,7 @@ void ImportStatusExecute(ClientContext &context, TableFunctionInput &input, Data
 		const auto registry = ReadRegistry(session, bind.lake);
 		if (registry.complete) {
 			ApplyBindData target;
+			target.function = IMPORT_STATUS;
 			target.lake = bind.lake;
 			bool named = true;	// it starts no import
 			RequireUsableRegistry(session, target, registry, named);
@@ -5224,6 +5227,7 @@ struct CompareState : public GlobalTableFunctionState {
 unique_ptr<FunctionData> CompareBind(ClientContext &context, TableFunctionBindInput &input,
 									 vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto data = make_uniq<ApplyBindData>();
+	data->function = COMPARE;
 	data->refresh = false;
 	data->lake.parent = ParentSchemaOf(input, COMPARE);
 	data->source = RequireSource(context, COMPARE, StringArgument(input.inputs[0], COMPARE, "source"));
@@ -5292,19 +5296,16 @@ void CompareRows(ApplySession &session, const ApplyBindData &bind, const Registe
 				 TableComparison &out) {
 	auto count = [&](const std::string &sql) { return session.Query(sql)[0][0].GetValue<int64_t>(); };
 	const auto name = LakeTableName(bind.lake, r.lake_schema, r.lake_table);
-	const auto in_backup = count("SELECT count(*) FROM " + SourceRowsAt(bind.source, held.table, held.version->number));
 	const auto in_lake = count("SELECT count(*) FROM " + name + " AS l WHERE true" + AndLive(held.table, "l"));
 	const auto second = held.table.key.empty() ? 0 : count(CountSecondRowsSql(name, held.table));
 	const auto sql = MatchedRowsSql(bind.lake, bind.source, held.version->number, held.table, r, second > 0);
-	int64_t matched = 0, changed = 0;
 	if (!sql.before.empty()) {
 		session.Query(sql.before);
 	}
-	if (!sql.count.empty()) {
-		const auto counted = session.Query(sql.count);
-		matched = counted[0][0].GetValue<int64_t>();
-		changed = counted[0][1].GetValue<int64_t>();
-	}
+	const auto counted = session.Query(sql.count);
+	const auto in_backup = counted[0][0].GetValue<int64_t>();
+	const auto matched = counted[0][1].GetValue<int64_t>();
+	const auto changed = counted[0][2].GetValue<int64_t>();
 	if (!sql.after.empty()) {
 		session.Query(sql.after);
 	}
@@ -5323,7 +5324,7 @@ std::vector<TableComparison> CompareTables(ApplySession &session, const ApplyBin
 									bind.lake.catalog,
 									bind.lake.parent.empty() ? "" : " under parent_schema " + bind.lake.parent);
 	}
-	RequireSourceOfRegistry(registry, state);
+	RequireSourceOfRegistry(bind, registry, state);
 	auto listed = [&](const std::string &name) {
 		return bind.repair.empty() || IsListed(bind.repair, StringUtil::Lower(name));
 	};
@@ -5353,17 +5354,18 @@ std::vector<TableComparison> CompareTables(ApplySession &session, const ApplyBin
 	state.histories = HistoriesOf(bind, registry);
 	const auto *head = VersionOf(state, registry.head.backup_set);
 	if (head) {
-		for (auto t : ReadTablesAt(session, bind, state, *head, at)) {
-			if (followed.count(t.object_id)) {
+		for (const auto &at_head : ReadTablesAt(session, bind, state, *head, at)) {
+			if (followed.count(at_head.object_id)) {
 				continue;
 			}
-			left_out.insert(t.object_id);
-			const auto name = QualifiedName(t.schema_name, t.table_name);
+			left_out.insert(at_head.object_id);
+			const auto name = QualifiedName(at_head.schema_name, at_head.table_name);
 			there.insert(StringUtil::Lower(name));
 			meet(name);
 			if (!listed(name)) {
 				continue;
 			}
+			auto t = at_head;
 			// A name its mode or its history needs for itself keeps a table out too.
 			SetMode(t, ModeAfter(RuleOf(bind, state, name, nullptr, t.columns), name, TableMode()), "");
 			SetHistory(t, KeepsHistory(state, name, nullptr, nullptr), TableHistory());
@@ -5493,7 +5495,18 @@ void CompareExecute(ClientContext &context, TableFunctionInput &input, DataChunk
 				apply.registry = ReadRegistry(session, bind.lake);
 				bool named = true;	// it starts no import
 				RequireUsableRegistry(session, bind, apply.registry, named);
-				const auto tables = CompareTables(session, bind, apply);
+				std::vector<TableComparison> tables;
+				try {
+					tables = CompareTables(session, bind, apply);
+				} catch (std::exception &e) {
+					if (ErrorData(e).Type() == ExceptionType::INTERRUPT) {
+						throw;
+					}
+					// A number that names no version any more, or another's: compared again, not an error of a table.
+					session.Rollback();
+					RequireSameNumbers(session, bind, apply);
+					throw;
+				}
 				RequireSameNumbers(session, bind, apply);
 				session.Rollback();
 				for (const auto &t : tables) {

@@ -708,24 +708,30 @@ MatchedRows MatchedRowsSql(const LakeTarget &lake, const std::string &source, in
 						   const RegisteredTable &registered, bool second_rows) {
 	const auto name = LakeTableName(lake, registered.lake_schema, registered.lake_table);
 	const auto from = SourceRowsAt(source, table, version);
-	const auto counts = "SELECT count(*), count(*) FILTER (WHERE " + PairDiffers(table) + ") FROM " + name + " AS l";
+	// From the source's side, each of its rows once: one reading counts them, the matched and the changed.
+	const std::string row = "l._mssql_lake_row";
+	const auto counts = "SELECT count(*), count(" + row + "), count(*) FILTER (WHERE " + row + " IS NOT NULL AND " +
+						PairDiffers(table) + ") FROM (SELECT " + LakeSelectList(table, "s") +
+						(table.key.empty() ? std::string(", s.") + RID : std::string()) + " FROM " + from + ") AS s";
+	const auto lake_rows = "(SELECT l.*, l.rowid AS _mssql_lake_row FROM " + name + " AS l";
 	MatchedRows sql;
 	if (!table.key.empty()) {
-		sql.count = counts + " JOIN (SELECT " + LakeSelectList(table, "s") + " FROM " + from + ") AS s ON " +
-					KeyMatch(table.key, "l", "s") + " WHERE true" + AndLive(table, "l") +
+		sql.count = counts + " LEFT JOIN " + lake_rows + " WHERE true" + AndLive(table, "l") +
 					(second_rows ? " AND l.rowid NOT IN (SELECT l.rowid FROM " + SecondRowsOfKey(name, table) + ")"
-								 : std::string());
+								 : std::string()) +
+					") AS l ON " + KeyMatch(table.key, "l", "s");
 		return sql;
 	}
 	TableEvolution same;
 	same.kept_rid = true;
 	const auto pairs = PairRowsSql(name, from, table, same, true);
 	if (pairs.empty()) {
+		sql.count = "SELECT count(*), 0, 0 FROM " + from;
 		return sql;
 	}
 	sql.before = pairs;
-	sql.count = counts + " JOIN " + Id(PAIRS_TABLE) + " AS p ON p.lake_row = l.rowid JOIN (SELECT " +
-				LakeSelectList(table, "s") + ", s." + RID + " FROM " + from + ") AS s ON s." + RID + " = p.rid";
+	sql.count = counts + " LEFT JOIN " + Id(PAIRS_TABLE) + " AS p ON p.rid = s." + RID + " LEFT JOIN " + lake_rows +
+				") AS l ON l._mssql_lake_row = p.lake_row";
 	sql.after = "DROP TABLE " + Id(PAIRS_TABLE);
 	return sql;
 }

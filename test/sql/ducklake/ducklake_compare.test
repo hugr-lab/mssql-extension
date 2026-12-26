@@ -361,6 +361,21 @@ SELECT status FROM mssql_backup_compare('src', 'files', tables := 'dbo.h');
 ----
 equal
 
+# ---- a keyless table's row under another rid; the errors of the checks shared with mssql_backup_apply name this function ----
+
+statement ok
+UPDATE files.dbo.h SET _mssql_rid = '\xFF\xFF'::BLOB WHERE id = 1500;
+
+query IIII
+SELECT status, rows_missing, rows_changed, rows_extra FROM mssql_backup_compare('src', 'files', tables := 'dbo.h');
+----
+differs	0	1	0
+
+statement error
+SELECT * FROM mssql_backup_compare('modes', 'files');
+----
+mssql_backup_compare: the lake's registry follows the backups of database
+
 # ---- a table that lags, compared at its own version; one read as copied; one unrecoverable since the first version ----
 
 statement ok

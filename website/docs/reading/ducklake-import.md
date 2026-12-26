@@ -380,6 +380,7 @@ Each table is compared at the version it holds, with one row in the result:
 - Tables that are `not_followed` can be told only while the files of the newest version the lake holds are attached.
 - Rows kept in `_mssql_deleted_at`, the values of columns the source dropped, the `__history` tables, and a table's sort,
   partitions and options are not compared: no backup has them.
+- In a table without a key a row with the same values but another `_mssql_rid` counts as changed too, as `repair` sets it.
 - It reads what is committed, not the changes of your own open transaction. The lake may be attached read-only.
 - `equal` is about the rows. If another writer changed a table and changed it back, the next `mssql_backup_apply` still
   stops at it.
