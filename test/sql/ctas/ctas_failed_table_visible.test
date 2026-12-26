@@ -1,0 +1,144 @@
+# name: test/sql/ctas/ctas_failed_table_visible.test
+# description: A CTAS that failed after its CREATE leaves the table there: DROP TABLE IF EXISTS drops it, a scan reads it
+# group: [ctas]
+#
+# The names were forgotten only at the end of a CTAS that succeeded. The name, looked up as the statement was planned,
+# was kept as absent, so DROP TABLE IF EXISTS did nothing and the table stayed on the server. The same for a CREATE
+# TABLE and a COPY that fail after their CREATE or DROP.
+
+require mssql
+
+require-env MSSQL_TEST_DSN
+
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS cfv (TYPE mssql);
+
+# With false the CTAS is a transaction of its own (issue #451), and its failure takes the table back.
+foreach bcp true false
+
+statement ok
+SET mssql_ctas_use_bcp = {bcp};
+
+# Looked up first: known to be absent.
+statement ok
+DROP TABLE IF EXISTS cfv.dbo.ctas_left;
+
+statement error
+CREATE TABLE cfv.dbo.ctas_left AS SELECT 170141183460469231731687303715884105727::HUGEINT AS val;
+----
+out of
+
+statement ok
+DROP TABLE IF EXISTS cfv.dbo.ctas_left;
+
+query I
+SELECT * FROM mssql_scan('cfv', 'SELECT OBJECT_ID(''dbo.ctas_left'') AS id');
+----
+NULL
+
+endloop
+
+statement ok
+SET mssql_ctas_use_bcp = true;
+
+# Read as what it is.
+statement error
+CREATE TABLE cfv.dbo.ctas_left AS SELECT 170141183460469231731687303715884105727::HUGEINT AS val;
+----
+out of range for DECIMAL(38,0)
+
+query I
+SELECT count(*) FROM cfv.dbo.ctas_left;
+----
+0
+
+# OR REPLACE: the old table's columns are not kept for the new one.
+statement error
+CREATE OR REPLACE TABLE cfv.dbo.ctas_left AS SELECT 1 AS other, 170141183460469231731687303715884105727::HUGEINT AS val;
+----
+out of range for DECIMAL(38,0)
+
+query I
+SELECT column_name FROM (DESCRIBE cfv.dbo.ctas_left) ORDER BY ALL;
+----
+other
+val
+
+# In a transaction: the CREATE is outside it, so after the ROLLBACK the table is there, and dropped.
+statement ok
+DROP TABLE cfv.dbo.ctas_left;
+
+statement ok
+BEGIN;
+
+statement error
+CREATE TABLE cfv.dbo.ctas_left AS SELECT 170141183460469231731687303715884105727::HUGEINT AS val;
+----
+out of range for DECIMAL(38,0)
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM cfv.dbo.ctas_left;
+----
+0
+
+# Dropped by the setting: absent.
+statement ok
+DROP TABLE cfv.dbo.ctas_left;
+
+statement ok
+SET mssql_ctas_drop_on_failure = true;
+
+statement error
+CREATE TABLE cfv.dbo.ctas_left AS SELECT 170141183460469231731687303715884105727::HUGEINT AS val;
+----
+out of range for DECIMAL(38,0)
+
+statement error
+SELECT count(*) FROM cfv.dbo.ctas_left;
+----
+does not exist
+
+# CREATE TABLE: the table is made, its index refused.
+statement ok
+DROP TABLE IF EXISTS cfv.dbo.create_left;
+
+statement error
+CREATE TABLE cfv.dbo.create_left (a INTEGER) WITH (clustered_index = 'nosuch');
+----
+nosuch
+
+query I
+SELECT count(*) FROM cfv.dbo.create_left;
+----
+0
+
+# OR REPLACE: the old table is dropped, the new one refused (a name past 128 characters), so there is none.
+statement error
+CREATE OR REPLACE TABLE cfv.dbo.create_left (cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc INTEGER);
+----
+too long
+
+statement error
+SELECT count(*) FROM cfv.dbo.create_left;
+----
+does not exist
+
+# COPY with REPLACE, the same.
+statement ok
+CREATE TABLE cfv.dbo.create_left (a INTEGER);
+
+statement error
+COPY (SELECT 1 AS cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc) TO 'cfv.dbo.create_left' (FORMAT 'bcp', REPLACE true);
+----
+too long
+
+statement error
+SELECT count(*) FROM cfv.dbo.create_left;
+----
+does not exist
+
+statement ok
+DETACH cfv;

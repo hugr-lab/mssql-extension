@@ -243,6 +243,22 @@ optional_ptr<CatalogEntry> MSSQLSchemaEntry::CreateTable(CatalogTransaction tran
 
 	auto existing_entry = tables_.GetEntry(transaction.GetContext(), table_name);
 
+	// Each statement is followed by the point invalidation of the schema's tables, whether it failed or not: a DROP
+	// whose CREATE fails, or a CREATE whose index does, has changed what is there all the same.
+	auto execute_ddl = [&](const string &sql) {
+		auto forget = [&]() {
+			mssql_catalog.InvalidateSchemaTableSet(name.GetIdentifierName());
+			mssql_catalog.NoteTransactionChange(transaction.GetContext(), name.GetIdentifierName(), table_name);
+		};
+		try {
+			mssql_catalog.ExecuteDDL(transaction.GetContext(), sql);
+		} catch (...) {
+			forget();
+			throw;
+		}
+		forget();
+	};
+
 	// Handle OnCreateConflict modes
 	switch (base_info.on_conflict) {
 	case OnCreateConflict::IGNORE_ON_CONFLICT:
@@ -256,7 +272,7 @@ optional_ptr<CatalogEntry> MSSQLSchemaEntry::CreateTable(CatalogTransaction tran
 		// OR REPLACE: drop existing table first
 		if (existing_entry) {
 			string drop_sql = MSSQLDDLTranslator::TranslateDropTable(name.GetIdentifierName(), table_name);
-			mssql_catalog.ExecuteDDL(transaction.GetContext(), drop_sql);
+			execute_ddl(drop_sql);
 		}
 		break;
 	}
@@ -316,16 +332,12 @@ optional_ptr<CatalogEntry> MSSQLSchemaEntry::CreateTable(CatalogTransaction tran
 	}
 
 	// Execute DDL on SQL Server
-	mssql_catalog.ExecuteDDL(transaction.GetContext(), tsql);
+	execute_ddl(tsql);
 
 	const string post_create = table_options.PostCreateStatement(name.GetIdentifierName(), table_name);
 	if (!post_create.empty()) {
-		mssql_catalog.ExecuteDDL(transaction.GetContext(), post_create);
+		execute_ddl(post_create);
 	}
-
-	// Point invalidation: invalidate schema's table list and local table set
-	mssql_catalog.InvalidateSchemaTableSet(name.GetIdentifierName());
-	mssql_catalog.NoteTransactionChange(transaction.GetContext(), name.GetIdentifierName(), table_name);
 
 	// Look up the newly created table (triggers lazy load of table list)
 	return tables_.GetEntry(transaction.GetContext(), table_name);
