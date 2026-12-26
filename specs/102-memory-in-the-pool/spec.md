@@ -170,7 +170,7 @@ costs. It is for buffers, never for a value or a row.
     which DuckDB closes before its buffer manager. A connection whose buffer is refused is not opened, and says why.
   - `TokenParser::buffer_`, over D2b, and the staging's payload (`PayloadBuffer`). The payload starts on a cache line
     (`CacheLineAllocator`), which DuckDB does not promise: an adapter over its allocator keeps the 64 bytes.
-  - The per-chunk arrays of a column (offsets, lengths, validity) come from the same allocator, one block a column.
+  - The per-chunk arrays of a column (offsets, lengths, validity) come from the same allocator, a vector each (as built).
 - **D5 -- the write buffers.**
   - `BCPWriter`'s accumulator, and the codecs' `EncodeToBcp`, `BCPRowEncoder` and the wire helpers over `WireBuffer`.
   - **A request is sent a frame at a time.** `BuildSqlBatchMultiPacket` and `BuildRpcMultiPacket` build every packet
@@ -185,14 +185,30 @@ costs. It is for buffers, never for a value or a row.
     made every later statement fail, `mssql_refresh_cache`, which frees them, among them. D6b is to lift the cap.
   - The count is a member of the object it counts, not one reservation of the catalog's: every path that drops the object
     gives it back.
-- **D6b -- then evicted (the owner, DQ-2), a PR of its own before the release** (the owner, 2026-12-26; first put
-  after it). To be designed before it is built; what is known:
-  - DuckDB evicts what is an `ObjectCache` entry with a weight. The unit is one table's metadata: the cache keeps names and
-    loading state, the columns become an entry, and an evicted one is loaded again at its next use, as after its TTL.
-  - A bound plan holds its table entry (`shared_ptr`), so an eviction frees it when the last plan ends, never under one.
-  - An eviction is no invalidation: it must not move the invalidation epoch, or every transaction would withhold what it
-    publishes. A transaction's own layer is never evicted.
-  - DuckDB's `ColumnList` in the table entry is about three quarters of the 27 KB: the entry has to go with the columns.
+- **D6b -- then limited (the owner, DQ-2), a PR of its own before the release** (the owner, 2026-12-26; first put
+  after it). Agreed 2026-12-26, in place of a first design in which DuckDB's `ObjectCache` evicted the tables:
+  - **`mssql_catalog_cache_limit`**, one for all attached catalogs of the instance: a percentage of `memory_limit`
+    (`'10%'`, following it) or a size (`'256MB'`). Past it we drop the expired first (`mssql_catalog_cache_ttl`), then the
+    least recently used.
+  - **Unset, the default: nothing is dropped but the expired.** Reserving memory drops nothing else either, limit or not
+    (the owner, 2026-12-26). What does not fit is refused, naming the setting,
+    `mssql_invalidate_cache` and DETACH; those run when the cache has filled the
+    memory, where an ordinary query no longer does. The quarter's cap of D6 goes.
+  - **Two values a table:** the table entry (about three quarters of the bytes, DuckDB's `ColumnList` most of it), built
+    again from the metadata with no round trip; and the metadata's columns and key, read again by the table's one query.
+    Its name, row count, kind and oid stay, so that a dropped table is known to exist.
+  - **A drop is no invalidation:** it does not move the invalidation epoch, or every transaction would withhold what it
+    publishes. A change made outside may therefore show before `mssql_refresh_cache`; documented.
+  - **What a query holds is not dropped.** A listing holds what it loaded until its query ends, for DuckDB asks for one
+    schema at a time and each would read the whole catalog again. So it may pass the limit, and is trimmed at its end.
+  - Memory is reserved as a load reads, before it publishes. A listing that is refused gives back what it added, nothing
+    that was there before.
+  - **The TTL reaches a table already read** (it did not: found by a run, a bug older than this spec), a listing and a
+    name not found.
+  - **`mssql_catalog_cache_ttl = -1`:** nothing is kept between statements. Within one a table is read once; an explicit
+    transaction keeps what it read to its end; a listing reads the catalog again for each statement, one query.
+  - **A transaction's own layer**, a statement's under -1 too, is never dropped; it keeps to the operator budget
+    (`operator_memory_limit`, `memory_limit` when unset) and is refused past it.
 - **D7 -- chunks that can hold long values.** Our `DataChunk`s over `Allocator::Get` / `DefaultAllocator` (about 25 places)
   keep their string heaps outside the pool. Those that take a user's values are initialized with
   `BufferAllocator::Get(context)`, as DuckDB's pipeline does; those of fixed-width keys stay.
@@ -223,7 +239,7 @@ costs. It is for buffers, never for a value or a row.
   D7) and PR 2 (D6) before the release, since they close what is not counted at all. **And PR 3, the read buffers, before
   it too** (the owner, once the Linux numbers were in: `malloc` under the buffers keeps the most). The rest after it.
 - **DQ-2. The metadata cache: count it, or evict it too?** **Answer: evict it too**, in a PR of its own; first put after
-  the release, then before it, once D6 alone was seen to need a cap. So D6 counts it first, and D6b evicts it.
+  the release, then before it, once D6 alone was seen to need a cap. So D6 counts it first, and D6b limits it.
 - **DQ-3. A connection when the pool is full:** **refused** with a named out of memory, as proposed.
 - **DQ-4. The TDS-only tests** (login, routing, the parser), which link no DuckDB today: they may link `libduckdb_static`.
   Not needed since DQ-6.
@@ -240,10 +256,9 @@ costs. It is for buffers, never for a value or a row.
 2. **PR 1:** D1, D7 for the TDS paths' chunks.
 3. **PR 2:** D6.
 4. **PR 3, the read buffers:** D3, D4. **And wide values in a scan materialised in a transaction** (the owner, 2026-12-26):
-   64 values of 1 MB run out of memory, under `memory_limit = '128MB'` too, where the collection should spill; it was so
-   before this spec. To be verified first; what the code suggests is that `ColumnDataCollection::Append` fills its chunks
-   up to 2048 rows whatever the size of ours, and holds a chunk's blocks pinned while it does.
-5. **The metadata cache evicted:** D6b, its design agreed first.
+   64 values of 1 MB ran out of memory instead of spilling. The cause: `ColumnDataCollection::Append` pins the chunk it
+   fills up to 2048 rows; long strings go in by parts of 4 MB now (`SpillingRows`), an UPDATE's rows and RETURNING's too.
+5. **The metadata cache limited:** D6b.
 6. **PR 4, the write buffers:** D5, D9's W1 to W3.
 7. **PR 5, the backup reader:** D8, and D7 for its chunks.
 8. W4, if measured worth it.
