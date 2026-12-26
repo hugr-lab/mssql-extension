@@ -973,7 +973,7 @@ static void RequireTimestampSource(LogicalTypeId source_id, const mssql::BCPColu
 }
 
 static void EncodeToBcpUnnamed(Vector &in, const UnifiedVectorFormat &fmt, idx_t row,
-							   const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+							   const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	// The raw int64 in the vector is counted in the SOURCE type's unit; the wire
 	// form and its scale come from the target column. Those are two different
 	// types and only coincide when the column metadata was built from the source
@@ -1062,7 +1062,7 @@ bool ServerHoldsTemporal(const Value &value) {
 }
 
 void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata &col,
-				 duckdb::vector<uint8_t> &buf) {
+				 HookedBuffer &buf) {
 	try {
 		EncodeToBcpUnnamed(in, fmt, row, col, buf);
 	} catch (const InvalidInputException &ex) {
@@ -1070,7 +1070,7 @@ void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const ms
 	}
 }
 
-void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	EncodeToBcpViaFormat(EncodeToBcp, in, row, col, buf);
 }
 
@@ -1078,10 +1078,9 @@ void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, duc
 // EncodeToBcp — Value overload
 //===----------------------------------------------------------------------===//
 
-static void EncodeValueToBcpUnnamed(const Value &value, const mssql::BCPColumnMetadata &col,
-									duckdb::vector<uint8_t> &buf);
+static void EncodeValueToBcpUnnamed(const Value &value, const mssql::BCPColumnMetadata &col, HookedBuffer &buf);
 
-void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	try {
 		EncodeValueToBcpUnnamed(value, col, buf);
 	} catch (const InvalidInputException &ex) {
@@ -1089,8 +1088,7 @@ void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, duckdb
 	}
 }
 
-static void EncodeValueToBcpUnnamed(const Value &value, const mssql::BCPColumnMetadata &col,
-									duckdb::vector<uint8_t> &buf) {
+static void EncodeValueToBcpUnnamed(const Value &value, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	// Use the *Value::Get extractors instead of Value::GetValue<T>() —
 	// the latter invokes DuckDB cast operators that fail for TIMESTAMP_TZ
 	// (no TIMESTAMP_TZ→TIMESTAMP cast is registered in some builds). The

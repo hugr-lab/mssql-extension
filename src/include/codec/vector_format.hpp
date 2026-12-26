@@ -14,6 +14,7 @@
 #pragma once
 
 #include "duckdb/common/types/vector.hpp"
+#include "mssql_memory_hook.hpp"
 
 namespace duckdb {
 namespace mssql {
@@ -33,14 +34,14 @@ inline bool FormatIsNull(const UnifiedVectorFormat &fmt, idx_t row) {
 
 // Signature shared by every family's fmt-threaded EncodeToBcp overload.
 using BcpEncodeFmtFn = void (*)(Vector &, const UnifiedVectorFormat &, idx_t, const BCPColumnMetadata &,
-								duckdb::vector<uint8_t> &);
+								HookedBuffer &);
 
 // Per-row compat shim behind every family's EncodeToBcp(Vector&, idx_t, ...)
 // wrapper (unit-test API; production goes through BCPRowEncoder::EncodeChunk).
 // Keeps the format construction in ONE place so no family can silently drift
 // from the fmt-overload contract.
 inline void EncodeToBcpViaFormat(BcpEncodeFmtFn encode, Vector &in, idx_t row, const BCPColumnMetadata &col,
-								 duckdb::vector<uint8_t> &buf) {
+								 HookedBuffer &buf) {
 	UnifiedVectorFormat fmt;
 	in.ToUnifiedFormat(fmt);
 	encode(in, fmt, row, col, buf);

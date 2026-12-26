@@ -568,7 +568,7 @@ bool FormOf(const UnifiedVariantVectorData &v, idx_t row, const std::string &col
 
 #undef FORM_INLINE
 
-void AppendEnvelope(const WriteForm &w, vector<uint8_t> &out) {
+void AppendEnvelope(const WriteForm &w, HookedBuffer &out) {
 	const size_t value_bytes = w.fixed_size + (w.utf16 ? 2 * w.units : w.str.GetSize());
 	const uint32_t total = static_cast<uint32_t>(2 + w.property_bytes + value_bytes);
 	for (int i = 0; i < 4; i++) {
@@ -590,7 +590,7 @@ void AppendEnvelope(const WriteForm &w, vector<uint8_t> &out) {
 	}
 }
 
-void AppendNull(vector<uint8_t> &out) {
+void AppendNull(HookedBuffer &out) {
 	out.insert(out.end(), 4, 0);
 }
 
@@ -612,7 +612,7 @@ std::string FormatLiteral(const Value &value, const std::string &column) {
 	return "CAST(CAST(" + w.literal + " AS " + w.type_text + ") AS sql_variant)";
 }
 
-void EncodeToBcp(const UnifiedVariantVectorData &data, idx_t row, const BCPColumnMetadata &col, vector<uint8_t> &out) {
+void EncodeToBcp(const UnifiedVariantVectorData &data, idx_t row, const BCPColumnMetadata &col, HookedBuffer &out) {
 	WriteForm w;
 	if (!FormOf(data, row, col.ReportedName(), col.collation, false, w)) {
 		AppendNull(out);
@@ -621,7 +621,7 @@ void EncodeToBcp(const UnifiedVariantVectorData &data, idx_t row, const BCPColum
 	AppendEnvelope(w, out);
 }
 
-void EncodeValueToBcp(const Value &value, const BCPColumnMetadata &col, vector<uint8_t> &out) {
+void EncodeValueToBcp(const Value &value, const BCPColumnMetadata &col, HookedBuffer &out) {
 	if (value.IsNull()) {
 		AppendNull(out);
 		return;

@@ -420,7 +420,7 @@ void TestWrite() {
 	Check(f16_col.IsVector() && f16_col.vector_dims == 3 && f16_col.vector_element_type == 1 &&
 			  f16_col.GetSQLServerTypeDeclaration() == "vector(3, float16)",
 		  "an existing vector(3, float16): declared so, " + f16_col.GetSQLServerTypeDeclaration());
-	duckdb::vector<uint8_t> wire;
+	duckdb::mssql::HookedBuffer wire;
 	EncodeValueToBcp(FloatArray({1, 2, 3}), f32_col, wire);
 	Check(std::vector<uint8_t>(wire.begin(), wire.end()) == Hex("1400a9010300000000000000803f0000004000004040"),
 		  "a float32 value on the wire: V6's case 7");
@@ -433,7 +433,7 @@ void TestWrite() {
 	EncodeValueToBcp(Value(FloatArrayType(3)), f32_col, wire);
 	Check(wire.size() == 2 && wire[0] == 0xFF && wire[1] == 0xFF, "a NULL: 0xFFFF");
 	e = Throws([&] {
-		duckdb::vector<uint8_t> w;
+		duckdb::mssql::HookedBuffer w;
 		EncodeValueToBcp(FloatArray({1, 2, 70000}), f16_col, w);
 	});
 	Check(e.find("column \"h\"") != std::string::npos && e.find("element 3") != std::string::npos &&

@@ -238,7 +238,7 @@ void ScatterBlock(uint8_t *dst, size_t *cursor, idx_t r0, idx_t rend, const Unif
 }
 
 void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata &col,
-				 duckdb::vector<uint8_t> &buf) {
+				 HookedBuffer &buf) {
 	const bool geography = col.spatial == mssql::BCPColumnMetadata::SpatialKind::Geography;
 	RequireSpatialSource(in.GetType(), geography, col.ReportedName());
 	const idx_t at = fmt.sel->get_index(row);

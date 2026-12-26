@@ -103,7 +103,7 @@ void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata 
 //===----------------------------------------------------------------------===//
 
 void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata &col,
-				 duckdb::vector<uint8_t> &buf) {
+				 HookedBuffer &buf) {
 	// Format-based access (was FlatVector::GetData — wrong for dictionary/
 	// constant inputs; fixed as part of the W1 hoisting, spec 054).
 	(void)in;
@@ -176,11 +176,11 @@ void ScatterToBcp(uint8_t *out, Vector & /*in*/, const UnifiedVectorFormat &fmt,
 	EncodeHugeIntToWire(FormatValue<hugeint_t>(fmt, row), out);
 }
 
-void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	EncodeToBcpViaFormat(EncodeToBcp, in, row, col, buf);
 }
 
-void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata & /*col*/, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata & /*col*/, HookedBuffer &buf) {
 	auto uuid = value.GetValue<hugeint_t>();
 	buf.push_back(GUID_LENGTH_PREFIX);
 	const size_t start = buf.size();

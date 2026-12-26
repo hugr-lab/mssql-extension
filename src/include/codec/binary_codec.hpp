@@ -25,6 +25,7 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/types/vector.hpp"
+#include "mssql_memory_hook.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -63,9 +64,9 @@ void DecodeChunkFromStaging(const staging::ColumnStaging &st, idx_t count, const
 // chunk by BCPRowEncoder::EncodeChunk. The (Vector, row) overload below
 // wraps it for per-row callers (builds the format per call).
 void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata &col,
-				 duckdb::vector<uint8_t> &buf);
-void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf);
-void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf);
+				 HookedBuffer &buf);
+void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, HookedBuffer &buf);
+void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, HookedBuffer &buf);
 std::string FormatSqlLiteral(const Value &v, const LogicalType &type, LiteralContext ctx);
 std::string FormatDdlTypeName(const LogicalType &type, const mssql::CTASConfig &cfg, DdlContext ctx);
 size_t EstimateLiteralSize(const LogicalType &type);

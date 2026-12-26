@@ -37,6 +37,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/types/variant.hpp"
 #include "duckdb/common/vector.hpp"
+#include "mssql_memory_hook.hpp"
 
 #include <array>
 #include <cstdint>
@@ -65,10 +66,10 @@ std::string FormatLiteral(const Value &value, const std::string &column);
 //! The bulk wire's value of row `row` of a VARIANT vector (`data`, its unified form): a u32 length and
 //! the SSVARIANT envelope, 0 for NULL (S2). String base values carry `col.collation`. An
 //! InvalidInputException naming the column for a value sql_variant cannot hold.
-void EncodeToBcp(const UnifiedVariantVectorData &data, idx_t row, const BCPColumnMetadata &col, vector<uint8_t> &out);
+void EncodeToBcp(const UnifiedVariantVectorData &data, idx_t row, const BCPColumnMetadata &col, HookedBuffer &out);
 
 //! EncodeToBcp for one Value (the per-value encoder's path).
-void EncodeValueToBcp(const Value &value, const BCPColumnMetadata &col, vector<uint8_t> &out);
+void EncodeValueToBcp(const Value &value, const BCPColumnMetadata &col, HookedBuffer &out);
 
 //! The INSERT BULK / COLMETADATA maximum length of a sql_variant column (LONGLEN): 8000 value bytes
 //! and the envelope's header and properties (S2).

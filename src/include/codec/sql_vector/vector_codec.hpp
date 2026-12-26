@@ -17,6 +17,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/unified_vector_format.hpp"
+#include "mssql_memory_hook.hpp"
 
 namespace duckdb {
 namespace tds {
@@ -72,7 +73,7 @@ std::string FormatJsonText(const Value &value, const std::string &column);
 //! even for a float16 column. A NULL element, a NaN / infinity or a float16 overflow is refused naming
 //! the column. The family encoder's signature (BCPRowEncoder); `fmt` is `vec`'s.
 void EncodeToBcp(Vector &vec, const UnifiedVectorFormat &fmt, idx_t row, const BCPColumnMetadata &col,
-				 vector<uint8_t> &out);
+				 HookedBuffer &out);
 //! The columnar bulk path (BCPRowEncoder's scatter, one call per column per block of rows): rows
 //! [row_begin, row_begin + rows) of a FLOAT[n] `vec` (its child flat, as PrepareColumnStates leaves it),
 //! each its u16 length and bytes -- the header and, for float32, the row's elements copied whole, for
@@ -85,7 +86,7 @@ void ScatterChunkCursor(uint8_t *dst, size_t *cursor, idx_t row_begin, idx_t row
 						const UnifiedVectorFormat &fmt, const BCPColumnMetadata &col);
 
 //! The same for one Value (BCPRowEncoder::EncodeValue).
-void EncodeValueToBcp(const Value &value, const BCPColumnMetadata &col, vector<uint8_t> &out);
+void EncodeValueToBcp(const Value &value, const BCPColumnMetadata &col, HookedBuffer &out);
 
 }  // namespace sql_vector
 }  // namespace codec

@@ -56,5 +56,14 @@ private:
 	std::string catalog_;
 };
 
+//! A bulk load's encoded rows (spec 102 D5): one writer's.
+class BulkLoadMemory final : public PooledMemory {
+public:
+	using PooledMemory::PooledMemory;
+
+protected:
+	std::string Refusal(size_t bytes, size_t held, const std::string &why) const override;
+};
+
 }  // namespace mssql
 }  // namespace duckdb

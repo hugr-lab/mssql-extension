@@ -247,14 +247,14 @@ void TestEncodeToBcpMantissaRangeGuard() {
 
 	// In range: 10^38 − 1 encodes fine.
 	const hugeint_t max38 = duckdb::Hugeint::POWERS_OF_TEN[38] - 1;
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::decimal::EncodeToBcp(Value::HUGEINT(max38), col, buf);
 	CHECK_EQ(buf.size(), static_cast<size_t>(18));	// [17][sign][16-byte mantissa]
 
 	// Out of range: 10^38 (39 digits) must fail client-side, naming the column.
 	bool threw = false;
 	try {
-		duckdb::vector<uint8_t> guard_buf;
+		duckdb::mssql::HookedBuffer guard_buf;
 		duckdb::mssql::codec::decimal::EncodeToBcp(Value::HUGEINT(duckdb::Hugeint::POWERS_OF_TEN[38]), col, guard_buf);
 	} catch (const duckdb::InvalidInputException &ex) {
 		threw = true;
@@ -269,7 +269,7 @@ void TestEncodeToBcpMantissaRangeGuard() {
 	col.max_length = 9;
 	bool threw_narrow = false;
 	try {
-		duckdb::vector<uint8_t> narrow_buf;
+		duckdb::mssql::HookedBuffer narrow_buf;
 		duckdb::mssql::codec::decimal::EncodeToBcp(Value::HUGEINT(duckdb::Hugeint::POWERS_OF_TEN[20]), col, narrow_buf);
 	} catch (const duckdb::InvalidInputException &ex) {
 		threw_narrow = true;

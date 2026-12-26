@@ -61,7 +61,7 @@ struct RoundTrip {
 
 RoundTrip WriteAndRead(const Value &v) {
 	RoundTrip out;
-	vector<uint8_t> wire;
+	duckdb::mssql::HookedBuffer wire;
 	try {
 		codec::variant::EncodeValueToBcp(v, VariantColumn(), wire);
 	} catch (std::exception &e) {
@@ -230,7 +230,7 @@ int main() {
 	// Latin1_General_100_CI_AS_SC: e7 07 0904d02000 then the length; here nvarchar(3), 0600), a decimal its
 	// precision and scale then the sign and the 16-byte mantissa (row 10), an int no property (row 5).
 	{
-		auto hex = [](const vector<uint8_t> &bytes) {
+		auto hex = [](const duckdb::mssql::HookedBuffer &bytes) {
 			static const char *digits = "0123456789abcdef";
 			std::string out;
 			for (auto b : bytes) {
@@ -241,7 +241,7 @@ int main() {
 		};
 		const auto sc = mssql::BCPColumnMetadata::FromServerColumn("v", "sql_variant", 8016, 0, 0, true,
 																   "Latin1_General_100_CI_AS_SC");
-		vector<uint8_t> wire;
+		duckdb::mssql::HookedBuffer wire;
 		codec::variant::EncodeValueToBcp(VariantOf(con, "'😀x'"), sc, wire);
 		Check(hex(wire) == "0f000000e7070904d0200006003dd800de7800",
 			  "an nvarchar envelope: collation, then max length (S1 row 46), got " + hex(wire));
@@ -263,10 +263,10 @@ int main() {
 		// An nvarchar's UTF-16 at either parity of the buffer: its header is 13 bytes, so after 0, 1, 2 or 3
 		// bytes already in the buffer the units start at an odd or an even offset; the bytes are the same.
 		const std::string text = "дом 😀 a string longer than the inline twelve bytes";
-		vector<uint8_t> alone;
+		duckdb::mssql::HookedBuffer alone;
 		codec::variant::EncodeValueToBcp(VariantOf(con, "'" + text + "'"), sc, alone);
 		for (idx_t prefix = 1; prefix <= 3; prefix++) {
-			vector<uint8_t> after(prefix, 0xEE);
+			duckdb::mssql::HookedBuffer after(prefix, 0xEE);
 			codec::variant::EncodeValueToBcp(VariantOf(con, "'" + text + "'"), sc, after);
 			Check(
 				after.size() == prefix + alone.size() && std::equal(alone.begin(), alone.end(), after.begin() + prefix),
@@ -285,7 +285,7 @@ int main() {
 		const UnifiedVariantVectorData data(format);
 		const string_t s = VariantUtils::DecodeStringData(data, 0, 0);
 		const_cast<char *>(s.GetData())[3] = static_cast<char>(0xFF);
-		vector<uint8_t> wire;
+		duckdb::mssql::HookedBuffer wire;
 		std::string error;
 		try {
 			codec::variant::EncodeToBcp(data, 0, VariantColumn(), wire);
@@ -356,7 +356,7 @@ int main() {
 		Check(is_bin2_utf8(existing.collation),
 			  "an existing sql_variant column, a collation not in the table: BIN2_UTF8");
 		// The envelope carries them.
-		vector<uint8_t> wire_unknown;
+		duckdb::mssql::HookedBuffer wire_unknown;
 		codec::variant::EncodeValueToBcp(VariantOf(con, "'x'"), existing, wire_unknown);
 		Check(wire_unknown.size() > 11 && std::equal(bin2_utf8, bin2_utf8 + 5, wire_unknown.begin() + 6),
 			  "an nvarchar envelope under a collation not in the table: BIN2_UTF8's bytes");

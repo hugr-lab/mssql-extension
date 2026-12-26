@@ -50,7 +50,7 @@ Value GeometryOf(const std::string &wkt) {
 }
 
 //! The V bit (0x04 of the properties byte) of MS-SSCLRT bytes behind a PLP frame at `at`.
-bool VOf(const vector<uint8_t> &framed, size_t at = 12) {
+bool VOf(const duckdb::mssql::HookedBuffer &framed, size_t at = 12) {
 	return (framed[at + 5] & 0x04) != 0;
 }
 
@@ -107,19 +107,19 @@ int main() {
 		const auto starts = cursor;
 		std::vector<uint8_t> out(total);
 		mssql::codec::spatial::ScatterBlock(out.data(), cursor.data(), 0, 3, fmt, plan, wire, "g");
-		vector<uint8_t> row0(out.begin() + starts[0], out.begin() + starts[1]);
-		vector<uint8_t> row1(out.begin() + starts[1], out.begin() + starts[2]);
-		vector<uint8_t> row2(out.begin() + starts[2], out.end());
+		duckdb::mssql::HookedBuffer row0(out.begin() + starts[0], out.begin() + starts[1]);
+		duckdb::mssql::HookedBuffer row1(out.begin() + starts[1], out.begin() + starts[2]);
+		duckdb::mssql::HookedBuffer row2(out.begin() + starts[2], out.end());
 		Check(VOf(row0) && !VOf(row1) && !VOf(row2), "the bulk wire: V 1, 0 (GEOS), 0 (GEOS, a point)");
 
 		// The row path.
 		auto col = mssql::BCPColumnMetadata::FromServerColumn("g", "geometry", -1, 0, 0, true, "");
 		col.validator = validator;
-		duckdb::vector<uint8_t> one;
+		duckdb::mssql::HookedBuffer one;
 		mssql::codec::spatial::EncodeToBcp(column, fmt, 1, col, one);
 		Check(!VOf(one), "the row path: GEOS's 0");
 		col.validator = nullptr;
-		duckdb::vector<uint8_t> unchecked;
+		duckdb::mssql::HookedBuffer unchecked;
 		mssql::codec::spatial::EncodeToBcp(column, fmt, 1, col, unchecked);
 		Check(VOf(unchecked), "the row path, spatial_validate off: the simple checks' 1");
 

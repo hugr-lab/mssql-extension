@@ -79,7 +79,7 @@ int failures = 0;
 		}                                                         \
 	} while (0)
 
-std::string ToHex(const duckdb::vector<uint8_t> &buf) {
+std::string ToHex(const duckdb::mssql::HookedBuffer &buf) {
 	static constexpr char hex_chars[] = "0123456789abcdef";
 	std::string out;
 	out.reserve(buf.size() * 3);
@@ -192,7 +192,7 @@ void TestEncodeVectorNilUuid() {
 	vec.SetValue(0, v);
 
 	BCPColumnMetadata col = MakeBCPColumn();
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::uuid::EncodeToBcp(vec, 0, col, buf);
 
 	CHECK_EQ(ToHex(buf), std::string("10 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"));
@@ -205,7 +205,7 @@ void TestEncodeVectorRfc4122() {
 	vec.SetValue(0, v);
 
 	BCPColumnMetadata col = MakeBCPColumn();
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::uuid::EncodeToBcp(vec, 0, col, buf);
 
 	CHECK_EQ(ToHex(buf), std::string("10 10 b8 a7 6b ad 9d d1 11 80 b4 00 c0 4f d4 30 c8"));
@@ -215,7 +215,7 @@ void TestEncodeValueHighBit() {
 	std::cout << "Test: EncodeToBcp Value — high-bit GUID round-trips\n";
 	auto v = MakeUuidValue("c2c7f47e-8edd-4e1f-8a3f-aef2a18b1c2d");
 	BCPColumnMetadata col = MakeBCPColumn();
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::uuid::EncodeToBcp(v, col, buf);
 
 	CHECK_EQ(ToHex(buf), std::string("10 7e f4 c7 c2 dd 8e 1f 4e 8a 3f ae f2 a1 8b 1c 2d"));
@@ -225,7 +225,7 @@ void TestEncodeValueMixedPattern() {
 	std::cout << "Test: EncodeToBcp Value — 01234567-89ab-cdef-0123-456789abcdef\n";
 	auto v = MakeUuidValue("01234567-89ab-cdef-0123-456789abcdef");
 	BCPColumnMetadata col = MakeBCPColumn();
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::uuid::EncodeToBcp(v, col, buf);
 
 	CHECK_EQ(ToHex(buf), std::string("10 67 45 23 01 ab 89 ef cd 01 23 45 67 89 ab cd ef"));
@@ -236,7 +236,7 @@ void TestEncodeDecodeRoundTrip() {
 	const std::string canonical = "c2c7f47e-8edd-4e1f-8a3f-aef2a18b1c2d";
 	auto v = MakeUuidValue(canonical);
 	BCPColumnMetadata bcp_col = MakeBCPColumn();
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::uuid::EncodeToBcp(v, bcp_col, buf);
 
 	// Strip the 1-byte length prefix for decode.
@@ -347,7 +347,7 @@ void TestEncodeConstantDictionaryVectors() {
 	auto encode_flat = [&](const char *canonical) {
 		duckdb::Vector fv(LogicalType::UUID, 1);
 		fv.SetValue(0, Value::UUID(canonical));
-		duckdb::vector<uint8_t> b;
+		duckdb::mssql::HookedBuffer b;
 		duckdb::mssql::codec::uuid::EncodeToBcp(fv, 0, col, b);
 		return b;
 	};
@@ -356,7 +356,7 @@ void TestEncodeConstantDictionaryVectors() {
 	// FlatVector::GetData[row] read would walk off the 1-element backing array).
 	{
 		duckdb::Vector cv(Value::UUID(uuids[1]), duckdb::count_t(1));
-		duckdb::vector<uint8_t> b;
+		duckdb::mssql::HookedBuffer b;
 		duckdb::mssql::codec::uuid::EncodeToBcp(cv, 3, col, b);
 		CHECK_TRUE(b == encode_flat(uuids[1]));
 	}
@@ -375,7 +375,7 @@ void TestEncodeConstantDictionaryVectors() {
 		duckdb::Vector dv(LogicalType::UUID);
 		dv.Slice(child, sel, 4);
 		for (duckdb::idx_t i = 0; i < 4; i++) {
-			duckdb::vector<uint8_t> b;
+			duckdb::mssql::HookedBuffer b;
 			duckdb::mssql::codec::uuid::EncodeToBcp(dv, i, col, b);
 			CHECK_TRUE(b == encode_flat(uuids[3 - i]));
 		}

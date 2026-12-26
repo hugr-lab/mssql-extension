@@ -42,7 +42,7 @@ namespace float_family {
 
 namespace {
 
-void AppendFloatBcp(duckdb::vector<uint8_t> &buf, float value) {
+void AppendFloatBcp(HookedBuffer &buf, float value) {
 	buf.push_back(4);
 	uint32_t bits;
 	std::memcpy(&bits, &value, sizeof(bits));
@@ -51,7 +51,7 @@ void AppendFloatBcp(duckdb::vector<uint8_t> &buf, float value) {
 	}
 }
 
-void AppendDoubleBcp(duckdb::vector<uint8_t> &buf, double value) {
+void AppendDoubleBcp(HookedBuffer &buf, double value) {
 	buf.push_back(8);
 	uint64_t bits;
 	std::memcpy(&bits, &value, sizeof(bits));
@@ -122,7 +122,7 @@ void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata 
 // not an error: it is what CAST does on the server, and the column's declared
 // precision IS the request. Nothing here refuses a value.
 void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata &col,
-				 duckdb::vector<uint8_t> &buf) {
+				 HookedBuffer &buf) {
 	const LogicalTypeId source_id = in.GetType().id();
 	if (source_id != LogicalTypeId::FLOAT && source_id != LogicalTypeId::DOUBLE) {
 		throw InternalException("codec::float_family::EncodeToBcp: unexpected LogicalType '%s'",
@@ -137,11 +137,11 @@ void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const ms
 	AppendDoubleBcp(buf, value);
 }
 
-void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	EncodeToBcpViaFormat(EncodeToBcp, in, row, col, buf);
 }
 
-void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata & /*col*/, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata & /*col*/, HookedBuffer &buf) {
 	switch (value.type().id()) {
 	case LogicalTypeId::FLOAT:
 		AppendFloatBcp(buf, value.GetValue<float>());

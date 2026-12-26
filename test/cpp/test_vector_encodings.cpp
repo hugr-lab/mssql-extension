@@ -151,14 +151,14 @@ static void test_dictionary_encodes_like_flat() {
 	DataChunk base, dict;
 	FillDictionary(base, dict);
 
-	duckdb::vector<uint8_t> flat_bytes, dict_bytes;
+	duckdb::mssql::HookedBuffer flat_bytes, dict_bytes;
 	BCPRowEncoder::EncodeChunk(flat_bytes, flat, cols, nullptr);
 	BCPRowEncoder::EncodeChunk(dict_bytes, dict, cols, nullptr);
 	CHECK(!flat_bytes.empty(), "flat encode produced no bytes");
 	CHECK(flat_bytes == dict_bytes, "EncodeChunk: dictionary bytes differ from flat");
 
 	// The row/compat path too — one row at a time.
-	duckdb::vector<uint8_t> flat_rows, dict_rows;
+	duckdb::mssql::HookedBuffer flat_rows, dict_rows;
 	for (idx_t r = 0; r < ROWS; r++) {
 		BCPRowEncoder::EncodeRow(flat_rows, flat, r, cols, nullptr);
 		BCPRowEncoder::EncodeRow(dict_rows, dict, r, cols, nullptr);
@@ -208,7 +208,7 @@ static void test_dictionary_on_scatter_path() {
 	}
 	dict.SetChildCardinality(ROWS);
 
-	duckdb::vector<uint8_t> flat_bytes, dict_bytes;
+	duckdb::mssql::HookedBuffer flat_bytes, dict_bytes;
 	BCPRowEncoder::EncodeChunk(flat_bytes, flat, cols, nullptr);
 	BCPRowEncoder::EncodeChunk(dict_bytes, dict, cols, nullptr);
 	CHECK(!flat_bytes.empty(), "flat encode produced no bytes");
@@ -243,7 +243,7 @@ static void test_constant_encodes_like_flat() {
 	}
 	flat.SetChildCardinality(ROWS);
 
-	duckdb::vector<uint8_t> flat_bytes, const_bytes;
+	duckdb::mssql::HookedBuffer flat_bytes, const_bytes;
 	BCPRowEncoder::EncodeChunk(flat_bytes, flat, cols, nullptr);
 	BCPRowEncoder::EncodeChunk(const_bytes, cchunk, cols, nullptr);
 	CHECK(!flat_bytes.empty(), "flat encode produced no bytes");
@@ -262,13 +262,13 @@ static void CheckEstimate(DataChunk &chunk, const duckdb::vector<mssql::BCPColum
 	size_t estimated = 0;
 	for (idx_t r = 0; r < chunk.size(); r++) {
 		estimated += row_bytes[r];
-		duckdb::vector<uint8_t> row;
+		duckdb::mssql::HookedBuffer row;
 		BCPRowEncoder::EncodeRow(row, chunk, r, cols, mapping);
 		CHECK(row.size() + 1 <= row_bytes[r], what + ": row " + std::to_string(r) + " takes " +
 												  std::to_string(row.size() + 1) + ", estimated " +
 												  std::to_string(row_bytes[r]));
 	}
-	duckdb::vector<uint8_t> free_growth, capped, small;
+	duckdb::mssql::HookedBuffer free_growth, capped, small;
 	BCPRowEncoder::EncodeChunk(free_growth, chunk, cols, mapping);
 	capped.reserve(estimated);
 	const auto capacity = capped.capacity();
@@ -375,7 +375,7 @@ static void test_row_bytes_and_capacity() {
 	size_t estimated = 0;
 	for (idx_t r = 0; r < COUNT; r++) {
 		estimated += row_bytes[r];
-		duckdb::vector<uint8_t> row;
+		duckdb::mssql::HookedBuffer row;
 		BCPRowEncoder::EncodeRow(row, chunk, r, cols, &mapping);
 		if (row.size() + 1 > row_bytes[r]) {
 			CHECK(false, "a row takes more than its estimate");
@@ -384,19 +384,19 @@ static void test_row_bytes_and_capacity() {
 	}
 
 	// No ceiling: the capacity is CapacityFor's, a guess that these rows do not need.
-	duckdb::vector<uint8_t> free_growth;
+	duckdb::mssql::HookedBuffer free_growth;
 	BCPRowEncoder::EncodeChunk(free_growth, chunk, cols, &mapping);
 	CHECK(free_growth.capacity() == BCPRowEncoder::CapacityFor(0, 0, COUNT, cols),
 		  "the encoder reserves what CapacityFor says");
 	CHECK(free_growth.capacity() > 2 * estimated, "the case: the guess is far past the rows");
 	// Room made by the estimate, and no more taken: the same bytes.
-	duckdb::vector<uint8_t> capped;
+	duckdb::mssql::HookedBuffer capped;
 	capped.reserve(estimated);
 	BCPRowEncoder::EncodeChunk(capped, chunk, cols, &mapping, capped.capacity());
 	CHECK(capped.capacity() == estimated, "the buffer is not grown past its ceiling on a guess");
 	CHECK(capped == free_growth, "the same bytes under a ceiling");
 	// A ceiling below what the rows take: they are written whole.
-	duckdb::vector<uint8_t> small;
+	duckdb::mssql::HookedBuffer small;
 	BCPRowEncoder::EncodeChunk(small, chunk, cols, &mapping, 16);
 	CHECK(small == free_growth, "the same bytes past the ceiling");
 	// Doubling, up to the ceiling; never below what there is.

@@ -228,9 +228,11 @@ classDiagram
     string at twice its UTF-8 bytes plus its PLP framing, in UTF-16 for every string target but a UTF-8 varchar
     (xml goes as nvarchar(max)), and a geometry's MS-SSCLRT at half again its WKB; a row past the share is a slice of
     its own.
-  - **The accumulator.** It is reserved before it grows, and drained after every slice, so it holds one. Its first
-    reserve, when the writer is built, is capped at the share and a frame too.
-  - **Refusal.** A load the limit cannot hold is refused by the reservation, and an INSERT rolls back.
+  - **The accumulator.** It and the frame buffer are `HookedBuffer`s over `BulkLoadMemory`, DuckDB's buffer allocator (spec 102
+    D5): counted as they grow, under `ALLOCATOR`. It is drained after every slice, so it holds one. Its first
+    reserve, when the writer is built, is capped at the share and a frame too. The encoders take a `HookedBuffer`; with
+    no hook, as an RPC parameter's, it is `operator new`.
+  - **Refusal.** A load the limit cannot hold is refused by the allocator, and an INSERT rolls back.
 - **What one statement holds is sized by DuckDB's operator budget** (spec 099's amendment, D9-D11). The budget is
   `mssql::OperatorBudget(context)`, the client buffer manager's `GetOperatorMemoryLimit()`: the connection's
   `operator_memory_limit` within `memory_limit`, or `memory_limit` when the setting is unset (so unset, a stream's,

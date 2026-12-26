@@ -44,7 +44,7 @@ const Case CASES[] = {
 double EncodeAll(const std::vector<unique_ptr<DataChunk>> &chunks, const vector<mssql::BCPColumnMetadata> &columns,
 				 int runs, idx_t values) {
 	double best = 1e30;
-	vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	for (int run = 0; run < runs; run++) {
 		const auto t0 = std::chrono::steady_clock::now();
 		for (const auto &chunk : chunks) {

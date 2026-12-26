@@ -118,7 +118,7 @@ string MSSQLValueSerializer::SpatialLiteral(const Value &value, const string &ms
 	col.srid = srid;
 	col.spatial_native = native;
 	col.validator = validator;
-	duckdb::vector<uint8_t> framed;
+	mssql::HookedBuffer framed;
 	mssql::codec::spatial::EncodeToBcp(source, fmt, 0, col, framed);  // the PLP frame, then the bytes
 	static const char *digits = "0123456789ABCDEF";
 	const size_t size = framed.size() - 16;

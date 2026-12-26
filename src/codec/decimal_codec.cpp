@@ -536,7 +536,7 @@ void ScatterChunkCursor(uint8_t *dst, size_t *cursor, idx_t row_begin, idx_t row
 }
 
 void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata &col,
-				 duckdb::vector<uint8_t> &buf) {
+				 HookedBuffer &buf) {
 	const uint8_t byte_size = tds::encoding::BCPRowEncoder::GetDecimalByteSize(col.precision);
 	const size_t at = buf.size();
 	buf.resize(at + 1 + byte_size);
@@ -544,11 +544,11 @@ void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const ms
 	ScatterToBcp(buf.data() + at + 1, in, fmt, row, col);
 }
 
-void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	EncodeToBcpViaFormat(EncodeToBcp, in, row, col, buf);
 }
 
-void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	// MSSQLValueSerializer::SerializeFromVector goes through Value::GetValue<hugeint_t>(),
 	// which loses scale information for sub-INT128 PhysicalTypes. The legacy
 	// BCPRowEncoder::EncodeValue DECIMAL arm did the same. Keep that behavior

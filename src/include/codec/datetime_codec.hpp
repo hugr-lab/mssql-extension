@@ -41,6 +41,7 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector.hpp"
+#include "mssql_memory_hook.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -93,10 +94,10 @@ void ScatterChunkCursor(uint8_t *dst, size_t *cursor, idx_t row_begin, idx_t row
 						const UnifiedVectorFormat &fmt, const mssql::BCPColumnMetadata &col, bool all_valid);
 
 void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata &col,
-				 duckdb::vector<uint8_t> &buf);
-void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf);
+				 HookedBuffer &buf);
+void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, HookedBuffer &buf);
 // Single-Value overload for the BCPRowEncoder::EncodeValue public path.
-void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf);
+void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, HookedBuffer &buf);
 //! Issue #447: whether a DATE / TIMESTAMP* value is one SQL Server's date /
 //! datetime2 / datetimeoffset can hold -- finite, dated 0001-01-01 to
 //! 9999-12-31. True for any other type and for NULL. The encoders refuse

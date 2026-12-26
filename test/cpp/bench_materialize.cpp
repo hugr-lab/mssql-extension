@@ -684,7 +684,7 @@ BcpFixture BuildBcpFixture(const BcpCellSpec &s) {
 // keeps capacity). Pre-W1 this was the production shape (group
 // bcp_encode_current in the baseline tables); post-W1 it is the per-row
 // API (one format build per cell) and reports as bcp_encode_perrow.
-size_t EncodeChunkPerRow(BcpFixture &f, duckdb::vector<uint8_t> &buf) {
+size_t EncodeChunkPerRow(BcpFixture &f, duckdb::mssql::HookedBuffer &buf) {
 	buf.clear();
 	for (idx_t row = 0; row < CHUNK_ROWS; ++row) {
 		duckdb::tds::encoding::BCPRowEncoder::EncodeRow(buf, *f.chunk, row, f.cols, nullptr);
@@ -695,7 +695,7 @@ size_t EncodeChunkPerRow(BcpFixture &f, duckdb::vector<uint8_t> &buf) {
 
 // Production shape post-W1/W2: one EncodeChunk call — per-column format /
 // encoder / NULL-kind hoisted once, 0xD1 ROW token written per row.
-size_t EncodeChunkHoisted(BcpFixture &f, duckdb::vector<uint8_t> &buf) {
+size_t EncodeChunkHoisted(BcpFixture &f, duckdb::mssql::HookedBuffer &buf) {
 	buf.clear();
 	duckdb::tds::encoding::BCPRowEncoder::EncodeChunk(buf, *f.chunk, f.cols, nullptr);
 	g_sink ^= buf.size();
@@ -718,7 +718,7 @@ size_t EncodeChunkHoisted(BcpFixture &f, duckdb::vector<uint8_t> &buf) {
 // Integer family only, deliberately: bigint is the CHEAPEST cell in this group
 // (8.2 ns/value shipped), so it is the hardest case for any shape that adds
 // bookkeeping. If the shape wins here it wins everywhere.
-size_t EncodeChunkColumnarFixed(BcpFixture &f, duckdb::vector<uint8_t> &buf) {
+size_t EncodeChunkColumnarFixed(BcpFixture &f, duckdb::mssql::HookedBuffer &buf) {
 	const idx_t rows = CHUNK_ROWS;
 	const idx_t ncols = f.cols.size();
 
@@ -860,7 +860,7 @@ WideFixture BuildWideFixture(idx_t ncols) {
 
 // Per-column full passes. Stride equals the whole row, so with a wide row each
 // store touches a distinct cache line.
-size_t WideColFull(WideFixture &w, duckdb::vector<uint8_t> &buf) {
+size_t WideColFull(WideFixture &w, duckdb::mssql::HookedBuffer &buf) {
 	const idx_t rows = CHUNK_ROWS;
 	const idx_t ncols = w.cols.size();
 	buf.resize(rows * w.stride);
@@ -893,7 +893,7 @@ size_t WideColFull(WideFixture &w, duckdb::vector<uint8_t> &buf) {
 // Two things this is meant to buy: the width stops being a per-value store, and
 // the payload store becomes a clean strided write of a known width with nothing
 // interleaved.
-size_t WideColTemplate(WideFixture &w, duckdb::vector<uint8_t> &buf) {
+size_t WideColTemplate(WideFixture &w, duckdb::mssql::HookedBuffer &buf) {
 	const idx_t rows = CHUNK_ROWS;
 	const idx_t ncols = w.cols.size();
 	const size_t stride = w.stride;
@@ -945,7 +945,7 @@ size_t WideColTemplate(WideFixture &w, duckdb::vector<uint8_t> &buf) {
 // row. Going row-major there is one moving pointer — write, advance by what was
 // written — so a NULL stops being a separate path and becomes a branch that
 // writes less. That is the entire 4.4x cliff between 0% and 1% NULLs.
-size_t WideRowBlocked(WideFixture &w, duckdb::vector<uint8_t> &buf, idx_t block) {
+size_t WideRowBlocked(WideFixture &w, duckdb::mssql::HookedBuffer &buf, idx_t block) {
 	const idx_t rows = CHUNK_ROWS;
 	const idx_t ncols = w.cols.size();
 	buf.resize(rows * w.stride);
@@ -980,7 +980,7 @@ size_t WideRowBlocked(WideFixture &w, duckdb::vector<uint8_t> &buf, idx_t block)
 // This variant clears first, forcing the same zero-fill, so the delta against
 // colblk is the tax itself. Hypothesis: it is most of the 0.72 ns/value gap
 // between the blocked microbenchmark (0.39) and production (1.11).
-size_t WideColBlockedZeroFill(WideFixture &w, duckdb::vector<uint8_t> &buf, idx_t block) {
+size_t WideColBlockedZeroFill(WideFixture &w, duckdb::mssql::HookedBuffer &buf, idx_t block) {
 	buf.clear();
 	buf.resize(CHUNK_ROWS * w.stride);
 	const idx_t rows = CHUNK_ROWS;
@@ -1013,7 +1013,7 @@ size_t WideColBlockedZeroFill(WideFixture &w, duckdb::vector<uint8_t> &buf, idx_
 // that the payload pass immediately overwrote, i.e. it lost on memory traffic.
 // Per block the replication is 128 * stride and stays in L1, which removes
 // exactly the reason it lost. The two were never measured together.
-size_t WideColBlockedTemplate(WideFixture &w, duckdb::vector<uint8_t> &buf, idx_t block) {
+size_t WideColBlockedTemplate(WideFixture &w, duckdb::mssql::HookedBuffer &buf, idx_t block) {
 	const idx_t rows = CHUNK_ROWS;
 	const idx_t ncols = w.cols.size();
 	const size_t stride = w.stride;
@@ -1021,7 +1021,7 @@ size_t WideColBlockedTemplate(WideFixture &w, duckdb::vector<uint8_t> &buf, idx_
 	uint8_t *const dst = buf.data();
 
 	// One row of framing, built once for the whole chunk.
-	static duckdb::vector<uint8_t> tmpl;
+	static duckdb::mssql::HookedBuffer tmpl;
 	tmpl.resize(stride);
 	tmpl[0] = 0xD1;
 	for (idx_t c = 0, off = 1; c < ncols; ++c, off += 9) {
@@ -1071,7 +1071,7 @@ inline void ScatterWidth(uint8_t *dst, size_t stride, size_t col_off, idx_t rows
 	}
 }
 
-size_t WideColTypedWidth(WideFixture &w, duckdb::vector<uint8_t> &buf) {
+size_t WideColTypedWidth(WideFixture &w, duckdb::mssql::HookedBuffer &buf) {
 	const idx_t rows = CHUNK_ROWS;
 	const idx_t ncols = w.cols.size();
 	buf.resize(rows * w.stride);
@@ -1098,7 +1098,7 @@ inline void ScatterPayloadOnly(uint8_t *dst, size_t stride, idx_t rows, const ui
 	}
 }
 
-size_t WideColTemplateTyped(WideFixture &w, duckdb::vector<uint8_t> &buf) {
+size_t WideColTemplateTyped(WideFixture &w, duckdb::mssql::HookedBuffer &buf) {
 	const idx_t rows = CHUNK_ROWS;
 	const idx_t ncols = w.cols.size();
 	const size_t stride = w.stride;
@@ -1127,7 +1127,7 @@ size_t WideColTemplateTyped(WideFixture &w, duckdb::vector<uint8_t> &buf) {
 
 // Rows in blocks; within a block, all columns. The block's output slice stays
 // resident across the column walk.
-size_t WideColBlocked(WideFixture &w, duckdb::vector<uint8_t> &buf, idx_t block) {
+size_t WideColBlocked(WideFixture &w, duckdb::mssql::HookedBuffer &buf, idx_t block) {
 	const idx_t rows = CHUNK_ROWS;
 	const idx_t ncols = w.cols.size();
 	buf.resize(rows * w.stride);
@@ -1155,7 +1155,7 @@ size_t WideColBlocked(WideFixture &w, duckdb::vector<uint8_t> &buf, idx_t block)
 // Sequential rows, per-column source pointers hoisted once. Writes advance
 // monotonically through the buffer — the ideal access pattern — at the cost of
 // touching every column's source array on every row.
-size_t WideRowMajor(WideFixture &w, duckdb::vector<uint8_t> &buf) {
+size_t WideRowMajor(WideFixture &w, duckdb::mssql::HookedBuffer &buf) {
 	const idx_t rows = CHUNK_ROWS;
 	const idx_t ncols = w.cols.size();
 	static duckdb::vector<const int64_t *> srcs;
@@ -1186,14 +1186,14 @@ size_t WideRowMajor(WideFixture &w, duckdb::vector<uint8_t> &buf) {
 //   CONSTANT   -> one encode, then memcpy the same span per row
 //   DICTIONARY -> one encode per USED child, then memcpy the cached span
 //   FLAT       -> the shipped hoisted path, unchanged
-size_t EncodeChunkReprAware(BcpFixture &f, duckdb::vector<uint8_t> &buf) {
+size_t EncodeChunkReprAware(BcpFixture &f, duckdb::mssql::HookedBuffer &buf) {
 	using duckdb::tds::encoding::BCPRowEncoder;
 	buf.clear();
 	auto &vec = f.chunk->data[0];
 	const auto vtype = vec.GetVectorType();
 
 	if (vtype == duckdb::VectorType::CONSTANT_VECTOR) {
-		duckdb::vector<uint8_t> one;
+		duckdb::mssql::HookedBuffer one;
 		BCPRowEncoder::EncodeValue(one, vec.GetValue(0), f.cols[0]);
 		for (idx_t row = 0; row < CHUNK_ROWS; ++row) {
 			buf.push_back(0xD1);
@@ -1210,7 +1210,7 @@ size_t EncodeChunkReprAware(BcpFixture &f, duckdb::vector<uint8_t> &buf) {
 		const idx_t child_count = dict_size.IsValid() ? dict_size.GetIndex() : CHUNK_ROWS;
 
 		// Encode-once cache: one contiguous buffer + (offset,len) per child.
-		duckdb::vector<uint8_t> cache;
+		duckdb::mssql::HookedBuffer cache;
 		std::vector<uint32_t> coff(child_count, 0), clen(child_count, 0);
 		std::vector<bool> done(child_count, false);
 		for (idx_t row = 0; row < CHUNK_ROWS; ++row) {
@@ -1243,9 +1243,9 @@ size_t EncodeChunkReprAware(BcpFixture &f, duckdb::vector<uint8_t> &buf) {
 // are encoded through the VECTOR overload with a format built once over the
 // child — not through Vector::GetValue -> duckdb::Value, which allocates per
 // child and, for DECIMAL, routes into the legacy-divergent Value encoder.
-size_t EncodeChunkReprAwareArena(BcpFixture &f, duckdb::vector<uint8_t> &buf) {
+size_t EncodeChunkReprAwareArena(BcpFixture &f, duckdb::mssql::HookedBuffer &buf) {
 	using duckdb::tds::encoding::BCPRowEncoder;
-	static duckdb::vector<uint8_t> cache;
+	static duckdb::mssql::HookedBuffer cache;
 	static std::vector<uint32_t> coff, clen;
 	static std::vector<uint8_t> done;
 
@@ -1256,7 +1256,7 @@ size_t EncodeChunkReprAwareArena(BcpFixture &f, duckdb::vector<uint8_t> &buf) {
 	// Encode one value of `src` (row `idx`) into `out` via the family's Vector
 	// overload — the same call the resolved per-column encoder would make.
 	auto encode_one = [&](Vector &src, const duckdb::UnifiedVectorFormat &fmt, idx_t idx,
-						  duckdb::vector<uint8_t> &out) {
+						  duckdb::mssql::HookedBuffer &out) {
 		switch (f.spec.kind) {
 		case BcpCellSpec::Kind::Bigint:
 			duckdb::mssql::codec::integer::EncodeToBcp(src, fmt, idx, f.cols[0], out);
@@ -1347,7 +1347,7 @@ size_t EncodeChunkReprAwareArena(BcpFixture &f, duckdb::vector<uint8_t> &buf) {
 // Boundaries: written == 2 * utf8_bytes means the column was all ASCII, so each
 // value's UTF-16 length is exactly 2x its UTF-8 length; otherwise fall back to
 // per-value lengths.
-size_t EncodeChunkBulkUtf16(BcpFixture &f, duckdb::vector<uint8_t> &buf) {
+size_t EncodeChunkBulkUtf16(BcpFixture &f, duckdb::mssql::HookedBuffer &buf) {
 	static std::vector<char> gathered;
 	static std::vector<char16_t> converted;
 	static std::vector<uint32_t> in_off, in_len;
@@ -1489,7 +1489,7 @@ size_t EncodeChunkBulkUtf16(BcpFixture &f, duckdb::vector<uint8_t> &buf) {
 // Also takes the validity mask straight from the vector: `CannotHaveNull()` removes
 // the per-row NULL branch entirely, and NULL rows are skipped before the gather
 // (they contribute nothing to convert — only a fixed-size wire marker).
-size_t EncodeChunkBulkUtf16Blocked(BcpFixture &f, duckdb::vector<uint8_t> &buf, idx_t block_rows) {
+size_t EncodeChunkBulkUtf16Blocked(BcpFixture &f, duckdb::mssql::HookedBuffer &buf, idx_t block_rows) {
 	static std::vector<char> gathered;
 	static std::vector<char16_t> converted;
 	static std::vector<uint32_t> in_off, in_len, unit_end;
@@ -1601,8 +1601,8 @@ size_t EncodeChunkBulkUtf16Blocked(BcpFixture &f, duckdb::vector<uint8_t> &buf, 
 
 // Hoisted output must equal the per-row path's output with one 0xD1 token
 // injected per row — old-vs-new byte equivalence inside one binary.
-bool VerifyHoisted(BcpFixture &f, const duckdb::vector<uint8_t> &got) {
-	duckdb::vector<uint8_t> expect;
+bool VerifyHoisted(BcpFixture &f, const duckdb::mssql::HookedBuffer &got) {
+	duckdb::mssql::HookedBuffer expect;
 	for (idx_t row = 0; row < CHUNK_ROWS; ++row) {
 		expect.push_back(0xD1);
 		duckdb::tds::encoding::BCPRowEncoder::EncodeRow(expect, *f.chunk, row, f.cols, nullptr);
@@ -1616,9 +1616,9 @@ bool VerifyHoisted(BcpFixture &f, const duckdb::vector<uint8_t> &got) {
 // from the Vector overload (legacy parity: Value::GetValue<hugeint_t>()
 // rescales the mantissa — see codec::decimal::EncodeToBcp(Value...)), so the
 // reference encodes the raw mantissa directly for that kind.
-bool VerifyBcp(BcpFixture &f, const duckdb::vector<uint8_t> &got) {
+bool VerifyBcp(BcpFixture &f, const duckdb::mssql::HookedBuffer &got) {
 	using duckdb::tds::encoding::BCPRowEncoder;
-	duckdb::vector<uint8_t> ref;
+	duckdb::mssql::HookedBuffer ref;
 	for (idx_t row = 0; row < CHUNK_ROWS; ++row) {
 		duckdb::Value v = f.chunk->data[0].GetValue(row);
 		if (f.spec.kind == BcpCellSpec::Kind::Decimal18s6 && !v.IsNull()) {
@@ -3058,7 +3058,7 @@ int main() {
 	for (const auto &bspec : BuildBcpCells()) {
 		try {
 			BcpFixture f = BuildBcpFixture(bspec);
-			duckdb::vector<uint8_t> buf;
+			duckdb::mssql::HookedBuffer buf;
 			buf.reserve(1 << 20);
 
 			size_t out_bytes = EncodeChunkPerRow(f, buf);
@@ -3077,7 +3077,7 @@ int main() {
 			// Same wire bytes as the shipped path — representation must be
 			// invisible on the wire (DECIMAL uses the documented Value-overload
 			// reference, so it is compared against itself only).
-			duckdb::vector<uint8_t> hoisted_ref;
+			duckdb::mssql::HookedBuffer hoisted_ref;
 			duckdb::tds::encoding::BCPRowEncoder::EncodeChunk(hoisted_ref, *f.chunk, f.cols, nullptr);
 			const bool repr_correct = bspec.kind == BcpCellSpec::Kind::Decimal18s6
 										  ? true
@@ -3169,43 +3169,43 @@ int main() {
 	std::printf("\n[bench_materialize] spec 057 — wide-row encode (BIGINT columns, all valid)\n");
 	for (idx_t ncols : {(idx_t)1, (idx_t)4, (idx_t)16, (idx_t)44}) {
 		WideFixture w = BuildWideFixture(ncols);
-		duckdb::vector<uint8_t> ref, buf;
+		duckdb::mssql::HookedBuffer ref, buf;
 		duckdb::tds::encoding::BCPRowEncoder::EncodeChunk(ref, *w.chunk, w.cols, nullptr);
 		const double values = (double)CHUNK_ROWS * (double)ncols;
 
 		struct Variant {
 			const char *name;
-			std::function<size_t(duckdb::vector<uint8_t> &)> fn;
+			std::function<size_t(duckdb::mssql::HookedBuffer &)> fn;
 		};
 		duckdb::vector<Variant> variants;
-		variants.push_back({"shipped", [&](duckdb::vector<uint8_t> &b) {
+		variants.push_back({"shipped", [&](duckdb::mssql::HookedBuffer &b) {
 								b.clear();
 								duckdb::tds::encoding::BCPRowEncoder::EncodeChunk(b, *w.chunk, w.cols, nullptr);
 								return b.size();
 							}});
-		variants.push_back({"colfull", [&](duckdb::vector<uint8_t> &b) { return WideColFull(w, b); }});
+		variants.push_back({"colfull", [&](duckdb::mssql::HookedBuffer &b) { return WideColFull(w, b); }});
 		for (idx_t blk : {(idx_t)32, (idx_t)64, (idx_t)128, (idx_t)256}) {
 			char *nm = new char[16];
 			std::snprintf(nm, 16, "colblk%llu", (unsigned long long)blk);
-			variants.push_back({nm, [&, blk](duckdb::vector<uint8_t> &b) { return WideColBlocked(w, b, blk); }});
+			variants.push_back({nm, [&, blk](duckdb::mssql::HookedBuffer &b) { return WideColBlocked(w, b, blk); }});
 		}
-		variants.push_back({"rowmajor", [&](duckdb::vector<uint8_t> &b) { return WideRowMajor(w, b); }});
+		variants.push_back({"rowmajor", [&](duckdb::mssql::HookedBuffer &b) { return WideRowMajor(w, b); }});
 		for (idx_t blk : {(idx_t)32, (idx_t)64, (idx_t)128, (idx_t)256}) {
 			char *nm = new char[20];
 			std::snprintf(nm, 20, "rowblk%llu", (unsigned long long)blk);
-			variants.push_back({nm, [&, blk](duckdb::vector<uint8_t> &b) { return WideRowBlocked(w, b, blk); }});
+			variants.push_back({nm, [&, blk](duckdb::mssql::HookedBuffer &b) { return WideRowBlocked(w, b, blk); }});
 		}
 		variants.push_back(
-			{"zerofill64", [&](duckdb::vector<uint8_t> &b) { return WideColBlockedZeroFill(w, b, 64); }});
-		variants.push_back({"tmplframe", [&](duckdb::vector<uint8_t> &b) { return WideColTemplate(w, b); }});
+			{"zerofill64", [&](duckdb::mssql::HookedBuffer &b) { return WideColBlockedZeroFill(w, b, 64); }});
+		variants.push_back({"tmplframe", [&](duckdb::mssql::HookedBuffer &b) { return WideColTemplate(w, b); }});
 		for (idx_t blk : {(idx_t)64, (idx_t)128, (idx_t)256}) {
 			char *nm = new char[20];
 			std::snprintf(nm, 20, "tmplblk%llu", (unsigned long long)blk);
 			variants.push_back(
-				{nm, [&, blk](duckdb::vector<uint8_t> &b) { return WideColBlockedTemplate(w, b, blk); }});
+				{nm, [&, blk](duckdb::mssql::HookedBuffer &b) { return WideColBlockedTemplate(w, b, blk); }});
 		}
-		variants.push_back({"typedw", [&](duckdb::vector<uint8_t> &b) { return WideColTypedWidth(w, b); }});
-		variants.push_back({"tmpl+typedw", [&](duckdb::vector<uint8_t> &b) { return WideColTemplateTyped(w, b); }});
+		variants.push_back({"typedw", [&](duckdb::mssql::HookedBuffer &b) { return WideColTypedWidth(w, b); }});
+		variants.push_back({"tmpl+typedw", [&](duckdb::mssql::HookedBuffer &b) { return WideColTemplateTyped(w, b); }});
 
 		for (auto &v : variants) {
 			const size_t n = v.fn(buf);

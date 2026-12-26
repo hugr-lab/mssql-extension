@@ -68,14 +68,14 @@ constexpr uint8_t BCP_TOKEN_ROW = 0xD1;
 
 // Family encoder signature — the format-threaded codec overloads.
 using EncodeFn = void (*)(Vector &, const UnifiedVectorFormat &, idx_t, const mssql::BCPColumnMetadata &,
-						  vector<uint8_t> &);
+						  mssql::HookedBuffer &);
 
 // Wire form of NULL for a column, resolved once (was an IsPLPType /
 // IsVariableLengthUSHORT branch pair per cell).
 enum class NullWireKind : uint8_t { Plp, VariableUShort, Fixed, Long };
 
 [[noreturn]] static void EncodeMoneyUnreachable(Vector &vec, const UnifiedVectorFormat &, idx_t,
-												const mssql::BCPColumnMetadata &, vector<uint8_t> &) {
+												const mssql::BCPColumnMetadata &, mssql::HookedBuffer &) {
 	ThrowMoneyUnreachable(vec.GetType());
 }
 
@@ -148,7 +148,7 @@ struct ColumnEncodeState {
 	mssql::codec::spatial::SpatialColumnPlan *spatial = nullptr;  // spec 093 T6: the column's planned values
 };
 
-void EncodeNullOfKind(vector<uint8_t> &buffer, NullWireKind kind) {
+void EncodeNullOfKind(mssql::HookedBuffer &buffer, NullWireKind kind) {
 	switch (kind) {
 	case NullWireKind::Plp:
 		BCPRowEncoder::EncodeNullPLP(buffer);
@@ -280,7 +280,7 @@ bool HasVariant(const vector<ColumnEncodeState> &states) {
 }
 
 // Encode one row from prepared states (no 0xD1 token byte).
-void EncodeRowFromStates(vector<uint8_t> &buffer, idx_t row_idx, const vector<mssql::BCPColumnMetadata> &columns,
+void EncodeRowFromStates(mssql::HookedBuffer &buffer, idx_t row_idx, const vector<mssql::BCPColumnMetadata> &columns,
 						 vector<ColumnEncodeState> &states) {
 	for (idx_t target_idx = 0; target_idx < columns.size(); target_idx++) {
 		auto &state = states[target_idx];
@@ -295,7 +295,7 @@ void EncodeRowFromStates(vector<uint8_t> &buffer, idx_t row_idx, const vector<ms
 // EncodeRowFromStates for a chunk with a sql_variant column (spec 093 T2): the family columns as there,
 // a VARIANT one through codec::variant (its NULL included). Chosen once a chunk, so the rows of a chunk
 // without one carry no test.
-void EncodeRowWithVariants(vector<uint8_t> &buffer, idx_t row_idx, const vector<mssql::BCPColumnMetadata> &columns,
+void EncodeRowWithVariants(mssql::HookedBuffer &buffer, idx_t row_idx, const vector<mssql::BCPColumnMetadata> &columns,
 						   vector<ColumnEncodeState> &states) {
 	for (idx_t target_idx = 0; target_idx < columns.size(); target_idx++) {
 		auto &state = states[target_idx];
@@ -779,8 +779,9 @@ inline void ScatterBlockCursor(uint8_t *dst, size_t *cursor, idx_t r0, idx_t ren
 
 //! Encode the whole chunk as a columnar scatter. Returns false if any column
 //! lacks a scatter arm, having written nothing.
-bool TryEncodeChunkColumnar(vector<uint8_t> &buffer, idx_t row_count, const vector<mssql::BCPColumnMetadata> &columns,
-							vector<ColumnEncodeState> &states, size_t max_capacity) {
+bool TryEncodeChunkColumnar(mssql::HookedBuffer &buffer, idx_t row_count,
+							const vector<mssql::BCPColumnMetadata> &columns, vector<ColumnEncodeState> &states,
+							size_t max_capacity) {
 	const idx_t ncols = columns.size();
 	if (ncols == 0) {
 		return false;
@@ -1114,7 +1115,7 @@ size_t BCPRowEncoder::CapacityFor(size_t size, size_t capacity, idx_t rows,
 	return MaxValue<size_t>(capacity, MinValue<size_t>(MaxValue<size_t>(needed, 2 * capacity), max_capacity));
 }
 
-void BCPRowEncoder::EncodeChunk(vector<uint8_t> &buffer, DataChunk &chunk,
+void BCPRowEncoder::EncodeChunk(mssql::HookedBuffer &buffer, DataChunk &chunk,
 								const vector<mssql::BCPColumnMetadata> &columns, const vector<int32_t> *column_mapping,
 								size_t max_capacity) {
 	const idx_t row_count = chunk.size();
@@ -1148,14 +1149,14 @@ void BCPRowEncoder::EncodeChunk(vector<uint8_t> &buffer, DataChunk &chunk,
 	}
 }
 
-void BCPRowEncoder::EncodeRow(vector<uint8_t> &buffer, DataChunk &chunk, idx_t row_idx,
+void BCPRowEncoder::EncodeRow(mssql::HookedBuffer &buffer, DataChunk &chunk, idx_t row_idx,
 							  const vector<mssql::BCPColumnMetadata> &columns, const vector<int32_t> *column_mapping) {
 	vector<ColumnEncodeState> states;
 	PrepareColumnStates(chunk, row_idx + 1, columns, column_mapping, states);
 	EncodeRowWithVariants(buffer, row_idx, columns, states);
 }
 
-void BCPRowEncoder::EncodeValue(vector<uint8_t> &buffer, const Value &value, const mssql::BCPColumnMetadata &col) {
+void BCPRowEncoder::EncodeValue(mssql::HookedBuffer &buffer, const Value &value, const mssql::BCPColumnMetadata &col) {
 	if (col.IsVector()) {
 		mssql::codec::sql_vector::EncodeValueToBcp(value, col, buffer);	 // spec 093 T3, its NULL included
 		return;
@@ -1225,32 +1226,32 @@ void BCPRowEncoder::EncodeValue(vector<uint8_t> &buffer, const Value &value, con
 // Integer Types (INTNTYPE 0x26)
 //===----------------------------------------------------------------------===//
 
-void BCPRowEncoder::EncodeInt8(vector<uint8_t> &buffer, int8_t value) {
+void BCPRowEncoder::EncodeInt8(mssql::HookedBuffer &buffer, int8_t value) {
 	buffer.push_back(1);  // length
 	buffer.push_back(static_cast<uint8_t>(value));
 }
 
-void BCPRowEncoder::EncodeInt16(vector<uint8_t> &buffer, int16_t value) {
+void BCPRowEncoder::EncodeInt16(mssql::HookedBuffer &buffer, int16_t value) {
 	buffer.push_back(2);  // length
 	buffer.push_back(static_cast<uint8_t>(value & 0xFF));
 	buffer.push_back(static_cast<uint8_t>((value >> 8) & 0xFF));
 }
 
-void BCPRowEncoder::EncodeInt32(vector<uint8_t> &buffer, int32_t value) {
+void BCPRowEncoder::EncodeInt32(mssql::HookedBuffer &buffer, int32_t value) {
 	buffer.push_back(4);  // length
 	for (int i = 0; i < 4; i++) {
 		buffer.push_back(static_cast<uint8_t>((value >> (i * 8)) & 0xFF));
 	}
 }
 
-void BCPRowEncoder::EncodeInt64(vector<uint8_t> &buffer, int64_t value) {
+void BCPRowEncoder::EncodeInt64(mssql::HookedBuffer &buffer, int64_t value) {
 	buffer.push_back(8);  // length
 	for (int i = 0; i < 8; i++) {
 		buffer.push_back(static_cast<uint8_t>((value >> (i * 8)) & 0xFF));
 	}
 }
 
-void BCPRowEncoder::EncodeUInt8(vector<uint8_t> &buffer, uint8_t value) {
+void BCPRowEncoder::EncodeUInt8(mssql::HookedBuffer &buffer, uint8_t value) {
 	buffer.push_back(1);  // length
 	buffer.push_back(value);
 }
@@ -1259,7 +1260,7 @@ void BCPRowEncoder::EncodeUInt8(vector<uint8_t> &buffer, uint8_t value) {
 // Bit Type (BITNTYPE 0x68)
 //===----------------------------------------------------------------------===//
 
-void BCPRowEncoder::EncodeBit(vector<uint8_t> &buffer, bool value) {
+void BCPRowEncoder::EncodeBit(mssql::HookedBuffer &buffer, bool value) {
 	buffer.push_back(1);  // length
 	buffer.push_back(value ? 0x01 : 0x00);
 }
@@ -1268,7 +1269,7 @@ void BCPRowEncoder::EncodeBit(vector<uint8_t> &buffer, bool value) {
 // Float Types (FLTNTYPE 0x6D)
 //===----------------------------------------------------------------------===//
 
-void BCPRowEncoder::EncodeFloat(vector<uint8_t> &buffer, float value) {
+void BCPRowEncoder::EncodeFloat(mssql::HookedBuffer &buffer, float value) {
 	buffer.push_back(4);  // length
 	uint32_t bits;
 	memcpy(&bits, &value, sizeof(bits));
@@ -1277,7 +1278,7 @@ void BCPRowEncoder::EncodeFloat(vector<uint8_t> &buffer, float value) {
 	}
 }
 
-void BCPRowEncoder::EncodeDouble(vector<uint8_t> &buffer, double value) {
+void BCPRowEncoder::EncodeDouble(mssql::HookedBuffer &buffer, double value) {
 	buffer.push_back(8);  // length
 	uint64_t bits;
 	memcpy(&bits, &value, sizeof(bits));
@@ -1290,7 +1291,8 @@ void BCPRowEncoder::EncodeDouble(vector<uint8_t> &buffer, double value) {
 // Decimal Type (DECIMALNTYPE 0x6A)
 //===----------------------------------------------------------------------===//
 
-void BCPRowEncoder::EncodeDecimal(vector<uint8_t> &buffer, const hugeint_t &value, uint8_t precision, uint8_t scale) {
+void BCPRowEncoder::EncodeDecimal(mssql::HookedBuffer &buffer, const hugeint_t &value, uint8_t precision,
+								  uint8_t scale) {
 	// Determine the byte size based on precision
 	uint8_t byte_size = GetDecimalByteSize(precision);
 	buffer.push_back(byte_size);
@@ -1322,7 +1324,7 @@ void BCPRowEncoder::EncodeDecimal(vector<uint8_t> &buffer, const hugeint_t &valu
 // Binary Data (BIGVARBINARYTYPE 0xA5)
 //===----------------------------------------------------------------------===//
 
-void BCPRowEncoder::EncodeBinary(vector<uint8_t> &buffer, const string_t &value) {
+void BCPRowEncoder::EncodeBinary(mssql::HookedBuffer &buffer, const string_t &value) {
 	uint16_t len = static_cast<uint16_t>(value.GetSize());
 
 	// Write length as USHORT (little-endian)
@@ -1338,7 +1340,7 @@ void BCPRowEncoder::EncodeBinary(vector<uint8_t> &buffer, const string_t &value)
 // PLP (Partially Length-prefixed) Encoding for MAX types
 //===----------------------------------------------------------------------===//
 
-void BCPRowEncoder::EncodeBinaryPLP(vector<uint8_t> &buffer, const string_t &value) {
+void BCPRowEncoder::EncodeBinaryPLP(mssql::HookedBuffer &buffer, const string_t &value) {
 	// Use UNKNOWN_PLP_LEN (0xFFFFFFFFFFFFFFFE) instead of actual length
 	// This is how Microsoft BCP and FreeTDS handle varbinary(max) in bulk load
 	constexpr uint64_t UNKNOWN_PLP_LEN = 0xFFFFFFFFFFFFFFFEULL;
@@ -1376,7 +1378,7 @@ void BCPRowEncoder::EncodeBinaryPLP(vector<uint8_t> &buffer, const string_t &val
 // GUID (GUIDTYPE 0x24)
 //===----------------------------------------------------------------------===//
 
-void BCPRowEncoder::EncodeGUID(vector<uint8_t> &buffer, const hugeint_t &uuid) {
+void BCPRowEncoder::EncodeGUID(mssql::HookedBuffer &buffer, const hugeint_t &uuid) {
 	// Write length (always 16 for GUID)
 	buffer.push_back(16);
 
@@ -1447,7 +1449,7 @@ void BCPRowEncoder::ThrowTimeOutsideServerRange() {
 		"23:59:59.9999999) and cannot be sent");
 }
 
-void BCPRowEncoder::EncodeDate(vector<uint8_t> &buffer, date_t value) {
+void BCPRowEncoder::EncodeDate(mssql::HookedBuffer &buffer, date_t value) {
 	// DATE: 3 bytes unsigned little-endian, days since 0001-01-01
 	// Convert from DuckDB date_t (days since 1970-01-01)
 	RequireServerDay(value.days);
@@ -1462,7 +1464,7 @@ void BCPRowEncoder::EncodeDate(vector<uint8_t> &buffer, date_t value) {
 	buffer.push_back(static_cast<uint8_t>((days >> 16) & 0xFF));
 }
 
-void BCPRowEncoder::EncodeTime(vector<uint8_t> &buffer, dtime_t value, uint8_t scale) {
+void BCPRowEncoder::EncodeTime(mssql::HookedBuffer &buffer, dtime_t value, uint8_t scale) {
 	// TIME: 3-5 bytes depending on scale, stored as 10^(-scale) seconds since midnight
 	// DuckDB dtime_t is microseconds since midnight
 
@@ -1507,7 +1509,7 @@ void BCPRowEncoder::EncodeTime(vector<uint8_t> &buffer, dtime_t value, uint8_t s
 	}
 }
 
-void BCPRowEncoder::EncodeDatetime2Raw(vector<uint8_t> &buffer, uint64_t time_value, uint32_t date_value,
+void BCPRowEncoder::EncodeDatetime2Raw(mssql::HookedBuffer &buffer, uint64_t time_value, uint32_t date_value,
 									   uint8_t scale) {
 	uint8_t time_size = GetTimeByteSize(scale);
 	uint8_t total_size = time_size + 3;
@@ -1525,14 +1527,14 @@ void BCPRowEncoder::EncodeDatetime2Raw(vector<uint8_t> &buffer, uint64_t time_va
 	buffer.push_back(static_cast<uint8_t>((date_value >> 16) & 0xFF));
 }
 
-void BCPRowEncoder::EncodeDatetime2(vector<uint8_t> &buffer, timestamp_t ts, uint8_t scale) {
+void BCPRowEncoder::EncodeDatetime2(mssql::HookedBuffer &buffer, timestamp_t ts, uint8_t scale) {
 	uint64_t time_value;
 	uint32_t date_value;
 	TimestampToDatetime2Components(ts, scale, time_value, date_value);
 	EncodeDatetime2Raw(buffer, time_value, date_value, scale);
 }
 
-void BCPRowEncoder::EncodeDatetimeOffsetRaw(vector<uint8_t> &buffer, uint64_t time_value, uint32_t date_value,
+void BCPRowEncoder::EncodeDatetimeOffsetRaw(mssql::HookedBuffer &buffer, uint64_t time_value, uint32_t date_value,
 											int16_t offset_minutes, uint8_t scale) {
 	uint8_t time_size = GetTimeByteSize(scale);
 	uint8_t total_size = time_size + 3 + 2;
@@ -1549,7 +1551,7 @@ void BCPRowEncoder::EncodeDatetimeOffsetRaw(vector<uint8_t> &buffer, uint64_t ti
 	buffer.push_back(static_cast<uint8_t>((offset_minutes >> 8) & 0xFF));
 }
 
-void BCPRowEncoder::EncodeDatetimeOffset(vector<uint8_t> &buffer, timestamp_t ts, int16_t offset_minutes,
+void BCPRowEncoder::EncodeDatetimeOffset(mssql::HookedBuffer &buffer, timestamp_t ts, int16_t offset_minutes,
 										 uint8_t scale) {
 	uint64_t time_value;
 	uint32_t date_value;
@@ -1561,24 +1563,24 @@ void BCPRowEncoder::EncodeDatetimeOffset(vector<uint8_t> &buffer, timestamp_t ts
 // NULL Encoding
 //===----------------------------------------------------------------------===//
 
-void BCPRowEncoder::EncodeNullFixed(vector<uint8_t> &buffer) {
+void BCPRowEncoder::EncodeNullFixed(mssql::HookedBuffer &buffer) {
 	buffer.push_back(0x00);	 // length = 0 indicates NULL
 }
 
-void BCPRowEncoder::EncodeNullVariable(vector<uint8_t> &buffer) {
+void BCPRowEncoder::EncodeNullVariable(mssql::HookedBuffer &buffer) {
 	buffer.push_back(0xFF);	 // 0xFFFF indicates NULL for USHORTLEN
 	buffer.push_back(0xFF);
 }
 
-void BCPRowEncoder::EncodeNullGUID(vector<uint8_t> &buffer) {
+void BCPRowEncoder::EncodeNullGUID(mssql::HookedBuffer &buffer) {
 	buffer.push_back(0x00);	 // length = 0 indicates NULL
 }
 
-void BCPRowEncoder::EncodeNullDateTime(vector<uint8_t> &buffer) {
+void BCPRowEncoder::EncodeNullDateTime(mssql::HookedBuffer &buffer) {
 	buffer.push_back(0x00);	 // length = 0 indicates NULL
 }
 
-void BCPRowEncoder::EncodeNullPLP(vector<uint8_t> &buffer) {
+void BCPRowEncoder::EncodeNullPLP(mssql::HookedBuffer &buffer) {
 	// PLP NULL is 8 bytes of 0xFF
 	for (int i = 0; i < 8; i++) {
 		buffer.push_back(0xFF);
@@ -1589,7 +1591,7 @@ void BCPRowEncoder::EncodeNullPLP(vector<uint8_t> &buffer) {
 // Helper Methods
 //===----------------------------------------------------------------------===//
 
-vector<uint8_t> BCPRowEncoder::StringToUTF16LE(const string_t &str) {
+std::vector<uint8_t> BCPRowEncoder::StringToUTF16LE(const string_t &str) {
 	// Use existing UTF-16 encoding utility
 	return Utf16LEEncode(str.GetString());
 }

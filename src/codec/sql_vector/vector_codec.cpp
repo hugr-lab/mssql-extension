@@ -151,7 +151,7 @@ std::string FormatJsonText(const Value &value, const std::string &column) {
 }
 
 void EncodeToBcp(Vector &vec, const UnifiedVectorFormat &fmt, idx_t row, const BCPColumnMetadata &col,
-				 vector<uint8_t> &out) {
+				 HookedBuffer &out) {
 	const uint16_t dimensions = col.vector_dims;
 	const idx_t source_row = fmt.sel->get_index(row);
 	const Vector &child = ArrayVector::GetChild(vec);
@@ -271,7 +271,7 @@ void ScatterChunkCursor(uint8_t *dst, size_t *cursor, idx_t row_begin, idx_t row
 	}
 }
 
-void EncodeValueToBcp(const Value &value, const BCPColumnMetadata &col, vector<uint8_t> &out) {
+void EncodeValueToBcp(const Value &value, const BCPColumnMetadata &col, HookedBuffer &out) {
 	if (value.IsNull()) {
 		out.push_back(0xFF);
 		out.push_back(0xFF);

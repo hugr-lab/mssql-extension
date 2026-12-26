@@ -108,6 +108,28 @@ SELECT length(v) FROM mssql_scan('memdb', 'SELECT REPLICATE(CAST(''x'' AS varcha
 ----
 a row's values are read whole, never cut short
 
+# A bulk load (spec 102 D5): a value of 7.5 MB is 15 MB of UTF-16, beside DuckDB's own copies of it. Refused in the
+# load's words, nothing loaded, its connection not handed on: the next load and the read after it run.
+statement ok
+SELECT mssql_exec('memdb', 'DROP TABLE IF EXISTS dbo.memlim_bulk; CREATE TABLE dbo.memlim_bulk (id int, v nvarchar(max))');
+
+statement error
+COPY (SELECT i::INT AS id, repeat('x', CASE WHEN i = 1500 THEN 7864320 ELSE 10 END) AS v FROM range(2048) t(i))
+	TO 'mssql://memdb/dbo/memlim_bulk' (FORMAT 'bcp');
+----
+a bulk load's encoded rows in flight
+
+statement ok
+COPY (SELECT i::INT AS id, repeat('x', 10) AS v FROM range(2048) t(i)) TO 'mssql://memdb/dbo/memlim_bulk' (FORMAT 'bcp');
+
+query II
+SELECT count(*), sum(length(v)) FROM memdb.dbo.memlim_bulk;
+----
+2048	20480
+
+statement ok
+SELECT mssql_exec('memdb', 'DROP TABLE dbo.memlim_bulk');
+
 # Under a limit it fits, the same value is read whole.
 statement ok
 SET memory_limit = '1GB';

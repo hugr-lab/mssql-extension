@@ -578,7 +578,7 @@ bool IsBinaryFamily(const std::string &name) {
 //! TYPE_INFO and value of `value` as `col` declares it, appended to the open
 //! parameter.
 void AppendTypedValue(tds::RpcRequestBuilder &rpc, const BCPColumnMetadata &col, const Value &value) {
-	vector<uint8_t> bytes;
+	HookedBuffer bytes;
 	BCPWriter::WriteTypeInfo(bytes, col);
 	if (col.duckdb_type.id() == LogicalTypeId::DECIMAL && !value.IsNull()) {
 		// The mantissa at the declared scale, read by the value's physical type.
@@ -650,8 +650,8 @@ bool AddVectorParam(tds::RpcRequestBuilder &rpc, const std::string &name, const 
 		const auto col =
 			BCPColumnMetadata::FromServerColumn(name, "vector", declared.max_length, 0, declared.scale, true, "");
 		const auto max_length = static_cast<uint16_t>(declared.max_length);
-		vector<uint8_t> bytes{tds::TDS_TYPE_VECTOR, static_cast<uint8_t>(max_length & 0xFF),
-							  static_cast<uint8_t>(max_length >> 8), declared.scale};
+		HookedBuffer bytes{tds::TDS_TYPE_VECTOR, static_cast<uint8_t>(max_length & 0xFF),
+						   static_cast<uint8_t>(max_length >> 8), declared.scale};
 		codec::sql_vector::EncodeValueToBcp(param.value, col, bytes);
 		rpc.BeginParam(name);
 		rpc.Append(bytes.data(), bytes.size());
@@ -726,7 +726,7 @@ bool AddTypedParam(tds::RpcRequestBuilder &rpc, const SqlParam &param, bool posi
 				param.name, unknown);
 		}
 		col.srid = srid;
-		vector<uint8_t> bytes;
+		HookedBuffer bytes;
 		bytes.push_back(tds::TDS_TYPE_UDT);
 		auto b_varchar = [&](const std::string &s) {
 			const auto u = tds::encoding::Utf16LEEncode(s);
