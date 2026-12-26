@@ -736,7 +736,8 @@ bool SweepSearchedPasses(ClientContext &context, const PageIndex &index, const s
 		} catch (SweepStopped &) {
 			return swept;  // the pass left unswept, not given up: a later statement may sweep it
 		} catch (OrderBroken &) {
-			// Given up by the sweep: the searches meet the break where they read, and give the pass up there.
+			// Given up by the sweep: the searches meet the break where they read, and give the pass up there. (A
+			// differential's set at odds with the pass they would not meet: it is marked refuted, and they ask that.)
 		} catch (InterruptException &) {
 			throw;
 		} catch (FormatError &) {

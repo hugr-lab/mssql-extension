@@ -252,6 +252,10 @@ public:
 	void Place(const PassSample &sample) {
 		Keep(sample);
 	}
+	//! A searched differential's pass (SearchedDcmBuilder): the extents its DCM marks. A group read from now on that
+	//! names another is OrderBroken, as one out of order is: what the set says is absent is read from the full, so a
+	//! set at odds with the pass is given up for its headers. False, nothing set, when a sample kept already is one.
+	bool SetCarried(std::shared_ptr<const DcmSet> carried);
 	//! Spec 097 task 6 (*Many tables*): fetches a wave of a sweep -- the bytes [offset, offset + length) of `file` its
 	//! walks read -- and holds them in memory until the token it returns is dropped, so the walks read no byte twice;
 	//! null when it cannot (the walks then read as any read does).
@@ -291,6 +295,8 @@ public:
 	//! Spec 097 task 6: of the regions the groups of `wanted` lie in (estimated as CoveredShare estimates them), those
 	//! no read has touched: what reading them costs in cache blocks. 0 with no region size.
 	uint64_t RegionsUnread(const std::vector<ExtentId> &wanted);
+	//! The pass's regions (SetRegionBytes); 0 with no region size.
+	uint64_t RegionCount() const;
 	//! Spec 097 D4: the pass's head, its first `span` positions (a container's bytes) and at most `max_groups` of its
 	//! groups, read as one window and its groups kept as samples -- what an open's catalog pages lie in (the low
 	//! extents), so they are found with no probe, as the chain walked from its start found them. OrderBroken as a
@@ -390,7 +396,8 @@ private:
 	mutable std::mutex lock_;
 	std::map<uint64_t, PassSample> by_position_;
 	std::map<ExtentId, uint64_t> by_extent_;
-	std::map<uint64_t, uint64_t> empty_;  // start -> end of spans known to name no extent
+	std::map<uint64_t, uint64_t> empty_;	 // start -> end of spans known to name no extent
+	std::shared_ptr<const DcmSet> carried_;	 // SetCarried
 	size_t max_samples_ = MAX_SAMPLES;
 	uint64_t spacing_ = 0;	// 0 until the samples are first thinned
 	uint64_t reads_ = 0;
@@ -405,7 +412,6 @@ private:
 	//! The regions of the pass that a group's bytes [`position`, `next`) lie in marked as read (a block across a cache
 	//! block's end is fetched with both); the lock is held.
 	void MarkRegionLocked(uint64_t position, uint64_t next);
-	uint64_t RegionCount() const;
 
 	uint64_t region_bytes_ = 0;		 // 0: no regions counted
 	std::vector<uint64_t> regions_;	 // one bit a region, from the one Begin() lies in
