@@ -517,6 +517,82 @@ std::string SecondRowsOfKey(const std::string &name, const SourceTable &table) {
 		   " QUALIFY row_number() OVER (PARTITION BY " + order + " ORDER BY t.rowid) > 1)";
 }
 
+//! Whether a lake row `l` and the source's `s` it is paired with differ: a value, or a keyless table's rid.
+static std::string PairDiffers(const SourceTable &table) {
+	const auto differ = ValuesDiffer(table, "l", "s");
+	return table.key.empty() ? "(" + differ + " OR l." + RID + " IS DISTINCT FROM s." + RID + ")" : differ;
+}
+
+//! The statement that makes PAIRS_TABLE (lake_row, rid): the live rows of lake table `name`, each with the source's row
+//! (`from`, SourceRowsAt) it is taken for, where there is one (CompareSql's comment). Empty when the lake holds no
+//! column to tell a row by.
+static std::string PairRowsSql(const std::string &name, const std::string &from, const SourceTable &table,
+							   const TableEvolution &evolution, bool same_version) {
+	const bool keyless = table.key.empty();
+	// The columns a row is told by: those the lake holds values of. A VARIANT is left out: Parquet changes its tags
+	// (T7), so equal values can hash apart. Of the version held it is told by its text: a table of nothing else would
+	// be loaded again though nothing differs.
+	auto holds = [&](int32_t id) { return !evolution.filled.count(id) || evolution.converted.count(id); };
+	const auto told = Only(
+		table, [&](const SourceColumn &c) { return holds(c.column_id) && (same_version || c.lake_type != "VARIANT"); });
+	if (told.columns.empty()) {
+		return std::string();
+	}
+	std::string lake_hash, source_hash, key_columns, lake_keys, source_keys;
+	for (const auto &c : told.columns) {
+		auto hashed = [&](const std::string &value) {
+			return c.lake_type == "VARIANT" ? "CAST(" + value + " AS VARCHAR)" : value;
+		};
+		lake_hash += (lake_hash.empty() ? "" : ", ") + hashed(Column("t", c.lake_name));
+		source_hash += (source_hash.empty() ? "" : ", ") + hashed(LakeValueExpression(c, "s"));
+	}
+	// The leftovers by the new key, where the lake holds it.
+	bool by_key = !keyless;
+	for (const auto &k : table.key) {
+		by_key = by_key && holds(k.column_id);
+	}
+	std::string key_match;
+	if (by_key) {
+		for (size_t i = 0; i < table.key.size(); i++) {
+			const auto k = "k" + std::to_string(i);
+			for (const auto &c : table.columns) {
+				if (c.column_id == table.key[i].column_id) {
+					source_keys += ", " + LakeValueExpression(c, "s") + " AS " + k;
+				}
+			}
+			lake_keys += ", " + Column("t", table.key[i].lake_name) + " AS " + k;
+			key_columns += ", " + k;
+			key_match += (i ? " AND l." : "l.") + k + " = s." + k;
+		}
+	}
+	// Equal rows are paired in the order of their rids: a keyless table's keep theirs where they did not move.
+	const bool by_rid = keyless && evolution.kept_rid;
+	const auto lake_order = by_rid ? std::string(" ORDER BY rid") : std::string();
+	const auto lake_rid = by_rid ? std::string(", t.") + RID + " AS rid" : std::string();
+	std::string pairs =
+		"CREATE OR REPLACE TEMP TABLE " + Id(PAIRS_TABLE) +
+		" AS WITH l AS MATERIALIZED (SELECT lake_row, h, row_number() OVER (PARTITION BY h" + lake_order + ") AS n" +
+		key_columns + (by_rid ? ", rid" : "") + " FROM (SELECT t.rowid AS lake_row, hash(" + lake_hash + ") AS h" +
+		lake_rid + lake_keys + " FROM " + name + " AS t WHERE true" + AndLive(table, "t") +
+		")), s AS MATERIALIZED (SELECT rid, h, row_number() OVER (PARTITION BY h ORDER BY rid) AS n" + key_columns +
+		" FROM (SELECT s." + RID + " AS rid, hash(" + source_hash + ") AS h" + source_keys + " FROM " + from +
+		")), v AS MATERIALIZED (SELECT l.lake_row, s.rid FROM l JOIN s ON l.h = s.h AND "
+		"l.n = s.n) SELECT lake_row, rid FROM v";
+	const std::string left_s =
+		" JOIN (SELECT * FROM s WHERE NOT EXISTS (SELECT 1 FROM v WHERE v.rid = s.rid)) AS s ON ";
+	const std::string left_l =
+		" UNION ALL SELECT l.lake_row, s.rid FROM (SELECT * FROM l WHERE NOT EXISTS (SELECT 1 FROM v WHERE v.lake_row "
+		"= "
+		"l.lake_row)";
+	if (by_key) {
+		pairs += left_l + " QUALIFY count(*) OVER (PARTITION BY " + key_columns.substr(2) + ") = 1) AS l" + left_s +
+				 key_match;
+	} else if (by_rid) {
+		pairs += left_l + " QUALIFY count(*) OVER (PARTITION BY rid) = 1) AS l" + left_s + "l.rid = s.rid";
+	}
+	return pairs;
+}
+
 std::vector<std::string> CompareSql(const LakeTarget &lake, const std::string &source, int64_t version,
 									const SourceTable &table, const RegisteredTable &registered,
 									const TableEvolution &evolution, bool kept_key, const HistoryLog *log,
@@ -596,73 +672,15 @@ std::vector<std::string> CompareSql(const LakeTarget &lake, const std::string &s
 					  " WHEN NOT MATCHED THEN INSERT (" + columns + ") VALUES (" + values + ")");
 		return sql;
 	}
-	// The columns a row is told by: those the lake holds values of. A VARIANT is left out: Parquet changes its tags
-	// (T7), so equal values can hash apart. Of the version held it is told by its text: a table of nothing else would
-	// be loaded again though nothing differs.
-	auto holds = [&](int32_t id) { return !evolution.filled.count(id) || evolution.converted.count(id); };
-	const auto told = Only(
-		table, [&](const SourceColumn &c) { return holds(c.column_id) && (same_version || c.lake_type != "VARIANT"); });
-	if (told.columns.empty()) {
+	const auto pairs = PairRowsSql(name, from, table, evolution, same_version);
+	if (pairs.empty()) {
 		return ReloadSql(lake, source, version, table, registered, log);
 	}
-	std::string lake_hash, source_hash, key_columns, lake_keys, source_keys;
-	for (const auto &c : told.columns) {
-		auto hashed = [&](const std::string &value) {
-			return c.lake_type == "VARIANT" ? "CAST(" + value + " AS VARCHAR)" : value;
-		};
-		lake_hash += (lake_hash.empty() ? "" : ", ") + hashed(Column("t", c.lake_name));
-		source_hash += (source_hash.empty() ? "" : ", ") + hashed(LakeValueExpression(c, "s"));
-	}
-	// The leftovers by the new key, where the lake holds it.
-	bool by_key = !keyless;
-	for (const auto &k : table.key) {
-		by_key = by_key && holds(k.column_id);
-	}
-	std::string key_match;
-	if (by_key) {
-		for (size_t i = 0; i < table.key.size(); i++) {
-			const auto k = "k" + std::to_string(i);
-			for (const auto &c : table.columns) {
-				if (c.column_id == table.key[i].column_id) {
-					source_keys += ", " + LakeValueExpression(c, "s") + " AS " + k;
-				}
-			}
-			lake_keys += ", " + Column("t", table.key[i].lake_name) + " AS " + k;
-			key_columns += ", " + k;
-			key_match += (i ? " AND l." : "l.") + k + " = s." + k;
-		}
-	}
-	// Equal rows are paired in the order of their rids: a keyless table's keep theirs where they did not move.
-	const bool by_rid = keyless && evolution.kept_rid;
-	const auto lake_order = by_rid ? std::string(" ORDER BY rid") : std::string();
-	const auto lake_rid = by_rid ? std::string(", t.") + RID + " AS rid" : std::string();
-	auto pairs =
-		"CREATE OR REPLACE TEMP TABLE " + Id(PAIRS_TABLE) +
-		" AS WITH l AS MATERIALIZED (SELECT lake_row, h, row_number() OVER (PARTITION BY h" + lake_order + ") AS n" +
-		key_columns + (by_rid ? ", rid" : "") + " FROM (SELECT t.rowid AS lake_row, hash(" + lake_hash + ") AS h" +
-		lake_rid + lake_keys + " FROM " + name + " AS t WHERE true" + AndLive(table, "t") +
-		")), s AS MATERIALIZED (SELECT rid, h, row_number() OVER (PARTITION BY h ORDER BY rid) AS n" + key_columns +
-		" FROM (SELECT s." + RID + " AS rid, hash(" + source_hash + ") AS h" + source_keys + " FROM " + from +
-		")), v AS MATERIALIZED (SELECT l.lake_row, s.rid FROM l JOIN s ON l.h = s.h AND "
-		"l.n = s.n) SELECT lake_row, rid FROM v";
-	const std::string left_s =
-		" JOIN (SELECT * FROM s WHERE NOT EXISTS (SELECT 1 FROM v WHERE v.rid = s.rid)) AS s ON ";
-	const std::string left_l =
-		" UNION ALL SELECT l.lake_row, s.rid FROM (SELECT * FROM l WHERE NOT EXISTS (SELECT 1 FROM v WHERE v.lake_row "
-		"= "
-		"l.lake_row)";
-	if (by_key) {
-		pairs += left_l + " QUALIFY count(*) OVER (PARTITION BY " + key_columns.substr(2) + ") = 1) AS l" + left_s +
-				 key_match;
-	} else if (by_rid) {
-		pairs += left_l + " QUALIFY count(*) OVER (PARTITION BY rid) = 1) AS l" + left_s + "l.rid = s.rid";
-	}
 	std::string set = SetList(table, "s");
-	std::string differ = ValuesDiffer(table, "l", "s");
 	if (keyless) {
 		set += std::string(", ") + RID + " = s." + RID;
-		differ = "(" + differ + " OR l." + RID + " IS DISTINCT FROM s." + RID + ")";
 	}
+	const auto differ = PairDiffers(table);
 	std::vector<std::string> sql = {pairs};
 	const auto gone = "NOT EXISTS (SELECT 1 FROM " + Id(PAIRS_TABLE) + " AS p WHERE p.lake_row = l.rowid)";
 	log_into(sql, name + " AS l WHERE " + gone,
@@ -679,6 +697,36 @@ std::vector<std::string> CompareSql(const LakeTarget &lake, const std::string &s
 				  " THEN UPDATE SET " + set + " WHEN NOT MATCHED THEN INSERT (" + columns + ") VALUES (" + values +
 				  ")");
 	sql.push_back("DROP TABLE " + Id(PAIRS_TABLE));
+	return sql;
+}
+
+std::string CountSecondRowsSql(const std::string &name, const SourceTable &table) {
+	return "SELECT count(*) FROM " + SecondRowsOfKey(name, table);
+}
+
+MatchedRows MatchedRowsSql(const LakeTarget &lake, const std::string &source, int64_t version, const SourceTable &table,
+						   const RegisteredTable &registered, bool second_rows) {
+	const auto name = LakeTableName(lake, registered.lake_schema, registered.lake_table);
+	const auto from = SourceRowsAt(source, table, version);
+	const auto counts = "SELECT count(*), count(*) FILTER (WHERE " + PairDiffers(table) + ") FROM " + name + " AS l";
+	MatchedRows sql;
+	if (!table.key.empty()) {
+		sql.count = counts + " JOIN (SELECT " + LakeSelectList(table, "s") + " FROM " + from + ") AS s ON " +
+					KeyMatch(table.key, "l", "s") + " WHERE true" + AndLive(table, "l") +
+					(second_rows ? " AND l.rowid NOT IN (SELECT l.rowid FROM " + SecondRowsOfKey(name, table) + ")"
+								 : std::string());
+		return sql;
+	}
+	TableEvolution same;
+	same.kept_rid = true;
+	const auto pairs = PairRowsSql(name, from, table, same, true);
+	if (pairs.empty()) {
+		return sql;
+	}
+	sql.before = pairs;
+	sql.count = counts + " JOIN " + Id(PAIRS_TABLE) + " AS p ON p.lake_row = l.rowid JOIN (SELECT " +
+				LakeSelectList(table, "s") + ", s." + RID + " FROM " + from + ") AS s ON s." + RID + " = p.rid";
+	sql.after = "DROP TABLE " + Id(PAIRS_TABLE);
 	return sql;
 }
 

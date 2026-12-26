@@ -919,7 +919,7 @@ those of a lake applied with every file.
 2. change the list of tables after the first call (`tables`, `schemas` are fixed there);
 3. remove what the source no longer has: a table gone at the source, archived rows of `accumulate` / `retain`,
    an old part of a `__history` (today each is a foreign write, or a table the applier misses);
-4. compare the lake with the backup: the tables that differ, and by how many rows.
+4. compare the lake with the backup: the tables that differ, and by how many rows: `mssql_backup_compare`, below.
 
 ## `repair`: a table put back to what the backup has (owner, 2026-12-25)
 
@@ -1006,11 +1006,110 @@ Each table is read whole, from the backup and from the lake; the writes are the 
 - Two tables written, one named: refused. A write that commits during the repair: seen by it or by the next call.
 - R7's three cases; `parent_schema`; a repair killed and run again (`apply_kill.py`).
 
-Later, apart: comparing without writing (operation 4 above) is the same comparison with the counts alone.
+Comparing without writing (operation 4 above) is the same comparison with the counts alone: `mssql_backup_compare`,
+below.
 
 **Measured (2026-12-25)**, 28 histories of `test/data/backup` in `mirror` and in `accumulate`: `repair := '*'` after every
 version found nothing in a lake nobody else wrote; with a third of each table's rows deleted and another third doubled it
 made every table what it was, but for the values of columns the source had dropped (R3).
+
+## `mssql_backup_compare`: how the lake differs from the backup (owner, 2026-12-26)
+
+**Why.**
+
+Nothing says whether a lake is right without changing it. `repair := '*'` finds every difference and writes it away;
+with `dry_run := true` it gives its statements, not what they would find. The applier sees that another writer wrote,
+not whether a row differs now, and what `foreign_writes := 'ignore'` once accepted it never mentions again. An
+administrator wants to look first, and a scheduled job to check.
+
+**Surface.**
+
+```sql
+FROM mssql_backup_compare('bk', 'lake');                                    -- a row per table
+FROM mssql_backup_compare('bk', 'lake', tables := ['dbo.orders', 'sales.*'], parent_schema := 'erp')
+WHERE status <> 'equal';
+```
+
+A function of its own, not a mode of `mssql_backup_apply`: its result is a row per table, not per version, and a name
+that never writes can be given to somebody who may only read. `tables` takes names or patterns, as `repair` does;
+without it every table the registry follows is compared.
+
+| Column | |
+|---|---|
+| `object_id`, `schema_name`, `table_name` | the source's |
+| `lake_schema`, `lake_table` | as `mssql_backup_import_status` gives them |
+| `version`, `backup_set_guid` | the version the table holds, which it is compared with |
+| `status` | `equal` / `differs` / `gone` / `columns_differ` / `not_compared` / `not_followed` |
+| `rows_missing` | rows the backup has and the lake lacks: what a repair would add |
+| `rows_changed` | rows both have, with other values: what it would update |
+| `rows_extra` | live rows the backup lacks, a key's second rows among them: what it would delete |
+| `rows_in_backup`, `rows_in_lake` | the rows on either side, live ones in the lake |
+| `reason` | why it was not compared, or which columns differ |
+
+**Decisions.**
+
+- **C1 -- the numbers are `repair`'s.** At the version each table holds (R1), live rows alone (R3), values told apart as
+  `CompareSql` tells them: by the key, else by values and `_mssql_rid`. `equal` means a repair would write nothing to
+  that table, and the counts are those `tables_repaired` would give. The two share the code that pairs the rows; a
+  second definition of "differs" would drift from the first.
+- **C2 -- nothing is written.** No row, no snapshot, no `checked_through`: a foreign write seen here is still refused by
+  the next step. Counted by queries, not by a repair rolled back, which would write Parquet files first and could not
+  run on a read-only lake. The pairs of a keyless table are a temporary table of the function's own connection.
+- **C3 -- it reports where `repair` refuses.** One table that cannot be compared must not hide the others:
+  - *dropped* or renamed in the lake: `gone`; `rows_missing` is all the backup has;
+  - *columns* added, dropped, renamed or of another type: `columns_differ`, the columns in `reason`, the counts NULL. In
+    every mode: whether a repair may make it anew (R7) is the repair's question;
+  - *its version not in the attached history*, read as copied (`as_read`), unrecoverable, or of other types than it was
+    loaded with (another `datetime2_7_as` / `geometry_as` at ATTACH): `not_compared`, with the reason;
+  - *never loaded* (`schema_only`) or *dropped at the source*: `not_compared`. No version has its rows.
+- **C4 -- a source table the lake does not have is said.** One in the registry's scope at the head's version that the
+  registry does not follow (skipped at each step so far, named only in those calls' `tables_skipped`) is `not_followed`,
+  with the reason the scan gives now. Else a lake missing a whole table would compare as equal.
+- **C5 -- only a name that matches nothing is refused**, and a lake with no registry, as `repair` refuses them.
+- **C6 -- one state of the lake.** All tables are read in one transaction, so a step committing meanwhile is not seen in
+  half. It is a transaction of the function's own connection: what the caller has not committed is not seen, which the
+  documentation says.
+- **C7 -- the source is not refreshed.** The versions held were applied from the attached files; newer ones do not
+  matter. Versions renumbered by a refresh elsewhere start the comparison again, as in a repair.
+
+**Not compared**, and documented so: archived rows and the values of columns the source dropped (no backup has them),
+`<table>__history`, the registry, partitions, sort and options (the lake's own, D12).
+
+**Cost.**
+
+Each table is read whole, from the backup and from the lake, one table after another, each on DuckDB's threads.
+`tables` is the way to compare less.
+
+**Tests.**
+
+- Another writer's changes of every kind (`ducklake_compare.test`): the counts equal what `repair` then reports, and after
+  it every table is `equal`. Per mode, with a key and without, a second row of a key, a key changed, VARIANT values.
+- C3's statuses beside a table that differs; C4 with a table the scan does not read; `parent_schema`; a pattern; a name
+  that matches nothing.
+- The lake's snapshots and `checked_through` before and after are the same; a read-only lake; a write accepted by
+  `'ignore'` still found.
+- The 28 histories of the repair's measurement, `mirror` and `accumulate`, after every version: `equal` everywhere.
+
+**Settled (owner, 2026-12-26).** The name is `mssql_backup_compare`; the counts per table come first, the differing rows
+themselves being a function of their own, later; `not_followed` (C4) is in the same result.
+
+**As built (2026-12-26).**
+
+- The pairing is `PairRowsSql` / `PairDiffers`, used by `CompareSql` and by `MatchedRowsSql`; the version a table holds and
+  why it cannot be compared there is `ReadHeld`, used by `PlanRepair` too. The counts: `rows_missing` = the backup's rows
+  less the matched, `rows_extra` = the live rows less the matched (a key's second rows and a NULL key among them),
+  `rows_changed` = the matched that differ.
+- A table the source dropped is told of only when `tables` names it itself, not by a pattern, and no table of the source
+  has the name again: it stays in the registry for good, and there is nothing to compare it with.
+- `not_followed` gives the reasons of a step: the scan's, and a column named as one the table's mode or history needs. It
+  needs the head's version in the attached history; without it such tables are not told of.
+- `gone` with counts NULL and a reason: the table's version could not be compared either (C3's reasons). Another table or
+  view under its name is named in `reason`.
+- An error while a table is read (a data file of the lake gone) ends the call, naming the table: DuckDB may have aborted the
+  transaction the rest would be read in.
+- Measured: over the 28 histories, `mirror` and `accumulate`, every table is `equal` after every version (or
+  `not_followed`, for the tables of `lake_modes` named so on purpose); with a third of each table's rows deleted and another
+  third doubled, the counts are what `repair := '*'` then reported, table by table, and every table is `equal` after it.
 
 ## The lake's own settings and place (PR 4 - 6; owner, 2026-12-24)
 

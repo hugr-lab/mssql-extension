@@ -159,8 +159,9 @@ SELECT count(*) FROM lake.crm.dbo.orders;
 
 The source's `dbo.orders` is `lake.crm.dbo.orders`. Each parent is an import of its own, with its own progress, modes and
 histories, and follows one database. Give the same `parent_schema` to every call about that import,
-`mssql_backup_import_status`, `mssql_backup_lake_snapshot` and `mssql_backup_cleanup_old_files` among them. A call that leaves it out means the import at the
-lake's root; if there is none yet it starts one, with a warning that the lake holds others.
+`mssql_backup_import_status`, `mssql_backup_compare`, `mssql_backup_lake_snapshot` and `mssql_backup_cleanup_old_files`
+among them. A call that leaves it out means the import at the lake's root; if there is none yet `mssql_backup_apply`
+starts one, with a warning that the lake holds others.
 
 DuckLake's own functions take the schema as a path: `CALL lake.set_option('parquet_compression', 'zstd', schema =>
 'crm.dbo', table_name => 'orders')`.
@@ -353,6 +354,35 @@ FROM mssql_backup_import_status('lake');
   columns with their SQL Server types, and the views' T-SQL definitions, which the lake cannot run. Do not change it: a
   lake that lost it is refused rather than loaded again.
 - **Old snapshots** are removed with DuckLake's own functions. `mssql_backup_apply` expires none.
+
+### Comparing the lake with the backup
+
+`mssql_backup_compare` tells whether the lake's tables are what the backup has, and changes nothing:
+
+```sql
+FROM mssql_backup_compare('bk', 'lake') WHERE status <> 'equal';
+FROM mssql_backup_compare('bk', 'lake', tables := ['dbo.orders', 'sales.*']);
+```
+
+Each table is compared at the version it holds, with one row in the result:
+
+| `status` | |
+|---|---|
+| `equal` | the same rows |
+| `differs` | `rows_missing` are the backup's and not in the lake, `rows_changed` have other values, `rows_extra` are only in the lake: the rows `repair` would add, update and delete |
+| `gone` | the lake table was dropped or renamed; `rows_missing` is all the backup has, or `NULL` with the `reason` it could not be read |
+| `columns_differ` | its columns are not the ones the import made; `reason` names them |
+| `not_compared` | `reason` says why: the files of the version it holds are not attached, for one |
+| `not_followed` | the source has the table and the lake does not: it could not be imported, for the `reason` given |
+
+- Every table is read whole, from the backup and from the lake. Give `tables` to compare fewer. A table the source dropped
+  is listed only when you name it, and not while the source has another table of that name.
+- Tables that are `not_followed` can be told only while the files of the newest version the lake holds are attached.
+- Rows kept in `_mssql_deleted_at`, the values of columns the source dropped, the `__history` tables, and a table's sort,
+  partitions and options are not compared: no backup has them.
+- It reads what is committed, not the changes of your own open transaction. The lake may be attached read-only.
+- `equal` is about the rows. If another writer changed a table and changed it back, the next `mssql_backup_apply` still
+  stops at it.
 
 ### A table another writer changed
 

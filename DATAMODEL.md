@@ -2414,6 +2414,8 @@ the caller's transaction. The steps come from `PlanSteps` (`backup_apply_steps`,
   live rows are supposed to be that version's already, so whatever differs is another writer's: a row the source lacks is
   deleted, never archived, and nothing goes to the history. It has no `imports` row; it moves the head row's
   `checked_through`, which is one snapshot for the whole lake, so it must account for every table's foreign writes.
+  `mssql_backup_compare` counts the same differences (`PairRowsSql` pairs the rows for both, `ReadHeld` finds the version)
+  in a transaction it rolls back, so it moves no `checked_through` and works over a lake attached read-only.
 - **The tables that lag and move by the feed go last, by their own P**: a P's recovered state is held only while its tables run.
 
 ```mermaid
