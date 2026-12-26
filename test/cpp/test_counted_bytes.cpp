@@ -148,6 +148,17 @@ int main() {
 		held.reset();
 		CHECK(pool->Held() == 0);
 	}
+	// Dropped by another query's refused listing: gone for who comes next, still there for a listing that has pinned
+	// it.
+	{
+		auto kept = Keep(pool, 4 * MB), other = Keep(pool, 4 * MB);
+		auto pinned = kept->Get();
+		pool->Drop({pinned.get(), other->Get().get()});
+		CHECK(kept->Get() == pinned && !other->Get() && pool->Held() == 4 * MB);
+		CHECK(pool->Trim() && kept->Get() == pinned);  // no longer the pool's to drop
+		pinned.reset();
+		CHECK(!kept->Get() && pool->Held() == 0);
+	}
 	// A percentage follows memory_limit; and under a limit memory_limit still refuses: reserving drops the expired
 	// alone.
 	{

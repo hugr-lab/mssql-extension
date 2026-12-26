@@ -254,13 +254,13 @@ SELECT count(*) FROM metawide.dbo.meta_wide_0;
 ----
 0
 
-# Read one by one until no more fits: the way out still runs.
+# Read one by one until no more fits: the way out still runs. At the edge DuckDB's own operator can be the one refused.
 loop t 1 12
 
 statement maybe
 SELECT count(*) FROM metawide.dbo.meta_wide_{t};
 ----
-Set mssql_catalog_cache_limit
+<REGEX>:.*(Set mssql_catalog_cache_limit|could not allocate block of size).*
 
 endloop
 

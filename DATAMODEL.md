@@ -457,7 +457,9 @@ classDiagram
     it added, nothing that was there before.
   - **A drop is no invalidation.** The table's name, row count, kind and oid stay, so a lookup knows it exists whatever
     the name lists say, `duckdb_tables()` shows the same oid, and the invalidation epoch does not move.
-  - **What a query holds is never dropped** (`MSSQLBindAnchors`; a plan has raw pointers only): it would free nothing and be read again. A
+  - **What a query holds is never evicted** (`MSSQLBindAnchors`; a plan has raw pointers only): it would free nothing and
+    be read again. A refused listing does give up what it added, held by another query or not; who holds a value still
+    reads it through its slot (`Kept::Get`), and a listing that got no slot for a table is not published as complete. A
     listing holds the columns it loaded until QueryEnd -- DuckDB asks for one schema at a time, and each would read the
     whole catalog again --, so it may pass the limit until then; QueryEnd trims.
   - **Lock order: any lock of ours, then the pool's.** The pool destroys what it drops after releasing its own.
