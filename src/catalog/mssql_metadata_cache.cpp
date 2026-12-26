@@ -542,6 +542,23 @@ MSSQLMetadataCache::MSSQLMetadataCache(int64_t ttl_seconds, MSSQLDatetime2Read d
 // Cache Access (with lazy loading) - T016, T017, T018
 //===----------------------------------------------------------------------===//
 
+//! What a node of an unordered_map adds to its pair: the link, the hash and its share of the buckets.
+static constexpr idx_t MAP_NODE_BYTES = 4 * sizeof(void *);
+
+idx_t MSSQLTableMetadata::MemoryBytes() const {
+	// The map's key is the name again.
+	idx_t bytes = sizeof(MSSQLTableMetadata) + sizeof(string) + MAP_NODE_BYTES;
+	bytes += 2 * mssql::HeapBytes(name) + mssql::HeapBytes(server_name);
+	bytes += MSSQLColumnInfo::MemoryBytes(columns) + pk_info.MemoryBytes();
+	return bytes;
+}
+
+void MSSQLMetadataCache::CountLoaded(MSSQLTableMetadata &table) const {
+	if (pool_) {
+		table.counted.Count(pool_, table.MemoryBytes());
+	}
+}
+
 void MSSQLMetadataCache::SetFilter(const MSSQLCatalogFilter *filter) {
 	filter_ = filter;
 }
@@ -712,6 +729,7 @@ bool MSSQLMetadataCache::GetTableMetadata(optional_ptr<ClientContext> context, t
 	table_meta.pk_loaded = true;
 	table_meta.columns_load_state = CacheLoadState::LOADED;
 	table_meta.columns_last_refresh = std::chrono::steady_clock::now();
+	CountLoaded(table_meta);
 
 	CACHE_DEBUG(1, "GetTableMetadata('%s.%s') — loaded %zu columns, PK with %zu column(s)", schema_name.c_str(),
 				table_name.c_str(), table_meta.columns.size(), table_meta.pk_info.columns.size());
@@ -1140,6 +1158,7 @@ void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext>
 			it->second.pk_loaded = true;
 			it->second.columns_load_state = CacheLoadState::LOADED;
 			it->second.columns_last_refresh = now;
+			CountLoaded(it->second);
 			stage.table_count++;
 			++it;
 		}
@@ -1543,7 +1562,9 @@ bool MSSQLMetadataCache::PublishTableMetadata(const string &schema_name, const M
 	if (table_it != tables.end() && IsColumnsFreshLocked(table_it->second)) {
 		return false;
 	}
-	tables[meta.name] = meta;
+	auto &published = tables[meta.name];
+	published = meta;
+	CountLoaded(published);
 	return true;
 }
 
@@ -1676,6 +1697,16 @@ void MSSQLMetadataCache::LoadAllTableNames(optional_ptr<ClientContext> context, 
 		},
 		[&]() { staged.clear(); });
 	table_names_ = std::move(staged);
+	if (pool_) {
+		idx_t bytes = 0;
+		for (const auto &schema : table_names_) {
+			bytes += schema.second.capacity() * sizeof(string);
+			for (const auto &name : schema.second) {
+				bytes += mssql::HeapBytes(name);
+			}
+		}
+		table_names_counted_.Count(pool_, bytes);
+	}
 	table_names_loaded_ = true;
 	table_names_epoch_ = invalidation_epoch_.load();
 	table_names_loaded_at_ = std::chrono::steady_clock::now();

@@ -95,6 +95,8 @@ MSSQLCatalog::MSSQLCatalog(AttachedDatabase &db, const string &context_name,
 	// Create metadata cache with TTL from settings (0 = manual refresh only)
 	int64_t cache_ttl = 0;	// Default: manual refresh only
 	metadata_cache_ = make_uniq<MSSQLMetadataCache>(cache_ttl, startup_.datetime2_read, startup_.geometry_as);
+	counted_pool_ = mssql::CountedPool::Get(db.GetDatabase());
+	metadata_cache_->SetCountedPool(counted_pool_);
 	// Whether sys.columns has graph_type, asked as each metadata query is built: on a connection whose open read the
 	// server's version (lazy validation reads none at ATTACH). The catalog owns the cache.
 	metadata_cache_->SetGraphColumnsSource([this]() { return GetDmlCapabilities().graph_tables; });

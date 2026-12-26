@@ -11,6 +11,7 @@
 #include "catalog/mssql_index_kind.hpp"
 #include "catalog/mssql_primary_key.hpp"
 #include "duckdb/common/optional_ptr.hpp"
+#include "mssql_counted_bytes.hpp"
 #include "tds/tds_connection_pool.hpp"
 
 namespace duckdb {
@@ -107,6 +108,11 @@ struct MSSQLTableMetadata {
 	mssql::RowIdKeyInfo pk_info;
 	bool pk_loaded = false;
 	std::chrono::steady_clock::time_point columns_last_refresh;
+	//! Spec 102 D6: this object's memory, counted in DuckDB's pool while a cache holds it (MemoryBytes, set by the
+	//! cache once the table is loaded). A copy handed out counts nothing.
+	mssql::CountedBytes counted;
+	//! What it keeps, itself included.
+	idx_t MemoryBytes() const;
 
 	// Default constructor
 	MSSQLTableMetadata() : object_type(MSSQLObjectType::TABLE), approx_row_count(0) {}
@@ -325,6 +331,12 @@ public:
 		graph_columns_source_ = std::move(source);
 	}
 
+	//! Spec 102 D6: the instance's count, in which what the cache keeps is counted. Set once, by the catalog that
+	//! owns the cache, before any load; a cache without one (tests) counts nothing.
+	void SetCountedPool(shared_ptr<mssql::CountedPool> pool) {
+		pool_ = std::move(pool);
+	}
+
 	// Spec 084 D1: whether the whole-catalog load may take its row counts from one
 	// pass over sys.dm_db_partition_stats. Off on Fabric / Synapse, where the DMV
 	// and table variables are unverified. Set once at catalog init.
@@ -469,6 +481,9 @@ private:
 	//! PublishTableMetadata (review of #386: three copies of "fresh"). mutex_
 	//! held.
 	bool IsColumnsFreshLocked(const MSSQLTableMetadata &table) const;
+	//! Spec 102 D6: a loaded table counted, wherever it is about to be kept.
+	void CountLoaded(MSSQLTableMetadata &table) const;
+	shared_ptr<mssql::CountedPool> pool_;				  // SetCountedPool; set once at catalog init
 	MSSQLCacheState state_;								  // Current cache state (backward compat)
 	bool row_count_pass_ = true;						  // SetRowCountPass; set once at catalog init
 	bool no_lock_wait_ = false;							  // SetNoLockWait; set once at catalog init
@@ -505,6 +520,7 @@ private:
 	// Issue #412: LoadAllTableNames' answer, valid while invalidation_epoch_ is
 	// table_names_epoch_ (any invalidation ends it) -- guarded by mutex_.
 	unordered_map<string, vector<string>> table_names_;
+	mssql::CountedBytes table_names_counted_;  // spec 102 D6
 	bool table_names_loaded_ = false;
 	uint64_t table_names_epoch_ = 0;
 	std::chrono::steady_clock::time_point table_names_loaded_at_;

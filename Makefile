@@ -711,6 +711,7 @@ test-load-policy:
 # They link against the built extension archive, so `make` (release) first.
 # ---------------------------------------------------------------------------
 STANDALONE_TEST_SOURCES := \
+    test/cpp/test_counted_bytes.cpp \
     test/cpp/test_ddl_translator.cpp \
     test/cpp/test_ctas_type_mapping.cpp \
     test/cpp/test_login_retry.cpp \
