@@ -523,6 +523,16 @@ static bool ReadFilemarkList(const RandomAccess &file, uint64_t at, uint32_t blo
 	return true;
 }
 
+//! Whether `marks` are ascending, at block boundaries below `end`.
+static bool AreFilemarks(const std::vector<uint64_t> &marks, uint32_t block_bytes, uint64_t end) {
+	for (size_t i = 0; i < marks.size(); i++) {
+		if (marks[i] % block_bytes != 0 || marks[i] >= end || (i > 0 && marks[i] <= marks[i - 1])) {
+			return false;
+		}
+	}
+	return true;
+}
+
 std::vector<uint64_t> LocateFilemarkList(const RandomAccess &file, uint32_t block_bytes,
 										 const std::vector<uint64_t> &heads) {
 	const uint64_t size = file.Size();
@@ -532,19 +542,20 @@ std::vector<uint64_t> LocateFilemarkList(const RandomAccess &file, uint32_t bloc
 	const uint64_t last = size - block_bytes;
 	std::vector<uint64_t> marks;
 	bool full = false;
-	if (!ReadFilemarkList(file, last, block_bytes, marks, full)) {
+	if (!ReadFilemarkList(file, last, block_bytes, marks, full) || !AreFilemarks(marks, block_bytes, last)) {
 		return {};
 	}
 	// A full list that does not reach the head: the oldest SFMB it keeps lists the ones before it, back to the head (a
-	// block read per ~250 sets). Each hop must go back by a full list's worth; a list ending short of the head and not
-	// full is no list. The lists are joined once, oldest first.
+	// block read per ~250 sets). Each hop goes back by a full list's worth: its marks are checked as they are read, or
+	// a crafted SFMB that lists itself would be read forever. A list ending short of the head and not full is no list.
+	// The lists are joined once, oldest first.
 	std::vector<std::vector<uint64_t>> lists;
 	lists.push_back(std::move(marks));
 	while (std::find(heads.begin(), heads.end(), lists.back().front()) == heads.end()) {
 		std::vector<uint64_t> earlier;
 		const uint64_t oldest = lists.back().front();
-		if (!full || oldest % block_bytes != 0 || oldest >= last ||
-			!ReadFilemarkList(file, oldest, block_bytes, earlier, full) || earlier.back() >= oldest) {
+		if (!full || !ReadFilemarkList(file, oldest, block_bytes, earlier, full) ||
+			!AreFilemarks(earlier, block_bytes, oldest)) {
 			return {};
 		}
 		lists.push_back(std::move(earlier));
@@ -552,12 +563,6 @@ std::vector<uint64_t> LocateFilemarkList(const RandomAccess &file, uint32_t bloc
 	marks.clear();
 	for (auto list = lists.rbegin(); list != lists.rend(); ++list) {
 		marks.insert(marks.end(), list->begin(), list->end());
-	}
-	// Ascending, at block boundaries below the last block.
-	for (size_t i = 0; i < marks.size(); i++) {
-		if (marks[i] % block_bytes != 0 || marks[i] >= last || (i > 0 && marks[i] <= marks[i - 1])) {
-			return {};
-		}
 	}
 	return marks;
 }

@@ -172,6 +172,9 @@ ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size
 //! not read). Ends at the first header of no kind known (0x21 / 0x23, their encrypted and TDE forms, 0x20 a pad of no
 //! output). Every length is checked against the file and the 64 KB block limit.
 BlockChain WalkChain(const RandomAccess &file, const ContainerFilemarks &marks);
+//! The first block of `chain` that has an output: a pad before it has no layer of its own. False when none of its first
+//! part has.
+bool FirstBlockWithOutput(const RandomAccess &file, const BlockChain &chain, ChainBlock &block);
 
 //! One entry of the seek index after the chain: a block that starts at `logical`, or, `inside` set, the block that
 //! holds it (spec 087 E4c; spec 101 E14).
@@ -211,6 +214,10 @@ using BlockDecoder =
 //! (`header.tde`, E4c) keeps its label at 0x438.
 std::vector<uint8_t> ReadContainerTape(const RandomAccess &file, const BlockDecoder &decoder,
 									   const ContainerKeys &keys = ContainerKeys(), bool tde = false);
+//! That the file has a backup set `position`, asked with no key: its block size from the clear header of the media
+//! label's block, its sets from the filemarks. LocateFilemarks' FormatError when it has not, or lists none past the
+//! first.
+void CheckPositionInClear(const RandomAccess &file, bool tde, uint32_t position);
 //! The output of the first block of the chain `marks` place (one block after their head), decrypted with `keys` and
 //! decoded: where the set's data set starts, its SSET first. What a refresh asks of a container's set read before
 //! (oluies's review of #815, (4)), its chain not located.

@@ -682,6 +682,12 @@ int main() {
 		MemoryAccess short_file("short_list.bak", short_list.data(), short_list.size());
 		Check(LocateMtfSets(short_file, BLOCK, {BLOCK}).empty(),
 			  "a list short of the head that is not full places nothing (the file walked whole instead)");
+		// Crafted: the oldest SFMB the last list keeps is full, its own oldest entry itself: read once, not for ever.
+		Bytes looped = image;
+		const uint64_t own = marks[marks.size() - ROOM];
+		std::memcpy(looped.data() + own + 72 + 8 * (ROOM - 1), &own, 8);
+		MemoryAccess loop_file("looped_list.bak", looped.data(), looped.size());
+		Check(LocateMtfSets(loop_file, BLOCK, {BLOCK}).empty(), "a full list that names its own SFMB places nothing");
 	}
 
 	{

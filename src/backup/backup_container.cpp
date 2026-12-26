@@ -429,6 +429,7 @@ static void WalkPiece(const RandomAccess &file, uint64_t mark, uint32_t block_si
 		if (at == start) {
 			chain.checkpoints.push_back(block);
 		}
+		// Counted only after WalkChain, which counted the first part's: a chain located from its tail keeps 0.
 		chain.block_count += chain.block_count > 0 ? 1 : 0;
 		chain.logical_size += block.output;
 		at += BLOCK_HEADER + block.payload;
@@ -466,6 +467,22 @@ static void WalkPieces(const RandomAccess &file, const ContainerFilemarks &marks
 			}
 		}
 	}
+}
+
+bool FirstBlockWithOutput(const RandomAccess &file, const BlockChain &chain, ChainBlock &block) {
+	const auto &points = chain.checkpoints;
+	if (!points.empty() && points.front().physical == chain.start && points.front().output > 0) {
+		block = points.front();
+		return true;
+	}
+	HeaderWindow headers(file, chain.FirstEnd());
+	for (uint64_t at = chain.start; at < chain.FirstEnd() && headers.Read(at, 0, block);
+		 at += BLOCK_HEADER + block.payload) {
+		if (block.output > 0) {
+			return true;
+		}
+	}
+	return false;
 }
 
 BlockChain WalkChain(const RandomAccess &file, const ContainerFilemarks &marks) {
@@ -674,6 +691,18 @@ std::vector<uint8_t> ReadContainerTape(const RandomAccess &file, const BlockDeco
 		throw FormatError(Where(file, label_at) + ": the media label block does not hold a TAPE block");
 	}
 	return out;
+}
+
+void CheckPositionInClear(const RandomAccess &file, bool tde, uint32_t position) {
+	const uint64_t label_at = tde ? TDE_TAPE_AT : HEADER_TAPE_AT;
+	ChainBlock block;
+	// The label's block outputs one of the backup's blocks (ContainerBlockSize checks the two agree).
+	if (!ReadBlockHeader(file, label_at, 0, block) || block.output < 512 || block.output > MAX_BLOCK ||
+		(block.output & (block.output - 1)) != 0) {
+		throw FormatError(Where(file, label_at) +
+						  ": no block holding the media label where every compressed backup keeps it");
+	}
+	LocateFilemarks(file, block.output, position);
 }
 
 std::vector<uint8_t> ReadChainHead(const RandomAccess &file, const ContainerFilemarks &marks,

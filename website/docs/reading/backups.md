@@ -282,7 +282,8 @@ RSA-OAEP / SHA-256 (`EncryptorType` `CERTIFICATE_OAEP_256`, SQL Server 2025) or 
 2019 and 2022, a TDE database's key too), the latter only under OpenSSL's implicit rejection, so that a crafted
 backup learns nothing from the error. Measured on SQL Server 2017, 2019, 2022 and 2025 (on 2017, not every
 form). A compressed backup of a TDE database made by SQL Server 2017 or 2016 with `MAXTRANSFERSIZE` above 64 KB, a
-container of its own form, is read too (of 2016, one sample). A TDE
+container of its own form, is read too (of 2016, one sample). Every set appended to such a file needs the
+key of its first set, another database's too: the file's media label is encrypted under it. A TDE
 page that carries a checksum is checked against it once decrypted: a page that does not verify (under another
 key, or damaged) is not read, with a WARNING, and the table's other pages are (`fuzzy := 'error'` refuses it);
 a value stored off row on it is NULL, with a WARNING of its own. A page of a database under `PAGE_VERIFY NONE`

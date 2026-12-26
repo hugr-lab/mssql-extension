@@ -255,6 +255,27 @@ int main() {
 			  "a seek index entry that names no block is refused");
 	}
 
+	{
+		// oluies's review of #927: the first block with an output, of a chain that starts with a pad and is too short
+		// for a second checkpoint, walked or located from its tail.
+		const auto padded = Pack(data, 128, {}, 0x3, false, false, {}, {0});
+		MemoryAccess f("pad_first.bak", padded.file.data(), padded.file.size());
+		const auto c = WalkChain(f, LocateFilemarks(f, 4096));
+		ChainBlock first;
+		Check(c.checkpoints.size() == 1 && c.checkpoints.front().output == 0 && FirstBlockWithOutput(f, c, first) &&
+				  first.physical == padded.block_physical[0] && first.output > 0,
+			  "a chain that starts with a pad: its first block with an output is the one after it");
+		Check(FirstBlockWithOutput(file, chain, first) && first.physical == packed.block_physical[0],
+			  "one that starts with none: its first block");
+		const auto ended = Pack(data, 8, {3}, 0x3, false, true, {}, {0});
+		MemoryAccess e("pad_first_tail.bak", ended.file.data(), ended.file.size());
+		BlockChain t;
+		std::vector<SeekEntry> entries;
+		Check(OpenChainFromTail(e, LocateFilemarks(e, 4096), t, entries) && FirstBlockWithOutput(e, t, first) &&
+				  first.physical == ended.block_physical[0],
+			  "and of a chain located from its tail");
+	}
+
 	ContainerStream stream(file, chain, BlockDecoder());
 	{
 		Bytes all(data.size());
