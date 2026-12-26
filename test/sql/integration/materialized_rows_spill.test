@@ -94,9 +94,10 @@ statement ok
 ROLLBACK;
 
 # An UPDATE's rows, held until their number says how they go, spill as well (they do not where DuckDB's optimizer is off:
-# the VALUES path holds them itself).
+# the VALUES path holds them itself). 64 MB, not the reads' 32: at 46 to 50 MB the chunk's buffers do not fit beside
+# what else the statement holds.
 statement ok
-SET memory_limit = '48MB';
+SET memory_limit = '64MB';
 
 statement ok
 SET mssql_dml_pushdown = false;
