@@ -31,7 +31,7 @@ static std::string PageName(uint16_t file, uint32_t page) {
 	return std::to_string(file) + ":" + std::to_string(page);
 }
 
-//! Empty for an added file's page no log backup carries (AddedFiles).
+//! Empty for a page no backup of a log version's path carries, as it should be (MayHoldCopy).
 std::vector<uint8_t> AllocationMap::ReadPage(uint16_t file, uint32_t page, uint8_t type, const char *what) const {
 	std::vector<uint8_t> bytes;
 	if (!MayHoldCopy(file, page)) {
@@ -171,6 +171,66 @@ const AllocationMap::File *AllocationMap::Find(uint16_t file) const {
 		}
 	}
 	return nullptr;
+}
+
+//! The passes of `index` that hold `file` as the backup itself copied it: those of the backup that supplies the file
+//! (spec 101 E12) where another one does, as IsLive asks.
+static const PageIndex &OwnPassesOf(const PageIndex &index, uint16_t file) {
+	const PageIndex *part = index.PartOf(file);
+	return part ? *part : index;
+}
+
+uint64_t AllocationMap::DataEnd(uint16_t file) const {
+	auto f = Find(file);
+	if (!f) {
+		return UINT64_MAX;
+	}
+	{
+		std::lock_guard<std::mutex> guard(lock_);
+		if (f->data_end != 0) {
+			return f->data_end;
+		}
+	}
+	uint64_t end = std::max<uint64_t>(f->size, 1);
+	for (uint32_t interval = static_cast<uint32_t>((end - 1) / GAM_INTERVAL_PAGES);; interval++) {
+		const uint32_t first = interval * GAM_INTERVAL_EXTENTS;
+		for (uint32_t i = GAM_INTERVAL_EXTENTS; i-- > 0;) {
+			if (!GamFree(*f, first + i)) {
+				end = std::max<uint64_t>(end, (static_cast<uint64_t>(first) + i + 1) * PAGES_PER_EXTENT);
+				break;
+			}
+		}
+		PageLocation at;
+		if ((static_cast<uint64_t>(interval) + 2) * GAM_INTERVAL_PAGES > UINT32_MAX ||
+			!OwnPassesOf(index_, file).LocateOwn(file, GamPageOf(interval + 1), at)) {
+			if (end == (static_cast<uint64_t>(interval) + 1) * GAM_INTERVAL_PAGES) {
+				// Full to the interval's last page and no copy of the next one's GAM found: whether the data goes on is
+				// not known, and a page of it is to be missed as an error, not taken for one the log laid out.
+				end = UINT64_MAX;
+			}
+			break;
+		}
+	}
+	std::lock_guard<std::mutex> guard(lock_);
+	const_cast<File *>(f)->data_end = end;
+	return end;
+}
+
+bool AllocationMap::MayHoldCopy(uint16_t file, uint32_t page) const {
+	auto a = added_.find(file);
+	if (a != added_.end()) {
+		return index_.InLogExtents(file, page, a->second);
+	}
+	if (!data_ || page < data_->FileSize(file) || page < data_->DataEnd(file)) {
+		return true;
+	}
+	PageLocation at;
+	return index_.InLogExtents(file, page) || OwnPassesOf(data_->index_, file).LocateOwn(file, page, at);
+}
+
+bool AllocationMap::HoldsPfsOf(uint16_t file, uint32_t page) const {
+	const uint32_t interval = page / PFS_INTERVAL;
+	return MayHoldCopy(file, interval == 0 ? 1 : interval * PFS_INTERVAL);
 }
 
 uint32_t AllocationMap::FileSize(uint16_t file) const {

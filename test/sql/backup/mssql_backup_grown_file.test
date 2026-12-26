@@ -1,0 +1,72 @@
+# name: test/sql/backup/mssql_backup_grown_file.test
+# description: Spec 101 E16: a data file that grows past its first PFS page's 8,088 pages in the log only
+# group: [backup]
+#
+# Review of #928. test/data/backup/grown_file (test/backup/gen/grown_file.sql, SQL Server 2017) lists its versions'
+# changes: no backup before the differential holds the file's page 8088, a PFS page. Versions 4 and 5 refused t_into,
+# loaded past it with minimal logging and changed since; 3 to 5 refused t_fill, whose extent 1011 starts with that
+# page. The oracle lane compares every version with RESTORE. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB'
+
+statement ok
+ATTACH 'test/data/backup/grown_file/gf_*.[bt][ar][kn]' AS g (TYPE mssql_backup, history true, recovery true)
+
+foreach v 2 3 4 5 6 7
+
+query IIII
+SELECT count(*), sum(id), count(*) FILTER (rtrim(v) = 'f'), count(DISTINCT id) FROM g.dbo.t_fill AT (VERSION => {v})
+----
+8100	32809050	8100	8100
+
+query I
+SELECT count(*) FROM g.dbo.t_old AT (VERSION => {v}) WHERE v = 'full ' || id
+----
+1000
+
+endloop
+
+foreach v 3 4 5 6 7
+
+query II
+SELECT count(*), count(*) FILTER (v = CASE WHEN id % 5 = 0 THEN 'log 1 again ' || id ELSE 'log 1 ' || id || repeat('l', id % 200) END)
+FROM g.dbo.t_still AT (VERSION => {v})
+----
+4000	4000
+
+endloop
+
+query III
+SELECT (SELECT count(*) FROM g.dbo.t_into AT (VERSION => 3)),
+	(SELECT count(*) FROM g.dbo.t_into AT (VERSION => 4)),
+	(SELECT count(*) FROM g.dbo.t_into AT (VERSION => 4) WHERE v = 'log 3 ' || id || repeat('i', 300) AND id % 9 = 0)
+----
+4000	3000	333
+
+# The version after the TABLOCK DELETE and the differential, which carries the pages itself, hold the same rows.
+query II
+SELECT (SELECT count(*) FROM g.dbo.t_into AT (VERSION => 5)),
+	(SELECT count(*) FROM ((FROM g.dbo.t_into AT (VERSION => 5) EXCEPT ALL FROM g.dbo.t_into AT (VERSION => 6)) UNION ALL
+		(FROM g.dbo.t_into AT (VERSION => 6) EXCEPT ALL FROM g.dbo.t_into AT (VERSION => 5))))
+----
+2250	0
+
+query I
+SELECT count(*) FROM g.dbo.t_into AT (VERSION => 7) WHERE v = 'log 5 ' || id
+----
+750
+
+# The changes of the load and after it.
+query II
+SELECT change_type, count(*) FROM mssql_backup_table_changes('test/data/backup/grown_file/gf_*.[bt][ar][kn]', 'dbo', 't_into',
+	start_version := 4, end_version := 5, recovery := true) GROUP BY ALL ORDER BY ALL
+----
+delete	750
+
+query I
+SELECT count(*) FILTER (NOT decodable) FROM mssql_backup_tables('test/data/backup/grown_file/gf_*.[bt][ar][kn]', version := 5, recovery := true)
+----
+0
