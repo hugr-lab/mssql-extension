@@ -9,17 +9,26 @@
 #                                   app stopped; AKS and Service Fabric deleted
 #   lab.sh down    <component...>   delete them; `down all` every component, `down base` the base too
 #   lab.sh status                   what exists, its state, this month's spend against the budget
-#   lab.sh artifacts <run-id> [linux|windows]   a CI run's extension and DuckDB CLI into ./artifacts/<os>
+#   lab.sh check                    whether this machine and your account have what the rest needs, one line each
+#   lab.sh artifacts <run-id | pr <N>> [linux|windows]   the extension and the DuckDB CLI a CI run built, or the
+#                                   newest run of a pull request that has them, into ./artifacts/<os>
 #   lab.sh run     <component> [--extension F] [--cli F] [--sql F]
 #                                   probe.sh / probe.ps1 on the platform: its identity variables, its endpoint's
 #                                   answers (no token text) and -- given the extension and the CLI, by default
 #                                   ./artifacts/<os> -- an ATTACH with that token; the report printed and kept in
 #                                   the storage account's `results` container. --sql: a file of your own instead of the
 #                                   ATTACH ({EXTENSION}, {SQL_SERVER}, {SQL_DATABASE} replaced): spec 096's providers
+#                                   --stop: the VM (or what the component is) stopped once the report is in
+#   lab.sh matrix  <vm|vm-windows> [run's options]   `run` under each VM_IDENTITY, then a table of the answers
+#   lab.sh reports [component]      the reports kept, newest last; `lab.sh report <name>` prints one
 #   lab.sh sql     "<T-SQL>"        run a statement on the lab database as yourself (a member of the SQL admin group)
-#   lab.sh grant   <principal>      a database user for an identity: CREATE USER ... FROM EXTERNAL PROVIDER
+#   lab.sh grant   <principal> [new]  a database user for an identity: CREATE USER ... FROM EXTERNAL PROVIDER; `new`
+#                                   drops the user first (the identity was made again under its old name)
 #
-# Components: vm, arc, containerapp, aks, appservice, functions, functions-windows, ml, servicefabric, cloudshell
+# VM_IDENTITY (run vm, run vm-windows): the identities the VM has for this run (measurement M2) -- `all` (the default:
+# its system-assigned one and the lab's two), `user` (the two), `user1` (one), `none`. The next run sets its own.
+#
+# Components: vm, vm-windows, arc, containerapp, aks, appservice, functions, functions-windows, ml, servicefabric, cloudshell
 # (`all` = every one). cloudshell creates nothing: `run cloudshell` prints what to paste into your Cloud Shell.
 #
 # Configuration: lab.env beside this script (not committed; lab.env.example lists every key). Needs az (logged in, Owner
@@ -42,13 +51,14 @@ LAB_APPSERVICE_LOCATION="${LAB_APPSERVICE_LOCATION:-swedencentral}"
 LAB_PREFIX="${LAB_PREFIX:-mssql096}"
 LAB_SQL_ADMIN_GROUP="${LAB_SQL_ADMIN_GROUP:-mssql-096-sql-admins}"
 LAB_VM_SIZE="${LAB_VM_SIZE:-Standard_F1als_v7}"
+LAB_WINVM_SIZE="${LAB_WINVM_SIZE:-Standard_D2als_v7}"
 LAB_AKS_NODE_SIZE="${LAB_AKS_NODE_SIZE:-Standard_D2als_v7}"
 LAB_APPSERVICE_SKU="${LAB_APPSERVICE_SKU:-F1}"
 LAB_ML_SIZE="${LAB_ML_SIZE:-Standard_DS2_v2}"
 LAB_SF_VM_SIZE="${LAB_SF_VM_SIZE:-Standard_D2als_v7}"
 LAB_DUCKDB="${LAB_DUCKDB:-${ROOT}/build/release/duckdb}"
 LAB_RUN_TIMEOUT="${LAB_RUN_TIMEOUT:-900}"
-ALL_COMPONENTS="vm arc containerapp aks appservice functions functions-windows ml servicefabric cloudshell"
+ALL_COMPONENTS="vm vm-windows arc containerapp aks appservice functions functions-windows ml servicefabric cloudshell"
 
 log() { printf '>> %s\n' "$*" >&2; }
 SQL_TMP=""
@@ -56,6 +66,7 @@ SQL_TMP=""
 # ends normally; when it does not (Ctrl-C, an error), they are removed on the way out (issue #791).
 RUN_APP=""
 RUN_UPLOADS=""
+RUN_STOP="" # `run --stop`, `matrix`: the component to stop on the way out, however the run ended
 RUN_FILES="" # a function app run's request files: the function key's header among them
 PROBE_SETTING_NAMES="PROBE_PLATFORM PROBE_URL RESULT_URL SQL_SERVER SQL_DATABASE UAMI_CLIENT_ID EXT_URL CLI_URL SQL_URL"
 cleanup() {
@@ -67,6 +78,11 @@ cleanup() {
 	fi
 	if [ -n "${RUN_UPLOADS}" ]; then
 		az storage blob delete-batch -s artifacts --pattern "${RUN_UPLOADS}/*" -o none >/dev/null 2>&1 || true
+	fi
+	if [ -n "${RUN_STOP}" ]; then
+		log "stopping ${RUN_STOP}"
+		"$(fn "${RUN_STOP}" stop)" || log "${RUN_STOP} was NOT stopped: lab.sh stop ${RUN_STOP}"
+		client_rules_down
 	fi
 }
 trap cleanup EXIT
@@ -90,10 +106,12 @@ SUFFIX="$(printf '%s' "${SUB_ID}${LAB_RG}" | shasum | cut -c1-6)"
 # Names: one place.
 ST="$(printf '%sst%s' "${LAB_PREFIX}" "${SUFFIX}" | tr -cd 'a-z0-9' | cut -c1-24)"
 UAMI="${LAB_PREFIX}-uami"
+UAMI2="${LAB_PREFIX}-uami2" # a VM's second one: a request that names none is then ambiguous (M2)
 SQLSRV="${LAB_PREFIX}-sql-$(printf '%s' "${SUFFIX}${LAB_SQL_LOCATION}" | shasum | cut -c1-6)" # by region: a refused create keeps its name a while
 SQLDB="lab"
 VNET="${LAB_PREFIX}-vnet"
 VM="${LAB_PREFIX}-vm"
+WINVM="${LAB_PREFIX}-winvm"
 ARCVM="${LAB_PREFIX}-arcvm"
 ARC="${LAB_PREFIX}-arc"
 CAE="${LAB_PREFIX}-cae"
@@ -119,9 +137,9 @@ storage_env() {
 	AZURE_STORAGE_KEY="$(storage_key)"
 	export AZURE_STORAGE_KEY
 }
-uami_id() { az identity show -g "${LAB_RG}" -n "${UAMI}" --query id -o tsv; }
-uami_client() { az identity show -g "${LAB_RG}" -n "${UAMI}" --query clientId -o tsv; }
-uami_principal() { az identity show -g "${LAB_RG}" -n "${UAMI}" --query principalId -o tsv; }
+uami_id() { az identity show -g "${LAB_RG}" -n "${1:-${UAMI}}" --query id -o tsv; }
+uami_client() { az identity show -g "${LAB_RG}" -n "${1:-${UAMI}}" --query clientId -o tsv; }
+uami_principal() { az identity show -g "${LAB_RG}" -n "${1:-${UAMI}}" --query principalId -o tsv; }
 
 base_up() {
 	az group show -n "${LAB_RG}" >/dev/null 2>&1 || die "resource group ${LAB_RG} does not exist (the owner makes it)"
@@ -134,10 +152,14 @@ base_up() {
 	for c in artifacts results; do
 		quiet az storage container create -n "${c}"
 	done
-	if ! exists "$(rid Microsoft.ManagedIdentity/userAssignedIdentities/${UAMI})"; then
-		log "user-assigned identity ${UAMI}"
-		quiet az identity create -g "${LAB_RG}" -n "${UAMI}" -l "${LAB_LOCATION}" --tags $(tags base)
-	fi
+	local uami new_uami="" new_uami2=""
+	for uami in "${UAMI}" "${UAMI2}"; do
+		if ! exists "$(rid Microsoft.ManagedIdentity/userAssignedIdentities/${uami})"; then
+			log "user-assigned identity ${uami}"
+			quiet az identity create -g "${LAB_RG}" -n "${uami}" -l "${LAB_LOCATION}" --tags $(tags base)
+			if [ "${uami}" = "${UAMI}" ]; then new_uami=new; else new_uami2=new; fi
+		fi
+	done
 	if ! exists "$(rid Microsoft.Sql/servers/${SQLSRV})"; then
 		local group
 		group="$(az ad group list --display-name "${LAB_SQL_ADMIN_GROUP}" --query '[0].id' -o tsv)"
@@ -154,14 +176,16 @@ base_up() {
 			--family Gen5 --capacity 1 --auto-pause-delay 60 --backup-storage-redundancy Local \
 			--use-free-limit true --free-limit-exhaustion-behavior AutoPause --tags $(tags base)
 	fi
-	grant "${UAMI}"
+	grant "${UAMI}" "${new_uami}" "$(uami_principal)"
+	grant "${UAMI2}" "${new_uami2}" "$(uami_principal "${UAMI2}")"
 }
 
 base_down() {
-	log "deleting the base: ${SQLSRV}, ${ST}, ${UAMI}"
+	log "deleting the base: ${SQLSRV}, ${ST}, ${UAMI}, ${UAMI2}"
 	az sql server delete -g "${LAB_RG}" -n "${SQLSRV}" --yes 2>/dev/null || true
 	az storage account delete -g "${LAB_RG}" -n "${ST}" --yes 2>/dev/null || true
 	az identity delete -g "${LAB_RG}" -n "${UAMI}" 2>/dev/null || true
+	az identity delete -g "${LAB_RG}" -n "${UAMI2}" 2>/dev/null || true
 	az network vnet delete -g "${LAB_RG}" -n "${VNET}" 2>/dev/null || true
 }
 
@@ -228,20 +252,27 @@ sql() {
 }
 
 # A database user for an identity (its display name: the resource's name for a system-assigned one).
+# The user holds the identity's own id, so one kept from a deleted resource of the same name is another principal's and
+# the new one's login fails: `new`, passed when the identity was just made, drops it first.
 grant() {
-	local p="$1"
-	log "database user for ${p}"
+	# $3, where the caller knows it: the principal's object id. A name alone can still find the deleted principal that
+	# had it (or both, 33131) while the directory catches up.
+	local p="$1" drop="" by_id=""
+	log "database user for ${p}${2:+ (made again)}"
 	local q="'" try err
+	[ -z "${2:-}" ] || drop="DROP USER IF EXISTS [${p}]; "
+	[ -z "${3:-}" ] || by_id=" WITH OBJECT_ID = '$3'"
 	err="$(mktemp)" # set here: an assignment inside the subshell's redirection did not reach this shell
 	# A new identity reaches Entra ID's directory a while after its resource (error 33130 until then).
 	for try in 1 2 3 4 5 6; do
-		if (sql "IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'${p//${q}/${q}${q}}') CREATE USER [${p}] FROM EXTERNAL PROVIDER; ALTER ROLE db_datareader ADD MEMBER [${p}];") 2>"${err}"; then
+		if (sql "${drop}IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'${p//${q}/${q}${q}}') CREATE USER [${p}] FROM EXTERNAL PROVIDER${by_id}; ALTER ROLE db_datareader ADD MEMBER [${p}];") 2>"${err}"; then
 			rm -f "${err}"
 			return 0
 		fi
-		grep -q -E '33130|40613' "${err}" || {
+		grep -q -E '33130|33131|40613' "${err}" || {
 			cat "${err}" >&2
 			rm -f "${err}"
+			log "no database user for ${p}: once the cause is gone, lab.sh grant ${p}${2:+ new}"
 			exit 1
 		}
 		log "${p} not in the directory yet, or the database resuming; again in 30 s (${try}/6)"
@@ -249,11 +280,13 @@ grant() {
 	done
 	cat "${err}" >&2
 	rm -f "${err}"
+	log "no database user for ${p}: once the cause is gone, lab.sh grant ${p}${2:+ new}"
 	exit 1
 }
 
 # ------------------------------------------------------------------ components
 vm_up() {
+	local new=""
 	ensure_vnet
 	if ! exists "$(rid Microsoft.Compute/virtualMachines/${VM})"; then
 		log "VM ${VM}: system-assigned and ${UAMI}"
@@ -261,8 +294,9 @@ vm_up() {
 			--vnet-name "${VNET}" --subnet default --public-ip-address "" --nsg "" --admin-username labuser \
 			--ssh-key-values "$(throwaway_key)" --assign-identity '[system]' "$(uami_id)" --storage-sku StandardSSD_LRS \
 			--tags $(tags vm)
+		new=new
 	fi
-	grant "${VM}"
+	grant "${VM}" "${new}" "$(vm_principal "${VM}")"
 }
 vm_start() { quiet az vm start -g "${LAB_RG}" -n "${VM}"; }
 vm_stop() { quiet az vm deallocate -g "${LAB_RG}" -n "${VM}"; }
@@ -270,7 +304,79 @@ vm_down() {
 	az vm delete -g "${LAB_RG}" -n "${VM}" --yes 2>/dev/null || true
 	delete_leftovers "${VM}"
 }
-vm_run() { run_command_vm "${VM}" vm; }
+vm_run() {
+	vm_identities "${VM}"
+	run_command_vm "${VM}" vm
+}
+
+# Windows Server Core on a small disk, for the extension's Windows build with an identity's token (#656) and probe.ps1
+# at the metadata service. The administrator's password is random and kept nowhere: run-command needs none.
+vm_windows_up() {
+	local new=""
+	ensure_vnet
+	if ! exists "$(rid Microsoft.Compute/virtualMachines/${WINVM})"; then
+		log "VM ${WINVM} (Windows Server 2022): system-assigned and ${UAMI}"
+		quiet az vm create -g "${LAB_RG}" -n "${WINVM}" -l "${LAB_LOCATION}" --size "${LAB_WINVM_SIZE}" \
+			--image MicrosoftWindowsServer:WindowsServer:2022-datacenter-azure-edition-core-smalldisk:latest \
+			--computer-name labwin --vnet-name "${VNET}" --subnet default --public-ip-address "" --nsg "" \
+			--admin-username labuser --admin-password "Aa1-$(openssl rand -hex 24)" \
+			--assign-identity '[system]' "$(uami_id)" --storage-sku StandardSSD_LRS --tags $(tags vm-windows)
+		new=new
+	fi
+	grant "${WINVM}" "${new}" "$(vm_principal "${WINVM}")"
+}
+vm_windows_start() { quiet az vm start -g "${LAB_RG}" -n "${WINVM}"; }
+vm_windows_stop() { quiet az vm deallocate -g "${LAB_RG}" -n "${WINVM}"; }
+vm_windows_down() {
+	az vm delete -g "${LAB_RG}" -n "${WINVM}" --yes 2>/dev/null || true
+	delete_leftovers "${WINVM}"
+}
+vm_windows_run() {
+	vm_identities "${WINVM}"
+	vm_power_on "${WINVM}"
+	log "probe on ${WINVM} through run-command"
+	local script
+	script="$(probe_exports vm-windows | sed -e 's/^\([^=]*\)=\(.*\)$/$env:\1 = "\2"/' | tr '"' "'")
+\$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+Invoke-WebRequest -UseBasicParsing -Uri \$env:PROBE_URL -OutFile C:\\Windows\\Temp\\probe.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\Windows\\Temp\\probe.ps1"
+	az vm run-command invoke -g "${LAB_RG}" -n "${WINVM}" --command-id RunPowerShellScript --scripts "${script}" \
+		--query 'value[].message' -o tsv | tail -5 >&2 || true
+}
+
+# The identities a VM has for a run (VM_IDENTITY, M2). What is there already is left alone; a system-assigned identity
+# put back is a new principal, so its database user is made again.
+vm_principal() { az vm show -g "${LAB_RG}" -n "$1" --query identity.principalId -o tsv; }
+vm_identities() { # $1 = VM
+	local want="${VM_IDENTITY:-all}" sys=no one=no two=no type have id1 id2 add=() del=()
+	case "${want}" in
+	all) sys=yes one=yes two=yes ;;
+	user) one=yes two=yes ;;
+	user1) one=yes ;;
+	none) ;;
+	*) die "VM_IDENTITY is all, user, user1 or none" ;;
+	esac
+	id1="$(uami_id)"
+	id2="$(uami_id "${UAMI2}")" || die "no ${UAMI2}: lab.sh up makes it"
+	type="$(az vm show -g "${LAB_RG}" -n "$1" --query identity.type -o tsv)"
+	have="$(az vm show -g "${LAB_RG}" -n "$1" --query 'keys(identity.userAssignedIdentities || `{}`)' -o tsv | tr 'A-Z' 'a-z')"
+	local has_sys=no has
+	case "${type}" in *SystemAssigned*) has_sys=yes ;; esac
+	[ "${sys}" = "${has_sys}" ] || if [ "${sys}" = yes ]; then add+=('[system]'); else del+=('[system]'); fi
+	local id need_it
+	for id in "${id1}" "${id2}"; do
+		need_it="${one}"
+		[ "${id}" = "${id1}" ] || need_it="${two}"
+		has=no
+		printf '%s\n' "${have}" | grep -qxF "$(printf '%s' "${id}" | tr 'A-Z' 'a-z')" && has=yes
+		[ "${need_it}" = "${has}" ] || if [ "${need_it}" = yes ]; then add+=("${id}"); else del+=("${id}"); fi
+	done
+	log "identities of $1 for this run: ${want}"
+	[ "${#add[@]}" -eq 0 ] || quiet az vm identity assign -g "${LAB_RG}" -n "$1" --identities "${add[@]}"
+	[ "${#del[@]}" -eq 0 ] || quiet az vm identity remove -g "${LAB_RG}" -n "$1" --identities "${del[@]}"
+	if [ "${sys}" = yes ] && [ "${has_sys}" = no ]; then grant "$1" new "$(vm_principal "$1")"; fi
+}
 
 run_command_vm() { # $1 = VM, $2 = platform
 	vm_power_on "$1"
@@ -299,6 +405,7 @@ delete_leftovers() {
 # taken from the instance metadata service first), then that service is blocked, so the agent takes the machine for one
 # outside Azure and the probe sees Arc's endpoint alone.
 arc_up() {
+	local new=""
 	ensure_vnet
 	if ! exists "$(rid Microsoft.Compute/virtualMachines/${ARCVM})"; then
 		log "VM ${ARCVM} for Arc"
@@ -338,8 +445,9 @@ azcmagent connect --resource-group '${LAB_RG}' --tenant-id '${TENANT_ID}' --loca
   --subscription-id '${SUB_ID}' --resource-name '${ARC}' --cloud AzureCloud --access-token \"\$TOKEN\" --tags 'purpose=mssql-extension-spec-096-lab,component=arc'
 azcmagent show | head -20
 " | tail -20 >&2
+		new=new
 	fi
-	grant "${ARC}"
+	grant "${ARC}" "${new}"
 }
 arc_start() { quiet az vm start -g "${LAB_RG}" -n "${ARCVM}"; }
 arc_stop() { quiet az vm deallocate -g "${LAB_RG}" -n "${ARCVM}"; }
@@ -360,6 +468,7 @@ arc_down() {
 arc_run() { run_command_vm "${ARCVM}" arc; }
 
 containerapp_up() {
+	local new=""
 	if ! exists "$(rid Microsoft.App/managedEnvironments/${CAE})"; then
 		log "Container Apps environment ${CAE} (consumption, no logs)"
 		quiet az containerapp env create -g "${LAB_RG}" -n "${CAE}" -l "${LAB_LOCATION}" --logs-destination none --tags $(tags containerapp)
@@ -397,8 +506,9 @@ tags:
   component: containerapp
 EOF
 		quiet az containerapp job create -g "${LAB_RG}" -n "${CAJOB}" --yaml "${yaml}"
+		new=new
 	fi
-	grant "${CAJOB}"
+	grant "${CAJOB}" "${new}"
 }
 containerapp_start() { :; }
 containerapp_stop() { :; } # a manual job costs nothing between its executions
@@ -410,7 +520,7 @@ containerapp_run() {
 	log "probe as a Container Apps job execution (its environment set first)"
 	local args=()
 	while IFS= read -r line; do args+=("${line}"); done < <(probe_exports containerapp)
-	quiet az containerapp job update -g "${LAB_RG}" -n "${CAJOB}" --container-name probe --set-env-vars "${args[@]}"
+	quiet az containerapp job update -g "${LAB_RG}" -n "${CAJOB}" --container-name probe --replace-env-vars "${args[@]}"
 	quiet az containerapp job start -g "${LAB_RG}" -n "${CAJOB}"
 }
 
@@ -475,6 +585,7 @@ EOF
 }
 
 appservice_up() {
+	local new=""
 	if ! exists "$(rid Microsoft.Web/serverFarms/${PLAN_LINUX})"; then
 		log "App Service plan ${PLAN_LINUX} (Linux, ${LAB_APPSERVICE_SKU})"
 		quiet az appservice plan create -g "${LAB_RG}" -n "${PLAN_LINUX}" -l "${LAB_APPSERVICE_LOCATION}" --is-linux --sku "${LAB_APPSERVICE_SKU}" --tags $(tags appservice)
@@ -483,11 +594,12 @@ appservice_up() {
 		log "web app ${WEB}: system-assigned and ${UAMI}; its startup runs the probe"
 		quiet az webapp create -g "${LAB_RG}" -p "${PLAN_LINUX}" -n "${WEB}" --runtime "PYTHON:3.12" \
 			--assign-identity '[system]' "$(uami_id)" --tags $(tags appservice)
+		new=new
 	fi
 	quiet az webapp config set -g "${LAB_RG}" -n "${WEB}" \
 		--startup-file 'bash -c "if [ -n \"$PROBE_URL\" ]; then curl -fsSL \"$PROBE_URL\" -o /tmp/probe.sh && bash /tmp/probe.sh; fi; exec python -m http.server 8000"'
 	quiet az webapp config appsettings set -g "${LAB_RG}" -n "${WEB}" --settings WEBSITES_PORT=8000 SCM_DO_BUILD_DURING_DEPLOYMENT=false
-	grant "${WEB}"
+	grant "${WEB}" "${new}"
 }
 appservice_start() { quiet az webapp start -g "${LAB_RG}" -n "${WEB}"; }
 appservice_stop() { quiet az webapp stop -g "${LAB_RG}" -n "${WEB}"; }
@@ -499,6 +611,9 @@ appservice_run() {
 	log "probe in ${WEB}'s startup (settings changed: the app restarts)"
 	local args=()
 	while IFS= read -r line; do args+=("${line}"); done < <(probe_exports appservice)
+	# What an earlier run left (a SQL file, a build) is not this run's.
+	# shellcheck disable=SC2086
+	quiet az webapp config appsettings delete -g "${LAB_RG}" -n "${WEB}" --setting-names ${PROBE_SETTING_NAMES}
 	quiet az webapp config appsettings set -g "${LAB_RG}" -n "${WEB}" --settings "${args[@]}"
 	quiet az webapp start -g "${LAB_RG}" -n "${WEB}"
 	sleep 20
@@ -508,6 +623,7 @@ appservice_run() {
 functions_up() { function_app_up "${FNLIN}" linux; }
 functions_windows_up() { function_app_up "${FNWIN}" windows; }
 function_app_up() { # $1 = name, $2 = linux | windows
+	local new=""
 	if ! exists "$(rid Microsoft.Web/sites/$1)"; then
 		log "function app $1 (${2}): system-assigned and ${UAMI}"
 		# --disable-app-insights: else az makes an Application Insights here and a Log Analytics workspace in
@@ -519,6 +635,7 @@ function_app_up() { # $1 = name, $2 = linux | windows
 			quiet az functionapp create -g "${LAB_RG}" -n "$1" --storage-account "${ST}" --consumption-plan-location "${LAB_APPSERVICE_LOCATION}" \
 				--os-type Windows --runtime powershell --runtime-version 7.6 --functions-version 4 --disable-app-insights true --tags $(tags functions-windows)
 		fi
+		new=new
 	fi
 	quiet az functionapp identity assign -g "${LAB_RG}" -n "$1" --identities '[system]' "$(uami_id)"
 	# The probe's own URL is checked against the lab's storage account too; the run's values come with lab.sh run.
@@ -533,7 +650,7 @@ function_app_up() { # $1 = name, $2 = linux | windows
 			quiet az functionapp deployment source config-zip -g "${LAB_RG}" -n "$1" --src "${zip}"
 		fi
 	fi
-	grant "$1"
+	grant "$1" "${new}"
 }
 functions_start() { :; }
 functions_stop() { :; } # consumption: nothing between calls
@@ -595,6 +712,7 @@ function_app_run() { # $1 = name, $2 = platform
 }
 
 ml_up() {
+	local new_cluster="" new_instance=""
 	az extension show -n ml >/dev/null 2>&1 || az extension add -n ml -y >/dev/null
 	if ! az ml workspace show -g "${LAB_RG}" -n "${MLW}" >/dev/null 2>&1; then
 		log "Azure ML workspace ${MLW} (it makes its own storage, key vault and insights)"
@@ -605,14 +723,16 @@ ml_up() {
 		quiet az ml compute create -g "${LAB_RG}" -w "${MLW}" -n "${MLCLUSTER}" --type AmlCompute --size "${LAB_ML_SIZE}" \
 			--min-instances 0 --max-instances 1 --idle-time-before-scale-down 120 \
 			--identity-type SystemAssigned,UserAssigned --user-assigned-identities "$(uami_id)"
+		new_cluster=new
 	fi
-	grant "${MLW}/computes/${MLCLUSTER}"
+	grant "${MLW}/computes/${MLCLUSTER}" "${new_cluster}"
 	if ! az ml compute show -g "${LAB_RG}" -w "${MLW}" -n "${MLCI}" >/dev/null 2>&1; then
 		log "compute instance ${MLCI}: system-assigned and ${UAMI} (stopped once made)"
 		quiet az ml compute create -g "${LAB_RG}" -w "${MLW}" -n "${MLCI}" --type ComputeInstance --size "${LAB_ML_SIZE}" \
 			--identity-type SystemAssigned,UserAssigned --user-assigned-identities "$(uami_id)"
+		new_instance=new
 	fi
-	grant "${MLW}/computes/${MLCI}"
+	grant "${MLW}/computes/${MLCI}" "${new_instance}"
 }
 # A stopped compute instance still bills its disk, public address and load balancer (Microsoft): `stop` deletes it,
 # `start` makes it again (~5 min). The cluster at 0 nodes costs nothing.
@@ -719,7 +839,7 @@ cloudshell_run() {
 # ------------------------------------------------------------------ the probe's inputs
 # Uploaded once per run: the probe scripts, and the extension and the CLI when given; read through SAS URLs that last
 # two hours. One result blob per run, written by the probe.
-RUN_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+RUN_STAMP="$(date -u +%Y%m%dT%H%M%SZ)-$$" # the process too: two runs of one second (two people) share no uploads
 sas() { # $1 = container, $2 = blob, $3 = permissions
 	az storage blob generate-sas -c "$1" -n "$2" --permissions "$3" \
 		--expiry "$(date -u -v+2H +%Y-%m-%dT%H:%MZ 2>/dev/null || date -u -d '+2 hours' +%Y-%m-%dT%H:%MZ)" --https-only --full-uri -o tsv
@@ -753,7 +873,7 @@ prepare_run() { # $1 = component; sets PROBE_* for probe_exports
 	[ "$1" = cloudshell ] || wake_db
 	storage_env
 	local os=linux script=probe.sh
-	case "$1" in functions-windows | servicefabric) os=windows script=probe.ps1 ;; esac
+	case "$1" in vm-windows | functions-windows | servicefabric) os=windows script=probe.ps1 ;; esac
 	RUN_UPLOADS="${RUN_STAMP}"
 	upload "${HERE}/${script}" "${RUN_STAMP}/${script}"
 	PROBE_URL="$(sas artifacts "${RUN_STAMP}/${script}" r)"
@@ -765,19 +885,28 @@ prepare_run() { # $1 = component; sets PROBE_* for probe_exports
 	if [ -f "${ext}" ] && [ -f "${cli}" ]; then
 		upload "${ext}" "${RUN_STAMP}/mssql.duckdb_extension"
 		upload "${cli}" "${RUN_STAMP}/duckdb-cli"
+		log "the build: $([ -z "${OPT_EXTENSION}" ] && cat "$(dirname "${ext}")/build.txt" 2>/dev/null || echo "${ext}")"
 		EXT_URL="$(sas artifacts "${RUN_STAMP}/mssql.duckdb_extension" r)"
 		CLI_URL="$(sas artifacts "${RUN_STAMP}/duckdb-cli" r)"
 	else
 		log "no ${os} extension and CLI (lab.sh artifacts <run-id> ${os}, or --extension / --cli): the endpoints alone"
 	fi
 	if [ -n "${OPT_SQL:-}" ]; then
-		upload "${OPT_SQL}" "${RUN_STAMP}/probe.sql"
+		# The lab's names filled in here, for every component alike; {EXTENSION} is the machine's to fill.
+		local filled
+		filled="$(mktemp)"
+		sed -e "s#{SQL_SERVER}#${SQLSRV}.database.windows.net#g" -e "s#{SQL_DATABASE}#${SQLDB}#g" -e "s#{UAMI_CLIENT_ID}#$(uami_client)#g" \
+			-e "s#{UAMI_OBJECT_ID}#$(uami_principal)#g" -e "s#{UAMI_RESOURCE_ID}#$(uami_id)#g" "${OPT_SQL}" >"${filled}"
+		upload "${filled}" "${RUN_STAMP}/probe.sql"
+		rm -f "${filled}"
 		SQL_URL="$(sas artifacts "${RUN_STAMP}/probe.sql" r)"
 	fi
 }
 probe_exports() { # $1 = platform: KEY=value lines
 	printf '%s\n' "PROBE_PLATFORM=$1" "PROBE_URL=${PROBE_URL}" "RESULT_URL=${RESULT_URL}" \
 		"SQL_SERVER=${SQLSRV}.database.windows.net" "SQL_DATABASE=${SQLDB}" "UAMI_CLIENT_ID=$(uami_client)"
+	# The metadata service's other two names of an identity: for a VM alone (Service Fabric's manifest declares its list).
+	case "$1" in vm | vm-windows) printf '%s\n' "UAMI_OBJECT_ID=$(uami_principal)" "UAMI_RESOURCE_ID=$(uami_id)" ;; esac
 	[ -n "${EXT_URL}" ] && printf '%s\n' "EXT_URL=${EXT_URL}" "CLI_URL=${CLI_URL}"
 	[ -n "${SQL_URL}" ] && printf '%s\n' "SQL_URL=${SQL_URL}"
 	return 0
@@ -815,7 +944,7 @@ wait_result() {
 status() {
 	log "resource group ${LAB_RG}"
 	az resource list -g "${LAB_RG}" --query "[].{name:name, type:type}" -o table
-	for v in "${VM}" "${ARCVM}"; do
+	for v in "${VM}" "${WINVM}" "${ARCVM}"; do
 		az vm get-instance-view -g "${LAB_RG}" -n "${v}" --query "{vm:name, power:instanceView.statuses[1].displayStatus}" -o tsv 2>/dev/null || true
 	done
 	az aks show -g "${LAB_RG}" -n "${AKS}" --query "{aks:name, power:powerState.code}" -o tsv 2>/dev/null || true
@@ -825,20 +954,112 @@ status() {
 	az rest --method get --url "https://management.azure.com/subscriptions/${SUB_ID}/resourceGroups/${LAB_RG}/providers/Microsoft.Consumption/budgets?api-version=2023-05-01" \
 		--query "value[].{budget:name, amount:properties.amount, spent:properties.currentSpend.amount, unit:properties.currentSpend.unit}" -o tsv 2>/dev/null || true
 }
-artifacts() { # $1 = a CI run's id, $2 = linux | windows
+# The newest CI run of a pull request that built $2 (artifacts expire); its commit compared with the PR's head.
+pr_run() { # $1 = PR, $2 = the extension's artifact name; prints the run's id
+	local branch head id sha
+	read -r branch head < <(gh pr view "$1" -R hugr-lab/mssql-extension --json headRefName,headRefOid -q '.headRefName+" "+.headRefOid')
+	[ -n "${branch:-}" ] || die "no PR $1"
+	while read -r id sha; do
+		[ -n "$(gh api "repos/hugr-lab/mssql-extension/actions/runs/${id}/artifacts?per_page=100" -q ".artifacts[] | select(.name == \"$2\" and (.expired | not)) | .id")" ] || continue
+		log "PR $1: run ${id}, commit ${sha:0:8}"
+		[ "${sha}" = "${head}" ] || log "NOTE: that is not the PR's head ${head:0:8}: its build is not there (running, failed, or not started)"
+		echo "${id}"
+		return 0
+	done < <(gh run list -R hugr-lab/mssql-extension --workflow CI --branch "${branch}" --limit 30 --json databaseId,headSha -q '.[] | "\(.databaseId) \(.headSha)"')
+}
+artifacts() { # $1 = a CI run's id, or pr and its number; then linux | windows
 	need gh
+	local pr=""
+	if [ "${1:-}" = pr ]; then
+		pr="${2:?artifacts pr <number>}"
+		shift
+	fi
 	local os="${2:-linux}" dir="${HERE}/artifacts/${2:-linux}" ext cli
 	case "${os}" in
 	linux) ext=mssql-extension-linux_amd64 cli=duckdb-cli-linux_amd64 ;;
 	windows) ext=mssql-extension-windows_amd64_msvc cli=duckdb-cli-windows_amd64_msvc ;;
 	*) die "artifacts: linux or windows" ;;
 	esac
+	local run="${1:?artifacts <run-id | pr <N>> [linux|windows]}"
+	if [ -n "${pr}" ]; then
+		run="$(pr_run "${pr}" "${ext}")"
+		[ -n "${run}" ] || die "no CI run of PR ${pr} built ${ext}$([ "${os}" != windows ] || echo ": the Windows jobs run by hand (gh workflow run CI --ref <branch> -f run_windows_build=true)")"
+	fi
 	rm -rf "${dir}"
 	mkdir -p "${dir}"
-	gh run download "$1" -R hugr-lab/mssql-extension -n "${ext}" -n "${cli}" -D "${dir}"
+	gh run download "${run}" -R hugr-lab/mssql-extension -n "${ext}" -n "${cli}" -D "${dir}"
 	find "${dir}" -type f \( -name 'mssql.duckdb_extension' -o -name 'duckdb' -o -name 'duckdb.exe' \) -exec mv {} "${dir}/" \;
 	chmod +x "${dir}/duckdb" 2>/dev/null || true
+	gh run view "${run}" -R hugr-lab/mssql-extension --json headSha,headBranch -q "\"${run}, \(.headBranch) \(.headSha[0:8])\"" >"${dir}/build.txt"
 	ls -l "${dir}"
+}
+
+# One line a thing the rest needs. The login wakes the database and may add your address to its firewall, as `sql` does.
+check() {
+	local bad=0 c
+	ok() { printf 'ok       %s\n' "$*"; }
+	no() {
+		printf 'MISSING  %s\n' "$*"
+		bad=1
+	}
+	for c in zip openssl curl shasum ssh-keygen; do command -v "${c}" >/dev/null 2>&1 && ok "${c}" || no "${c}"; done
+	if gh auth status >/dev/null 2>&1; then ok "gh, logged in (artifacts)"; else no "gh, logged in: gh auth login (artifacts alone need it)"; fi
+	# Always ok here: with no az or no login the script has already ended above, saying so.
+	ok "az, on subscription ${LAB_SUBSCRIPTION}"
+	if az group show -n "${LAB_RG}" >/dev/null 2>&1; then ok "resource group ${LAB_RG}"; else no "resource group ${LAB_RG}: not there, or not yours to see (az login --tenant <tenant>)"; fi
+	if [ -x "${LAB_DUCKDB}" ]; then
+		ok "DuckDB CLI ${LAB_DUCKDB}"
+		if exists "$(rid Microsoft.Sql/servers/${SQLSRV}/databases/${SQLDB})"; then
+			log "a login to the lab database (a minute or two if it is paused)"
+			if (wake_db && sql "SELECT 1") >/dev/null 2>&1; then
+				ok "a login to ${SQLSRV} as yourself"
+			else
+				no "a login to ${SQLSRV} as yourself: are you in the Entra group ${LAB_SQL_ADMIN_GROUP}? (lab.sh sql 'SELECT 1' says why)"
+			fi
+		else
+			ok "no lab database yet: the first \`up\` makes it"
+		fi
+	else
+		no "a DuckDB CLI with the extension at ${LAB_DUCKDB}: GEN=ninja make, or LAB_DUCKDB (\`up\`, \`sql\` and \`grant\` need it)"
+	fi
+	for c in linux windows; do
+		if [ -f "${HERE}/artifacts/${c}/mssql.duckdb_extension" ]; then ok "a ${c} build in artifacts/${c}"; else printf -- '-        no %s build: lab.sh artifacts pr <N> %s\n' "${c}" "${c}"; fi
+	done
+	return "${bad}"
+}
+reports() { # $1 = component, or none
+	storage_env
+	az storage blob list -c results ${1:+--prefix "$1/"} --query "sort_by([].{name:name, at:properties.creationTime, bytes:properties.contentLength}, &at)" -o table
+}
+report() { # $1 = a name `reports` lists
+	storage_env
+	local f
+	f="$(mktemp)"
+	az storage blob download -c results -n "$1" -f "${f}" -o none
+	cat "${f}"
+	rm -f "${f}"
+}
+# A report's sections, one line each: what was asked, the status, the error's code or the token's claims.
+summary() { # $1 = label, $2 = report
+	python3 - "$1" "$2" <<'PY'
+import re, sys
+label, path = sys.argv[1:]
+for part in re.split(r"^== ", open(path, encoding="utf-8").read(), flags=re.M)[1:]:
+    title, _, body = part.partition("\n")
+    status = re.search(r"^status (\d+)|\bHTTP/\S+ (\d+)", body, re.M)
+    if "duckdb exit" in body:
+        rows = [l for l in body.strip().split("\n") if l.strip()]
+        code = re.search(r"duckdb exit (-?\d*)", body).group(1) or "none (not started)"
+        print(f"{label:<8} {title[:44]:<44} exit {code}  {rows[-1][:90]}")
+    elif status or "request failed" in body or "curl" in body:
+        error = re.search(r'"error"\s*:\s*"([^"]+)"', body)
+        oid = re.search(r'"oid"\s*:\s*"([^"]+)"', body)
+        what = f"token, oid {oid.group(1)}" if oid else (error.group(1) if error else "")
+        same = re.search(r"-> (the same|another) token than|-> (the same) token as", body)
+        if same:
+            what += "; " + re.search(r"-> ((?:the same|another) token.*)", body).group(1)
+        print(f"{label:<8} {title[:44]:<44} {next((g for g in status.groups() if g), '') if status else 'failed':<5} {what}")
+PY
 }
 
 # ------------------------------------------------------------------ main
@@ -856,7 +1077,7 @@ fn() { echo "${1//-/_}_$2"; }
 
 cmd="${1:-}"
 [ -n "${cmd}" ] || {
-	sed -n '2,32p' "$0"
+	sed -n '2,/^set -euo/p' "$0" | sed '$d'
 	exit 1
 }
 shift
@@ -894,28 +1115,53 @@ down)
 	fi
 	;;
 status) status ;;
+check) check ;;
+reports) reports "${1:-}" ;;
+report) report "${1:?report <name>: lab.sh reports lists them}" ;;
+matrix)
+	component="${1:?matrix <vm|vm-windows>}"
+	case "${component}" in vm | vm-windows) shift ;; *) die "matrix: vm or vm-windows" ;; esac
+	for a in "$@"; do [ "${a}" != --stop ] || die "matrix stops the VM itself, after the last run"; done
+	dir="$(mktemp -d)"
+	failed=0
+	RUN_STOP="${component}"
+	for mode in all user user1 none; do
+		VM_IDENTITY="${mode}" "${HERE}/$(basename "$0")" run "${component}" "$@" | tee "${dir}/${mode}" || failed=1
+	done
+	printf '\n'
+	for mode in all user user1 none; do
+		if [ -s "${dir}/${mode}" ]; then summary "${mode}" "${dir}/${mode}" || failed=1; else printf '%-8s no report\n' "${mode}"; fi
+	done
+	printf '%s\n' "(A token of an identity this mode took away is the metadata service's cache: run that mode again later.)"
+	rm -rf "${dir}"
+	exit "${failed}"
+	;;
 artifacts) artifacts "$@" ;;
 sql) sql "$1" ;;
-grant) grant "$1" ;;
+grant) grant "$1" "${2:-}" ;;
 run)
 	component="${1:?run <component>}"
 	[ "${component}" != all ] || die "run takes one component"
 	shift
-	OPT_EXTENSION="" OPT_CLI="" OPT_SQL=""
+	OPT_EXTENSION="" OPT_CLI="" OPT_SQL="" OPT_STOP=""
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--extension) OPT_EXTENSION="$2" && shift 2 ;;
 		--cli) OPT_CLI="$2" && shift 2 ;;
 		--sql) OPT_SQL="$2" && shift 2 ;;
+		--stop) OPT_STOP=yes && shift ;;
 		*) die "run: unknown option $1" ;;
 		esac
 	done
 	expand "${component}" >/dev/null || exit 1
+	for f in "${OPT_EXTENSION}" "${OPT_CLI}" "${OPT_SQL}"; do [ -z "${f}" ] || [ -f "${f}" ] || die "run: no file ${f}"; done
+	[ -z "${OPT_STOP}" ] || RUN_STOP="${component}"
 	prepare_run "${component}"
 	"$(fn "${component}" run)"
 	# cloudshell's paste reads the uploads: this script waits for its report as for any other, and deletes them then.
 	[ "${component}" != cloudshell ] || log "waiting while you paste: the uploads go once the report is in, or with this script"
 	wait_result
+	[ -n "${OPT_STOP}" ] || case "${component}" in vm | vm-windows) log "the VM is still running: lab.sh stop ${component}" ;; esac
 	;;
 *) die "unknown command ${cmd}" ;;
 esac
