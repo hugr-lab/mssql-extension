@@ -69,6 +69,11 @@ void ReadContainerFile(const ContainerFile &file, uint64_t offset, uint8_t *dest
 	}
 }
 
+static bool IsCheckpointFile(const std::string &path) {
+	static const std::string SUFFIX = ".hkckp";
+	return path.size() >= SUFFIX.size() && path.compare(path.size() - SUFFIX.size(), SUFFIX.size(), SUFFIX) == 0;
+}
+
 void AddContainerFiles(const RandomAccess &stream, const std::vector<ContainerFile> &found, ContainerFiles &files) {
 	for (const auto &file : found) {
 		// "/$HKv2/{guid}.hkckp".
@@ -596,7 +601,18 @@ void ParseTableDescription(const std::string &text, CheckpointTable &table) {
 	}
 }
 
+bool BeforeInMemory(const BackupSetHeader &set, const ContainerFiles &files) {
+	// A FILESTREAM container's files may be among them: only a checkpoint file's name says there is a root to miss.
+	return set.software_major > 12 &&
+		   std::none_of(files.begin(), files.end(), [](const std::pair<const std::string, ContainerFile> &f) {
+			   return IsCheckpointFile(f.second.path);
+		   });
+}
+
 CheckpointRoot ReadCheckpointRoot(const ContainerFiles &files, const std::string &guid) {
+	if (guid.empty()) {
+		return CheckpointRoot();
+	}
 	const auto *file = FindCheckpointFile(files, guid);
 	if (!file) {
 		// Measured on 12.0.6024: SQL Server 2014's boot page has zeros where the root is named.

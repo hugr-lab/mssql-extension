@@ -239,6 +239,23 @@ int main() {
 			error = e.what();
 		}
 		Check(Has(error, "names no In-Memory OLTP root"), "a boot page with no root (SQL Server 2014) is said");
+		// No root, and which backups are of a database with no memory-optimized filegroup yet (spec 101 E16).
+		BackupSetHeader set;
+		DatabaseFile f;
+		f.type = 'D';
+		set.files.push_back(f);
+		set.software_major = 12;
+		Check(!BeforeInMemory(set, {}), "SQL Server 2014: its boot page names no root, whatever the database has");
+		set.software_major = 13;
+		Check(BeforeInMemory(set, {}), "no container and no checkpoint file: none yet");
+		f.type = 'S';
+		set.files.push_back(f);
+		Check(BeforeInMemory(set, {}), "a later version's container with none (FILESTREAM's)");
+		ContainerFiles files;
+		files["a"].path = "/filestream.hdr";
+		Check(BeforeInMemory(set, files), "a FILESTREAM container's own file is no checkpoint file");
+		files["b"].path = "/$HKv2/{b}.hkckp";
+		Check(!BeforeInMemory(set, files), "a checkpoint file and no root: refused, not empty");
 	}
 	Sealed();
 	std::cout << (failures ? "FAILED" : "passed") << std::endl;

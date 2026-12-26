@@ -1554,6 +1554,50 @@ run by default (the lane holds no key).
 **Not measured:** FILESTREAM and memory-optimized filegroups in this form; 2016's other backups of it (a seek index whose
 first entry for a block lies inside it would be taken for the block's start, and the read refused).
 
+## E16 -- files added since the base, as built (2026-12-25, SQL Server 2017, 2019, 2022, 2025)
+
+(E12, E13 and E15 are the partial and file backups' parts.) A file added to a database between a full and the backups after
+it made each of these unreadable:
+
+- **A log version.** The log backup lists the file, no data backup holds a page of it ("the file header page is in no data pass").
+- **A differential.** Its pass 1 is then **many data streams (MQDA) in one MSDA block**, refused as a layout not known.
+  Measured on 2022: with a file that has no differential base, whether or not rows lie in it; not without one, nor after a new full.
+  Each stream is shorter than the one before (224, 208, 192 .. 16 groups for 17,922 pages), with a CSUM of its own; the
+  extents run through them nearly in order, one here and there after its place; the last is padded with zero groups. A
+  striped backup's families each have their own number of them.
+- **A memory-optimized filegroup.** The base's boot page names no root (as 2014's never does), and its tables were not read.
+
+**Built.**
+- `AllocationMap::AddedFiles`: a log version's files the version below does not list, by their unique id -- an id is
+  given again once its file is removed --, each with the log backup it came with. Copies of their pages are only the
+  extents that log backup and later ones carry (`PageIndex::InLogExtents`); an allocation page not among them says that nothing is in use. The rest
+  is recovery's, which has the page from its FORMAT_PAGE.
+- A pass of several streams is mapped by its headers, and with it every pass of the set: it is read once through at the open, where
+  another differential's pass 1 is ranked from its DCM pages.
+- A boot page that names no root, in a backup with no checkpoint file, is a checkpoint with no tables; the logs give the
+  rest. 2014's stays refused by name, with a container or without: it names no root where there is one, and its log's
+  records of such tables have not been measured.
+- A file added under the id of an earlier one of the path: the version does not resume from a redo stage (spec 090 C2b)
+  of before that log backup, whose run read the earlier file's pages.
+
+**Found on the way, not only of added files:** the rows of a minimally logged load past the first 8,088 pages of a file
+(63 MB), changed later in the log, left their table unrecovered at a log version ("changed by the tail with no copy to redo it over"). The log backup
+carries the loaded extents and each file's first one, with its first PFS page; the later PFS pages it does not carry, and the older copies call
+those pages free. `PageStore::FetchForRedo` gives recovery such a page as copied; the log's PFS records decide its allocation.
+
+**Compared** with RESTORE, every version and applied to a DuckLake: `added_files` on the four versions, `added_mem` on 2022 and
+2025 (on this Mac the 2017 image's server dies making any memory-optimized table; the lane compares it there). The striped differential was
+equal row by row to the plain one.
+
+**Over a partial backup** (fixture `added_reused`, 2022): the tables in the file it leaves out stay refused by name, though the
+log writes to them and a log backup carries extents of the file; a file added under its id later is read whole. The server
+gave the id again only after a log backup taken since the file's removal (the script without it: another id), and that log
+backup does not list the file. So one log step never both drops a left-out file and lists another under its id;
+`LeftOutBelow` tells the two apart should one do it, untested.
+
+**Not measured:** an IAM chain of a loaded heap that goes on, past 8,088
+pages, in a page the log backup does not carry (it would be refused by name); a split differential of a TDE database.
+
 ## Plan: what is left to read (2026-12-23)
 
 Asked by the owner: every format and kind of backup read to the maximum. Sizes: S up to a day, M a few days, L more.

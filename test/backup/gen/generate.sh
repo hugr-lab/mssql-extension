@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -137,6 +137,12 @@
 # in_memory_chain.sql, memory-optimized tables along a history -- a full, five log backups, a differential, a second full
 # (in_memory_chain_changes.sql; in_memory_chain_t.sql a transaction open across the first log backup) --, compressed (every
 # version; 2022's committed under test/data/backup/in_memory_chain);
+# added_files.sql, data files added between a full and its log and differential backups (spec 101 E16: small and growing, past
+# the first PFS page, under a removed file's id, under BULK_LOGGED; af_full, af_log1 .. af_log5, af_diff, af_log6), and
+# added_mem.sql, a memory-optimized filegroup added so (am_full, am_log1, am_log2, am_diff, am_log3), chained; every version,
+# 2017's and 2022's committed under test/data/backup/added_files and added_mem;
+# added_reused.sql, a file added under the id of one a partial base leaves out (ar_*; not run by default; 2022's committed
+# under test/data/backup/added_reused);
 # vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
 # dimension limits) in every storage form and off row, then vector_changes.sql's changes and a differential
 # (spec 093 T8d: vector_full, vector_diff, paired as vector_over; skipped before 2025, which has no vector;
@@ -253,7 +259,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -1978,6 +1984,21 @@ for fixture in ${FIXTURES}; do
 			"csh_diff2|csh_diff2.bak" "csh_log6|csh_log6.trn" "csh_log7|csh_log7.trn" "csh_full3|csh_full3.bak"
 			"csh_log8|csh_log8.trn" "csh_tail|csh_tail.trn")
 		chains+=("chain_shapes|csh_full1,csh_log1,csh_log2,csh_log3,csh_copy,csh_log4,csh_full2,csh_log5,csh_diff2,csh_log6,csh_full3,csh_log8,csh_tail")
+		;;
+	added_reused)
+		# Spec 101 E16: a file added under the id of one the partial base leaves out.
+		sets+=("ar_partial|ar_partial.bak" "ar_log1|ar_log1.trn" "ar_log2|ar_log2.trn" "ar_log3|ar_log3.trn" "ar_whole|ar_whole.bak")
+		;;
+	added_files)
+		# Spec 101 E16: data files added between a full and its log and differential backups.
+		sets+=("af_full|af_full.bak" "af_log1|af_log1.trn" "af_log2|af_log2.trn" "af_log3|af_log3.trn"
+			"af_log4|af_log4.trn" "af_log5|af_log5.trn" "af_diff|af_diff.bak" "af_log6|af_log6.trn")
+		chains+=("added_files|af_full,af_log1,af_log2,af_log3,af_log4,af_log5,af_diff,af_log6")
+		;;
+	added_mem)
+		# And a memory-optimized filegroup.
+		sets+=("am_full|am_full.bak" "am_log1|am_log1.trn" "am_log2|am_log2.trn" "am_diff|am_diff.bak" "am_log3|am_log3.trn")
+		chains+=("added_mem|am_full,am_log1,am_log2,am_diff,am_log3")
 		;;
 	boot_change)
 		# Spec 090 C4: log backups across ALTER DATABASE's changes of the boot page's fields. Each log backup's trailer

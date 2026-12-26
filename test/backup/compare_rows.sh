@@ -151,6 +151,17 @@ moves_of() {
 		path = ($3 == "S" && own != "") ? "cmp_" own NR ".f" : "cmp_" NR ".f"
 		printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/%s'\''", $1, path }' "${DIR}/$1.filelistonly.txt"
 }
+# The same for the containers set $1 lists and none of the sets $2... does: one that came after the first backup of a
+# chain (added_mem), in the RESTORE of the differential or log backup it came with, the only one that takes its MOVE.
+moves_of_new_containers() {
+	local set="$1" known=() m
+	shift
+	for m in "$@"; do known+=("${DIR}/${m}.filelistonly.txt"); done
+	awk -F'|' -v own="${set}_$(date +%s)_" -v last="${DIR}/${set}.filelistonly.txt" 'FNR > 2 && NF > 3 && $3 == "S" {
+		if (FILENAME != last) known[$1] = 1
+		else if (!($1 in known)) printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%s%d.f'\''", $1, own, FNR }' \
+		${known[@]+"${known[@]}"} "${DIR}/${set}.filelistonly.txt"
+}
 # Whether $1, what a failed RESTORE's sqlcmd said, is the server's own failure that restore_cmp tries once more.
 could_not_compile() {
 	grep -q "Msg 3414," <<<"$1" &&
@@ -523,7 +534,7 @@ done
 # RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
 RECOVERY_CHAIN_DEFAULT="${RECOVERY_CHAIN-1}"
 [ "${RECOVERY_CHAIN_DEFAULT}" = 1 ] || RECOVERY_CHAIN_DEFAULT=""	# given by the caller, or emptied by PARTS
-RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl chain_tombstones bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain torn_page versioned_chain iam_moves chain_savepoint in_memory_chain}"
+RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change added_files added_mem chain bulk_logged chain_open_ddl chain_tombstones bulk_rows chain_fulls chain_bulk chain_shapes chain_damaged vardecimal_chain torn_page versioned_chain iam_moves chain_savepoint in_memory_chain}"
 # Accelerated database recovery (2019 on): adr_chain, aborted transactions whose rows stay on the pages, two transactions
 # open across a log backup and a differential, the version cleaner; adr_on, it turned on and off between log backups.
 RECOVERY_CHAIN_ADR="${RECOVERY_CHAIN_ADR-adr_chain adr_on}"
@@ -687,12 +698,20 @@ for want in ${RECOVERY_CHAIN}; do
 			IFS=, read -r -a steps <<<"${path}"	# set:full, set:diff, set:log
 			ok=1
 			previous=""
+			before=()
+			in_memory=0	# whether a step moved a container into a directory of its own
+			[[ "${moves}" != *"/cmp_${members[0]}_"* ]] || in_memory=1
 			for ((i = 0; i < ${#steps[@]}; i++)); do
 				step="${steps[i]%:*}"
+				new=""
+				if [ "${i}" -gt 0 ]; then
+					new="$(moves_of_new_containers "${step}" "${before[@]}")"
+					[ -z "${new}" ] || in_memory=1
+				fi
 				case "${steps[i]##*:}" in
 				full) restore="RESTORE DATABASE cmp FROM $(staged_from "${step}"), REPLACE, NORECOVERY${moves}" ;;
-				diff) restore="RESTORE DATABASE cmp FROM $(staged_from "${step}"), NORECOVERY" ;;
-				*) restore="RESTORE LOG cmp FROM $(staged_from "${step}"), NORECOVERY" ;;
+				diff) restore="RESTORE DATABASE cmp FROM $(staged_from "${step}"), NORECOVERY${new}" ;;
+				*) restore="RESTORE LOG cmp FROM $(staged_from "${step}"), NORECOVERY${new}" ;;
 				esac
 				if ! restored="$(sql -Q "${restore}" 2>&1)"; then
 					if [ "${steps[i]##*:}" = log ] && [ "${previous}" = diff ] && grep -q "Msg 4326," <<<"${restored}"; then
@@ -707,10 +726,11 @@ for want in ${RECOVERY_CHAIN}; do
 					break
 				fi
 				previous="${steps[i]##*:}"
+				before+=("${step}")
 			done
 			if [ "${ok}" = 1 ] && ! restored="$(sql -Q "RESTORE DATABASE cmp WITH RECOVERY" 2>&1)"; then
-				# restore_cmp's one retry, the whole path again; moves_of names another directory.
-				if [ "${try}" = 1 ] && [[ "${moves}" == *"/cmp_${members[0]}_"* ]] && could_not_compile "${restored}"; then
+				# restore_cmp's one retry, the whole path again, the container in another directory.
+				if [ "${try}" = 1 ] && [ "${in_memory}" = 1 ] && could_not_compile "${restored}"; then
 					echo "   the server could not compile an In-Memory table (41311): the path restored once more" >&2
 					server_log
 					sql -Q "IF DB_ID('cmp') IS NOT NULL DROP DATABASE cmp" >/dev/null 2>&1 || true

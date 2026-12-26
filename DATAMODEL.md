@@ -1957,6 +1957,10 @@ flowchart BT
   no pass. Its recovery reads its path (`RecoveryInputOf`): each file through its own log map, one record
   stream in LSN order (`ChainRecordCursor`, each record once across the overlap with the base's tail), the
   maps merged for the context (`MergeChainMaps`, with the carried pages taken as laid out -- `ChainMap`).
+  A data file added since the data backup at the bottom (spec 101 E16, `AllocationMap::Added`) has no copy of a page
+  below the log backup it came with (`MayHoldCopy`; its id may have been another file's), only the extents a log backup
+  carries: recovery lays out the rest. As a log backup carries such an extent and not always the PFS page that allocates
+  it, recovery alone may ask for a page the copies call free (`PageStore::FetchForRedo`); readers get live pages only.
   A **point in time** (C5, `HistoryVersion::stop`) is a log version whose last log backup is opened with the record
   a STOPAT stops at for its LastLSN (`BackupSetHeader::whole_last_lsn` keeps its own), so every reader above stops
   there; `PointAt` picks its path, `OpenedBackup::FindStop` the record, and the stop is part of the entry's and the
@@ -1969,7 +1973,8 @@ flowchart BT
   its block list on the heap). A version's pass 1 loads the nearest stage kept on its path below it
   (`RecoveryRun::Load`: layouts and transaction outcomes from its own merged map, the records of
   transactions that ended since dropped, and the moves and kept CIs noted for their units alone; a stage
-  of another plan, or holding state of a page a later log backup carries, is passed over for one further
+  of another plan, or holding state of a page a later log backup carries, or from before a data file came
+  under an earlier file's id (`ReusedFileIdAt`), is passed over for one further
   down or the whole path) and reads only the files after it; a data version keeps none. A carried page's header fields are kept
   from the pass's mapping (`PassMap::pages`), so `ChainMap` does not read the pages again, and a cached
   log entry over another entry of the same files below adopts that chain (`AdoptChain`).

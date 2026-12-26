@@ -28,7 +28,8 @@ version's redo stage, spec 090 C2b) -- with recovery := true: each version's tab
 recovered table's rows (their count and the sum of their hashes), the same both ways, and every such log version
 built over a stage in the warm read (its DEBUG log, version by version; the path's log backups counted by their
 backup sets, a striped one's families one), but one whose own log backup carries pages (a minimally logged
-operation's extents), which may be built from its base. compare_rows.py compares the cold read with RESTORE. Exits 1
+operation's extents), which may be built from its base, and one whose own log backup came with a data file under the id
+of an earlier one of its path (spec 101 E16), which is. compare_rows.py compares the cold read with RESTORE. Exits 1
 on any difference or failure.
 """
 import argparse
@@ -273,7 +274,8 @@ def warm(args):
     # families are one) -- are built over that one's stage, but one whose own log backup carries pages: each such
     # version's log backup named by the DEBUG log (review of #830: a total would let a version built twice hide one
     # built from its base).
-    ok, paths = run(args.duckdb, [f"SELECT snapshot_id, log_files, log_positions FROM mssql_backup_snapshots({listing}) "
+    ok, paths = run(args.duckdb, ["SELECT snapshot_id, full_files, full_position, diff_files, diff_position, "
+                                  f"log_files, log_positions FROM mssql_backup_snapshots({listing}) "
                                   "ORDER BY snapshot_id"])
     if not ok:
         sys.exit(f"compare_chain: the versions' paths:\n{paths}")
@@ -284,6 +286,29 @@ def warm(args):
     # base or a lower stage (OpenedBackup's carried-pages rule, review of #820), so it is not expected over the one
     # before it (097's c12, 2026-12-20).
     known = {}  # (files, position) -> (guid, carrying)
+    data_files = {}  # (files, position) -> {file id: the file's unique id}
+
+    def files_of(files, position):
+        """The data files a backup set lists."""
+        key = (tuple(files), position)
+        if key not in data_files:
+            listed = "[" + ", ".join(sql_string(f) for f in files) + "]"
+            ok, rows = run(args.duckdb, [
+                "SELECT f.file_id AS id, f.unique_id::VARCHAR AS u FROM (SELECT unnest(files) AS f FROM "
+                f"mssql_backup_info({listed}, position := {position})) WHERE f.\"type\" = 'data'"])
+            if not ok:
+                sys.exit(f"compare_chain: the files of {files[0]}:\n{rows}")
+            data_files[key] = {r["id"]: r["u"] for r in rows[0]}
+        return data_files[key]
+
+    def reuses_an_id(v):
+        """Whether the version's own log backup came with a data file under the id of an earlier one of its path, which
+        starts at its differential when it has one: its recovery then starts from the base
+        (OpenedBackup::ReusedFileIdAt, spec 101 E16)."""
+        base = "diff" if v["diff_files"] else "full"
+        steps = [files_of(v[base + "_files"], v[base + "_position"])]
+        steps += [files_of(files, position) for _, _, files, position in sets_of(v)]
+        return any(steps[-2].get(i) != u and any(i in s for s in steps[:-1]) for i, u in steps[-1].items())
 
     def set_of(files, position):
         key = (tuple(files), position)
@@ -297,7 +322,7 @@ def warm(args):
         return known[key]
 
     def sets_of(v):
-        """The version's log steps as (guid, carrying, first file) in path order, one per backup set."""
+        """The version's log steps as (guid, carrying, files, position) in path order, one per backup set."""
         named = list(zip(v["log_files"] or [], v["log_positions"] or []))
         out, i = [], 0
         while i < len(named):
@@ -306,7 +331,7 @@ def warm(args):
             while j <= len(named) and named[j - 1][1] == named[i][1]:
                 guid, carrying = set_of([f for f, _ in named[i:j]], named[i][1])
                 if guid:
-                    found = (guid, carrying, named[i][0])
+                    found = (guid, carrying, [f for f, _ in named[i:j]], named[i][1])
                     break
                 j += 1
             if not found:
@@ -322,10 +347,10 @@ def warm(args):
     expected = {}
     for v in paths[0]:
         guids = []
-        for guid, carrying, first in sets_of(v):
+        for guid, carrying, files, _ in sets_of(v):
             if not guids or guids[-1][0] != guid:
-                guids.append((guid, carrying, first))
-        if len(guids) >= 2 and not guids[-1][1]:
+                guids.append((guid, carrying, files[0]))
+        if len(guids) >= 2 and not guids[-1][1] and not reuses_an_id(v):
             name = os.path.basename(guids[-1][2])
             expected[name] = expected.get(name, 0) + 1
     statements = [listing_of(listing, k) for k in versions] + digests_of(args.duckdb, listing, tables_of, versions)

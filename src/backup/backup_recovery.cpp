@@ -4885,7 +4885,7 @@ RecoveredState RecoverTail(const PageStore &store, LogTailCursor &cursor, const 
 						   const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow) {
 	const LogRecordSource next = [&cursor](LogRecord &r) { return cursor.Next(r); };
 	const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
-		return whatever_allocated ? store.FetchAsCopied(file, page, out) : store.Fetch(file, page, out);
+		return whatever_allocated ? store.FetchAsCopied(file, page, out) : store.FetchForRedo(file, page, out);
 	};
 	return RecoverRecords(next, fetch, bounds, plan, grow);
 }

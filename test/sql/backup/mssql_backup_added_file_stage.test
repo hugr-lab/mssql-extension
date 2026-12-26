@@ -1,0 +1,37 @@
+# name: test/sql/backup/mssql_backup_added_file_stage.test
+# description: Spec 101 E16 -- a version's recovery does not go on from one before a data file was added under an earlier file's id
+# group: [mssql]
+#
+# Review of #928. A version read after a lower one of its path goes on from that one's redo stage (spec 090 C2b). The
+# stage of af_log2 was made reading the pages of file 4 as af_gone's, removed since; af_log3's file 4 is af_a3, whose
+# version reads none of them: what the stage gave up over them would be given up in it too, so it starts from the base.
+# af_log5 goes on from af_log4, which has af_a3 already, and af_log2 from af_log1, though files of ids of their own came
+# with that one (af_log4 starts from the base for the pages it carries). The versions in order on an instance that has
+# opened nothing yet, by the function: an ATTACH reads the newest first. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET logging_storage = 'memory';
+
+statement ok
+CALL enable_logging(level := 'debug');
+
+foreach v 2 3 4 5 6
+
+statement ok
+SELECT count(*) FROM mssql_backup_tables('test/data/backup/added_files/af_*.[bt][ar][kn]', version := {v}, recovery := true);
+
+endloop
+
+query II
+SELECT regexp_extract(message, 'af_log[0-9]') AS backup, CASE WHEN message LIKE '%recovered from its base%' THEN 'base' ELSE 'stage' END
+FROM duckdb_logs
+WHERE message LIKE 'mssql_backup: %recovered from its base (%' OR message LIKE 'mssql_backup: %recovered over the redo stage of %'
+ORDER BY backup;
+----
+af_log1	base
+af_log2	stage
+af_log3	base
+af_log4	base
+af_log5	stage

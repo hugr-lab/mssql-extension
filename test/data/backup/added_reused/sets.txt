@@ -1,0 +1,5 @@
+ar_partial|ar_partial.bak
+ar_log1|ar_log1.trn
+ar_log2|ar_log2.trn
+ar_log3|ar_log3.trn
+ar_whole|ar_whole.bak

@@ -234,6 +234,8 @@ struct OpenPagesOptions {
 	const FileStreams *base_files = nullptr;
 	//! And its allocation, set with it: a data file it leaves out (spec 101 E11) is left out of a log version too.
 	const AllocationMap *base_allocation = nullptr;
+	//! And its backup set, set with it: a data file it does not list was added since (spec 101 E16).
+	const BackupSetHeader *base_set = nullptr;
 	//! Spec 101 E12: the files the backup leaves out that others supply. Must outlive the pages.
 	std::vector<SuppliedFiles> parts;
 	//! Spec 101 E12: the backup is opened to supply files to another, so it may be one without the primary file.
@@ -466,6 +468,9 @@ public:
 	//! in DuckDB's buffer-managed blocks --, once its recovery built it; null otherwise. The next version on its path
 	//! resumes from it.
 	std::shared_ptr<const SpilledBytes> RedoStage() const;
+	//! The place in `path` (PathOf's) of the last log backup with which a data file its newest entry has came under the
+	//! id of an earlier file of the path; 0 with none. No redo stage from before it is resumed from (spec 101 E16).
+	static size_t ReusedFileIdAt(const std::vector<const OpenedBackup *> &path);
 	//! Spec 087 D4: every key this entry has unwrapped -- its containers' (the backup's key, a compressed TDE
 	//! backup's DEK) and, once its pages are built, an uncompressed TDE backup's DEK -- still held by the secret
 	//! D3 selects, else refused by name. Asked by every statement that opens the entry (from the opened-file

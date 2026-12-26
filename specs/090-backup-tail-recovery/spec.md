@@ -515,6 +515,9 @@ log backups (R§8 phase 4 stays out).
       - liveness: the PFS and GAM intervals the run fetched pages as live through (`pfs_read_`, `gam_read_`), refused
         when a later log backup carries the interval's PFS, GAM or SGAM page.
 
+      Nor is a stage resumed from when a data file was added after it under the id of an earlier file of the path (spec
+      101 E16): its run read the earlier file's pages, which the version does not.
+
       A stage is passed over too when the set of carried pages cannot be built or reserved, and so is every stage
       below it when the set was not built whole (each needs a superset): the whole path is read.
 

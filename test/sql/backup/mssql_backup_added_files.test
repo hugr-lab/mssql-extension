@@ -1,0 +1,162 @@
+# name: test/sql/backup/mssql_backup_added_files.test
+# description: Spec 101 E16: data files and a memory-optimized filegroup added to a database between a full and the log and differential backups after it
+# group: [backup]
+#
+# test/data/backup/added_files (test/backup/gen/added_files.sql, SQL Server 2017) and added_mem (added_mem.sql, 2022);
+# each script lists its versions' changes. The oracle lane compares every version with RESTORE. added_reused, at the end, is
+# compared with a whole backup taken at its last version.
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB'
+
+statement ok
+ATTACH 'test/data/backup/added_files/af_*.[bt][ar][kn]' AS a (TYPE mssql_backup, history true, recovery true)
+
+query IT
+SELECT snapshot_id, backup_type FROM mssql_backup_snapshots('a') ORDER BY 1
+----
+1	full
+2	log
+3	log
+4	log
+5	log
+6	log
+7	differential
+8	log
+
+# Versions 2 to 6 start from the full, which has none of the added files; 8 from the differential, which lacks one.
+query IIIIII
+SELECT (SELECT count(*) FROM a.dbo.t_heap AT (VERSION => 2)), (SELECT count(*) FROM a.dbo.t_heap AT (VERSION => 3)),
+	(SELECT count(*) FROM a.dbo.t_heap AT (VERSION => 4)), (SELECT count(*) FROM a.dbo.t_heap AT (VERSION => 6)),
+	(SELECT count(*) FROM a.dbo.t_heap AT (VERSION => 7)), (SELECT count(*) FROM a.dbo.t_heap AT (VERSION => 8))
+----
+4000	3637	3637	3637	3637	3637
+
+query IIIII
+SELECT (SELECT count(*) FROM a.dbo.t_lob AT (VERSION => 2) WHERE v = repeat('lob ' || id || ' ', 1500)),
+	(SELECT count(*) FROM a.dbo.t_lob AT (VERSION => 6) WHERE v = repeat('lob ' || id || ' ', 1500)),
+	(SELECT count(*) FROM a.dbo.t_part AT (VERSION => 2) WHERE v = 'log 1 ' || id),
+	(SELECT count(*) FROM a.dbo.t_part AT (VERSION => 3) WHERE v = 'log 2 ' || id),
+	(SELECT count(*) FROM a.dbo.many_60 AT (VERSION => 2) WHERE b = 60)
+----
+60	40	3000	3500	1
+
+# A file under the id of one removed, which the full holds (4: fg_gone's): none of that one's pages is read for it.
+query II
+SELECT count(*), count(*) FILTER (v = 'log 3 ' || id || repeat('f', 200)) FROM a.dbo.t_after AT (VERSION => 4)
+----
+4000	4000
+
+# A minimally logged load, its extents in the log backup's data section; its rows changed by the log after it, t_into's
+# past the 8,088 pages of its file's first PFS page.
+query IIIII
+SELECT (SELECT count(*) FROM a.dbo.t_into AT (VERSION => 5) WHERE v = 'log 3 ' || id || repeat('f', 200)),
+	(SELECT count(*) FROM a.dbo.t_into AT (VERSION => 6) WHERE id % 2 = 1),
+	(SELECT count(*) FROM a.dbo.t_into AT (VERSION => 8) WHERE v = 'log 6 ' || id),
+	(SELECT count(*) FROM a.dbo.t_bulk AT (VERSION => 5) WHERE v = 'bulk ' || id || repeat('b', 300)),
+	(SELECT count(*) FROM a.dbo.t_bulk AT (VERSION => 6) WHERE v = 'log 5 ' || id)
+----
+4000	2000	222	4000	444
+
+query I
+SELECT count(*) FROM a.dbo.t_last WHERE v = 'log 6 ' || id
+----
+4000
+
+query I
+SELECT count(*) FROM mssql_backup_tables('a', version := 8) WHERE type = 'U' AND (NOT decodable OR reason IS NOT NULL)
+----
+0
+
+# The differential, whose pass 1 is in several data streams, over its full alone; its table equal to the log version's before it.
+query III
+SELECT count(*), count(*) FILTER (v = 'diff ' || id), (SELECT count(*) FROM (
+	SELECT id FROM a.dbo.t_key AT (VERSION => 6) EXCEPT SELECT id FROM a.dbo.t_key AT (VERSION => 7)))
+FROM mssql_backup_scan('test/data/backup/added_files/af_full.bak', 'dbo', 't_key', diff := 'test/data/backup/added_files/af_diff.bak')
+----
+4000	307	0
+
+# What changed between two versions, a table's own rows put over the older ones.
+foreach t t_a t_heap t_key t_part t_again t_into t_bulk
+
+query II
+WITH was AS (FROM a.dbo.{t} AT (VERSION => 5)), is_now AS (FROM a.dbo.{t} AT (VERSION => 8)),
+	c AS MATERIALIZED (FROM mssql_backup_table_changes('a', 'dbo', '{t}', start_version := 5, end_version := 8)),
+	made AS (SELECT id, v FROM was EXCEPT ALL SELECT id, v FROM c WHERE change_type IN ('delete', 'update_preimage')
+		UNION ALL SELECT id, v FROM c WHERE change_type IN ('insert', 'update_postimage'))
+SELECT (SELECT count(*) FROM (FROM made EXCEPT ALL FROM is_now)), (SELECT count(*) FROM (FROM is_now EXCEPT ALL FROM made))
+----
+0	0
+
+endloop
+
+# A memory-optimized filegroup added after the full: its tables' rows are the log's alone until the differential.
+statement ok
+ATTACH 'test/data/backup/added_mem/am_*.[bt][ar][kn]' AS m (TYPE mssql_backup, history true, recovery true)
+
+query I
+SELECT count(*) FROM mssql_backup_tables('m', version := 1) WHERE table_name = 'm'
+----
+0
+
+query TIII
+SELECT v, count(*), count(big), sum(length(big)) FROM m.dbo.m AT (VERSION => 2) GROUP BY v
+----
+log 1	500	50	450000
+
+query TIII
+SELECT v, count(*), count(big), sum(length(big)) FROM m.dbo.m AT (VERSION => 3) GROUP BY v ORDER BY v
+----
+log 1	343	0	NULL
+log 2	86	43	387000
+
+query I
+SELECT count(*) FROM (FROM m.dbo.m AT (VERSION => 3) EXCEPT ALL FROM m.dbo.m AT (VERSION => 4))
+----
+0
+
+query TIII
+SELECT v, count(*), count(big), sum(length(big)) FROM m.dbo.m AT (VERSION => 5) GROUP BY v ORDER BY v
+----
+log 1	312	0	NULL
+log 2	78	39	351000
+log 3	40	5	56000
+
+query TI
+SELECT change_type, count(*) FROM mssql_backup_table_changes('m', 'dbo', 'm', start_version := 2, end_version := 5)
+GROUP BY change_type ORDER BY change_type
+----
+delete	71
+insert	1
+update_postimage	117
+update_preimage	117
+
+# added_reused (added_reused.sql, SQL Server 2022): over a partial backup that leaves a file out. The log writes to the
+# file, minimally logged rows too, whose extents its backup carries: the tables in it are refused by name.
+statement ok
+ATTACH 'test/data/backup/added_reused/ar_[pl]*.[bt][ar][kn]' AS r (TYPE mssql_backup, history true, recovery true)
+
+foreach t t_out t_out_bulk
+
+statement error
+SELECT count(*) FROM r.dbo.{t} AT (VERSION => 2)
+----
+its rows are in data file ar_out (filegroup fg_out), which the backup leaves out
+
+endloop
+
+# A file added under its id after it was removed is another file, which the version holds whole (n lies in PRIMARY).
+foreach t t_new t_new_bulk n
+
+query II
+WITH a AS (FROM r.dbo.{t} AT (VERSION => 4)), b AS (FROM mssql_backup_scan('test/data/backup/added_reused/ar_whole.bak', 'dbo', '{t}'))
+SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM ((FROM a EXCEPT ALL FROM b) UNION ALL (FROM b EXCEPT ALL FROM a)))
+----
+3000	0
+
+endloop
+
+statement ok
+DETACH r
