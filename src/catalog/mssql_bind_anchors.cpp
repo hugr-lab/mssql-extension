@@ -1,6 +1,7 @@
 #include "catalog/mssql_bind_anchors.hpp"
 
 #include "catalog/mssql_catalog.hpp"
+#include "catalog/mssql_metadata_pool.hpp"
 #include "catalog/mssql_schema_entry.hpp"
 #include "catalog/mssql_table_entry.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -18,11 +19,22 @@ void MSSQLBindAnchors::QueryEnd(ClientContext &context) {
 	// Held mutex briefly because two threads could in principle race on
 	// QueryEnd vs Anchor* if the same ClientContext fan-outs (it shouldn't
 	// per DuckDB single-context-per-thread, but cheap to be safe).
-	std::lock_guard<std::mutex> lock(mutex_);
-	table_anchors_.clear();
-	schema_anchors_.clear();
-	schemas_in_scan_ = optional_idx();
-	listing_failed_ = false;
+	shared_ptr<mssql::MetadataPool> pool;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		table_anchors_.clear();
+		schema_anchors_.clear();
+		column_anchors_.clear();
+		anchored_columns_.clear();
+		added_.clear();
+		schemas_in_scan_ = optional_idx();
+		listing_failed_ = false;
+		pool = pool_;
+	}
+	// Spec 102 D6b: what this query held past mssql_catalog_cache_limit may go now.
+	if (pool) {
+		pool->Trim();
+	}
 }
 
 bool MSSQLBindAnchors::MarkListingFailed() {
@@ -63,6 +75,39 @@ void MSSQLBindAnchors::AnchorSchema(shared_ptr<MSSQLSchemaEntry> entry) {
 	schema_anchors_.push_back(std::move(entry));
 }
 
+void MSSQLBindAnchors::AnchorColumns(vector<shared_ptr<MSSQLTableColumns>> columns, bool loaded) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	// A schema's hit gives again what the load that filled the cache gave: once is enough.
+	for (auto &table : columns) {
+		if (loaded) {
+			added_.insert(table.get());
+		}
+		if (anchored_columns_.insert(table.get()).second) {
+			column_anchors_.push_back(std::move(table));
+		}
+	}
+}
+
+void MSSQLBindAnchors::NoteAdded(const std::vector<shared_ptr<MSSQLTableEntry>> &entries) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	for (auto &entry : entries) {
+		added_.insert(entry.get());
+	}
+}
+
+void MSSQLBindAnchors::DropAdded() {
+	shared_ptr<mssql::MetadataPool> pool;
+	std::unordered_set<const void *> added;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		added.swap(added_);
+		pool = pool_;
+	}
+	if (pool) {
+		pool->Drop(added);
+	}
+}
+
 size_t MSSQLBindAnchors::TableAnchorCount() const {
 	std::lock_guard<std::mutex> lock(mutex_);
 	return table_anchors_.size();
@@ -79,6 +124,12 @@ MSSQLBindAnchors &MSSQLBindAnchors::For(ClientContext &context, const MSSQLCatal
 	static const string KEY_PREFIX = "mssql_bind_anchors:";
 	const string key = KEY_PREFIX + catalog.GetContextName();
 	auto state = context.registered_state->GetOrCreate<MSSQLBindAnchors>(key);
+	{
+		std::lock_guard<std::mutex> lock(state->mutex_);
+		if (!state->pool_) {
+			state->pool_ = catalog.GetMetadataPool();
+		}
+	}
 	return *state;
 }
 

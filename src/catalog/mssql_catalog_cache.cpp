@@ -88,8 +88,10 @@ void MSSQLCatalog::InvalidateTableEntry(const string &schema_name, const string 
 	}
 }
 
-unique_ptr<MSSQLMetadataCache> MSSQLCatalog::CreateTransactionMetadataCache(ClientContext &context) {
+unique_ptr<MSSQLMetadataCache> MSSQLCatalog::CreateTransactionMetadataCache(
+	ClientContext &context, const shared_ptr<mssql::TransactionMemory> &memory) {
 	auto cache = make_uniq<MSSQLMetadataCache>(0, startup_.datetime2_read, startup_.geometry_as);
+	cache->SetAccount(memory);
 	if (catalog_filter_.HasFilters()) {
 		cache->SetFilter(&catalog_filter_);
 	}
@@ -116,14 +118,14 @@ std::mutex &MSSQLCatalog::MaterializeMutexFor(ClientContext &context) {
 }
 
 void MSSQLCatalog::NoteTransactionChange(ClientContext &context, const string &schema, const string &table) {
-	if (context.transaction.IsAutoCommit()) {
+	if (!UsesTransactionMetadata(context)) {
 		return;
 	}
 	MSSQLTransaction::Get(context, *this).Metadata(context).MarkChanged(schema, table);
 }
 
 void MSSQLCatalog::NoteTransactionChangeLocally(ClientContext &context) {
-	if (context.transaction.IsAutoCommit()) {
+	if (!UsesTransactionMetadata(context)) {
 		return;
 	}
 	MSSQLTransaction::Get(context, *this).Metadata(context).MarkChangedLocally();
@@ -145,7 +147,7 @@ void MSSQLCatalog::ForgetTransactionChanges(MSSQLTransactionMetadata &metadata) 
 
 void MSSQLCatalog::PublishTransactionMetadata(MSSQLTransactionMetadata &metadata) noexcept {
 	try {
-		if (!metadata_cache_ || metadata.IsAllChanged()) {
+		if (!metadata_cache_ || metadata.IsAllChanged() || MetadataPerStatement()) {
 			return;
 		}
 		if (StringUtil::Contains(StringUtil::Upper(TransactionIsolationStatement()), "UNCOMMITTED")) {
@@ -197,6 +199,12 @@ void MSSQLCatalog::Preload(ClientContext &context, const string &schema_name, co
 	// The session's cache settings -- TTL, mssql_metadata_timeout, the test
 	// lever -- before the load, not the constructor's placeholders.
 	EnsureCacheLoaded(context);
+	if (MetadataPerStatement()) {
+		throw InvalidInputException(
+			"%s: mssql_catalog_cache_ttl is -1, under which '%s' keeps no metadata from one statement to the next: "
+			"there is nothing to preload into",
+			caller, context_name_);
+	}
 	std::string why;
 	mssql::LoginContextScope login_scope(&context);	 // issue #481
 	auto connection = connection_pool_->Acquire(-1, &why);
@@ -223,6 +231,16 @@ void MSSQLCatalog::Preload(ClientContext &context, const string &schema_name, co
 							(unsigned long long)column_count);
 }
 
+void MSSQLCatalog::ApplyCacheSettings(ClientContext &context) {
+	const int64_t ttl = LoadCatalogCacheTTL(context);
+	metadata_pool_->Configure(LoadCatalogCacheLimit(context), ttl);
+	const int64_t before = metadata_cache_->SetTTL(ttl);
+	// To -1: what is cached is of no use. From it: what is still here was not kept current.
+	if ((before < 0) != (ttl < 0)) {
+		InvalidateMetadataCache();
+	}
+}
+
 void MSSQLCatalog::EnsureCacheLoaded(ClientContext &context) {
 	// Check if catalog integration is disabled
 	if (!catalog_enabled_) {
@@ -239,8 +257,7 @@ void MSSQLCatalog::EnsureCacheLoaded(ClientContext &context) {
 
 	// Load cache TTL from settings and apply it
 	// Lazy loading will handle actual metadata loading on first access
-	int64_t cache_ttl = LoadCatalogCacheTTL(context);
-	metadata_cache_->SetTTL(cache_ttl);
+	ApplyCacheSettings(context);
 	metadata_cache_->SetMetadataTimeout(LoadMetadataTimeout(context));
 	metadata_cache_->SetTestFailAfterRows(LoadTestFailMetadataAfterRows(context));
 	metadata_cache_->SetDatabaseCollation(database_collation_, database_code_page_);
@@ -264,8 +281,7 @@ void MSSQLCatalog::RefreshCache(ClientContext &context) {
 	}
 
 	// Load cache TTL and metadata timeout from settings
-	int64_t cache_ttl = LoadCatalogCacheTTL(context);
-	metadata_cache_->SetTTL(cache_ttl);
+	ApplyCacheSettings(context);
 
 	// A refresh means "forget what you think you know", so the statistics cache is
 	// cleared with it.
@@ -277,6 +293,9 @@ void MSSQLCatalog::RefreshCache(ClientContext &context) {
 	// passes its own TTL in at the read instead.
 	if (statistics_provider_) {
 		statistics_provider_->InvalidateAll();
+	}
+	if (MetadataPerStatement()) {
+		return;	 // nothing is kept: the next statement reads the server anyway
 	}
 	metadata_cache_->SetMetadataTimeout(LoadMetadataTimeout(context));
 	metadata_cache_->SetTestFailAfterRows(LoadTestFailMetadataAfterRows(context));

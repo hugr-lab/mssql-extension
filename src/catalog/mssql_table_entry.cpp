@@ -132,6 +132,23 @@ MSSQLTableEntry::MSSQLTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, c
 	}
 }
 
+void MSSQLTableEntry::CountMemory(const shared_ptr<mssql::MemoryAccount> &account) {
+	counted_.Count(account, MemoryBytes());
+}
+
+idx_t MSSQLTableEntry::MemoryBytes() const {
+	idx_t bytes = sizeof(MSSQLTableEntry) + MSSQLColumnInfo::MemoryBytes(mssql_columns_) + pk_info_.MemoryBytes();
+	// The column list: DuckDB's definitions in a vector it grew by doubling, and for each its name in a map and its
+	// place among the physical ones.
+	const idx_t count = columns_.LogicalColumnCount();
+	bytes += NextPowerOfTwo(count) * (sizeof(ColumnDefinition) + sizeof(idx_t));
+	for (const auto &col : columns_.Logical()) {
+		bytes += sizeof(Identifier) + sizeof(column_t) + 4 * sizeof(void *);
+		bytes += 2 * mssql::HeapBytes(col.Name().GetIdentifierName()) + mssql::HeapBytes(col.Type());
+	}
+	return bytes;
+}
+
 MSSQLTableEntry::~MSSQLTableEntry() = default;
 
 const ColumnList &MSSQLTableEntry::GetColumns() const {
@@ -237,6 +254,12 @@ TableStorageInfo MSSQLTableEntry::GetStorageInfo(ClientContext &context) {
 
 	auto &mssql_catalog = GetMSSQLCatalog();
 	auto &mssql_schema = GetMSSQLSchema();
+
+	// Under mssql_catalog_cache_ttl = -1 the entry is this statement's own, and so is its count; a cached one is older.
+	if (mssql_catalog.MetadataPerStatement()) {
+		info.cardinality = approx_row_count_.load(std::memory_order_relaxed);
+		return info;
+	}
 
 	// Fast path: use cached approx_row_count if available (e.g. from BulkLoadAll / preload)
 	// This avoids acquiring a connection + DMV query per table during SHOW ALL TABLES

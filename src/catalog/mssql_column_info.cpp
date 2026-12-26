@@ -8,6 +8,7 @@
 #include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "mssql_counted_bytes.hpp"
 #include "query/mssql_identifier.hpp"
 
 namespace duckdb {
@@ -211,6 +212,15 @@ bool MSSQLColumnInfo::BulkWireTakesType(const string &sql_type_name) {
 //===----------------------------------------------------------------------===//
 // Native type reporting (spec 060)
 //===----------------------------------------------------------------------===//
+
+idx_t MSSQLColumnInfo::MemoryBytes(const vector<MSSQLColumnInfo> &columns) {
+	idx_t bytes = columns.capacity() * sizeof(MSSQLColumnInfo);
+	for (const auto &col : columns) {
+		bytes += mssql::HeapBytes(col.name) + mssql::HeapBytes(col.duckdb_name) + mssql::HeapBytes(col.sql_type_name) +
+				 mssql::HeapBytes(col.collation_name) + mssql::HeapBytes(col.duckdb_type);
+	}
+	return bytes;
+}
 
 LogicalType MSSQLColumnInfo::NativeDuckDBType() const {
 	// Only a bounded character column has anything to state. A MAX column

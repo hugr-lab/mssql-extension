@@ -9,8 +9,10 @@
 #include "catalog/mssql_catalog_filter.hpp"
 #include "catalog/mssql_column_info.hpp"
 #include "catalog/mssql_index_kind.hpp"
+#include "catalog/mssql_metadata_pool.hpp"
 #include "catalog/mssql_primary_key.hpp"
 #include "duckdb/common/optional_ptr.hpp"
+#include "mssql_counted_bytes.hpp"
 #include "tds/tds_connection_pool.hpp"
 
 namespace duckdb {
@@ -46,6 +48,16 @@ enum class CacheLoadState : uint8_t {
 //===----------------------------------------------------------------------===//
 // TableMetadata - Cached table/view metadata
 //===----------------------------------------------------------------------===//
+
+//! Spec 102 D6b: what the pool may drop of a table's metadata, all it takes to read it again being one query.
+struct MSSQLTableColumns {
+	vector<MSSQLColumnInfo> columns;
+	mssql::RowIdKeyInfo pk_info;
+	mssql::CountedBytes counted;
+};
+//! Tables' columns held while a query lists them: each schema of a listing is a call of its own, and every one of them
+//! would read the whole catalog again were the columns dropped in between (MSSQLBindAnchors, until QueryEnd).
+using MSSQLMetadataPins = vector<shared_ptr<MSSQLTableColumns>>;
 
 struct MSSQLTableMetadata {
 	string name;  // Table/view name
@@ -107,6 +119,16 @@ struct MSSQLTableMetadata {
 	mssql::RowIdKeyInfo pk_info;
 	bool pk_loaded = false;
 	std::chrono::steady_clock::time_point columns_last_refresh;
+	//! Spec 102 D6: this object's memory, counted while a cache holds it (MemoryBytes, set by the cache once the table
+	//! is loaded). A copy handed out counts nothing.
+	mssql::CountedBytes counted;
+	//! What it keeps, itself included.
+	idx_t MemoryBytes() const;
+
+	//! Spec 102 D6b: in the catalog's shared cache a loaded table's `columns` and `pk_info` are here, for the pool to
+	//! drop, and those two members are empty; what the cache hands out has them filled (MSSQLMetadataCache::Read).
+	//! Null in a transaction's cache, which drops nothing, and in every copy handed out.
+	shared_ptr<mssql::Kept<MSSQLTableColumns>> kept;
 
 	// Default constructor
 	MSSQLTableMetadata() : object_type(MSSQLObjectType::TABLE), approx_row_count(0) {}
@@ -152,6 +174,8 @@ enum class MSSQLCacheState : uint8_t {
 
 // What one bulk load staged before publishing: schema -> table -> metadata.
 struct BulkLoadStage {
+	MSSQLMetadataPins pins;		  // of every table loaded
+	mssql::CountedBytes loading;  // what the rows read so far will keep, until each table counts its own
 	unordered_map<string, unordered_map<string, MSSQLTableMetadata>> tables;
 	idx_t table_count = 0;
 	idx_t column_count = 0;
@@ -227,26 +251,20 @@ public:
 	bool PublishSchemaNames(const vector<string> &names, std::chrono::steady_clock::time_point loaded_at,
 							uint64_t epoch);
 
-	// Load all table metadata for a schema in one bulk query.
-	// If all tables already have columns loaded (e.g. from preload), returns from cache.
-	// Otherwise loads the whole catalog in one batch (LoadAllSchemasMetadataLocked).
-	void LoadAllTableMetadata(optional_ptr<ClientContext> context, tds::TdsConnection &connection,
-							  const string &schema_name);
-
-	//! Load EVERY schema's tables and columns in one query (spec 071 W2).
-	//!
-	//! Both the listing path and mssql_preload_catalog() go through here. It costs
-	//! one pass over the catalog; asking per schema costs one pass EACH, because
-	//! sys.objects filters metadata visibility per object in the database and no
-	//! predicate turns that scan into a seek. Break-even is under five schemas.
-	//!
-	//! Rows arrive UNORDERED and are grouped on object_id in a hash map — dropping
-	//! the ORDER BY is what makes the single query possible at all, since sorting
-	//! millions of rows is what forced the per-schema loop this replaces.
-	//!
-	//! Caller must NOT hold mutex_; this takes it.
-	void LoadAllSchemasMetadata(optional_ptr<ClientContext> context, tds::TdsConnection &connection,
-								idx_t &schema_count, idx_t &table_count, idx_t &column_count);
+	using TableCallback = std::function<void(const string &, const MSSQLTableMetadata &)>;
+	//! A schema's tables, loaded if any is missing, dropped or expired (then the whole catalog in one batch,
+	//! LoadAllSchemasMetadataLocked) and given to `callback` as the cache keeps them (Read gives a table's columns)
+	//! under the one lock: no other load or drop comes between. `pins` hold every column until the caller lets go.
+	//! `loaded`: this call asked the server. Returns when the listing was read from it.
+	std::chrono::steady_clock::time_point ListTables(optional_ptr<ClientContext> context,
+													 tds::TdsConnection &connection, const string &schema_name,
+													 MSSQLMetadataPins &pins, bool &loaded,
+													 const TableCallback &callback);
+	//! A kept table as it was loaded; false when its columns are not loaded or were dropped: they are read again, as
+	//! after an invalidation, and the invalidation epoch does not move, for nothing changed. mutex_ held.
+	static bool Read(const MSSQLTableMetadata &kept, MSSQLTableMetadata &out);
+	//! Past the TTL.
+	bool Expired(std::chrono::steady_clock::time_point loaded_at) const;
 
 	// Check if schema exists (reads cached state only, no lazy loading)
 	bool HasSchema(const string &schema_name);
@@ -296,8 +314,9 @@ public:
 	// Get catalog filter
 	const MSSQLCatalogFilter *GetFilter() const;
 
-	// Set TTL (0 = manual refresh only)
-	void SetTTL(int64_t ttl_seconds);
+	// Set TTL (0 = manual refresh only, -1 = this cache is not used: MSSQLCatalog::MetadataPerStatement); the one
+	// before
+	int64_t SetTTL(int64_t ttl_seconds);
 
 	// Get TTL
 	int64_t GetTTL() const;
@@ -323,6 +342,17 @@ public:
 	//! them, 13908). Set once, by the catalog that owns the cache, before any load.
 	void SetGraphColumnsSource(std::function<bool()> source) {
 		graph_columns_source_ = std::move(source);
+	}
+
+	//! Spec 102 D6 / D6b: where what the cache keeps is counted. The catalog's shared one gives the instance's pool,
+	//! which then holds the columns and keys and may drop them; a transaction's gives its own account, and keeps
+	//! them. Set once, before any load; a cache with neither (tests) counts nothing.
+	void SetPool(shared_ptr<mssql::MetadataPool> pool) {
+		pool_ = pool;
+		account_ = std::move(pool);
+	}
+	void SetAccount(shared_ptr<mssql::MemoryAccount> account) {
+		account_ = std::move(account);
 	}
 
 	// Spec 084 D1: whether the whole-catalog load may take its row counts from one
@@ -381,10 +411,6 @@ public:
 	// Iterate all loaded tables, calling callback(schema_name, table_name, approx_row_count)
 	void ForEachTable(const std::function<void(const string &, const string &, idx_t)> &callback) const;
 
-	// Iterate all loaded tables in a specific schema, calling callback(table_name, table_metadata)
-	void ForEachTableInSchema(const string &schema_name,
-							  const std::function<void(const string &, const MSSQLTableMetadata &)> &callback) const;
-
 	// Get column metadata load state for table
 	CacheLoadState GetColumnsState(const string &schema_name, const string &table_name) const;
 
@@ -400,11 +426,9 @@ public:
 	void LoadAllTableNames(optional_ptr<ClientContext> context, tds::TdsConnection &connection);
 
 private:
-	//! The bodies of EnsureSchemasLoaded and LoadAllSchemasMetadata, for a caller
-	//! that already holds mutex_. BulkLoadAll holds ONE lock across the schema
-	//! list and the load that follows it (review of #377): taken apart, a
-	//! concurrent invalidation between the two could clear the list the load then
-	//! relies on, and bring back the #376 state -- tables published into a list
+	//! The body of EnsureSchemasLoaded, for a caller that already holds mutex_. BulkLoadAll holds ONE lock across the
+	//! schema list and the load that follows it (review of #377): taken apart, a concurrent invalidation between the
+	//! two could clear the list the load then relies on, and bring back the #376 state -- tables published into a list
 	//! still marked NOT_LOADED, cleared and reloaded by the next access.
 	void EnsureSchemasLoadedLocked(optional_ptr<ClientContext> context, tds::TdsConnection &connection);
 	// Spec 084 D1/D5: the objects, their columns and keys in one batch, three result sets,
@@ -412,8 +436,19 @@ private:
 	// LoadAllSchemasMetadataLocked and BulkLoadAll's per-schema path.
 	void LoadObjectsAndColumnsLocked(optional_ptr<ClientContext> context, tds::TdsConnection &connection,
 									 const string *one_schema, BulkLoadStage &stage);
+	//! Load EVERY schema's tables and columns in one query (spec 071 W2).
+	//!
+	//! Both the listing path and mssql_preload_catalog() go through here. It costs
+	//! one pass over the catalog; asking per schema costs one pass EACH, because
+	//! sys.objects filters metadata visibility per object in the database and no
+	//! predicate turns that scan into a seek. Break-even is under five schemas.
+	//!
+	//! Rows arrive UNORDERED and are grouped on object_id in a hash map — dropping
+	//! the ORDER BY is what makes the single query possible at all, since sorting
+	//! millions of rows is what forced the per-schema loop this replaces.
 	void LoadAllSchemasMetadataLocked(optional_ptr<ClientContext> context, tds::TdsConnection &connection,
-									  idx_t &schema_count, idx_t &table_count, idx_t &column_count);
+									  idx_t &schema_count, idx_t &table_count, idx_t &column_count,
+									  optional_ptr<MSSQLMetadataPins> pins = nullptr);
 
 	//===----------------------------------------------------------------------===//
 	// Internal Loading Methods
@@ -469,6 +504,13 @@ private:
 	//! PublishTableMetadata (review of #386: three copies of "fresh"). mutex_
 	//! held.
 	bool IsColumnsFreshLocked(const MSSQLTableMetadata &table) const;
+	//! Spec 102 D6 / D6b: a loaded table about to be kept, not in schemas_ yet, for the memory may be refused: its
+	//! columns and key given to the pool, what stays counted. The pin, when asked for, keeps the columns in use.
+	void Keep(MSSQLTableMetadata &table, optional_ptr<MSSQLMetadataPins> pins = nullptr);
+	//! Whether a schema's listing and every column of it are here and current, the columns pinned.
+	bool HasAllTablesLocked(const MSSQLSchemaMetadata &schema, MSSQLMetadataPins &pins);
+	shared_ptr<mssql::MetadataPool> pool_;				  // SetPool; set once at catalog init
+	shared_ptr<mssql::MemoryAccount> account_;			  // SetPool / SetAccount
 	MSSQLCacheState state_;								  // Current cache state (backward compat)
 	bool row_count_pass_ = true;						  // SetRowCountPass; set once at catalog init
 	bool no_lock_wait_ = false;							  // SetNoLockWait; set once at catalog init
@@ -487,7 +529,7 @@ private:
 	// Atomics, NOT guarded by mutex_ (issue #178 D4): written by EnsureCacheLoaded
 	// on every catalog lookup while loaders concurrently read them mid-query
 	// (ExecuteMetadataQuery runs WITH mutex_ held, so these must be lock-free).
-	std::atomic<int64_t> ttl_seconds_;	// Cache TTL (0 = manual only)
+	std::atomic<int64_t> ttl_seconds_;	// Cache TTL (0 = manual only, -1 = see SetTTL)
 
 public:
 	int64_t GetTTLSeconds() const {
@@ -505,6 +547,7 @@ private:
 	// Issue #412: LoadAllTableNames' answer, valid while invalidation_epoch_ is
 	// table_names_epoch_ (any invalidation ends it) -- guarded by mutex_.
 	unordered_map<string, vector<string>> table_names_;
+	mssql::CountedBytes table_names_counted_;  // spec 102 D6
 	bool table_names_loaded_ = false;
 	uint64_t table_names_epoch_ = 0;
 	std::chrono::steady_clock::time_point table_names_loaded_at_;

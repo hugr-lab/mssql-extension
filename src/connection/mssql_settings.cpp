@@ -1,6 +1,7 @@
 #include "connection/mssql_settings.hpp"
 #include <cstdlib>
 #include "catalog/mssql_column_info.hpp"
+#include "catalog/mssql_metadata_pool.hpp"
 #include "copy/bcp_config.hpp"
 #include "dml/ctas/mssql_ctas_config.hpp"
 #include "dml/insert/mssql_insert_config.hpp"
@@ -38,6 +39,33 @@ static void ValidateMaxdop(ClientContext &context, SetScope scope, Value &parame
 		throw InvalidInputException("mssql_maxdop must be 0 (no hint) to %lld, got: %lld", (long long)mssql::MAX_MAXDOP,
 									(long long)val);
 	}
+}
+
+// For a setting of what the connections share: SET SESSION is refused. Two sessions' values would take turns over the
+// one cache, a TTL of -1 emptying it for the others at every lookup.
+static void AddGlobalOnlyOption(DBConfig &config, const Identifier &name, string description, LogicalType type,
+								Value default_value, set_option_callback_t function) {
+	ExtensionOption option(std::move(description), std::move(type), function, std::move(default_value),
+						   SetScope::GLOBAL, false, false);
+	option.supports_session = false;
+	config.AddExtensionOption(name, std::move(option));
+}
+
+static void ValidateCatalogCacheTTL(ClientContext &context, SetScope scope, Value &parameter) {
+	if (!parameter.IsNull() && parameter.GetValue<int64_t>() < -1) {
+		throw InvalidInputException(
+			"mssql_catalog_cache_ttl takes seconds, 0 (no expiry) or -1 (read by every statement), got: %lld",
+			parameter.GetValue<int64_t>());
+	}
+}
+
+// Checked, and applied at once: lowered, the limit drops what passes it.
+static void ApplyCatalogCacheLimit(ClientContext &context, SetScope scope, Value &parameter) {
+	const string limit = parameter.IsNull() ? string() : StringValue::Get(parameter);
+	if (!parameter.IsNull() && limit.empty()) {
+		throw InvalidInputException("mssql_catalog_cache_limit is empty; RESET it for no limit");
+	}
+	mssql::MetadataPool::Get(*context.db)->SetLimit(limit);
 }
 
 static void ValidateNonNegative(ClientContext &context, SetScope scope, Value &parameter) {
@@ -326,10 +354,20 @@ void RegisterMSSQLSettings(DBConfig &config) {
 		LogicalType::BIGINT, Value::BIGINT(tds::DEFAULT_METADATA_TIMEOUT), ValidateNonNegative, SetScope::GLOBAL);
 
 	// mssql_catalog_cache_ttl - Metadata cache TTL in seconds (0 = manual refresh only)
-	config.AddExtensionOption("mssql_catalog_cache_ttl", "Metadata cache TTL in seconds (0 = manual refresh only)",
-							  LogicalType::BIGINT,
-							  Value::BIGINT(0),	 // Default: disabled, manual refresh only
-							  ValidateNonNegative, SetScope::GLOBAL);
+	AddGlobalOnlyOption(config, "mssql_catalog_cache_ttl",
+						"Seconds after which cached metadata is read again (default: 0 = kept until refreshed or "
+						"invalidated; -1 = read by every statement, or once in a transaction)",
+						LogicalType::BIGINT,
+						Value::BIGINT(0),  // Default: disabled, manual refresh only
+						ValidateCatalogCacheTTL);
+
+	// mssql_catalog_cache_limit - what the metadata of all attached catalogs may keep (spec 102 D6b)
+	AddGlobalOnlyOption(
+		config, "mssql_catalog_cache_limit",
+		"Memory the metadata of all attached SQL Server catalogs may keep together, a percentage of "
+		"memory_limit ('10%') or a size ('256MB'); past it the least recently used goes (default: unset, "
+		"only the expired goes and what does not fit memory_limit is refused)",
+		LogicalType::VARCHAR, Value(LogicalType::VARCHAR), ApplyCatalogCacheLimit);
 
 	// mssql_exec_invalidate_cache - Auto-invalidate the catalog cache after DDL run via mssql_exec()
 	// (issue #151). DEFAULT FALSE: like the Postgres extension's postgres_execute, mssql_exec() does
@@ -915,6 +953,11 @@ MSSQLPoolConfig LoadPoolConfig(ClientContext &context) {
 
 int64_t LoadCatalogCacheTTL(ClientContext &context) {
 	return MSSQLSettingInt(context, "mssql_catalog_cache_ttl");
+}
+
+string LoadCatalogCacheLimit(ClientContext &context) {
+	const Value limit = MSSQLSettingValue(context, "mssql_catalog_cache_limit");
+	return limit.IsNull() ? string() : StringValue::Get(limit);
 }
 
 int LoadQueryTimeout(ClientContext &context) {

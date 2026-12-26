@@ -194,6 +194,9 @@ struct MSSQLColumnInfo {
 	//! mssql_catalog_native_types at the point the table entry is built.
 	LogicalType NativeDuckDBType() const;
 
+	//! Spec 102 D6: what a list of columns keeps on the heap.
+	static idx_t MemoryBytes(const vector<MSSQLColumnInfo> &columns);
+
 	static LogicalType MapSQLServerTypeToDuckDB(const string &sql_type_name, int16_t max_length, uint8_t precision,
 												uint8_t scale, MSSQLDatetime2Read datetime2_read);
 
