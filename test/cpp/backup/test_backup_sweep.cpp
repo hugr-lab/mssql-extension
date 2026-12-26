@@ -564,6 +564,87 @@ int main() {
 			  "an extent the DCM marks and the GAM says is free, carried: asked for where the count disagrees, put in");
 	}
 	{
+		// The set at odds with the pass, and no read of the open meets it (its group says it is the extent beside,
+		// until the open is done): the sweep, which reads every group and raises nothing here, does, and the searches
+		// after it give the set up (review of #947).
+		auto diff = OpenBackupCatalog(context, {DIR + "lob_changes/lob_changes_full.bak"}, true, CatalogScope(),
+									  {DIR + "lob_changes/lob_changes_diff.bak"});
+		BindFiles bound(diff->Binding());
+		FamilyStream family = diff->pages->streams[0];
+		// With no later pass, whose DCM (the whole one, read through the container's stream) would put the set right.
+		MtfLayout first_only = *family.layout;
+		bool met = false;
+		first_only.blocks.erase(std::remove_if(first_only.blocks.begin(), first_only.blocks.end(),
+											   [&met](const MtfBlock &block) {
+												   const bool later = met && block.type == "MSDA";
+												   met = met || block.type == "MSDA";
+												   return later;
+											   }),
+								first_only.blocks.end());
+		family.layout = &first_only;
+		PageIndexOptions options;
+		options.trust_layout = true;
+		options.data_files = {1};
+		const PageIndex right = BuildPageIndex({family}, options);
+		PageLocation at;
+		size_t kept = 0, hidden = 0, found = 0;
+		for (uint32_t moved = 16; moved < 200; moved++) {
+			if (!right.LocateOwn(1, moved * 8, at) || at.pass != 0 || right.LocateOwn(1, (moved + 1) * 8, at)) {
+				continue;
+			}
+			bool opening = true;
+			// Its group's pages, or those a probe decodes, as the extent beside's.
+			auto beside = [moved, &opening](uint8_t *out, size_t m) {
+				for (uint32_t k = 0; k < 8 && opening && k * 8192 + 36 <= m; k++) {
+					uint8_t *page = out + k * 8192;
+					if (page[0] == 1 && Load<uint32_t>(page + 32) == moved * 8 + k) {
+						Store<uint32_t>((moved + 1) * 8 + k, page + 32);
+					}
+				}
+			};
+			ContainerFamily container = *family.container;
+			const auto prefix = container.prefix_decoder;
+			container.prefix_decoder = [prefix, beside](const uint8_t *in, size_t n, uint8_t *out, size_t m) {
+				prefix(in, n, out, m);
+				beside(out, m);
+			};
+			const auto decoder = container.decoder;
+			container.decoder = [decoder, moved, beside](const uint8_t *in, size_t n, uint8_t *out, size_t m) {
+				decoder(in, n, out, m);
+				beside(out, m);
+				if (m != 65536) {
+					return;
+				}
+				if (out[6 * 8192] == 1 && out[6 * 8192 + 1] == 16) {
+					for (uint32_t e : {moved, moved + 1}) {
+						out[6 * 8192 + 194 + e / 8] ^= static_cast<uint8_t>(1 << (e % 8));
+					}
+				}
+				if (out[2 * 8192] == 1 && out[2 * 8192 + 1] == 8) {	 // in use, or the set leaves it out
+					out[2 * 8192 + 194 + (moved + 1) / 8] &= static_cast<uint8_t>(~(1 << ((moved + 1) % 8)));
+				}
+			};
+			FamilyStream changed = family;
+			changed.container = &container;
+			const PageIndex index = BuildPageIndex({changed}, options);
+			opening = false;
+			if (!index.Pass(0).dcm || !index.Pass(0).Searched()) {
+				continue;
+			}
+			kept++;
+			hidden += !index.LocateOwn(1, moved * 8, at);
+			try {
+				index.Pass(0).search->Sweep(1 << 20, 2, PassSearch::SweepFetch());
+			} catch (OrderBroken &) {
+				// As the sweeping statement leaves it.
+			}
+			found += index.LocateOwn(1, moved * 8, at) && !index.Pass(0).Searched();
+		}
+		Check(kept > 0 && hidden == kept && found == kept,
+			  "a wrong set that only a sweep meets (" + std::to_string(kept) + " extents): given up, " +
+				  std::to_string(found) + " found from then on, " + std::to_string(hidden) + " hidden before");
+	}
+	{
 		// Spec 097 task 10 (5): a full's pass 1 of one family carries every allocated extent -- SweepWanted counts the
 		// extents wanted against its groups --; a stripe's families do not; a differential's full's does.
 		con.Query("SET mssql_backup_cache = false");

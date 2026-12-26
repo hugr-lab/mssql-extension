@@ -1787,9 +1787,11 @@ places and DATAMODEL's text cover; with the cache off a range of a block's lengt
   - 4 to 16 blocks sampled side by side, each in the set and followed by the set's next extent.
   - **Afterwards** a group read that names an extent the set lacks gives the search up, as one out of order does, and so
     does a live page of an extent the set holds and the search does not find, whichever way it is read (a page, a scan's
-    extent): the pass, and with it every family's that shares the set, is mapped by its headers. What was answered
-    before that is not answered again: a set wrong in a way the count and the samples passed over could have sent an
-    earlier read to the full. None such was found (each extent compared with the headers' map: the committed compressed
+    extent): the pass, and with it every family's that shares the set, is mapped by its headers. A sweep and the tail's
+    read, which give nothing up themselves, mark the set (`DcmSet::Refute`), and the next search asks it (review of
+    #947). What was answered before that is not answered again: a set wrong in a way the count and the samples passed
+    over could have sent an earlier read to the full, and what an open keeps of it (the catalog, the allocation maps)
+    stays as it was read. None such was found (each extent compared with the headers' map: the committed compressed
     differentials, and those under load).
 - A table's sweep counts only the extents the differential carries (`CarriedOf`).
 - **Left.** A differential taken while the server still frees a dropped table's extents carries them with neither its

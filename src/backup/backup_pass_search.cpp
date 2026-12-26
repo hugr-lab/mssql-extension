@@ -586,6 +586,7 @@ bool PassSearch::SetCarried(std::shared_ptr<const DcmSet> carried) {
 void PassSearch::Keep(const PassSample &sample) {
 	std::lock_guard<std::mutex> guard(lock_);
 	if (carried_ && !carried_->Contains(sample.extent)) {
+		carried_->Refute();
 		throw OrderBroken(WhereIn(medium_->Name(), sample.position) + ": extent " + std::to_string(sample.extent.file) +
 						  ":" + std::to_string(sample.extent.extent) +
 						  " in a differential whose changed map does not mark it");

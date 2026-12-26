@@ -368,6 +368,14 @@ public:
 	//! Whether `b` is the set's next extent after `a`, both in it.
 	bool Follows(const ExtentId &a, const ExtentId &b) const;
 	size_t MemoryBytes() const;
+	//! The set is given up: a sample kept (PassSearch::Keep: a search's, a sweep's, the tail's) names an extent it
+	//! lacks, or a pass that has it was mapped by its headers. The next search of any of its passes maps them (FindIn).
+	void Refute() const {
+		refuted_.store(true, std::memory_order_release);
+	}
+	bool Refuted() const {
+		return refuted_.load(std::memory_order_acquire);
+	}
 
 private:
 	//! The extents given put in where the set lacks them, taken out where it holds them; false for a file it has not.
@@ -376,6 +384,7 @@ private:
 	friend class SearchedDcmBuilder;
 	std::vector<uint16_t> files_;
 	std::vector<ExtentBitmap> bitmaps_;
+	mutable std::atomic<bool> refuted_{false};
 };
 
 //! How BuildPageIndex maps a full backup's pass 1 and every other pass (D4a, DQ-41).
@@ -638,6 +647,8 @@ private:
 	//! Whether `location` is a block of a pass mapped by its headers since: a thread's last location of an extent
 	//! (LocateOnce) is then stale.
 	bool BlockOfFallenPass(const PageLocation &location) const;
+	//! Whether the set of a searched differential has been given up (DcmSet::Refute).
+	bool SetRefuted() const;
 	//! ReadExtent's decryption of `out`'s units (TDE), each unit's failure kept for its page; with `verify`, each unit
 	//! first checked against its checksum as ReadPage checks a page read through a container under strict_layout
 	//! (review of #699: the scan reads through ReadExtent).

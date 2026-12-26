@@ -2018,6 +2018,9 @@ PageIndex::~PageIndex() = default;
 bool PageIndex::FindIn(size_t i, const ExtentId &extent, uint64_t &position, bool &by_block) const {
 	auto &pass = passes_[i];
 	by_block = false;
+	if (pass.Searched() && pass.dcm && pass.dcm->Refuted()) {
+		FallBack(i);  // a sweep or the tail's read met it, which raise nothing here
+	}
 	if (pass.Searched()) {
 		if (pass.dcm && !pass.dcm->Contains(extent)) {
 			return false;  // a searched differential's: in none of its families
@@ -2039,7 +2042,9 @@ std::vector<const IndexedPass *> PageIndex::SweepablePasses() const {
 	std::vector<const IndexedPass *> out;
 	for (const PageIndex *index = this; index; index = index->base_) {
 		for (const auto &pass : index->passes_) {
-			if (pass.Searched() && pass.by_block && !pass.search->Swept() && !pass.search->SweepGivenUp()) {
+			// Not one whose set was refuted: its next search maps it by its headers.
+			if (pass.Searched() && pass.by_block && !pass.search->Swept() && !pass.search->SweepGivenUp() &&
+				!(pass.dcm && pass.dcm->Refuted())) {
 				out.push_back(&pass);
 			}
 		}
@@ -2141,6 +2146,9 @@ void PageIndex::FallBack(size_t i) const {
 							   : BuildPassMap(stream, other->data_offset, other->data_length, other->number));
 		maps.back().number = other->number;
 		maps.back().family = other->family;
+	}
+	if (pass.dcm) {
+		pass.dcm->Refute();	 // before a map is published: who sees one, sees this (LocateOnce)
 	}
 	for (size_t k = 0; k < fallen.size(); k++) {
 		fallen[k]->map = std::move(maps[k]);
@@ -2277,6 +2285,7 @@ bool PageIndex::LocateOnce(uint16_t file, uint32_t page, PageLocation &location)
 		}
 		return true;
 	}
+	const bool refuted = SetRefuted();
 	for (size_t i = passes_.size(); i-- > 0;) {
 		uint64_t group;
 		bool by_block = false;
@@ -2310,6 +2319,16 @@ bool PageIndex::LocateOnce(uint16_t file, uint32_t page, PageLocation &location)
 			if (location.block == PageLocation::NO_BLOCK) {
 				location.offset += static_cast<uint64_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE;
 			}
+			return true;
+		}
+	}
+	// A set given up while the passes were asked: the family answered from it before that is asked again, by its map.
+	return !refuted && SetRefuted() && LocateOnce(file, page, location);
+}
+
+bool PageIndex::SetRefuted() const {
+	for (const auto &pass : passes_) {
+		if (pass.dcm && pass.dcm->Refuted()) {
 			return true;
 		}
 	}
