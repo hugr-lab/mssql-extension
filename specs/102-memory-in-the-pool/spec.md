@@ -178,10 +178,15 @@ costs. It is for buffers, never for a value or a row.
     copy behind the headers and the joined message; a connection without TLS then sends a frame a call too, or a few. Of
     the 12 MB above about 5 stay, and 099's factor of four becomes more than enough.
   - The statement's text stays a `std::string`, reserved as now: DuckDB's own SQL text is one too.
-- **D6 -- the metadata cache is counted.** Its estimated bytes (a table's strings and columns, its entry) are held by a
-  `BufferPoolReservation` of the catalog, resized when a load publishes and when an entry is dropped. It counts and never
-  refuses: a statement must not fail because a listing was large. So other operators spill earlier, which is the point.
-- **D6b -- then evicted (the owner, DQ-2), after the release.** To be designed before it is built; what is known:
+- **D6 -- the metadata cache is counted.** Its estimated bytes (a table's strings and columns, its entry) are
+  counted in the buffer pool when a load publishes and given back when an entry is dropped. It counts and never refuses: a statement must not fail because a listing was large. So other operators spill earlier, which is the point.
+  - **Up to a quarter of `memory_limit`, the instance's catalogs together; the rest uncounted** (found while building PR 2).
+    DuckDB cannot evict these bytes, so counted whole they stop everything else: 1,500 tables, 37 MB, under a limit of 32 MB
+    made every later statement fail, `mssql_refresh_cache`, which frees them, among them. D6b is to lift the cap.
+  - The count is a member of the object it counts, not one reservation of the catalog's: every path that drops the object
+    gives it back.
+- **D6b -- then evicted (the owner, DQ-2), a PR of its own before the release** (the owner, 2026-12-26; first put
+  after it). To be designed before it is built; what is known:
   - DuckDB evicts what is an `ObjectCache` entry with a weight. The unit is one table's metadata: the cache keeps names and
     loading state, the columns become an entry, and an evicted one is loaded again at its next use, as after its TTL.
   - A bound plan holds its table entry (`shared_ptr`), so an eviction frees it when the last plan ends, never under one.
@@ -217,8 +222,8 @@ costs. It is for buffers, never for a value or a row.
 - **DQ-1. When?** W1 to W3 were put off until after the release, together with spec 100. **Answer:** as proposed. PR 1 (D1,
   D7) and PR 2 (D6) before the release, since they close what is not counted at all. **And PR 3, the read buffers, before
   it too** (the owner, once the Linux numbers were in: `malloc` under the buffers keeps the most). The rest after it.
-- **DQ-2. The metadata cache: count it, or evict it too?** **Answer: evict it too, which may come after the release.** So
-  D6 counts it first, and D6b evicts it.
+- **DQ-2. The metadata cache: count it, or evict it too?** **Answer: evict it too**, in a PR of its own; first put after
+  the release, then before it, once D6 alone was seen to need a cap. So D6 counts it first, and D6b evicts it.
 - **DQ-3. A connection when the pool is full:** **refused** with a named out of memory, as proposed.
 - **DQ-4. The TDS-only tests** (login, routing, the parser), which link no DuckDB today: they may link `libduckdb_static`.
   Not needed since DQ-6.
@@ -238,12 +243,12 @@ costs. It is for buffers, never for a value or a row.
    64 values of 1 MB run out of memory, under `memory_limit = '128MB'` too, where the collection should spill; it was so
    before this spec. To be verified first; what the code suggests is that `ColumnDataCollection::Append` fills its chunks
    up to 2048 rows whatever the size of ours, and holds a chunk's blocks pinned while it does.
-5. **PR 4, the write buffers:** D5, D9's W1 to W3.
-6. **PR 5, the backup reader:** D8, and D7 for its chunks.
-7. **PR 6, the metadata cache evicted:** D6b, its design agreed first.
+5. **The metadata cache evicted:** D6b, its design agreed first.
+6. **PR 4, the write buffers:** D5, D9's W1 to W3.
+7. **PR 5, the backup reader:** D8, and D7 for its chunks.
 8. W4, if measured worth it.
 
-Before the release: 1 to 4. After it: 5 to 8, then spec 100.
+Before the release: 1 to 5. After it: 6 to 8, then spec 100.
 
 Each PR from main, none stacked.
 
