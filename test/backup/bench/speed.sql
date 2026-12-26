@@ -30,7 +30,7 @@ BACKUP DATABASE sp TO DISK='/speed/sp_zstd.bak' WITH INIT, COMPRESSION(ALGORITHM
 BACKUP DATABASE sp TO DISK='/speed/sp_full.bak' WITH INIT, COMPRESSION(ALGORITHM=MS_XPRESS);
 GO
 DECLARE @t sysname, @q nvarchar(max);
-DECLARE c CURSOR LOCAL FOR SELECT name FROM sys.tables WHERE name LIKE 't[_]%' AND name NOT IN ('t_lob','t_small');
+DECLARE c CURSOR LOCAL FOR SELECT name FROM sys.tables WHERE name LIKE 't[_]%' AND name NOT IN ('t_lob','t_small') ORDER BY object_id;
 OPEN c; FETCH c INTO @t;
 WHILE @@FETCH_STATUS=0 BEGIN
  SET @q=N'UPDATE '+@t+N' SET v=v+1 WHERE id%100=1; DELETE '+@t+N' WHERE id%200=3; INSERT '+@t+N' SELECT id+2000000,grp,v,amount,at_,name,note FROM t_heap WHERE id<=5000;'; EXEC(@q); FETCH c INTO @t; END

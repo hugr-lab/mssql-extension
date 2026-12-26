@@ -152,12 +152,12 @@ if not cases:
     sys.exit("no such case")
 
 
-def run(duckdb, script):
+def run(duckdb, script, timeout=args.timeout):
     try:
         r = subprocess.run([duckdb, "-unsigned", "-no-agent", "-init", "/dev/null"], input=script, capture_output=True, text=True,
-                           timeout=args.timeout)
+                           timeout=timeout)
     except subprocess.TimeoutExpired:
-        return "", f"no answer in {args.timeout} s"
+        return "", f"no answer in {timeout} s"
     err = r.stderr
     for s in secrets:
         err = err.replace(s, "***")
@@ -168,9 +168,10 @@ def run(duckdb, script):
     return r.stdout, m.group(0)[:300] if m else ""
 
 
-def seconds(text):
+def seconds(text, statements):
+    """What the statements took together; None where a time is missing."""
     times = re.findall(r"Run Time \(s\): real ([0-9.]+)", text)
-    return sum(float(t) for t in times) if times else None
+    return sum(float(t) for t in times) if len(times) == statements else None
 
 
 def timed(duckdb, setup, statement, once):
@@ -182,7 +183,11 @@ def timed(duckdb, setup, statement, once):
     cold, _, warm = out.partition("@@cold")[2].partition("@@warm")
     answers = ["\n".join(line for line in text.splitlines() if line.strip() and not line.startswith("Run Time"))
                for text in ((cold, warm) if again else (cold,))]
-    return seconds(cold), seconds(warm), answers, err
+    n = statement.count(";\n") + 1
+    times = seconds(cold, n), seconds(warm, n)
+    if not err and (times[0] is None or (again and times[1] is None)):
+        err = "a time is missing in the CLI's output"
+    return times[0], times[1], answers, err
 
 
 def reads(duckdb, setup, statement):
@@ -193,7 +198,8 @@ def reads(duckdb, setup, statement):
                    "SELECT count(*) FILTER (type = 'HTTP') AS http, count(*) FILTER (type = 'FileSystem') AS reads, "
                    "coalesce(sum(bytes), 0)::BIGINT AS bytes FROM (SELECT type, CASE WHEN type = 'FileSystem' THEN "
                    "CAST(json_extract_string(message, '$.bytes') AS BIGINT) END AS bytes FROM duckdb_logs WHERE "
-                   "type = 'HTTP' OR (type = 'FileSystem' AND message LIKE '%\"op\":\"READ\"%'));\n")
+                   "type = 'HTTP' OR (type = 'FileSystem' AND message LIKE '%\"op\":\"READ\"%'));\n",
+                   4 * args.timeout)  # one thread
     lines = [line for line in out.splitlines() if line.startswith("{")]
     if err or not lines:
         return None, err or "no log"
@@ -219,6 +225,12 @@ def cell(x, form="{:.3f}"):
     return "-" if x is None else form.format(x)
 
 
+def spread(e, k):
+    """The fastest and the slowest run; nothing for an entry of an older file, which lacks them."""
+    low, high = e.get(k + "_min"), e.get(k + "_max")
+    return "" if low is None else f" ({low:.3f}-{high:.3f})"
+
+
 header = f"{'':58}" + "".join(f"{'cold':>9}{'warm':>9}" for _ in builds)
 if not args.no_reads:
     header += "".join(f"{'http':>7}{'reads':>7}{'MB':>9}" for _ in builds)
@@ -226,12 +238,13 @@ for i, b in enumerate(builds):
     print(f"{'the older build' if len(builds) == 2 and i == 0 else 'measured'}: {b}")
 print(where)
 print(header)
-for suite, name, setup, statement, once in cases:
+for number, (suite, name, setup, statement, once) in enumerate(cases):
     runs = [[] for _ in builds]
     notes = []
-    for _ in range(1 if once else args.repeats):
-        for i, b in enumerate(builds):  # in turn: what else the machine does falls on both
-            runs[i].append(timed(b, setup, statement, once))
+    for r in range(1 if once else args.repeats):
+        # In turn, the first one another each time: what else the machine does, and a file's first read, fall on both.
+        for i in list(range(len(builds)))[::-1 if (number + r) % 2 else 1]:
+            runs[i].append(timed(builds[i], setup, statement, once))
     for i in range(len(builds)):
         notes += sorted({r[3] for r in runs[i] if r[3]})
     answers = {a for build in runs for r in build if not r[3] for a in r[2]}
@@ -241,7 +254,8 @@ for suite, name, setup, statement, once in cases:
     for i, b in enumerate(builds):
         cold, warm = ([r[k] for r in runs[i] if r[k] is not None and not r[3]] for k in (0, 1))
         e = {"cold": statistics.median(cold) if cold else None, "warm": statistics.median(warm) if warm else None,
-             "cold_min": min(cold, default=None), "cold_max": max(cold, default=None)}
+             "cold_min": min(cold, default=None), "cold_max": max(cold, default=None),
+             "warm_min": min(warm, default=None), "warm_max": max(warm, default=None)}
         if not args.no_reads and cold:
             counted, err = reads(b, setup, statement)
             if err:
@@ -255,8 +269,8 @@ for suite, name, setup, statement, once in cases:
         if old.get("bytes") is not None and new.get("bytes", 0) > max(old["bytes"] * 1.05, old["bytes"] + 1e6):
             notes.append(f"reads more: {old['bytes'] / 1e6:.1f} -> {new['bytes'] / 1e6:.1f} MB")
         for k in ("cold", "warm"):
-            if old.get(k) and new.get(k) and new[k] > max(old[k] * 1.3, old[k] + 0.03):
-                notes.append(f"{k} slower: {old[k]:.3f} -> {new[k]:.3f} s")
+            if old.get(k) is not None and new.get(k) is not None and new[k] > max(old[k] * 1.3, old[k] + 0.03):
+                notes.append(f"{k} slower: {old[k]:.3f}{spread(old, k)} -> {new[k]:.3f}{spread(new, k)} s")
     results["cases"][name] = entry
     line = f"{name:58}" + "".join(f"{cell(e['cold']):>9}{cell(e['warm']):>9}" for e in entry)
     if not args.no_reads:
