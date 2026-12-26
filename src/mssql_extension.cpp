@@ -29,6 +29,7 @@
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "mssql_function_docs.hpp"
 #include "mssql_functions.hpp"
+#include "mssql_host_allocator.hpp"
 #include "mssql_secret.hpp"
 #include "mssql_storage.hpp"
 #include "table_scan/mssql_optimizer.hpp"
@@ -307,6 +308,9 @@ extern "C" {
 
 // Use the new DUCKDB_CPP_EXTENSION_ENTRY macro for loadable extension entry point
 DUCKDB_CPP_EXTENSION_ENTRY(mssql, loader) {
+	// Spec 102 D1: before anything of the extension allocates. Here and not in LoadInternal: linked into DuckDB
+	// (MssqlExtension::Load) the extension has the process's allocator already, and must not change it.
+	duckdb::mssql::UseHostAllocator(duckdb::DBConfig::GetConfig(loader.GetDatabaseInstance()));
 	duckdb::LoadInternal(loader);
 }
 }

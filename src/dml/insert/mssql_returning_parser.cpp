@@ -1,6 +1,7 @@
 #include "dml/insert/mssql_returning_parser.hpp"
 #include "codec/code_page/code_page_codec.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "query/mssql_result_stream.hpp"
 #include "tds/encoding/type_converter.hpp"
 
@@ -63,7 +64,9 @@ unique_ptr<DataChunk> MSSQLReturningParser::TakeResult(ClientContext &context, M
 						  (unsigned long long)STANDARD_VECTOR_SIZE);
 	}
 	auto chunk = make_uniq<DataChunk>();
-	chunk->Initialize(Allocator::DefaultAllocator(), result_types_);
+	// Spec 102 D7: counted. Of the rows' own size: the statement keeps every batch's chunk until its end, and a batch
+	// of five columns is 200 rows, not a vector's 2048.
+	chunk->Initialize(BufferAllocator::Get(context), result_types_, rows_.size());
 	// Spec 093 T1 / T5: what the decoders read as NULL or as bytes, counted per column for the WARNINGs.
 	std::vector<mssql::codec::variant::VariantColumnNotes> variant_notes(columns_.size());
 	std::vector<mssql::codec::spatial::SpatialColumnNotes> spatial_notes(columns_.size());

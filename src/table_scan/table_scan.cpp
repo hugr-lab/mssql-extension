@@ -31,6 +31,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 #include "mssql_function_docs.hpp"
 #include "mssql_functions.hpp"	// For backward compatibility with MSSQLCatalogScanBindData
@@ -756,11 +757,11 @@ static void MaterializeScan(ClientContext &context, const MSSQLCatalogScanBindDa
 	// against the buffer manager and unable to spill — so a large materialized
 	// scan grew in process memory until it OOMed, while the docs promised the
 	// opposite. The ClientContext overload defaults to BUFFER_MANAGER_ALLOCATOR.
-	// The chunk below deliberately keeps the plain Allocator: it is one DataChunk,
-	// not the accumulating collection.
+	// The chunk below is one DataChunk, but its strings are the server's values,
+	// of any length: BufferAllocator (spec 102 D7), as the chunk of a pipeline.
 	result.materialized = make_uniq<ColumnDataCollection>(context, chunk_types);
 	DataChunk chunk;
-	chunk.Initialize(Allocator::Get(context), chunk_types);
+	chunk.Initialize(BufferAllocator::Get(context), chunk_types);
 	// What Execute's first call does for its own output chunk.
 	BindRowIdTargetVectors(result, chunk);
 	idx_t total = 0;

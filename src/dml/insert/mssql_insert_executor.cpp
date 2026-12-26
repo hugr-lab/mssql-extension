@@ -10,6 +10,7 @@
 #include "dml/insert/mssql_returning_parser.hpp"
 #include "dml/mssql_dml_outcome.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
@@ -261,7 +262,12 @@ void MSSQLInsertExecutor::ThrowClientFault(const MSSQLInsertBatch &batch, const 
 	error.sql_error_message = MSSQLRawMessage(e);
 	error.rows_applied_before = statistics_.total_rows_inserted;
 	error.in_open_transaction = stmt_conn_.InOpenTransaction();
+	const bool out_of_memory = ErrorData(e).Type() == ExceptionType::OUT_OF_MEMORY;
 	FailStatement(catalog);
+	if (out_of_memory) {
+		throw OutOfMemoryException("%s",
+								   error.FormatMessage());	// spec 102 D7: the rows of RETURNING past memory_limit
+	}
 	throw MSSQLInsertException(error);
 }
 
