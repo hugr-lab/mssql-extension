@@ -780,7 +780,7 @@ inline void ScatterBlockCursor(uint8_t *dst, size_t *cursor, idx_t r0, idx_t ren
 //! Encode the whole chunk as a columnar scatter. Returns false if any column
 //! lacks a scatter arm, having written nothing.
 bool TryEncodeChunkColumnar(vector<uint8_t> &buffer, idx_t row_count, const vector<mssql::BCPColumnMetadata> &columns,
-							vector<ColumnEncodeState> &states) {
+							vector<ColumnEncodeState> &states, size_t max_capacity) {
 	const idx_t ncols = columns.size();
 	if (ncols == 0) {
 		return false;
@@ -957,6 +957,10 @@ bool TryEncodeChunkColumnar(vector<uint8_t> &buffer, idx_t row_count, const vect
 		total = acc;
 	}
 
+	if (base + total > buffer.capacity()) {
+		// The exact size is known here: past it only the doubling, as far as the caller allows.
+		buffer.reserve(MaxValue<size_t>(base + total, MinValue<size_t>(2 * buffer.capacity(), max_capacity)));
+	}
 	buffer.resize(base + total);
 	uint8_t *const dst = buffer.data() + base;
 
@@ -1028,16 +1032,61 @@ bool TryEncodeChunkColumnar(vector<uint8_t> &buffer, idx_t row_count, const vect
 	return true;
 }
 
-void BCPRowEncoder::EncodeChunk(vector<uint8_t> &buffer, DataChunk &chunk,
-								const vector<mssql::BCPColumnMetadata> &columns,
-								const vector<int32_t> *column_mapping) {
-	const idx_t row_count = chunk.size();
-	if (row_count == 0) {
-		return;
+bool BCPRowEncoder::EstimateRowBytes(DataChunk &chunk, const vector<mssql::BCPColumnMetadata> &columns,
+									 const vector<int32_t> *column_mapping, vector<idx_t> &row_bytes) {
+	const idx_t count = chunk.size();
+	row_bytes.assign(count, 1);	 // the 0xD1 token
+	bool varies = false;
+	for (idx_t t = 0; t < columns.size(); t++) {
+		const int32_t source = column_mapping ? (*column_mapping)[t] : static_cast<int32_t>(t);
+		if (source < 0 || static_cast<idx_t>(source) >= chunk.ColumnCount()) {
+			for (idx_t r = 0; r < count; r++) {
+				row_bytes[r] += 8;	// a NULL's marker, a (max) column's the widest
+			}
+			continue;
+		}
+		const auto &col = columns[t];
+		Vector &vector = chunk.data[static_cast<idx_t>(source)];
+		const LogicalType &type = vector.GetType();
+		if (type.InternalType() == PhysicalType::VARCHAR) {
+			// An xml target goes as nvarchar(max) (WriteTypeInfo), so in UTF-16 too. A geometry / geography's
+			// MS-SSCLRT, built from its WKB, is at most half again as long and 27 bytes of header: a multipoint's point
+			// is 30 bytes there (16 of coordinates, a figure's 5, a shape's 9) against 21 in WKB (review of #777).
+			const bool utf16 = col.tds_type_token == TDS_TYPE_NVARCHAR || col.tds_type_token == TDS_TYPE_NCHAR ||
+							   col.tds_type_token == TDS_TYPE_NTEXT || col.tds_type_token == TDS_TYPE_XML;
+			const bool ssclrt = col.IsSpatial() && !col.spatial_native;
+			const idx_t times = utf16 ? 4 : (ssclrt ? 3 : 2);  // halves
+			const idx_t header = ssclrt ? 27 : 0;
+			UnifiedVectorFormat format;
+			vector.ToUnifiedFormat(format);
+			const auto *values = UnifiedVectorFormat::GetData<string_t>(format);
+			for (idx_t r = 0; r < count; r++) {
+				const idx_t at = format.sel->get_index(r);
+				row_bytes[r] += 20 + (format.validity.RowIsValid(at) ? values[at].GetSize() * times / 2 + header : 0);
+			}
+			varies = true;
+			continue;
+		}
+		idx_t each = 24;
+		if (col.tds_type_token == TDS_TYPE_SQL_VARIANT) {
+			each = 8016 + 20;
+			varies = true;
+		} else if (type.id() == LogicalTypeId::ARRAY) {
+			each = ArrayType::GetSize(type) * 4 + 20;
+			varies = true;
+		} else if (type.id() == LogicalTypeId::INTERVAL) {
+			each = 160;	 // sent as its text (045 FR-026), at most 68 characters of UTF-16
+			varies = true;
+		}
+		for (idx_t r = 0; r < count; r++) {
+			row_bytes[r] += each;
+		}
 	}
+	return varies;
+}
 
-	// W4 (spec 054): reserve the accumulator once per chunk from a cheap
-	// per-row estimate, so the per-value appends below rarely reallocate.
+size_t BCPRowEncoder::CapacityFor(size_t size, size_t capacity, idx_t rows,
+								  const vector<mssql::BCPColumnMetadata> &columns, size_t max_capacity) {
 	// Fixed-width columns are exact (+1 length byte); variable/PLP columns
 	// use a modest payload guess — an under-estimate only costs a vector
 	// grow, an exact max_length bound could over-reserve by orders of
@@ -1058,10 +1107,24 @@ void BCPRowEncoder::EncodeChunk(vector<uint8_t> &buffer, DataChunk &chunk,
 	// exactly what is requested, so asking for size+estimate every chunk
 	// would make capacity track size and memcpy the whole accumulator per
 	// chunk (quadratic across a large batch).
-	const size_t needed = buffer.size() + row_count * per_row_estimate;
-	if (needed > buffer.capacity()) {
-		buffer.reserve(MaxValue<size_t>(needed, 2 * buffer.capacity()));
+	const size_t needed = size + rows * per_row_estimate;
+	if (needed <= capacity) {
+		return capacity;
 	}
+	return MaxValue<size_t>(capacity, MinValue<size_t>(MaxValue<size_t>(needed, 2 * capacity), max_capacity));
+}
+
+void BCPRowEncoder::EncodeChunk(vector<uint8_t> &buffer, DataChunk &chunk,
+								const vector<mssql::BCPColumnMetadata> &columns, const vector<int32_t> *column_mapping,
+								size_t max_capacity) {
+	const idx_t row_count = chunk.size();
+	if (row_count == 0) {
+		return;
+	}
+
+	// W4 (spec 054): reserve the accumulator once per chunk from a cheap
+	// per-row estimate, so the per-value appends below rarely reallocate.
+	buffer.reserve(CapacityFor(buffer.size(), buffer.capacity(), row_count, columns, max_capacity));
 
 	vector<ColumnEncodeState> states;
 	PrepareColumnStates(chunk, row_count, columns, column_mapping, states);
@@ -1076,7 +1139,7 @@ void BCPRowEncoder::EncodeChunk(vector<uint8_t> &buffer, DataChunk &chunk,
 		}
 		return;
 	}
-	if (TryEncodeChunkColumnar(buffer, row_count, columns, states)) {
+	if (TryEncodeChunkColumnar(buffer, row_count, columns, states, max_capacity)) {
 		return;
 	}
 	for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {

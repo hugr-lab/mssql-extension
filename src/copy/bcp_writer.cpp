@@ -610,56 +610,14 @@ void BCPWriter::ReserveAccumulator(size_t bytes) {
 }
 
 void BCPWriter::EncodeWithin(DataChunk &chunk, const vector<int32_t> *mapping) {
-	// Spec 099 D7: each row's encoded size estimated, column by column of the target -- a string as its wire type takes
-	// it (an nvarchar's UTF-16 at most twice its UTF-8 bytes, a UTF-8 varchar's or a binary's its bytes, a geometry's
-	// MS-SSCLRT at most half again its WKB and 27), a sql_variant at its most (8016), a vector at four bytes an
-	// element, anything else 24, each with 20 of framing (the codec sizes a value's room at its worst case before it
-	// trims it) --, so a chunk is encoded a slice of rows at a time within the budget, the accumulator drained before a
-	// slice it could not hold beside what it holds. A row past the budget is a slice of its own. An estimate short of
-	// the truth lets the accumulator grow, reserved after the fact.
+	// Spec 099 D7: a chunk is encoded a slice of rows at a time within the budget, by its rows' estimate, the
+	// accumulator drained before a slice it could not hold beside what it holds. A row past the budget is a slice of
+	// its own. The room is made here, so the encoder grows the accumulator only for rows past their estimate (spec 102
+	// D9): its own guess of a row, 80 bytes a (max) column whatever the value, would take several times the budget for
+	// a wide table of NULLs. An estimate short of the truth lets the accumulator grow, reserved after the fact.
 	const idx_t count = chunk.size();
-	vector<idx_t> row_bytes(count, 0);
-	bool sliceable = false;
-	for (idx_t t = 0; t < columns_.size(); t++) {
-		const int32_t source = mapping ? (*mapping)[t] : static_cast<int32_t>(t);
-		if (source < 0) {
-			continue;
-		}
-		const BCPColumnMetadata &col = columns_[t];
-		Vector &vector = chunk.data[static_cast<idx_t>(source)];
-		const LogicalType &type = vector.GetType();
-		if (type.InternalType() == PhysicalType::VARCHAR) {
-			// An xml target goes as nvarchar(max) (WriteTypeInfo), so in UTF-16 too. A geometry / geography's
-			// MS-SSCLRT, built from its WKB, is at most half again as long and 27 bytes of header: a multipoint's point
-			// is 30 bytes there (16 of coordinates, a figure's 5, a shape's 9) against 21 in WKB (review of #777).
-			const bool utf16 = col.tds_type_token == tds::TDS_TYPE_NVARCHAR ||
-							   col.tds_type_token == tds::TDS_TYPE_NCHAR || col.tds_type_token == tds::TDS_TYPE_NTEXT ||
-							   col.tds_type_token == tds::TDS_TYPE_XML;
-			const bool ssclrt = col.IsSpatial() && !col.spatial_native;
-			const idx_t times = utf16 ? 4 : (ssclrt ? 3 : 2);  // halves
-			const idx_t header = ssclrt ? 27 : 0;
-			UnifiedVectorFormat format;
-			vector.ToUnifiedFormat(format);
-			const auto *values = UnifiedVectorFormat::GetData<string_t>(format);
-			for (idx_t r = 0; r < count; r++) {
-				const idx_t at = format.sel->get_index(r);
-				row_bytes[r] += 20 + (format.validity.RowIsValid(at) ? values[at].GetSize() * times / 2 + header : 0);
-			}
-			sliceable = true;
-			continue;
-		}
-		idx_t each = 24;
-		if (col.tds_type_token == tds::TDS_TYPE_SQL_VARIANT) {
-			each = 8016 + 20;
-			sliceable = true;
-		} else if (type.id() == LogicalTypeId::ARRAY) {
-			each = ArrayType::GetSize(type) * 4 + 20;
-			sliceable = true;
-		}
-		for (idx_t r = 0; r < count; r++) {
-			row_bytes[r] += each;
-		}
-	}
+	vector<idx_t> row_bytes;
+	const bool sliceable = tds::encoding::BCPRowEncoder::EstimateRowBytes(chunk, columns_, mapping, row_bytes);
 	idx_t total = 0;
 	for (idx_t r = 0; r < count; r++) {
 		total += row_bytes[r];
@@ -669,7 +627,8 @@ void BCPWriter::EncodeWithin(DataChunk &chunk, const vector<int32_t> *mapping) {
 			DrainWholeFrames();
 		}
 		ReserveAccumulator(total);
-		tds::encoding::BCPRowEncoder::EncodeChunk(accumulator_buffer_, chunk, columns_, mapping);
+		tds::encoding::BCPRowEncoder::EncodeChunk(accumulator_buffer_, chunk, columns_, mapping,
+												  accumulator_buffer_.capacity());
 		HoldAccumulator();
 		return;
 	}
@@ -687,7 +646,8 @@ void BCPWriter::EncodeWithin(DataChunk &chunk, const vector<int32_t> *mapping) {
 		}
 		ReserveAccumulator(bytes);
 		slice.Slice(chunk, begin, end);
-		tds::encoding::BCPRowEncoder::EncodeChunk(accumulator_buffer_, slice, columns_, mapping);
+		tds::encoding::BCPRowEncoder::EncodeChunk(accumulator_buffer_, slice, columns_, mapping,
+												  accumulator_buffer_.capacity());
 		HoldAccumulator();
 		begin = end;
 	}
