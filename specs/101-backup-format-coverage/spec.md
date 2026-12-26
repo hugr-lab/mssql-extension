@@ -672,7 +672,10 @@ Before part 2 no backup of such a database got this far: the walk failed first, 
 **A compressed backup pads to the block's tree.** A container block of kind 0x20 has:
 - unit byte 0;
 - u16 @2 its count;
-- the next block 24 + count bytes on, at a 4 KB boundary;
+- the next block 24 + count bytes on, at a 4 KB boundary. With exactly 24 bytes left the pad is its head alone, count 0:
+  shorter than another block's 28-byte header (a 2019 differential of the oracle lane, 2026-12-26, refused until then:
+  "no block of the chain where its span goes on"). A pad of 25 to 27 bytes is
+  read too, not seen; which boundary it takes with fewer than 24 left was not seen either;
 - zeros, and no output.
 
 The reader knew no such kind. Seen once in each compressed full (2022, 2025).

@@ -74,13 +74,17 @@ ContainerHeader ReadContainerHeader(const RandomAccess &file);
 
 //! One block of the chain, as its 28-byte header describes it.
 struct ChainBlock {
-	uint8_t kind = 0;		// 0x21 compressed, 0x23 stored; encrypted (spec 087): 0x31, 0x33; TDE (E4c): 0x61, 0x71;
-							// 0x20 a pad of no output (spec 101 part 2, E4)
-	uint64_t physical = 0;	// its header's file offset
-	uint32_t payload = 0;	// payload bytes after the header, on disk
-	uint32_t plain = 0;		// the payload's plaintext length (an encrypted block's ciphertext is longer)
-	uint32_t output = 0;	// decompressed bytes: unit × 512
-	uint64_t logical = 0;	// where its output starts in the data set
+	uint8_t kind = 0;		 // 0x21 compressed, 0x23 stored; encrypted (spec 087): 0x31, 0x33; TDE (E4c): 0x61, 0x71;
+							 // 0x20 a pad of no output (spec 101 part 2, E4)
+	uint64_t physical = 0;	 // its header's file offset
+	uint32_t payload = 0;	 // payload bytes after the header, on disk
+	uint32_t plain = 0;		 // the payload's plaintext length (an encrypted block's ciphertext is longer)
+	uint32_t output = 0;	 // decompressed bytes: unit × 512
+	uint64_t logical = 0;	 // where its output starts in the data set
+	uint32_t size = 0;		 // its bytes on disk, header and payload (a pad may be shorter than another's header)
+	uint64_t Next() const {	 // where the block after it starts in the file
+		return physical + size;
+	}
 	bool Stored() const {
 		return (kind & 0x0F) == 0x03;
 	}
@@ -349,7 +353,7 @@ private:
 	//! as it goes. The span's lock is held.
 	void WalkOnLocked(size_t i, Span &span, uint64_t logical) const;
 	//! The block header at `at` (output starting at `logical`) from the thread's window; throws when no
-	//! chain block is there or it runs past `stop`.
+	//! chain block is there or `at` is not before `stop`.
 	ChainBlock HeaderAt(uint64_t at, uint64_t logical, uint64_t stop) const;
 	//! Where span i ends in the file.
 	uint64_t SpanStop(size_t i) const;
