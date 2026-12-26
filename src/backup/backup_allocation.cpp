@@ -200,9 +200,16 @@ uint64_t AllocationMap::DataEnd(uint16_t file) const {
 				break;
 			}
 		}
+		// A searched pass's "absent" rests on its order. Extents past the Size say that the header is older than the
+		// last autogrow, so there may be a next interval: its GAM page is `expected` then, an answer of absent proven
+		// by the passes' headers (review of #951). Not where the Size holds: every file grown in the log alone asks
+		// this, and each would have a whole full read. So a Size left short of the interval's end with nothing in use
+		// past it, the data going on in the next one, still rests on the search: a GAM says nothing of the file's end
+		// (its later PFS pages' extents need not be marked, measured on 2022).
+		const bool stale_size = end > f->size;
 		PageLocation at;
 		if ((static_cast<uint64_t>(interval) + 2) * GAM_INTERVAL_PAGES > UINT32_MAX ||
-			!OwnPassesOf(index_, file).LocateOwn(file, GamPageOf(interval + 1), at)) {
+			!OwnPassesOf(index_, file).LocateOwn(file, GamPageOf(interval + 1), at, stale_size)) {
 			if (end == (static_cast<uint64_t>(interval) + 1) * GAM_INTERVAL_PAGES) {
 				// Full to the interval's last page and no copy of the next one's GAM found: whether the data goes on is
 				// not known, and a page of it is to be missed as an error, not taken for one the log laid out.
@@ -224,6 +231,7 @@ bool AllocationMap::MayHoldCopy(uint16_t file, uint32_t page) const {
 	if (!data_ || page < data_->FileSize(file) || page < data_->DataEnd(file)) {
 		return true;
 	}
+	// No `expected`: past the end nothing was in use, so a copy the search misses says no more than none does.
 	PageLocation at;
 	return index_.InLogExtents(file, page) || OwnPassesOf(data_->index_, file).LocateOwn(file, page, at);
 }

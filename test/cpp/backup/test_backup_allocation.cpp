@@ -69,6 +69,8 @@ Bytes Page(uint16_t file, uint32_t page, uint8_t type, const Bytes *body = nullp
 	return b;
 }
 
+Bytes Gam(const std::vector<uint32_t> &allocated);
+
 struct Fixture {
 	Bytes stream;
 	MtfLayout layout;
@@ -100,6 +102,9 @@ Fixture BuildPasses(uint16_t file, const Bytes &header, const Bytes &pfs, const 
 						p = Page(file, 2, 8, gam);
 					} else if (page == 2) {
 						p = Bytes(8192, 0);	 // no GAM page: a zero unit
+					} else if (page == 511232) {
+						const Bytes next = Gam({0, 2});	 // the second GAM interval's, its third extent in use
+						p = Page(file, page, 8, &next);
 					} else {
 						p = Page(file, page, 1);
 						p[96] = marker;
@@ -482,6 +487,67 @@ int main() {
 		Check(partial_data.DataEnd(1) == 40 && over_partial.Locate(1, 1011 * 8, at) &&
 				  !supplied.MayHoldCopy(1, 1011 * 8) && supplied.MayHoldCopy(1, 39),
 			  "nor where the differential supplies the file to a partial backup");
+
+		// The next interval's GAM page out of its place, where the search does not look: it is looked for by the
+		// headers where the Size is older than the data (review of #951). A file as its Size says has none, and no pass
+		// is read whole to say so.
+		std::vector<uint32_t> order;
+		for (uint32_t e = 0; e < 300; e++) {
+			order.push_back(e);
+		}
+		const Bytes marks = Gam(order);
+		int mapped = 0;
+		PageIndexOptions counted;
+		counted.full_backup = true;
+		counted.mapper = [&mapped](const RandomAccess &stream, uint64_t offset, uint64_t length, uint32_t number) {
+			mapped++;
+			return BuildPassMap(stream, offset, length, number);
+		};
+		//! The data's end of a file of `size` and `extents`, `maps` the passes mapped to tell; `hidden`: a search as
+		//! that one, with no `expected`, does not find the next GAM page and maps nothing.
+		auto end_of = [&](uint32_t size, const std::vector<uint32_t> &extents, bool &hidden, int &maps) {
+			auto fx = Build(1, Header(1, size), pfs, &marks, extents);
+			MemoryAccess stream("next_gam.bak", fx.stream.data(), fx.stream.size());
+			std::vector<FamilyStream> one(1);
+			one[0].stream = &stream;
+			one[0].layout = &fx.layout;
+			const auto asked = BuildPageIndex(one, counted);
+			AllocationMap(asked, {1}).ExtentAllocated(1, 0);
+			hidden = !asked.LocateOwn(1, 511232, at) && asked.Pass(0).Searched();
+			const auto index = BuildPageIndex(one, counted);
+			const AllocationMap map(index, {1});
+			map.ExtentAllocated(1, 0);
+			maps = -mapped;
+			const uint64_t end = map.DataEnd(1);
+			maps += mapped;
+			return end;
+		};
+		size_t missed = 0, by_headers_found = 0, plain = 0, within = 0;
+		for (size_t place = 2; place < 299; place += 27) {
+			bool hidden = false;
+			int maps = 0;
+			auto next_gam = order;
+			next_gam.insert(next_gam.begin() + place, 63904);
+			const uint64_t end = end_of(40, next_gam, hidden, maps);
+			missed += hidden;
+			by_headers_found += hidden && maps == 1 && end == 511232 + 3 * 8;
+		}
+		// No next interval, two neighbours swapped so that the pass is searched and not ranked: a few places where the
+		// search does not meet them.
+		for (size_t place = 2; place < 298 && plain < 3; place++) {
+			bool hidden = false;
+			int maps = 0;
+			auto swapped = order;
+			std::swap(swapped[place], swapped[place + 1]);
+			const uint64_t held = end_of(2400, swapped, hidden, maps);
+			plain += hidden;
+			within += hidden && maps == 0 && held == 2400;
+		}
+		Check(missed > 0 && by_headers_found == missed,
+			  "a GAM page the search misses, past a stale Size (" + std::to_string(missed) +
+				  " places): found by the headers in " + std::to_string(by_headers_found));
+		Check(plain > 0 && within == plain, "no next interval (" + std::to_string(plain) +
+												"): no pass is mapped to say so in " + std::to_string(within));
 	}
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;
