@@ -109,5 +109,7 @@ OUT="${HERE}/in_memory_chain" VERSION=2022 FIXTURES=in_memory_chain "${HERE}/../
 OUT="${HERE}/added_files" VERSION=2017 FIXTURES=added_files "${HERE}/../../backup/gen/generate.sh"
 OUT="${HERE}/added_mem" VERSION=2022 FIXTURES=added_mem "${HERE}/../../backup/gen/generate.sh"
 OUT="${HERE}/added_reused" VERSION=2022 FIXTURES=added_reused "${HERE}/../../backup/gen/generate.sh"
+# A data file of the full grown past its first PFS page's pages in the log only.
+OUT="${HERE}/grown_file" VERSION=2017 FIXTURES=grown_file "${HERE}/../../backup/gen/generate.sh"
 # Values stored off row changed every way, then a shrink (spec 085 PR 4c-3, the LOB tail).
 OUT="${HERE}/lob_changes" VERSION="${VERSION}" FIXTURES=lob_changes exec "${HERE}/../../backup/gen/generate.sh"

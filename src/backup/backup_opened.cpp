@@ -1342,6 +1342,9 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 		pages->allocation.reset(new AllocationMap(pages->index, data_files, std::move(added)));
 		pages->allocation->LeaveOut(std::move(left_out));
 		pages->allocation->LeaveOutContainers(std::move(containers_out));
+		if (log_extents && options.base_allocation) {
+			pages->allocation->SetDataBackup(*options.base_allocation);
+		}
 	} catch (FormatError &e) {
 		// Name the backup, as the headers' stage does (a page or file id alone does not say which).
 		throw FormatError("backup file \"" + first + "\": " + e.what());

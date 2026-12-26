@@ -192,8 +192,13 @@ PageState PageStore::Fetch(uint16_t file, uint32_t page, Page &out) const {
 }
 
 PageState PageStore::FetchForRedo(uint16_t file, uint32_t page, Page &out) const {
-	if (LogVersionCopy() && !IsLive(file, page) && index_.InLogExtents(file, page)) {
-		return FetchAsCopied(file, page, out);
+	if (LogVersionCopy() && !IsLive(file, page)) {
+		if (index_.InLogExtents(file, page)) {
+			return FetchAsCopied(file, page, out);
+		}
+		if (!allocation_.HoldsPfsOf(file, page) && !allocation_.LeftOut(file)) {
+			return PageState::Pending;
+		}
 	}
 	return Fetch(file, page, out);
 }
@@ -317,6 +322,11 @@ PageState PageStore::CheckCopy(const PagePointer &want, bool copied, Page &out) 
 		recovered_ && recovered_->Meta().owner.count(RecoveredPages::Key(want.file, want.page));
 	const bool laid_out = LogVersionCopy() || recovered_owner;
 	if (!copied) {
+		if (AllocationMap::IsAllocationPage(want.file, want.page) && !allocation_.MayHoldCopy(want.file, want.page)) {
+			// A PFS or GAM page the log laid out, in a part it grew its file by or in an added file: no backup holds
+			// it, and a reader that comes to it does so by the extent it lies in, an object's whose rows are not on it.
+			return PageState::NotLive;
+		}
 		if (laid_out) {
 			return PageState::Pending;
 		}

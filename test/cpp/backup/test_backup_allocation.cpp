@@ -404,6 +404,86 @@ int main() {
 			  "an extent two families carry in one pass is refused by name");
 	}
 
+	{
+		// Spec 101 E16: a log version's file that grew in the log alone. In the data backup its Size is 40 pages; the
+		// log backup carries its first extent, whose header says 1,100,000 and whose GAM allocates extent 1011 too.
+		// Nothing holds the PFS page 8088 or the later GAMs.
+		auto f = Build(1, header, pfs, &gam);
+		const Bytes far_gam = Gam({0, 1, 2, 1011});
+		auto l = Build(1, Header(1, 1100000), pfs, &far_gam, {0, 1012});
+		MemoryAccess data_stream("grown_full.bak", f.stream.data(), f.stream.size());
+		MemoryAccess log_stream("grown_log.trn", l.stream.data(), l.stream.size());
+		const auto data_index = BuildPageIndex(data_stream, f.layout);
+		PageIndexOptions by_headers;
+		by_headers.full_backup = false;
+		by_headers.by_headers = true;
+		std::vector<FamilyStream> log_family(1);
+		log_family[0].stream = &log_stream;
+		log_family[0].layout = &l.layout;
+		auto log_index = BuildPageIndex(log_family, by_headers);
+		log_index.SetBase(&data_index);
+		AllocationMap data(data_index, {1});
+		Check(data.DataEnd(1) == 40 && data.DataEnd(2) == UINT64_MAX, "the data's end is the Size");
+		AllocationMap alone(log_index, {1});
+		Check(ErrorOf([&]() { alone.IsLive(1, 8090); }).find("a PFS page (page 1:8088)") != std::string::npos,
+			  "a PFS page a data backup lacks is refused");
+		Check(ErrorOf([&]() { alone.IsLive(1, 511300); }).find("a GAM page (page 1:511232)") != std::string::npos,
+			  "a GAM page a data backup lacks is refused");
+		AllocationMap grown(log_index, {1});
+		grown.SetDataBackup(data);
+		Check(!grown.IsLive(1, 8090), "past the end it had, no PFS page: not in use");
+		Check(!grown.IsLive(1, 511300) && !grown.IsLive(1, 1100000 - 1), "nor with no GAM page");
+		Check(grown.IsLive(1, 20) && !grown.IsLive(1, 21) && !grown.IsLive(1, 36), "below it, as the pages say");
+		Check(grown.MayHoldCopy(1, 39) && !grown.MayHoldCopy(1, 40) && grown.MayHoldCopy(1, 1012 * 8),
+			  "a copy may be asked for below the end and in the log's extents");
+		Check(grown.HoldsPfsOf(1, 8087) && !grown.HoldsPfsOf(1, 8088), "the first PFS page is there, the next is not");
+		AllocationMap next(log_index, {1});
+		next.SetDataBackup(grown);
+		Check(!next.MayHoldCopy(1, 40) && !next.IsLive(1, 8090), "the next log version's data backup is the same");
+
+		// The data backup's own PFS page missing below its end is an error still; the end past a stale Size.
+		auto stale = Build(1, header, pfs, &far_gam);
+		MemoryAccess stale_stream("grown_stale.bak", stale.stream.data(), stale.stream.size());
+		const auto stale_index = BuildPageIndex(stale_stream, stale.layout);
+		AllocationMap stale_data(stale_index, {1});
+		Check(stale_data.DataEnd(1) == 1012 * 8, "the end of the last allocated extent, past the Size");
+		auto over = BuildPageIndex(log_family, by_headers);
+		over.SetBase(&stale_index);
+		AllocationMap refused(over, {1});
+		refused.SetDataBackup(stale_data);
+		Check(ErrorOf([&]() { refused.IsLive(1, 8090); }).find("a PFS page (page 1:8088)") != std::string::npos,
+			  "a PFS page of the part the data backup had is refused still");
+
+		// A page a full holds past the end its differential records is of before a shrink.
+		auto before = Build(1, header, pfs, &gam, {0, 1, 2, 1011});
+		MemoryAccess before_stream("shrunk_full.bak", before.stream.data(), before.stream.size());
+		const auto before_index = BuildPageIndex(before_stream, before.layout);
+		auto diff_index = BuildPageIndex(data_stream, f.layout);
+		diff_index.SetBase(&before_index);
+		auto after = BuildPageIndex(log_family, by_headers);
+		after.SetBase(&diff_index);
+		AllocationMap diff_data(diff_index, {1});
+		AllocationMap regrown(after, {1});
+		regrown.SetDataBackup(diff_data);
+		PageLocation at;
+		Check(after.Locate(1, 1011 * 8, at) && !regrown.MayHoldCopy(1, 1011 * 8),
+			  "a full's copy past its differential's end is not the regrown file's");
+		// The same where that differential supplies the file to a partial backup (spec 101 E12) the log starts from.
+		auto partial_index = BuildPageIndex(data_stream, f.layout);
+		PageIndex::Part supplier;
+		supplier.index = &diff_index;
+		supplier.changed = true;
+		partial_index.SetParts({{static_cast<uint16_t>(1), supplier}}, nullptr);
+		auto over_partial = BuildPageIndex(log_family, by_headers);
+		over_partial.SetBase(&partial_index);
+		AllocationMap partial_data(partial_index, {1});
+		AllocationMap supplied(over_partial, {1});
+		supplied.SetDataBackup(partial_data);
+		Check(partial_data.DataEnd(1) == 40 && over_partial.Locate(1, 1011 * 8, at) &&
+				  !supplied.MayHoldCopy(1, 1011 * 8) && supplied.MayHoldCopy(1, 39),
+			  "nor where the differential supplies the file to a partial backup");
+	}
+
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;
 	return failures ? 1 : 0;
 }

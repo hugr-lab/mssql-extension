@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_versions adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem grown_file chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_versions adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -143,6 +143,8 @@
 # the first PFS page, under a removed file's id, under BULK_LOGGED; af_full, af_log1 .. af_log5, af_diff, af_log6), and
 # added_mem.sql, a memory-optimized filegroup added so (am_full, am_log1, am_log2, am_diff, am_log3), chained; every version,
 # 2017's and 2022's committed under test/data/backup/added_files and added_mem;
+# grown_file.sql, a data file of the full grown past its first PFS page's 8,088 pages in the log only (gf_full, gf_log1 ..
+# gf_log4, gf_diff, gf_log5), chained; every version, 2017's committed under test/data/backup/grown_file;
 # added_reused.sql, a file added under the id of one a partial base leaves out (ar_*; not run by default; 2022's committed
 # under test/data/backup/added_reused);
 # vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
@@ -261,7 +263,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_versions adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem grown_file chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts versioned_chain iam_moves adr adr_versions adr_chain adr_on adr_columnstore in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -2000,6 +2002,12 @@ for fixture in ${FIXTURES}; do
 		sets+=("af_full|af_full.bak" "af_log1|af_log1.trn" "af_log2|af_log2.trn" "af_log3|af_log3.trn"
 			"af_log4|af_log4.trn" "af_log5|af_log5.trn" "af_diff|af_diff.bak" "af_log6|af_log6.trn")
 		chains+=("added_files|af_full,af_log1,af_log2,af_log3,af_log4,af_log5,af_diff,af_log6")
+		;;
+	grown_file)
+		# A data file of the full grown past its first PFS page's pages in the log only.
+		sets+=("gf_full|gf_full.bak" "gf_log1|gf_log1.trn" "gf_log2|gf_log2.trn" "gf_log3|gf_log3.trn"
+			"gf_log4|gf_log4.trn" "gf_diff|gf_diff.bak" "gf_log5|gf_log5.trn")
+		chains+=("grown_file|gf_full,gf_log1,gf_log2,gf_log3,gf_log4,gf_diff,gf_log5")
 		;;
 	added_mem)
 		# And a memory-optimized filegroup.
