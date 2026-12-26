@@ -13,7 +13,7 @@ SinkResultType MSSQLPhysicalStagedDml::Sink(ExecutionContext &context, DataChunk
 	std::lock_guard<std::mutex> lock(gstate.mutex);
 	if (target_.hold_until_finalize) {
 		if (!gstate.held) {
-			gstate.held = make_uniq<ColumnDataCollection>(context.client, chunk.GetTypes());
+			gstate.held = make_uniq<mssql::SpillingRows>(context.client, chunk.GetTypes());
 		}
 		gstate.held->Append(chunk);
 		return SinkResultType::NEED_MORE_INPUT;
@@ -32,10 +32,11 @@ SinkFinalizeType MSSQLPhysicalStagedDml::Finalize(Pipeline &pipeline, Event &eve
 	auto &gstate = input.global_state.Cast<MSSQLStagedDmlGlobalSinkState>();
 	std::lock_guard<std::mutex> lock(gstate.mutex);
 	if (gstate.held) {
-		for (auto &held_chunk : gstate.held->Chunks()) {
+		const auto rows = gstate.held->Finish();
+		gstate.held.reset();
+		for (auto &held_chunk : rows->Chunks()) {
 			gstate.staged.Execute(context, held_chunk);
 		}
-		gstate.held.reset();
 	}
 	gstate.rows = gstate.staged.Finalize(context);
 	gstate.returned = gstate.staged.TakeReturned();

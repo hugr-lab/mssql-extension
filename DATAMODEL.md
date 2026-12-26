@@ -748,12 +748,14 @@ multiples of 64.
 whole reservation, touched or not.** The kernels' one pass sizes it at 3 bytes per character,
 so a code-page column counts twice against `STAGING_CHUNK_PAYLOAD_BUDGET_BYTES`
 (`RowStager::Configure`): a chunk holds the characters a UTF-16 one does, and reserves the same
-heap. Since spec 099 (issue #536) the rest of what a stream holds in flight is accounted too:
-- **Before it is allocated.** The token parser's buffer and the column staging tell the stream before they grow
-  (`mssql::MemoryHook`): the new buffer whole, the old one beside it while it is copied, given back after. The stream
-  reserves it with DuckDB (`MSSQLResultStream::AccountMemory`, `mssql::ReservedBytes`, 085 D17's class shared).
-- **What the arena does itself.** Its per-chunk arrays and shrinks are reconciled once a result set and a chunk
-  (`StagingArena::Reconcile`).
+heap. The rest of what a stream holds in flight is DuckDB's memory too (specs 099, 102):
+- **Allocated by DuckDB** (spec 102 D4). The token parser's buffer and the column staging are vectors over
+  `mssql::HookedAllocator`, whose `MemoryHook` is the stream's `mssql::PooledMemory`: DuckDB's buffer allocator, which
+  counts and evicts for what it gives, the new buffer beside the old one while a growth copies. The hook is declared
+  before the buffers, so it outlives them; with none (the DuckDB-free tests and harnesses) it is `operator new`.
+- **A connection's read buffer** (80 KB) comes the same way, from a hook of the connection's own
+  (`mssql::ConnectionMemory`, set by the catalog's factory before Connect). Refused while the connection is being
+  opened, it is not opened, and the pool says why.
 - **The chunk's budget.** A chunk closes at the limit's share of one thread, a quarter of `max_memory / threads`
   (D3), never past the 32 MB budget.
 - **The heap.** A heap whose bound DuckDB refuses is asked for again at what a second pass measures
@@ -762,7 +764,12 @@ heap. Since spec 099 (issue #536) the rest of what a stream holds in flight is a
 - **Refusal.** One value past what the limit leaves is DuckDB's out of memory, worded for the user: a value is read
   whole, never cut short (D4).
 
-A drain discards what it reads and must not fail, so the parser's growth is not accounted there.
+A drain or a cancel discards what it reads and must not fail: from there on (`MemoryHook::NeverRefuse`; for a
+connection, once it is open) what DuckDB refuses is allocated outside its pool.
+
+**Rows held for a statement** -- a scan materialised in a transaction, an UPDATE's rows until their number says how they
+go, RETURNING's -- are a `ColumnDataCollection` filled through `mssql::SpillingRows`: `Append` pins the chunk it fills up
+to 2048 rows, so rows of long strings are given to it in parts of 4 MB, and DuckDB can spill them.
 
 **What the catalog sends** is decided by one predicate, `MSSQLColumnInfo::ClientTranscodedPage`
 (type, collation name, the catalog's flag), used by `BuildReadExpression`,

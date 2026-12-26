@@ -802,6 +802,8 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_pool_acquire_limit.cpp \
     test/cpp/test_token_parser_tokens.cpp \
     test/cpp/test_token_parser_memory.cpp \
+    test/cpp/test_pooled_memory.cpp \
+    test/cpp/test_spilling_rows.cpp \
     test/cpp/test_udt_variant_wire.cpp \
     test/cpp/test_column_metadata.cpp \
     test/cpp/test_column_names.cpp \

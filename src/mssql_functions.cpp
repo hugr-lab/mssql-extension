@@ -28,6 +28,7 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "mssql_function_docs.hpp"
+#include "mssql_spilling_rows.hpp"
 #include "mssql_storage.hpp"
 #include "query/mssql_ddl_detect.hpp"
 #include "query/mssql_describe_cache.hpp"
@@ -1228,7 +1229,7 @@ static void BindDescribedScan(ClientContext &context, const char *function, MSSQ
 		// `materialized` comment on MSSQLScanBindData for why the trigger is the
 		// transaction and not a count of scans.
 		MSSQL_FN_DEBUG_LOG(1, "MSSQLScanBind: in a transaction — draining to release the pinned connection");
-		auto collection = make_shared_ptr<ColumnDataCollection>(context, bind_data.return_types);
+		mssql::SpillingRows collection(context, bind_data.return_types);
 		DataChunk chunk;
 		chunk.Initialize(Allocator::Get(context), bind_data.return_types);
 		idx_t total = 0;
@@ -1238,13 +1239,13 @@ static void BindDescribedScan(ClientContext &context, const char *function, MSSQ
 			if (rows == 0) {
 				break;
 			}
-			collection->Append(chunk);
+			collection.Append(chunk);
 			total += rows;
 		}
 		result_stream->SurfaceWarnings(context);
 		// Closing is what returns the connection to Idle; draining alone does not.
 		result_stream.reset();
-		bind_data.materialized = std::move(collection);
+		bind_data.materialized = shared_ptr<ColumnDataCollection>(collection.Finish());
 		MSSQL_FN_DEBUG_LOG(1, "MSSQLScanBind: materialized %llu row(s), pinned connection released",
 						   (unsigned long long)total);
 	} else {
@@ -1541,7 +1542,7 @@ unique_ptr<GlobalTableFunctionState> MSSQLScanInitGlobal(ClientContext &context,
 			// the transaction's pinned one, or the pool's only one -- so drain it
 			// now, so the next scan or sink of this catalog finds it Idle
 			// (issue #239 / #316, issue #380).
-			auto collection = make_uniq<ColumnDataCollection>(context, bind_data.return_types);
+			mssql::SpillingRows collection(context, bind_data.return_types);
 			DataChunk chunk;
 			chunk.Initialize(Allocator::Get(context), bind_data.return_types);
 			idx_t total = 0;
@@ -1551,13 +1552,13 @@ unique_ptr<GlobalTableFunctionState> MSSQLScanInitGlobal(ClientContext &context,
 				if (rows == 0) {
 					break;
 				}
-				collection->Append(chunk);
+				collection.Append(chunk);
 				total += rows;
 			}
 			// Drained here, not by Execute: its warnings are logged here too (spec 093 D8 review).
 			stream->SurfaceWarnings(context);
 			stream.reset();
-			result->materialized = std::move(collection);
+			result->materialized = collection.Finish();
 			result->materialized->InitializeScan(result->materialized_scan);
 			MSSQL_FN_DEBUG_LOG(1, "MSSQLScanInitGlobal: materialized %llu row(s), connection released",
 							   (unsigned long long)total);

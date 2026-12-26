@@ -1323,7 +1323,7 @@ void RecordStager::FinalizeChunk() {
 		ColumnStaging &st = arena_.Column(i);
 		if (!st.payload_bounded && st.buffer.capacity() > RETAINED_STAGING_BYTES) {
 			// A first buffer kept, as Configure leaves one: a chunk of empty values still has storage.
-			codec::staging::PayloadBuffer fresh;
+			codec::staging::PayloadBuffer fresh(st.buffer.get_allocator());
 			fresh.resize(codec::staging::STAGING_INITIAL_PAYLOAD_BYTES);
 			st.buffer.swap(fresh);
 		}

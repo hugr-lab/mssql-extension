@@ -6,7 +6,7 @@
 #include "codec/type_family.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "mssql_memory_hook.hpp"
+#include "mssql_pooled_memory.hpp"
 #include "mssql_reserved_bytes.hpp"
 #include "tds/encoding/type_converter.hpp"
 #include "tds/tds_connection.hpp"
@@ -90,8 +90,8 @@ public:
 	MSSQLResultStream(const MSSQLResultStream &) = delete;
 	MSSQLResultStream &operator=(const MSSQLResultStream &) = delete;
 
-	//! Spec 099 D1: the stream's in-flight buffers -- the token parser's, the column staging -- reserved against
-	//! DuckDB's memory_limit through `buffers` before they grow, given back when the stream ends. D3: a chunk closes
+	//! The stream's in-flight buffers -- the token parser's, the column staging -- allocated by DuckDB's buffer
+	//! allocator, that of `buffers` (spec 102 D4), so within its memory_limit. Spec 099 D3: a chunk closes
 	//! on its staged bytes at `budget`'s share of one of DuckDB's `threads` (mssql::InFlightShare; `budget` the
 	//! statement's operator budget, D9), never past STAGING_CHUNK_PAYLOAD_BUDGET_BYTES.
 	//! Called on the client thread before Initialize; a stream never given one is not accounted.
@@ -102,8 +102,6 @@ public:
 	}
 	//! The least a chunk's payload budget falls to: a chunk holds a row whatever it is (D4 refuses one too large).
 	static constexpr idx_t MIN_PAYLOAD_BUDGET_BYTES = 256 * 1024;
-	//! A stream's reservation rounds up to this: many run at once (a query's scans), a few buffers each.
-	static constexpr uint64_t RESERVATION_STEP = 256 * 1024;
 
 	// Initialize the stream (send query, wait for COLMETADATA)
 	// Returns true if initialization succeeded
@@ -334,26 +332,19 @@ private:
 	std::atomic<bool> is_cancelled_;
 
 	// Parser
-	//! Spec 099 D1: the in-flight buffers' reservation (AccountMemory). Declared before the parser and the staging,
-	//! so it outlives them; freed on whatever thread ends the stream (the pool's counters only).
-	class InFlightMemory : public mssql::MemoryHook {
+	//! What the in-flight buffers are allocated from (AccountMemory). Declared before the parser and the staging, so
+	//! it outlives them; freed on whatever thread ends the stream.
+	class InFlightMemory final : public mssql::PooledMemory {
 	public:
-		InFlightMemory(BufferManager &buffers, std::string context_name)
-			: reserved_(buffers, "MSSQL: the rows of '" + context_name + "' in flight", RESERVATION_STEP),
-			  buffers_(buffers),
-			  context_name_(std::move(context_name)) {}
-		//! D4: past what the limit leaves, DuckDB's out of memory, worded for the user: a value is read whole.
-		void Grow(size_t bytes) override;
-		void Shrink(size_t bytes) override {
-			held_ -= std::min<uint64_t>(bytes, held_);
-			reserved_.Hold(held_);	// gives back only: never throws
-		}
+		InFlightMemory(BufferManager &buffers, std::string context_name);
+
+	protected:
+		//! 099 D4: DuckDB's out of memory, worded for the user: a value is read whole.
+		std::string Refusal(size_t bytes, size_t held, const std::string &why) const override;
 
 	private:
-		mssql::ReservedBytes reserved_;
 		BufferManager &buffers_;
 		std::string context_name_;
-		uint64_t held_ = 0;
 	};
 	std::unique_ptr<InFlightMemory> memory_;
 	//! The staged bytes past which a chunk closes (D3; AccountMemory).

@@ -227,10 +227,10 @@ public:
 	//! at the next TryParseNext, and a buffer grown past `keep` by it given back, so a long row's bytes leave before
 	//! its chunk's heap is allocated. The pointer GetRawRow gave is invalid after it.
 	void ReleaseRawRow(size_t keep);
-	//! Spec 099 D1: told before the buffer grows (its capacity doubles, as std::vector's would), so the bytes are
-	//! reserved with DuckDB first; null: not accounted. The owner outlives the parser.
+	//! What the buffer is allocated from (spec 102 D4; null: operator new). Set before anything is fed; it outlives
+	//! the parser.
 	void SetMemoryHook(mssql::MemoryHook *hook) {
-		memory_ = hook;
+		buffer_ = mssql::HookedBuffer(mssql::HookedAllocator<uint8_t>(hook));
 	}
 	//! Spec 099 task 1: the bytes the parser's buffer holds (its capacity: a whole row at least, raw-row mode parsing
 	//! a row once all of it is here), for MSSQL_COUNTERS.
@@ -286,13 +286,12 @@ private:
 	size_t pending_consume_ = 0;
 
 	// Buffer
-	std::vector<uint8_t> buffer_;
+	mssql::HookedBuffer buffer_;
 	size_t buffer_pos_;
 	//! Spec 099 D5: the least capacity a buffer ReleaseRawRow gives back keeps.
 	static constexpr size_t RETAINED_BYTES = 4u << 20;
-	//! Room for `length` more bytes, told to `memory_` before it is allocated (spec 099 D1).
+	//! Room for `length` more bytes: the capacity doubles, as std::vector's would, whatever the library.
 	void ReserveFor(size_t length);
-	mssql::MemoryHook *memory_ = nullptr;
 
 	// Parsed data
 	std::vector<ColumnMetadata> columns_;

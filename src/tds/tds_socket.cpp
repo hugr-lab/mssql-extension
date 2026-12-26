@@ -111,6 +111,7 @@ TdsSocket::TdsSocket(TdsSocket &&other) noexcept
 	  last_error_(std::move(other.last_error_)),
 	  handshake_failure_worded_(other.handshake_failure_worded_),
 	  tls_context_(std::move(other.tls_context_)),
+	  memory_(std::move(other.memory_)),
 	  receive_buffer_(std::move(other.receive_buffer_)),
 	  receive_len_(other.receive_len_),
 	  receive_pos_(other.receive_pos_),
@@ -131,7 +132,8 @@ TdsSocket &TdsSocket::operator=(TdsSocket &&other) noexcept {
 		last_error_ = std::move(other.last_error_);
 		handshake_failure_worded_ = other.handshake_failure_worded_;
 		tls_context_ = std::move(other.tls_context_);
-		receive_buffer_ = std::move(other.receive_buffer_);
+		receive_buffer_ = std::move(other.receive_buffer_);	 // the old one freed by its own memory_
+		memory_ = std::move(other.memory_);
 		receive_len_ = other.receive_len_;
 		receive_pos_ = other.receive_pos_;
 		recv_read_size_ = other.recv_read_size_;
@@ -1088,6 +1090,11 @@ ssize_t TdsSocket::Receive(uint8_t *buffer, size_t max_length, int timeout_ms) {
 	return received;
 }
 
+void TdsSocket::SetMemory(std::shared_ptr<mssql::MemoryHook> memory) {
+	receive_buffer_ = mssql::HookedBuffer(mssql::HookedAllocator<uint8_t>(memory.get()));
+	memory_ = std::move(memory);
+}
+
 void TdsSocket::SetReceiveFraming(uint32_t packet_size, uint32_t frames) {
 	if (packet_size < TDS_MIN_PACKET_SIZE) {
 		packet_size = static_cast<uint32_t>(TDS_DEFAULT_PACKET_SIZE);
@@ -1105,6 +1112,9 @@ void TdsSocket::SetReceiveFraming(uint32_t packet_size, uint32_t frames) {
 	// two reads never forces a growth. resize() rather than reserve() because
 	// this vector's size is its capacity — the content length is receive_len_.
 	receive_buffer_.resize(scratch + packet_size);
+	if (memory_) {
+		memory_->NeverRefuse();
+	}
 	MSSQL_SOCKET_DEBUG_LOG(1, "SetReceiveFraming: packet_size=%u frames=%u read=%zuB", packet_size, frames, scratch);
 }
 
