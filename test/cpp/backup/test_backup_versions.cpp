@@ -232,6 +232,44 @@ void Rows() {
 	Check(r.outcome == Outcome::NotFound && r.missing == VersionMissing::Unknown, "a tag of a form not met is said");
 }
 
+void Moved() {
+	// A heap's moved row (SQL Server 2022): its difference is of the record without the back pointer, two bytes
+	// shorter.
+	Pages pages;
+	UndoneTransactions whole;
+	whole.Add(0xabe2);
+	std::string u;
+	for (int i = 0; i < 40; i++) {
+		u += "75";
+	}
+	const auto moved = Hex("72000c00fa5a0d000900000003000002003d004780" + u +
+						   "0004fd11000001005400"
+						   "0f0000008204fcffe2ab00000000"
+						   "01000000330000001000000008000800"
+						   "4000728b08000000030000010018006969696969");
+	auto r = Resolve(whole, pages, moved);
+	Check(r.outcome == Outcome::Rebuilt && r.bytes == Hex("30000c00fa5a0d0008000000030000010018006969696969"),
+		  "a moved row's difference is of the record without its back pointer");
+	// Its back pointer the only variable column: the record without it has no such section.
+	const auto alone =
+		Hex("72000c0001000000090000000300060100"
+			"1d80"
+			"0004fd11000001005400"
+			"0f0000000203fcffe2ab00000000"
+			"01000000040000000400000008000800"
+			"4000728b01000000");
+	r = Resolve(whole, pages, alone);
+	Check(r.outcome == Outcome::Rebuilt && r.bytes == Hex("10000c000100000001000000030006"),
+		  "nor has it a section of variable columns when that was the only one");
+	// Bit 0x2000 of a stored version's slot is no part of it.
+	UndoneTransactions updated;
+	updated.Add(T);
+	pages.Add(1, 0xc09, T, 2, Hex(UPDATED));
+	auto flagged = Hex(TWICE);
+	Put(flagged, flagged.size() - 8, 0x2000, 2);
+	Check(Resolve(updated, pages, flagged).bytes == Hex(BEFORE), "a stored version's slot without its flag");
+}
+
 void Short() {
 	// A short row's version before is whole after the tag, where a difference would be longer: taken for "a delete that
 	// changed no byte", the aborted value was the row's.
@@ -529,6 +567,7 @@ int main() {
 	Rows();
 	Short();
 	Compressed();
+	Moved();
 	GhostForwarded();
 	LeftCopies();
 	Lobs();
