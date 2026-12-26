@@ -1,0 +1,67 @@
+-- speed_bench.py's backups (speed.sh; SQL Server 2025, whose backups can be ZSTD; not run by CI): the same million rows
+-- in a table of every kind, as one full in three containers (sp_none, sp_zstd, sp_full: MS_XPRESS) and a chain (sp_full,
+-- log1, diff, log2, log3: a busy step, a tenth of one table, one row); a database of 3,000 small tables (many); one
+-- memory-optimized table (im).
+SET NOCOUNT ON;
+CREATE DATABASE sp; ALTER DATABASE sp SET RECOVERY FULL;
+GO
+USE sp;
+SELECT CONVERT(int, i) id, CONVERT(int, i%100) grp, CONVERT(bigint, i)*7 v, CONVERT(decimal(12,2), i%100000/7.0) amount, DATEADD(second, i, CONVERT(datetime2(3),'2020-01-01')) at_, CONVERT(varchar(40), CONCAT('customer ', i%50000)) name, CONVERT(varchar(80), CRYPT_GEN_RANDOM(30), 2) note INTO src
+FROM (SELECT TOP (1000000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) i FROM sys.all_columns a CROSS JOIN sys.all_columns b) n;
+ALTER TABLE src ALTER COLUMN id int NOT NULL;
+CREATE PARTITION FUNCTION pf(int) AS RANGE RIGHT FOR VALUES (125000,250000,375000,500000,625000,750000,875000);
+CREATE PARTITION SCHEME ps AS PARTITION pf ALL TO ([PRIMARY]);
+GO
+SELECT * INTO t_heap FROM src;
+SELECT * INTO t_clustered FROM src; ALTER TABLE t_clustered ADD PRIMARY KEY (id);
+SELECT * INTO t_row FROM src; ALTER TABLE t_row ADD PRIMARY KEY (id) WITH (DATA_COMPRESSION=ROW);
+SELECT * INTO t_page FROM src; ALTER TABLE t_page ADD PRIMARY KEY (id) WITH (DATA_COMPRESSION=PAGE);
+SELECT * INTO t_part FROM src; ALTER TABLE t_part ADD PRIMARY KEY (id) ON ps(id);
+SELECT * INTO t_cci FROM src; CREATE CLUSTERED COLUMNSTORE INDEX c ON t_cci;
+SELECT * INTO t_cci_arch FROM src; CREATE CLUSTERED COLUMNSTORE INDEX c ON t_cci_arch WITH (DATA_COMPRESSION=COLUMNSTORE_ARCHIVE);
+CREATE TABLE t_lob(id int NOT NULL PRIMARY KEY, doc varchar(max) NOT NULL);
+INSERT t_lob SELECT id, REPLICATE(CONVERT(varchar(max), CONVERT(varchar(8000), CRYPT_GEN_RANDOM(4000), 2)), 2) FROM src WHERE id<=20000;
+CREATE TABLE t_small(id int NOT NULL PRIMARY KEY, v int NOT NULL); INSERT t_small VALUES (1,0),(2,0),(3,0);
+DROP TABLE src;
+GO
+CHECKPOINT; DBCC SHRINKFILE(1, TRUNCATEONLY) WITH NO_INFOMSGS;
+BACKUP DATABASE sp TO DISK='/speed/sp_none.bak' WITH INIT, NO_COMPRESSION, COPY_ONLY;
+BACKUP DATABASE sp TO DISK='/speed/sp_zstd.bak' WITH INIT, COMPRESSION(ALGORITHM=ZSTD), COPY_ONLY;
+BACKUP DATABASE sp TO DISK='/speed/sp_full.bak' WITH INIT, COMPRESSION(ALGORITHM=MS_XPRESS);
+GO
+DECLARE @t sysname, @q nvarchar(max);
+DECLARE c CURSOR LOCAL FOR SELECT name FROM sys.tables WHERE name LIKE 't[_]%' AND name NOT IN ('t_lob','t_small');
+OPEN c; FETCH c INTO @t;
+WHILE @@FETCH_STATUS=0 BEGIN
+ SET @q=N'UPDATE '+@t+N' SET v=v+1 WHERE id%100=1; DELETE '+@t+N' WHERE id%200=3; INSERT '+@t+N' SELECT id+2000000,grp,v,amount,at_,name,note FROM t_heap WHERE id<=5000;'; EXEC(@q); FETCH c INTO @t; END
+UPDATE t_lob SET doc=REPLICATE(CONVERT(varchar(max),'x'),9000) WHERE id%100=1;
+WAITFOR DELAY '00:00:02';
+BACKUP LOG sp TO DISK='/speed/sp_log1.trn' WITH INIT, COMPRESSION(ALGORITHM=MS_XPRESS);
+WAITFOR DELAY '00:00:02';
+BACKUP DATABASE sp TO DISK='/speed/sp_diff.bak' WITH DIFFERENTIAL, INIT, COMPRESSION(ALGORITHM=MS_XPRESS);
+GO
+UPDATE t_clustered SET v=v+1 WHERE id%10=5;
+WAITFOR DELAY '00:00:02';
+BACKUP LOG sp TO DISK='/speed/sp_log2.trn' WITH INIT, COMPRESSION(ALGORITHM=MS_XPRESS);
+UPDATE t_small SET v=1 WHERE id=1;
+WAITFOR DELAY '00:00:02';
+BACKUP LOG sp TO DISK='/speed/sp_log3.trn' WITH INIT, COMPRESSION(ALGORITHM=MS_XPRESS);
+GO
+CREATE DATABASE many; ALTER DATABASE many SET RECOVERY SIMPLE;
+GO
+USE many;
+DECLARE @i int=1,@q nvarchar(max); BEGIN TRAN;
+WHILE @i<=3000 BEGIN SET @q=CONCAT(N'CREATE TABLE t',@i,N'(id int NOT NULL PRIMARY KEY, a int, b varchar(50), c datetime2, d decimal(18,2), e nvarchar(100)); INSERT t',@i,N' VALUES (1,1,''x'',SYSDATETIME(),1,N''y'')'); EXEC(@q); SET @i+=1; END; COMMIT;
+GO
+BACKUP DATABASE many TO DISK='/speed/many.bak' WITH INIT, COMPRESSION(ALGORITHM=MS_XPRESS);
+GO
+CREATE DATABASE im; ALTER DATABASE im SET RECOVERY FULL; ALTER DATABASE im ADD FILEGROUP g CONTAINS MEMORY_OPTIMIZED_DATA;
+ALTER DATABASE im ADD FILE (NAME='g1', FILENAME='/var/opt/mssql/data/im_g1') TO FILEGROUP g;
+GO
+USE im;
+CREATE TABLE t_mem(id int NOT NULL PRIMARY KEY NONCLUSTERED, grp int NOT NULL, v bigint NOT NULL, amount decimal(12,2), at_ datetime2(3), name varchar(40), note varchar(80)) WITH (MEMORY_OPTIMIZED=ON, DURABILITY=SCHEMA_AND_DATA);
+INSERT t_mem SELECT CONVERT(int,i), i%100, i*7, CONVERT(decimal(12,2), i%100000/7.0), DATEADD(second, i, CONVERT(datetime2(3),'2020-01-01')), CONCAT('customer ', i%50000), CONVERT(varchar(80), CRYPT_GEN_RANDOM(30), 2)
+FROM (SELECT TOP (300000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) i FROM sys.all_columns a CROSS JOIN sys.all_columns b) n;
+CHECKPOINT;
+BACKUP DATABASE im TO DISK='/speed/im.bak' WITH INIT, COMPRESSION(ALGORITHM=MS_XPRESS);
+GO

@@ -89,4 +89,9 @@ for delay in 0 20 100; do
 	nohup python3 -I "${HERE}/delay_proxy.py" "${p}" "${PORT}" "${delay}" >/dev/null 2>&1 &
 	echo $! >>"${LAB}/proxies.pid"
 done
+# A proxy that did not start (its port another lab's) would leave this lab behind the other one's.
+sleep 1
+while read -r p; do
+	kill -0 "${p}" 2>/dev/null || { echo "ERROR: a proxy did not start: are ports $((PORT + 1))-$((PORT + 3)) free? (set PORT; then 'latency_lab.sh down')" >&2; exit 1; }
+done <"${LAB}/proxies.pid"
 echo "lab up: s3://lab/ through localhost:$((PORT + 1)) (+0 ms), :$((PORT + 2)) (+20 ms), :$((PORT + 3)) (+100 ms each way)"

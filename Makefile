@@ -1058,6 +1058,26 @@ bench-code-page: release
 	    $(BENCH_UTF16_LIBS) -o build/test/bench_code_page
 	build/test/bench_code_page
 
+# The backup reader's speed by operation, table kind, container form, version and depth of a chain
+# (test/backup/bench/README.md). The backups are made once, on a throwaway SQL Server, and kept in BENCH_BACKUP_DIR.
+# BENCH_ARGS goes to speed_bench.py: --suite depth, --only 'attach', --against old.json, --duckdb (another build first).
+# bench-backup-remote reads them over an S3 server behind a delay each way (BENCH_DELAYS: 0, 20, 100 ms); it needs
+# httpfs: make backup-oracle-build. Each run writes a JSON of its own there. Neither is run by CI, nor builds: they
+# measure the build there is.
+.PHONY: bench-backup bench-backup-remote
+BENCH_BACKUP_DIR ?= $(HOME)/.cache/mssql-backup-speed
+BENCH_DUCKDB ?= build/release/duckdb
+BENCH_DELAYS ?= 20
+BENCH_ARGS ?=
+bench-backup:
+	@[ -e "$(BENCH_BACKUP_DIR)/full" ] || test/backup/bench/speed.sh "$(BENCH_BACKUP_DIR)"
+	python3 -I test/backup/bench/speed_bench.py --root "$(BENCH_BACKUP_DIR)" $(BENCH_ARGS) --duckdb "$(BENCH_DUCKDB)" \
+	    --out "$(BENCH_BACKUP_DIR)/local_$$(date +%Y%m%d_%H%M%S).json"
+
+bench-backup-remote:
+	@[ -e "$(BENCH_BACKUP_DIR)/full" ] || test/backup/bench/speed.sh "$(BENCH_BACKUP_DIR)"
+	DUCKDB="$(BENCH_DUCKDB)" DELAYS="$(BENCH_DELAYS)" test/backup/bench/speed_remote.sh "$(BENCH_BACKUP_DIR)" $(BENCH_ARGS)
+
 # Spec 085 PR 2e: the MS_XPRESS decoder over every compressed block of the given containers --
 # compared with PR 1's decoder (test/cpp/backup/xpress_reference.hpp) block by block, then timed
 # (MB/s of output, best of PASSES). DuckDB-free. Manual target, not in CI:
@@ -1850,6 +1870,7 @@ help:
 	@echo "  make fuzz-encode-replay   - Replay the BCP/PLP encode corpus under ASan+UBSan (fuzz/README.md)"
 	@echo "  make fuzz-backup-replay   - Replay the backup reader's corpora (mtf, container, xpress, page, catalog)"
 	@echo "  make test-backup-golden   - mssql_backup_info against the samples' golden RESTORE output"
+	@echo "  make bench-backup         - Speed of the backup reader (bench-backup-remote: over S3 behind a delay)"
 	@echo "  make backup-oracle-build  - Release build with httpfs and DuckLake linked in, for the backup oracle lane"
 	@echo "  make leak-check           - LeakSanitizer over the DuckDB-free fuzz corpora (Linux only)"
 	@echo "  make check-credential-logging - Gate: no credential value reaches a log, exception or format call"

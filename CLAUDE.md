@@ -226,6 +226,8 @@ make test-backup-golden # mssql_backup_info vs the samples' golden RESTORE outpu
 make test-ducklake      # test/sql/ducklake: what the backup applier assumes of DuckLake (spec 089 task 7; needs a
                         # build made with MSSQL_TEST_DUCKLAKE=1, which links DuckLake in)
 make test-ducklake-kill # mssql_backup_apply killed at any moment and run again (test/backup/apply_kill.py; the same build)
+make bench-backup       # Speed of the backup reader by operation, table kind and chain depth (bench-backup-remote:
+                        # over S3 behind a delay); by hand, not CI: test/backup/bench/README.md
 make backup-oracle-build # Release build with httpfs and DuckLake linked in statically, for the backup oracle lane
                         # (.github/workflows/backup-oracle.yml: backups of 2017-2025 in R2, read via s3://)
 make fuzz-backup-replay # Replay the backup reader's fuzz corpora (mtf, container, xpress, deflate, page, catalog, record, lob,
