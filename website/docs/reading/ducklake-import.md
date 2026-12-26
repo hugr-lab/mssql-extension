@@ -378,8 +378,12 @@ that cannot be compared, with the reason. When there is nothing to repair or to 
 - The table's `__history` is not written: it tells the source's changes. What a repair did is in the lake's snapshot.
 - A table that was dropped is made and loaded again, with the sort and partitions the import recorded. The deleted rows it
   kept are lost, and so are its other table options; a warning says so about the rows.
+- A table someone dropped and made again with the same columns is compared as it is. In `accumulate` and `retain` the
+  deleted rows it kept went with the drop; a warning says so.
 - A `mirror` table with other columns than the import gave it is made again too. In `accumulate` and `retain` that is
   refused: a new table would lose the rows it keeps. Put its columns back first.
+- That refusal stops the whole call, for a pattern such as `'*'` too, and nothing is repaired. So does a dropped table
+  whose name another table or a view has taken: rename or drop that one first.
 - If other tables, a `__history` or the registry were changed as well, the call is refused and names them: repair those
   tables in the same call, or accept the changes with `foreign_writes := 'ignore'`.
 

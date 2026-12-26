@@ -4050,22 +4050,28 @@ struct RepairWork {
 };
 
 //! `t`, the source's table at the version the lake table holds, with the names, types and key the registry records of
-//! the lake's: compared as it is there. False when the reader gives other types than it was loaded with.
-bool AsHeld(const RegisteredTable &r, SourceTable &t) {
+//! the lake's: compared as it is there. Why it cannot be, else empty: the reader gives other columns, or other types,
+//! than it was loaded with.
+std::string AsHeld(const RegisteredTable &r, SourceTable &t) {
+	const std::string other_columns = "the source has other columns at the version it holds than the registry records";
 	if (t.columns.size() != r.columns.size()) {
-		return false;
+		return other_columns;
 	}
 	for (auto &c : t.columns) {
 		const RegisteredColumn *was = nullptr;
 		for (const auto &held : r.columns) {
 			was = held.column_id == c.column_id ? &held : was;
 		}
-		if (was && c.sql_type == "json") {
+		if (!was) {
+			return other_columns;
+		}
+		if (c.sql_type == "json") {
 			c.lake_type = was->lake_type;  // the json_type of its load, or its probe's text
 			c.note = was->note;
 		}
-		if (!was || was->lake_type != c.lake_type) {
-			return false;
+		if (was->lake_type != c.lake_type) {
+			return "the source gives its columns other types than it was loaded with: attach it with the options "
+				   "(datetime2_7_as, geometry_as) of then";
 		}
 		c.lake_name = was->lake_name;
 	}
@@ -4080,7 +4086,7 @@ bool AsHeld(const RegisteredTable &r, SourceTable &t) {
 	t.kept = r.kept;
 	t.mode = r.mode;
 	t.history = r.history;
-	return t.key.size() == r.key.size();
+	return t.key.size() == r.key.size() ? std::string() : other_columns;
 }
 
 //! The statements that make a lake table anew at the version it holds, under its name: a new table has the source's
@@ -4195,11 +4201,7 @@ RepairWork PlanRepair(ApplySession &session, const ApplyBindData &bind, const Ap
 				why = found->unreadable.empty() ? found->reason : found->unreadable;
 			} else {
 				held = *found;
-				if (!AsHeld(r, held)) {
-					why =
-						"the source gives its columns other types than it was loaded with: attach it with the "
-						"options (datetime2_7_as, geometry_as) of then";
-				}
+				why = AsHeld(r, held);
 			}
 		}
 		if (!why.empty()) {
@@ -4229,10 +4231,14 @@ RepairWork PlanRepair(ApplySession &session, const ApplyBindData &bind, const Ap
 		writes.push_back(std::move(w));
 	}
 	std::set<int32_t> written;
+	std::set<int32_t> replaced;	 // dropped and made again, or another table renamed into its place
 	vector<std::string> others;
 	for (const auto &w : writes) {
 		if (ids.count(w.object_id) && !w.history) {
 			written.insert(w.object_id);
+			if (w.kind == "created") {
+				replaced.insert(w.object_id);
+			}
 			continue;
 		}
 		auto label = w.table;
@@ -4297,6 +4303,12 @@ RepairWork PlanRepair(ApplySession &session, const ApplyBindData &bind, const Ap
 			}
 			repair.statements = MakeAnewSql(session, bind, version, r, t, repair.gone);
 		} else {
+			if (replaced.count(r.object_id) && r.mode.Archives()) {
+				work.warnings.push_back(StringUtil::Format(
+					"%s: another writer made the lake table of %s again, or renamed a table into its place: any "
+					"deleted rows its mode '%s' kept that it no longer has are in no backup",
+					APPLY, repair.name, r.mode.mode));
+			}
 			TableEvolution same;
 			same.kept_rid = r.key.empty();
 			repair.statements = CompareSql(bind.lake, bind.source, version, t, r, same, !r.key.empty(), nullptr, true);

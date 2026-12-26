@@ -976,11 +976,17 @@ changes no choice made before, and applies no version for them to take effect at
   moved in the head's `imports` row, and the snapshots accepted are added to its `foreign_snapshots`.
 - **R7 -- a table whose columns were changed, or that was dropped.**
   - Dropped: made and loaded again at the version held, with the sort and partitions the registry has; its options are
-    gone with it. Refused by name when another table or view holds its name now. A table repair cannot make again (R9),
-    or one not named, does not stop the repair of others: the next step looks for it again.
+    gone with it. Refused by name when another table or view holds its name now. A table with no version to put it back
+    to (R9), or one not named, does not stop the repair of others: the next step looks for it again.
     Archived rows are gone with it; a WARNING says so.
+  - Dropped and made again by another writer with the same columns: compared in place, as a table that is there; the
+    archived rows it no longer has are in no backup. A WARNING says so when it was made since the lake was last checked
+    (`checked_through`); DuckLake logs a rename as a table made, so one renamed away and back is warned of too.
   - Columns added, dropped, renamed or of another type, in `mirror`: made anew and loaded, in the same transaction.
   - The same in `accumulate` / `retain`: refused, as a new table would lose the archived rows.
+  - Of these cases two stop the whole call, `repair := '*'` too, and no table is repaired: this last one, and a dropped
+    table whose name another table or view holds. Somebody has to undo the other writer's change by hand first. (So do
+    R1's version no longer in the history and R6's writes elsewhere.)
 - **R8 -- one transaction, one snapshot** for all the tables named, with D13's retries. No row in `imports`; the head's
   count goes up, so an applier running beside it conflicts and starts its step again.
 - **R9 -- not for every table.** One read as copied (`as_read`) is refused: the next version that recovers it compares it
