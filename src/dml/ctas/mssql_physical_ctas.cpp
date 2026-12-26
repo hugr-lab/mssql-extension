@@ -80,6 +80,11 @@ unique_ptr<GlobalSinkState> MSSQLPhysicalCreateTableAs::GetGlobalSinkState(Clien
 			materialize_lock.unlock();
 		}
 
+		// The catalog knew no such table, or DuckDB would have answered without this operator: another client made it.
+		if (table_existed && !gstate->state.target.or_replace) {
+			gstate->state.NoteTableChanged(context);
+		}
+
 		// Handle OR REPLACE: check if table exists and drop if needed
 		if (gstate->state.target.or_replace) {
 			if (table_existed) {
@@ -463,11 +468,8 @@ SinkFinalizeType MSSQLPhysicalCreateTableAs::Finalize(Pipeline &pipeline, Event 
 		// Mark complete
 		gstate.state.phase = mssql::CTASPhase::COMPLETE;
 
-		// Invalidate catalog cache so the new table is visible
-		gstate.state.InvalidateCache();
-		if (gstate.state.catalog) {
-			gstate.state.catalog->NoteTransactionChange(context, gstate.state.target.schema_name);
-		}
+		// Again: what was read of the table while it was loaded has no rows
+		gstate.state.NoteTableChanged(context);
 
 		// Log success metrics
 		gstate.state.LogMetrics();

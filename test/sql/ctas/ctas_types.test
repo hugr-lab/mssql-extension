@@ -217,18 +217,14 @@ SELECT val FROM mssql_ctas_types.dbo.ctas_interval;
 statement ok
 DROP TABLE IF EXISTS mssql_ctas_types.dbo.ctas_interval;
 
-# LIST / STRUCT / MAP — SQL Server has no array / struct / map types, so the
-# extension rejects them. The exact error text varies between DuckDB's CTAS
-# dispatch paths (the custom CTAS planner emits "CTAS does not support DuckDB
-# type LIST..."; the generic CreateTable path emits "Cannot map DuckDB type
-# 'INTEGER[]' to SQL Server type"). Either form is a correct rejection —
-# what matters is the operation fails. Match a substring that appears in
-# both: the type's DuckDB ToString form quoted with single quotes.
+# LIST / STRUCT / MAP — SQL Server has no array / struct / map types, so the CTAS planner refuses them. (Over a table
+# that is there, DuckDB plans a plain CREATE TABLE instead, whose error names INTEGER[]: what this test met until a
+# failed CTAS's table was really dropped above.)
 
 statement error
 CREATE TABLE mssql_ctas_types.dbo.ctas_fail AS SELECT [1, 2, 3] AS val;
 ----
-INTEGER[]
+CTAS does not support DuckDB type LIST
 
 statement ok
 DROP TABLE IF EXISTS mssql_ctas_types.dbo.ctas_fail;

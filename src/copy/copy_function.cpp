@@ -704,8 +704,14 @@ static void PrepareLoad(ClientContext &context, MSSQLCatalog &mssql_catalog, MSS
 	// The target's columns when it existed: read once, there, and the COLMETADATA built from that read
 	// (review of #574: a second read could see a column another session added, and move a name).
 	vector<BCPColumnMetadata> existing_columns;
-	TargetResolver::ValidateTarget(context, *gstate.connection, bdata.target, bdata.config, bdata.source_types,
-								   bdata.source_names, &existing_columns);
+	try {
+		TargetResolver::ValidateTarget(context, *gstate.connection, bdata.target, bdata.config, bdata.source_types,
+									   bdata.source_names, &existing_columns);
+	} catch (...) {
+		// It may have dropped or created the table before it failed (a clustered index refused).
+		InvalidateTargetSchema(context, mssql_catalog, bdata);
+		throw;
+	}
 
 	InvalidateTargetSchema(context, mssql_catalog, bdata);
 
