@@ -23,13 +23,17 @@ namespace duckdb {
 
 class MSSQLStagedRows {
 public:
-	//! Allocated from the context, so a buffer that outgrows memory can spill
-	//! like any other collection (an `Allocator &` cannot).
-	MSSQLStagedRows(ClientContext &context, const vector<LogicalType> &types)
-		: collection_(context, types), count_(0) {}
+	explicit MSSQLStagedRows(ClientContext &context) : context_(context), count_(0) {}
 
+	//! The first chunk's types are the buffer's, not the target's columns': a geometry keeps its source's CRS in its
+	//! type (MSSQLOptimizer leaves the binder's cast out), which the column's type has not.
 	void Append(DataChunk &chunk) {
-		collection_.Append(chunk);
+		if (!collection_) {
+			// Allocated from the context, so a buffer that outgrows memory can spill like any other collection (an
+			// `Allocator &` cannot).
+			collection_ = make_uniq<ColumnDataCollection>(context_, chunk.GetTypes());
+		}
+		collection_->Append(chunk);
 		count_ += chunk.size();
 	}
 
@@ -53,16 +57,17 @@ public:
 			return;
 		}
 		ColumnDataScanState state;
-		collection_.InitializeScan(state);
+		collection_->InitializeScan(state);
 		DataChunk chunk;
-		collection_.InitializeScanChunk(state, chunk);
-		while (collection_.Scan(state, chunk)) {
+		collection_->InitializeScanChunk(state, chunk);
+		while (collection_->Scan(state, chunk)) {
 			sink(chunk);
 		}
 	}
 
 private:
-	ColumnDataCollection collection_;
+	ClientContext &context_;
+	unique_ptr<ColumnDataCollection> collection_;
 	idx_t count_;
 };
 

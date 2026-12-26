@@ -54,14 +54,9 @@ MSSQLInsertGlobalSinkState::MSSQLInsertGlobalSinkState(ClientContext &context, c
 
 	// Bulk path: stage the first rows. The chunk that reaches the sink is
 	// full-width in table order (the 2.0 binder resolves defaults into the
-	// projection), so the staging buffer takes every table column's type.
+	// projection), so the buffer holds every table column.
 	if (bulk.enabled) {
-		vector<LogicalType> types;
-		types.reserve(target.columns.size());
-		for (const auto &col : target.columns) {
-			types.push_back(col.duckdb_type);
-		}
-		staged = make_uniq<MSSQLStagedRows>(context, types);
+		staged = make_uniq<MSSQLStagedRows>(context);
 	}
 }
 
