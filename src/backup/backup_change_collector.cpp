@@ -1646,9 +1646,9 @@ public:
 				layouts.insert(LayoutForm(layout));
 			}
 		}
-		// And under accelerated database recovery: a heap's row an aborted transaction moved is the same row in a
-		// record of another form (its first place in it), the values the same -- after the version cleaner has put it
-		// back and forgotten the transaction too (measured on 2019, 2022, 2025).
+		// And every table under accelerated database recovery, for its heaps: a row an aborted transaction moved is the
+		// same row in a record of another form (its first place in it), the values the same -- after the version
+		// cleaner has put it back and forgotten the transaction too (measured on 2019, 2022, 2025).
 		form_.by_value = form_.by_value || layouts.size() > 1 || now.data.Store().RowVersions() ||
 						 before->data.Store().RowVersions();
 		watermark_ = data.states.old_watermark;
