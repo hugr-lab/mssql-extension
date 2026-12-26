@@ -1192,7 +1192,7 @@ int main() {
 		Check(!check(right, everywhere, ranked, reads) && ranked, "written everywhere: its headers decide");
 	}
 	{
-		// A striped differential (StripedDcmBuilder): file 1 of 80 pages, GAM allocating 0..9, DCM marking 0, 1 (the
+		// A striped differential (SearchedDcmBuilder): file 1 of 80 pages, GAM allocating 0..9, DCM marking 0, 1 (the
 		// boot page's), 3, 5, 8; family 1 carries 0, 1, 8 and family 2 carries 3 and 5, each then a pad.
 		Bytes header = FileHeader(1, 80), gam = Gam({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}), dcm = Dcm({0, 1, 3, 5, 8});
 		auto family_bytes = [&](const std::vector<uint32_t> &extents) {
@@ -1292,6 +1292,92 @@ int main() {
 			auto loaded = index_of(both, b, fboth, fb, two, lb);
 			Check(loaded.PassCount() == 3 && loaded.Pass(0).dcm && loaded.Locate(1, 3 * 8, at) && at.pass == 1,
 				  "under load: the set checked where the backup changed and kept; extent 3's latest copy pass 2's");
+			// Extent 3 written between pass 1's copy of the DCM and of the extent: its DCM does not mark it, family 2
+			// carries it, pass 2 copies it again. Asked for, it is put in the set, which then counts right.
+			const Bytes dcm_whole = dcm;
+			dcm = Dcm({0, 1, 5, 8});
+			Bytes stale = family_bytes({0, 1, 8});
+			dcm = dcm_whole;
+			stale.insert(stale.end(), second.begin(), second.end());
+			MemoryAccess fstale("s1.bak", stale.data(), stale.size());
+			auto corrected = index_of(stale, b, fstale, fb, two, lb);
+			ExtentId three;
+			three.file = 1;
+			three.extent = 3;
+			Check(
+				corrected.Pass(0).dcm && corrected.Pass(0).dcm->Count() == 5 && corrected.Pass(0).dcm->Contains(three),
+				"under load: an extent pass 1's DCM does not mark yet and a family carries, put in the set");
+		}
+		// Two groups of a family in each other's place where no sample looks: the set is right, and a search can miss
+		// an extent the set holds. A live page is then looked for by the headers, not left to the full's older copy, on
+		// every way to it (the scan's is ReadExtent); every family's pass is given up with the one.
+		{
+			std::vector<uint32_t> all, even, odd;
+			for (uint32_t e = 0; e < 200; e++) {
+				all.push_back(e);
+				(e % 2 ? odd : even).push_back(e);
+			}
+			const Bytes header_was = header, gam_was = gam, dcm_was = dcm;
+			header = FileHeader(1, 1600);
+			gam = Gam(all);
+			dcm = Dcm(all);
+			const Bytes whole = family_bytes(all), two_of = family_bytes(odd);
+			MemoryAccess fwhole("full.bak", whole.data(), whole.size()), ftwo("s2.bak", two_of.data(), two_of.size());
+			const MtfLayout lwhole = layout_of(whole), ltwo = layout_of(two_of);
+			std::vector<FamilyStream> full(1);
+			full[0].stream = &fwhole;
+			full[0].layout = &lwhole;
+			PageIndexOptions headers;
+			headers.by_headers = true;
+			const PageIndex base = BuildPageIndex(full, headers);
+			size_t kept = 0, missed = 0, stale_extents = 0, stale_pages = 0, half_fallen = 0;
+			for (size_t k = 20; k < 32; k++) {
+				auto order = even;
+				std::swap(order[k], order[k + 1]);
+				const Bytes one = family_bytes(order);
+				MemoryAccess fone("s1.bak", one.data(), one.size());
+				const MtfLayout lone = layout_of(one);
+				for (uint32_t extent : {even[k], even[k + 1]}) {
+					for (const bool by_extent : {true, false}) {
+						auto diff = index_of(one, two_of, fone, ftwo, lone, ltwo);
+						diff.SetBase(&base);
+						if (!diff.Pass(0).dcm || !diff.Pass(0).Searched()) {
+							continue;
+						}
+						kept++;
+						ExtentCopy own, copy;
+						diff.ReadExtent(1, 0, own, true);
+						if (by_extent) {
+							stale_extents += !diff.ReadExtent(1, extent * 8, copy, true) || copy.index != own.index;
+						} else {
+							// Its own copy or the full's: the families are the differential's two, the full's one.
+							PageLocation found;
+							const bool got = diff.Locate(1, extent * 8, found, true);
+							PageLocation right;
+							PageIndexOptions mapped_options;
+							mapped_options.by_headers = true;
+							std::vector<FamilyStream> families(2);
+							families[0].stream = &fone;
+							families[0].layout = &lone;
+							families[1].stream = &ftwo;
+							families[1].layout = &ltwo;
+							const PageIndex mapped = BuildPageIndex(families, mapped_options);
+							mapped.Locate(1, extent * 8, right);
+							stale_pages += !got || found.offset != right.offset || found.family != right.family;
+						}
+						missed += !diff.Pass(0).Searched();
+						half_fallen += diff.Pass(0).Searched() != diff.Pass(1).Searched();
+					}
+				}
+			}
+			Check(kept > 0 && missed > 0 && stale_extents == 0 && stale_pages == 0 && half_fallen == 0,
+				  "two groups out of order, no sample there (" + std::to_string(kept) +
+					  " tries, the search given up in " + std::to_string(missed) +
+					  "): never the full's copy, by extent (" + std::to_string(stale_extents) + ") or by page (" +
+					  std::to_string(stale_pages) + "), both families given up together");
+			header = header_was;
+			gam = gam_was;
+			dcm = dcm_was;
 		}
 		// Three GAM intervals, the middle one unchanged (left out whole): family 1 carries 0, 1 and 127808, family
 		// 2 carries 3 and 127809.

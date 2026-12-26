@@ -1766,6 +1766,54 @@ by threads 4, 6 at once cached and 8 with the cache off. Without the change the 
 cache-off case ran with the cache on (its clearing turned it back on); DuckDB's threads 1 not covered, which #733's
 places and DATAMODEL's text cover; with the cache off a range of a block's length across a boundary made two requests.
 
+## Task 11 (2026-12-26): a compressed differential's open
+
+- **The problem.** A compressed differential opened over its full was read whole (ATTACH of a chain at 20 ms each way
+  8 s, 327 MB, where its full alone took 1 s). Its pass 1 was ranked from its DCM (085 DQ-41 revisited), and the ranks
+  were right, but a group of a rank is read through the container's stream, which walks the chain to it: the last
+  extent's check alone walked the file. A striped compressed one was read whole too: `StripedDcmBuilder` refused a pass
+  whose positions are blocks a resync finds, and the pass was mapped by its headers.
+- **Now** (`SearchedDcmBuilder`, by default; `strict_layout` ranks as before): its pass 1 is searched as a full's, and
+  its DCM set says which extents it carries, as a plain striped one's did. The set must be exact, since what it lacks is
+  read from the full:
+  - **The count.** A block says no index, but every block of a pass is one group (E13) and the pass's length says how
+    many there are, so the blocks behind the last named group, walked to the pass's end, give the pads and with them the
+    groups carried. They must be as many as the set holds.
+  - **Under load the set is put right, not refused.** Pass 1 copies its GAM and DCM pages at one moment and their
+    extents at others. Measured on three differentials of a 2025 server under load: 2570 extents in the set and 2559 in
+    the pass, 2854 and 2839, 2340 and 2341. The extents that may differ are known (those a later pass copies again,
+    those whose GAM or DCM bit moved): each is in the set exactly when the search finds it. Where the count then finds
+    more groups than the set, the extents marked and free are asked for too (a table dropped as the backup started).
+  - 4 to 16 blocks sampled side by side, each in the set and followed by the set's next extent.
+  - **Afterwards** a group read that names an extent the set lacks gives the search up, as one out of order does, and so
+    does a live page of an extent the set holds and the search does not find, whichever way it is read (a page, a scan's
+    extent): the pass, and with it every family's that shares the set, is mapped by its headers. What was answered
+    before that is not answered again: a set wrong in a way the count and the samples passed over could have sent an
+    earlier read to the full. None such was found (each extent compared with the headers' map: the committed compressed
+    differentials, and those under load).
+- A table's sweep counts only the extents the differential carries (`CarriedOf`).
+- **Left.** A differential taken while the server still frees a dropped table's extents carries them with neither its
+  GAM nor its DCM saying so (measured: 4829 extents); it is mapped by its headers, as before. A small differential
+  gains nothing: its few cache blocks are read either way. Nor does one that a 2017 server took under load (one data
+  pass: no later one says what changed, so the set is refused and the headers map it): four of 33 MB each read 74 -> 49, 39 -> 49, 40 -> 50 and 49 -> 55 MB at the
+  ATTACH, their rows equal to main's and to `strict_layout`'s. The chain's walk by version is not touched.
+
+**Measured** (the speed bench's chain, #946: a 0.5 GB full of nine tables of a million rows, a 286 MB differential, both
+MS_XPRESS; an S3 server on the same machine behind a delay; main and this in turn, one run each, seconds; MB on one
+thread). ATTACH of the chain opens three log backups too:
+
+| | 20 ms each way | 100 ms each way | MB |
+|---|---|---|---|
+| ATTACH of the chain | 7.98 -> 1.72 | 33.5 -> 6.7 | 327 -> 80 |
+| a heap, full and differential | 7.27 -> 1.20 | 30.6 -> 4.5 | 299 -> 100 |
+| a columnstore, full and differential | 8.85 -> 2.97 | 36.9 -> 11.0 | 420 -> 194 |
+
+Those were before the set was put right under load; with it, on a busier machine, medians of three: 2.25 / 1.53 / 4.03 s
+and 7.0 / 4.8 / 11.9 s. Local: 305 -> 50 MB read at the ATTACH, 0.08 -> 0.07 s. **The cost**: the open no longer leaves the
+differential in the file cache, so the first read of a version after an ATTACH pays for its own bytes (a table's last
+version at 20 ms 0.11 -> 0.35 s, a clustered one's 0.88 -> 1.16 s). Rows equal to main's and to `strict_layout`'s on six
+differentials of one server, four taken under load and two quiet, single and of three files.
+
 ## Testing and acceptance
 
 - **Equality.**

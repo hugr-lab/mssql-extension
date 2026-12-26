@@ -572,8 +572,24 @@ bool PassSearch::Bounds(const ExtentId &extent, uint64_t &from, uint64_t &to, ui
 	return false;
 }
 
+bool PassSearch::SetCarried(std::shared_ptr<const DcmSet> carried) {
+	std::lock_guard<std::mutex> guard(lock_);
+	for (const auto &sample : by_position_) {
+		if (!carried->Contains(sample.second.extent)) {
+			return false;
+		}
+	}
+	carried_ = std::move(carried);
+	return true;
+}
+
 void PassSearch::Keep(const PassSample &sample) {
 	std::lock_guard<std::mutex> guard(lock_);
+	if (carried_ && !carried_->Contains(sample.extent)) {
+		throw OrderBroken(WhereIn(medium_->Name(), sample.position) + ": extent " + std::to_string(sample.extent.file) +
+						  ":" + std::to_string(sample.extent.extent) +
+						  " in a differential whose changed map does not mark it");
+	}
 	auto same = by_position_.find(sample.position);
 	if (same != by_position_.end()) {
 		if (!(same->second.extent == sample.extent)) {
