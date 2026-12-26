@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -355,7 +356,8 @@ struct FamilyStream {
 	const ContainerFamily *container = nullptr;
 };
 
-//! The extents a striped differential's pass 1 carries, across its families (DQ-41 revisited): per data file
+//! The extents a searched differential's pass 1 carries, across its families (DQ-41 revisited; a striped one's, and a
+//! compressed one's of one family): per data file
 //! the extents its DCM pages mark that are allocated or hold an allocation page (AddInterval's rule), built
 //! from those pages wherever the families' searches find them. A family's search answers where an extent
 //! lies; this set, whether it is there at all.
@@ -363,10 +365,15 @@ class DcmSet {
 public:
 	bool Contains(const ExtentId &extent) const;
 	uint64_t Count() const;
+	//! Whether `b` is the set's next extent after `a`, both in it.
+	bool Follows(const ExtentId &a, const ExtentId &b) const;
 	size_t MemoryBytes() const;
 
 private:
-	friend class StripedDcmBuilder;
+	//! The extents given put in where the set lacks them, taken out where it holds them; false for a file it has not.
+	bool Toggle(const std::map<uint16_t, std::set<uint32_t>> &extents);
+
+	friend class SearchedDcmBuilder;
 	std::vector<uint16_t> files_;
 	std::vector<ExtentBitmap> bitmaps_;
 };
@@ -431,7 +438,7 @@ struct IndexedPass {
 	//! A differential's pass 1 ranked from its GAM and DCM pages, not mapped by its headers (DQ-41
 	//! revisited), checked where the database changed while the backup ran (CheckDifferentialRanks).
 	bool from_dcm = false;
-	//! A striped differential's pass 1, searched: the extents its families carry together (StripedDcmBuilder),
+	//! A differential's pass 1, searched: the extents its families carry together (SearchedDcmBuilder),
 	//! shared by the families' passes. An extent the set lacks is in none of them, asked of no search.
 	std::shared_ptr<const DcmSet> dcm;
 	//! The search gave the pass up and `map` (its header scan) answers now. Set once, after the map
@@ -604,13 +611,16 @@ public:
 
 private:
 	friend PageIndex BuildPageIndex(const std::vector<FamilyStream> &, const PageIndexOptions &);
-	friend class StripedDcmBuilder;
+	friend class SearchedDcmBuilder;
 	//! Pass `i`'s position of `extent` when it carries it: a group index, or under trust_layout a
 	//! container block's offset (`by_block`). A search that gives up maps the pass by its headers.
 	bool FindIn(size_t i, const ExtentId &extent, uint64_t &position, bool &by_block) const;
 	//! Pass `i` mapped by its headers, its search given up (under fallback_lock_ inside).
 	void FallBack(size_t i) const;
 	bool LocateOnce(uint16_t file, uint32_t page, PageLocation &location) const;
+	//! LocateOnce in an index over a base: an extent its searched differential should carry (IndexedPass::dcm) and is
+	//! not found maps the pass by its headers when the page is `expected`, not left to the base's older copy.
+	bool LocateOverlaid(uint16_t file, uint32_t page, PageLocation &location, bool expected) const;
 	//! ReadExtent's first try (spec 097 D8): extent `first` of `file` from the chain's block after the one `out` last
 	//! read, when that is sure to be its latest copy and its group names it.
 	bool ReadNextBlock(uint16_t file, uint32_t first, ExtentCopy &out) const;

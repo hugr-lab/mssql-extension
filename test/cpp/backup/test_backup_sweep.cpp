@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -430,6 +431,137 @@ int main() {
 															std::to_string(stripe_searched) +
 															"), a differential's full's and its own");
 		con.Query("SET mssql_backup_sweep = false");
+	}
+	{
+		// A compressed differential's pass 1 is searched, its extents its DCM set, and answers as its headers do: the
+		// committed ones of each storage form, each extent of their files.
+		size_t opened = 0, searched = 0, extents = 0, wrong = 0;
+		std::string by_headers;
+		for (const char *pair : {"blocksize/bs_full_4k blocksize/bs_diff_64k", "sparse/sparse_full sparse/sparse_diff",
+								 "columnstore/columnstore_more_full columnstore/columnstore_more_diff",
+								 "columnstore/columnstore_rebuild_full columnstore/columnstore_rebuild_diff",
+								 "xml/xml_full xml/xml_diff", "variant/variant_full variant/variant_diff",
+								 "adr/adr_full adr/adr_diff", "switch_in/switch_full switch_in/switch_diff",
+								 "lob_changes/lob_changes_full lob_changes/lob_changes_diff",
+								 "stripe_trunc/stripe_trunc_full stripe_trunc/stripe_trunc_diff", "full diff",
+								 "adr_columnstore/adr_columnstore_full adr_columnstore/adr_columnstore_diff",
+								 "in_memory/in_memory_full in_memory/in_memory_diff", "qat/qat_full qat/qat_diff",
+								 "table_kinds/table_kinds_full table_kinds/table_kinds_diff",
+								 "torn_page/torn_full torn_page/torn_diff", "moves/moves_full moves/moves_diff"}) {
+			const std::string names(pair);
+			const size_t space = names.find(' ');
+			const std::string diff_name = names.substr(space + 1);
+			auto diff = OpenBackupCatalog(context, {DIR + names.substr(0, space) + ".bak"}, true, CatalogScope(),
+										  {DIR + diff_name + ".bak"});
+			BindFiles bound(diff->Binding());
+			const PageIndex &overlay = diff->pages->index;
+			if (!diff->pages->streams[0].container) {
+				continue;
+			}
+			opened++;
+			if (SearchedPasses(overlay) == 1 && overlay.Pass(0).dcm) {
+				searched++;
+			} else {
+				by_headers += " " + diff_name;
+			}
+			PageIndexOptions headers;
+			headers.by_headers = true;
+			const PageIndex mapped = BuildPageIndex(diff->pages->streams, headers);
+			std::map<uint16_t, uint32_t> last;
+			ForEachMappedPage(mapped, [&](uint16_t file, uint32_t page) { last[file] = std::max(last[file], page); });
+			for (const auto &file : last) {
+				for (uint32_t page = 0; page <= file.second + 64; page += 8) {
+					PageLocation a, b;
+					const bool got = overlay.LocateOwn(file.first, page, a);
+					const bool want = mapped.LocateOwn(file.first, page, b);
+					extents += want;
+					wrong += got != want || (got && a.pass != b.pass);
+				}
+			}
+		}
+		Check(opened > 5 && searched == opened && extents > 100 && wrong == 0,
+			  "compressed differentials (" + std::to_string(opened) + ") searched by their DCM (" +
+				  std::to_string(searched) + "; not:" + by_headers + "), " + std::to_string(extents) +
+				  " extents as their headers place them, " + std::to_string(wrong) + " wrong");
+	}
+	{
+		// The set at odds with what the pass carries: the decoder's DCM page changed. A bit dropped is one group too
+		// many, a bit moved one that a search does not find where it is read: the headers decide, and find every
+		// extent.
+		auto diff = OpenBackupCatalog(context, {DIR + "lob_changes/lob_changes_full.bak"}, true, CatalogScope(),
+									  {DIR + "lob_changes/lob_changes_diff.bak"});
+		BindFiles bound(diff->Binding());
+		const FamilyStream &family = diff->pages->streams[0];
+		PageIndexOptions options;
+		options.trust_layout = true;
+		options.data_files = {1};
+		const PageIndex right = BuildPageIndex({family}, options);
+		// An extent the differential carries, with no allocation page, and one it does not.
+		std::vector<uint32_t> carried;
+		uint32_t absent = 0;
+		PageLocation at;
+		for (uint32_t e = 16; e < 200; e++) {
+			if (right.LocateOwn(1, e * 8, at)) {
+				if (at.pass == 0) {
+					carried.push_back(e);
+				}
+			} else if (!absent) {
+				absent = e;
+			}
+		}
+		// With no later pass, whose DCM (the whole one, read through the container's stream) puts the set right.
+		MtfLayout first_only = *family.layout;
+		bool met = false;
+		first_only.blocks.erase(std::remove_if(first_only.blocks.begin(), first_only.blocks.end(),
+											   [&met](const MtfBlock &block) {
+												   const bool later = met && block.type == "MSDA";
+												   met = met || block.type == "MSDA";
+												   return later;
+											   }),
+								first_only.blocks.end());
+		auto with_bits = [&](const std::vector<uint32_t> &flipped, bool later_passes, bool &set_kept, size_t &missed,
+							 uint32_t unit = 6, uint8_t type = 16) {
+			ContainerFamily container = *family.container;
+			const auto decoder = container.decoder;
+			container.decoder = [decoder, flipped, unit, type](const uint8_t *in, size_t n, uint8_t *out, size_t m) {
+				decoder(in, n, out, m);
+				if (m == 65536 && out[unit * 8192] == 1 && out[unit * 8192 + 1] == type) {
+					for (uint32_t e : flipped) {
+						out[unit * 8192 + 194 + e / 8] ^= static_cast<uint8_t>(1 << (e % 8));
+					}
+				}
+			};
+			FamilyStream changed = family;
+			changed.container = &container;
+			changed.layout = later_passes ? family.layout : &first_only;
+			const PageIndex index = BuildPageIndex({changed}, options);
+			set_kept = index.PassCount() > 0 && index.Pass(0).dcm != nullptr;
+			missed = 0;
+			for (uint32_t e : carried) {
+				missed += !index.LocateOwn(1, e * 8, at);
+			}
+		};
+		bool kept = true, kept_moved = true, kept_same = false, kept_later = false;
+		size_t missed = 1, missed_moved = 1, missed_same = 1, missed_later = 1;
+		if (carried.size() > 2 && absent) {
+			with_bits({}, false, kept_same, missed_same);
+			with_bits({carried[1]}, false, kept, missed);
+			with_bits({carried[1]}, true, kept_later, missed_later);
+			with_bits({carried[1], absent}, false, kept_moved, missed_moved);
+		}
+		Check(right.Pass(0).dcm && kept_same && missed_same == 0 && !kept && missed == 0,
+			  "a DCM with a bit dropped: as many groups as the set no more, mapped by its headers, every extent found");
+		Check(!kept_moved && missed_moved == 0,
+			  "a bit moved, the count kept: a block read names an extent the set lacks, its headers again");
+		Check(kept_later && missed_later == 0, "the same bit, the later pass's DCM marking it: put in the set, kept");
+		// An extent marked, carried, and free in the GAM's copy: freed as the backup started.
+		bool kept_freed = false;
+		size_t missed_freed = 1;
+		if (carried.size() > 2) {
+			with_bits({carried[1]}, false, kept_freed, missed_freed, 2, 8);
+		}
+		Check(kept_freed && missed_freed == 0,
+			  "an extent the DCM marks and the GAM says is free, carried: asked for where the count disagrees, put in");
 	}
 	{
 		// Spec 097 task 10 (5): a full's pass 1 of one family carries every allocated extent -- SweepWanted counts the

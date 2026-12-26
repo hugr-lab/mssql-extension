@@ -556,14 +556,9 @@ struct ReadGroup {
 	ExtentId extent;
 };
 
-//! Reads group `g` of a pass of `groups` groups: false when `g` is past the pass or its units are
-//! not pages, pads and zero units at their positions.
-bool ReadPassGroup(const RandomAccess &stream, uint64_t units_offset, uint64_t groups, uint64_t g, ReadGroup &out) {
-	if (g >= groups) {
-		return false;
-	}
-	out.bytes.resize(GROUP_BYTES);
-	stream.ReadAt(units_offset + g * GROUP_BYTES, out.bytes.data(), GROUP_BYTES);
+//! What the 8 units in `out.bytes` name (`at`: where they lie, for errors): false when they are not pages, pads and
+//! zero units at their positions.
+bool ParseGroup(uint64_t at, ReadGroup &out) {
 	out.has_extent = false;
 	out.is_pad = true;
 	for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
@@ -579,7 +574,7 @@ bool ReadPassGroup(const RandomAccess &stream, uint64_t units_offset, uint64_t g
 		if (unit[0] != PAGE_HEADER_VERSION) {
 			return false;
 		}
-		ByteReader r(unit, HEADER_READ, "a page header", units_offset + g * GROUP_BYTES + k * PAGE_SIZE);
+		ByteReader r(unit, HEADER_READ, "a page header", at + k * PAGE_SIZE);
 		const uint32_t page = r.U32(32);
 		ExtentId e;
 		e.file = r.U16(36);
@@ -591,6 +586,17 @@ bool ReadPassGroup(const RandomAccess &stream, uint64_t units_offset, uint64_t g
 		out.has_extent = true;
 	}
 	return true;
+}
+
+//! Reads group `g` of a pass of `groups` groups: false when `g` is past the pass or its units are
+//! not pages, pads and zero units at their positions.
+bool ReadPassGroup(const RandomAccess &stream, uint64_t units_offset, uint64_t groups, uint64_t g, ReadGroup &out) {
+	if (g >= groups) {
+		return false;
+	}
+	out.bytes.resize(GROUP_BYTES);
+	stream.ReadAt(units_offset + g * GROUP_BYTES, out.bytes.data(), GROUP_BYTES);
+	return ParseGroup(units_offset + g * GROUP_BYTES, out);
 }
 
 //! Page `page_in_extent` of a read group when it is a page of type `type`, else null.
@@ -1451,6 +1457,39 @@ uint64_t DcmSet::Count() const {
 	return count;
 }
 
+bool DcmSet::Follows(const ExtentId &a, const ExtentId &b) const {
+	uint64_t below_a = 0, below_b = 0;
+	for (size_t i = 0; i < files_.size(); i++) {
+		below_a += files_[i] < a.file ? bitmaps_[i].Count() : files_[i] == a.file ? bitmaps_[i].Rank(a.extent) : 0;
+		below_b += files_[i] < b.file ? bitmaps_[i].Count() : files_[i] == b.file ? bitmaps_[i].Rank(b.extent) : 0;
+	}
+	return below_b == below_a + 1;
+}
+
+bool DcmSet::Toggle(const std::map<uint16_t, std::set<uint32_t>> &extents) {
+	for (const auto &file : extents) {
+		const auto at = std::find(files_.begin(), files_.end(), file.first);
+		if (at == files_.end()) {
+			return false;
+		}
+		ExtentBitmap &old = bitmaps_[static_cast<size_t>(at - files_.begin())];
+		ExtentBitmap changed;
+		old.ForEach([&](uint32_t extent) {
+			if (!file.second.count(extent)) {
+				changed.Add(extent);
+			}
+		});
+		for (uint32_t extent : file.second) {
+			if (!old.Contains(extent)) {
+				changed.Add(extent);
+			}
+		}
+		changed.Seal();
+		old = std::move(changed);
+	}
+	return true;
+}
+
 size_t DcmSet::MemoryBytes() const {
 	size_t bytes = files_.capacity() * sizeof(uint16_t);
 	for (const auto &b : bitmaps_) {
@@ -1459,16 +1498,18 @@ size_t DcmSet::MemoryBytes() const {
 	return bytes;
 }
 
-//! A striped differential's pass 1 (DQ-41 revisited): the families' passes searched (each ascending, E13),
-//! the extents they carry together the DCM's rule over its pages, wherever the searches find them. Checked:
+//! A differential's pass 1 that is searched (DQ-41 revisited): a striped one's, and a compressed one's whose blocks a
+//! resync finds (spec 097: ranked, its groups were read through the container's stream, the chain walked to each, so
+//! the open read the file through). Its families' passes are searched (each ascending, E13), the extents they carry
+//! together the DCM's rule over its pages, wherever the searches find them. Checked:
 //! the families' groups up to their trailing pads are as many as the set holds; groups sampled in each are
-//! extents of the set; and where the database changed while the backup ran (ChangedWhileBackedUp), the set
-//! holds an extent exactly when a family's search finds it. False when anything disagrees: the passes are then
+//! extents of the set. Where the database changed while the backup ran, the searches say what the set holds
+//! (CorrectWhereChanged). False when anything disagrees: the passes are then
 //! mapped by their headers.
-class StripedDcmBuilder {
+class SearchedDcmBuilder {
 public:
 	static bool Build(PageIndex &index, const PageIndexOptions &options) {
-		StripedDcmBuilder builder(index, options);
+		SearchedDcmBuilder builder(index, options);
 		return builder.Run();
 	}
 
@@ -1477,7 +1518,7 @@ private:
 	//! rule does not hold for.
 	enum class Step { NextInterval, EndOfFile, Refuse };
 
-	StripedDcmBuilder(PageIndex &index, const PageIndexOptions &options)
+	SearchedDcmBuilder(PageIndex &index, const PageIndexOptions &options)
 		: index_(index), options_(options), set_(std::make_shared<DcmSet>()) {}
 
 	bool Run();
@@ -1486,44 +1527,83 @@ private:
 		return *index_.families_[index_.passes_[pass].family].stream;
 	}
 	bool Find(const ExtentId &e, size_t &which, uint64_t &group) const;
-	bool ReadGroupOf(size_t pass, uint64_t group);
+	//! The group at `position` (its index, or its block's offset) of pass `pass` into `out`.
+	bool ReadGroupAt(size_t pass, uint64_t position, ReadGroup &out) const;
+	bool ReadGroupOf(size_t pass, uint64_t position) {
+		return ReadGroupAt(pass, position, g_);
+	}
+	const ContainerPassMedium &BlocksOf(size_t pass) const {
+		return static_cast<const ContainerPassMedium &>(index_.passes_[pass].search->Medium());
+	}
+	bool CountCarriedBlocks(size_t pass, uint64_t &carried);
+	bool SampledBlocksInSet(size_t pass) const;
 	bool MapFile(uint16_t id);
 	Step NextInterval(uint16_t id, uint32_t size, uint32_t &interval, std::vector<uint8_t> &gam,
 					  std::vector<uint8_t> &dcm);
 	bool CountCarried(size_t pass, uint64_t &carried);
 	bool SamplesInSet(size_t pass, uint64_t carried);
-	bool AgreesWhereChanged();
+	bool CorrectWhereChanged();
+	bool SetAsFound(const std::vector<ExtentId> &extents);
 	int ReadAllocationPages(uint16_t file, uint32_t first_extent, std::vector<uint8_t> &gam,
 							std::vector<uint8_t> &dcm_page) const;
 
 	PageIndex &index_;
 	const PageIndexOptions &options_;
 	std::shared_ptr<DcmSet> set_;
-	std::vector<size_t> firsts_;  // the families' pass 1, by index into the index's passes
+	std::vector<size_t> firsts_;   // the families' pass 1, by index into the index's passes
+	std::vector<ExtentId> freed_;  // extents pass 1's DCM marks and its GAM says are free, up to total_groups_ + 1
 	uint64_t total_groups_ = 0;
 	ReadGroup g_;
 };
 
-// Groups sampled in each family of a striped differential's pass 1.
+// Groups sampled in each family of a searched differential's pass 1.
 static constexpr uint32_t STRIPED_SAMPLES = 64;
+// Blocks sampled where a resync finds them: a probe is a cache block of a remote file, so one every so many bytes.
+static constexpr uint64_t BLOCK_SAMPLE_BYTES = 32ull << 20;
+static constexpr uint64_t BLOCK_SAMPLES_MIN = 4;
+static constexpr uint64_t BLOCK_SAMPLES_MAX = 16;
 
-//! The families' searched pass 1 into firsts_: false when one's positions are a resync's block
-//! offsets (trust_layout): no group read by index.
-bool StripedDcmBuilder::FindFirstPasses() {
+//! Runs `job(i)` for each i below `count`, up to BLOCK_SAMPLES_MAX side by side; the first error any raised is raised
+//! here.
+static void EachSideBySide(size_t count, const std::function<void(size_t)> &job) {
+	const size_t lanes = std::min<size_t>(count, BLOCK_SAMPLES_MAX);
+	std::vector<std::exception_ptr> errors(lanes);
+	std::atomic<bool> failed{false};
+	std::vector<std::function<void()>> jobs;
+	for (size_t i = 0; i < lanes; i++) {
+		jobs.push_back([&, i]() {
+			DirectReads direct;	 // for the file layer's cache, not a window of this thread's
+			try {
+				for (size_t k = i; k < count && !failed.load(); k += lanes) {
+					job(k);
+				}
+			} catch (...) {
+				errors[i] = std::current_exception();
+				failed.store(true);
+			}
+		});
+	}
+	RunSideBySide(jobs);
+	for (const auto &error : errors) {
+		if (error) {
+			std::rethrow_exception(error);
+		}
+	}
+}
+
+//! The families' searched pass 1 into firsts_.
+bool SearchedDcmBuilder::FindFirstPasses() {
 	for (size_t i = 0; i < index_.passes_.size(); i++) {
 		const auto &pass = index_.passes_[i];
 		if (pass.number == 0 && pass.search) {
-			if (pass.by_block) {
-				return false;
-			}
 			firsts_.push_back(i);
 		}
 	}
-	return true;
+	return !firsts_.empty();
 }
 
 //! The family whose pass 1 carries `e`, and its group.
-bool StripedDcmBuilder::Find(const ExtentId &e, size_t &which, uint64_t &group) const {
+bool SearchedDcmBuilder::Find(const ExtentId &e, size_t &which, uint64_t &group) const {
 	for (size_t i : firsts_) {
 		if (index_.passes_[i].search->Find(e, group)) {
 			which = i;
@@ -1533,12 +1613,17 @@ bool StripedDcmBuilder::Find(const ExtentId &e, size_t &which, uint64_t &group) 
 	return false;
 }
 
-bool StripedDcmBuilder::ReadGroupOf(size_t pass, uint64_t group) {
-	return ReadPassGroup(StreamOf(pass), index_.passes_[pass].units_offset, index_.passes_[pass].groups, group, g_);
+bool SearchedDcmBuilder::ReadGroupAt(size_t pass, uint64_t position, ReadGroup &out) const {
+	const auto &p = index_.passes_[pass];
+	if (!p.by_block) {
+		return ReadPassGroup(StreamOf(pass), p.units_offset, p.groups, position, out);
+	}
+	BlocksOf(pass).DecodeGroup(position, out.bytes);
+	return out.bytes.size() == GROUP_BYTES && ParseGroup(position, out);
 }
 
 //! Data file `id`'s extents into the set: its intervals' GAM and DCM pages, wherever the searches find them.
-bool StripedDcmBuilder::MapFile(uint16_t id) {
+bool SearchedDcmBuilder::MapFile(uint16_t id) {
 	ExtentId first;
 	first.file = id;
 	size_t which = 0;
@@ -1571,6 +1656,16 @@ bool StripedDcmBuilder::MapFile(uint16_t id) {
 		if (past_size && allocated == 0) {
 			break;
 		}
+		const uint8_t *gam_bits = gam_copy.data() + GAM_BITMAP_AT;
+		const uint8_t *dcm_bits = dcm_copy.data() + GAM_BITMAP_AT;
+		for (uint32_t i = 0; i < GAM_INTERVAL_EXTENTS && freed_.size() <= total_groups_; i++) {
+			if (((dcm_bits[i / 8] >> (i % 8)) & 1) && GamMarksFree(gam_bits, i)) {
+				ExtentId e;
+				e.file = id;
+				e.extent = interval * GAM_INTERVAL_EXTENTS + i;
+				freed_.push_back(e);
+			}
+		}
 		const Step step = NextInterval(id, size, interval, gam_copy, dcm_copy);
 		if (step == Step::Refuse) {
 			return false;
@@ -1587,8 +1682,8 @@ bool StripedDcmBuilder::MapFile(uint16_t id) {
 
 //! The next interval pass 1 carries after `interval`: one that changed in nothing is left out, its GAM
 //! and DCM too. Found, its GAM and DCM pages are taken and `interval` set to the one before it.
-StripedDcmBuilder::Step StripedDcmBuilder::NextInterval(uint16_t id, uint32_t size, uint32_t &interval,
-														std::vector<uint8_t> &gam, std::vector<uint8_t> &dcm) {
+SearchedDcmBuilder::Step SearchedDcmBuilder::NextInterval(uint16_t id, uint32_t size, uint32_t &interval,
+														  std::vector<uint8_t> &gam, std::vector<uint8_t> &dcm) {
 	bool past_tried = false;  // past the recorded Size only the next interval may carry data
 	for (uint32_t next = interval + 1;; next++) {
 		const uint64_t base = static_cast<uint64_t>(next) * GAM_INTERVAL_PAGES;
@@ -1622,9 +1717,12 @@ StripedDcmBuilder::Step StripedDcmBuilder::NextInterval(uint16_t id, uint32_t si
 	}
 }
 
-//! A family's groups before its trailing pads (pads only trail, E13) into `carried`, its samples checked.
-bool StripedDcmBuilder::CountCarried(size_t i, uint64_t &carried) {
+//! A family's groups before its trailing pads (pads only trail, E13) into `carried`.
+bool SearchedDcmBuilder::CountCarried(size_t i, uint64_t &carried) {
 	const auto &pass = index_.passes_[i];
+	if (pass.by_block) {
+		return CountCarriedBlocks(i, carried);
+	}
 	uint64_t lo = 0, hi = pass.groups;
 	while (lo < hi) {
 		const uint64_t mid = lo + (hi - lo) / 2;
@@ -1637,17 +1735,90 @@ bool StripedDcmBuilder::CountCarried(size_t i, uint64_t &carried) {
 			lo = mid + 1;
 		}
 	}
-	if (!SamplesInSet(i, lo)) {
+	carried = lo;
+	return true;
+}
+
+//! CountCarried where a resync finds the blocks, whose places say no index: each block of the pass is one group (E13)
+//! and the pass's length says how many there are, so the blocks walked from the last group that names an extent to the
+//! pass's end say how many are pads, and with them how many are carried: as exact as counting from the start, for one
+//! read of the pass's end.
+bool SearchedDcmBuilder::CountCarriedBlocks(size_t i, uint64_t &carried) {
+	const auto &pass = index_.passes_[i];
+	const auto &blocks = BlocksOf(i);
+	const uint64_t begin = blocks.Begin(), end = blocks.End();
+	std::vector<uint64_t> after;  // the blocks from the last named group on, then where the pass ends
+	for (uint64_t span = blocks.WindowSpan();; span *= 2) {
+		const uint64_t from = end - begin > span ? end - span : begin;
+		PassSample first;
+		uint64_t resumed = 0;
+		if (blocks.Probe(from, end, first, resumed)) {
+			std::vector<PassSample> walked;
+			if (blocks.Walk(first.position, end, walked, first.position, &after) != end || walked.empty()) {
+				return false;
+			}
+			for (const auto &sample : walked) {
+				pass.search->Place(sample);
+			}
+			after.erase(after.begin(), std::find(after.begin(), after.end(), walked.back().position));
+			break;
+		}
+		if (from == begin) {
+			return false;  // no group names an extent: not a differential's pass 1
+		}
+	}
+	// after: the last named group's block, those behind it, the pass's end. Pads only trail (E13).
+	uint64_t pads = 0;
+	for (size_t k = 1; k + 1 < after.size(); k++) {
+		if (!ReadGroupOf(i, after[k])) {
+			return false;
+		}
+		if (g_.is_pad) {
+			pads++;
+		} else if (pads > 0) {
+			return false;
+		}
+	}
+	if (pads >= pass.groups) {
 		return false;
 	}
-	carried += lo;
+	carried = pass.groups - pads;
+	return true;
+}
+
+//! Blocks sampled over the pass, probed side by side: each names an extent of the set, the block behind it the set's
+//! next one where the pass is the only family's, and they ascend (kept as the search's samples).
+bool SearchedDcmBuilder::SampledBlocksInSet(size_t i) const {
+	const auto &blocks = BlocksOf(i);
+	const uint64_t begin = blocks.Begin(), span = blocks.End() - begin;
+	const uint64_t count = std::min(BLOCK_SAMPLES_MAX, std::max(BLOCK_SAMPLES_MIN, span / BLOCK_SAMPLE_BYTES));
+	std::vector<std::vector<PassSample>> found(count);
+	EachSideBySide(count, [&](size_t c) {
+		PassSample sample;
+		uint64_t resumed = 0;
+		if (blocks.Probe(begin + span / (count + 1) * (c + 1), blocks.End(), sample, resumed)) {
+			found[c].push_back(sample);
+			blocks.Walk(sample.next, sample.next + 1, found[c]);
+		}
+	});
+	for (const auto &pair : found) {
+		for (const auto &sample : pair) {
+			if (!set_->Contains(sample.extent)) {
+				return false;
+			}
+			index_.passes_[i].search->Place(sample);
+		}
+		if (pair.size() == 2 && firsts_.size() == 1 && !set_->Follows(pair[0].extent, pair[1].extent)) {
+			return false;
+		}
+	}
 	return true;
 }
 
 //! Groups sampled over the family's first `carried`: each that names an extent names one of the set,
 //! ascending. (An extent swapped for another between two samples, the count kept, is what they do not
 //! see -- a file at odds with its own DCM, as a swap in place is for the ranked map.)
-bool StripedDcmBuilder::SamplesInSet(size_t i, uint64_t carried) {
+bool SearchedDcmBuilder::SamplesInSet(size_t i, uint64_t carried) {
 	bool have_previous = false;
 	ExtentId previous;
 	for (uint32_t c = 0; c < STRIPED_SAMPLES && carried > 0; c++) {
@@ -1666,8 +1837,8 @@ bool StripedDcmBuilder::SamplesInSet(size_t i, uint64_t carried) {
 
 //! The GAM and DCM pages of the interval starting at `first_extent`, as pass 1 copied them: 1 read, 0 an
 //! interval pass 1 leaves out, -1 one it should hold and does not.
-int StripedDcmBuilder::ReadAllocationPages(uint16_t file, uint32_t first_extent, std::vector<uint8_t> &gam,
-										   std::vector<uint8_t> &dcm_page) const {
+int SearchedDcmBuilder::ReadAllocationPages(uint16_t file, uint32_t first_extent, std::vector<uint8_t> &gam,
+											std::vector<uint8_t> &dcm_page) const {
 	ExtentId e;
 	e.file = file;
 	e.extent = first_extent;
@@ -1678,6 +1849,20 @@ int StripedDcmBuilder::ReadAllocationPages(uint16_t file, uint32_t first_extent,
 	}
 	const auto &pass = index_.passes_[at_family];
 	const uint32_t gam_unit = GamUnitOf(first_extent);
+	if (pass.by_block) {
+		ReadGroup g;
+		if (!ReadGroupAt(at_family, at_group, g)) {
+			return -1;
+		}
+		const uint8_t *gam_page = GroupPage(g, gam_unit, PAGE_TYPE_GAM);
+		const uint8_t *dcm = GroupPage(g, 6, PAGE_TYPE_DCM);
+		if (!gam_page || !dcm) {
+			return -1;
+		}
+		gam.assign(gam_page, gam_page + PAGE_SIZE);
+		dcm_page.assign(dcm, dcm + PAGE_SIZE);
+		return 1;
+	}
 	return ReadAllocationUnit(StreamOf(at_family), pass.units_offset, pass.groups, at_group, gam_unit, PAGE_TYPE_GAM,
 							  gam) &&
 				   ReadAllocationUnit(StreamOf(at_family), pass.units_offset, pass.groups, at_group, 6, PAGE_TYPE_DCM,
@@ -1686,8 +1871,14 @@ int StripedDcmBuilder::ReadAllocationPages(uint16_t file, uint32_t first_extent,
 			   : -1;
 }
 
-//! Where the database changed while the backup ran: the set holds an extent exactly when a family has it.
-bool StripedDcmBuilder::AgreesWhereChanged() {
+//! The set put right where the database changed while the backup ran: pass 1 copies its GAM and DCM pages at one moment
+//! and the extents they describe at others, so there they do not say what it carries (measured under load: a set of
+//! 2570 extents where the pass carried 2559). The extents that may be so are known (ChangedWhileBackedUp); each is in
+//! the set exactly when a family's search finds it. The count then checks the whole; where it finds more
+//! groups than the set holds, an extent freed as the backup started may be one -- copied, and free in the GAM's copy
+//! and in the later one, so no bit of it moved (measured: a table dropped at that moment) --: those marked and free are
+//! asked for too (Run).
+bool SearchedDcmBuilder::CorrectWhereChanged() {
 	std::vector<LaterPass> later;
 	for (const auto &pass : index_.passes_) {
 		if (pass.number > 0 && !pass.search) {
@@ -1705,21 +1896,48 @@ bool StripedDcmBuilder::AgreesWhereChanged() {
 			return ReadAllocationPages(file, first_extent, gam, dcm_page);
 		},
 		changed, reads);
-	if (!read || changed.size() * firsts_.size() > std::max<uint64_t>(64, total_groups_ / 4)) {
-		return false;  // as much as reading the passes through
+	if (!read) {
+		return false;
 	}
-	for (const auto &e : changed) {
-		size_t which = 0;
-		uint64_t group = 0;
-		if (set_->Contains(e) != Find(e, which, group)) {
-			return false;
-		}
-	}
-	return true;
+	std::sort(changed.begin(), changed.end());
+	changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+	return SetAsFound(changed);
 }
 
-bool StripedDcmBuilder::Run() {
-	if (!FindFirstPasses() || firsts_.size() < 2 || options_.data_files.empty()) {
+//! Each of `extents` in the set exactly when a family's search finds it: false when that would read as much as reading
+//! the passes through.
+bool SearchedDcmBuilder::SetAsFound(const std::vector<ExtentId> &extents) {
+	if (extents.size() > total_groups_) {
+		return false;
+	}
+	for (size_t i : firsts_) {
+		const auto &pass = index_.passes_[i];
+		if (!pass.by_block) {
+			// Groups found by their index: each search a read or more of its own.
+			if (extents.size() * firsts_.size() > std::max<uint64_t>(64, total_groups_ / 4)) {
+				return false;
+			}
+		} else if (options_.region_bytes > 0 && pass.search->RegionsUnread(extents) * 2 > pass.search->RegionCount()) {
+			return false;  // counted in the cache blocks a remote file is read by
+		}
+	}
+	std::vector<uint8_t> found(extents.size(), 0);
+	EachSideBySide(extents.size(), [&](size_t k) {
+		size_t which = 0;
+		uint64_t group = 0;
+		found[k] = Find(extents[k], which, group) ? 1 : 0;
+	});
+	std::map<uint16_t, std::set<uint32_t>> wrong;
+	for (size_t k = 0; k < extents.size(); k++) {
+		if ((found[k] != 0) != set_->Contains(extents[k])) {
+			wrong[extents[k].file].insert(extents[k].extent);
+		}
+	}
+	return wrong.empty() || set_->Toggle(wrong);
+}
+
+bool SearchedDcmBuilder::Run() {
+	if (!FindFirstPasses() || options_.data_files.empty()) {
 		return false;
 	}
 	for (size_t i : firsts_) {
@@ -1730,17 +1948,34 @@ bool StripedDcmBuilder::Run() {
 			return false;
 		}
 	}
+	if (!CorrectWhereChanged()) {
+		return false;
+	}
 	// The families' groups before their trailing pads, together as many as the set.
 	uint64_t carried = 0;
-	for (size_t i : firsts_) {
-		if (!CountCarried(i, carried)) {
+	std::vector<uint64_t> counts(firsts_.size(), 0);
+	for (size_t k = 0; k < firsts_.size(); k++) {
+		if (!CountCarried(firsts_[k], counts[k])) {
+			return false;
+		}
+		carried += counts[k];
+	}
+	if (carried > set_->Count() && carried - set_->Count() <= freed_.size() && !SetAsFound(freed_)) {
+		return false;
+	}
+	if (carried != set_->Count()) {
+		return false;
+	}
+	for (size_t k = 0; k < firsts_.size(); k++) {
+		const size_t i = firsts_[k];
+		if (index_.passes_[i].by_block ? !SampledBlocksInSet(i) : !SamplesInSet(i, counts[k])) {
 			return false;
 		}
 	}
-	if (carried != set_->Count() || !AgreesWhereChanged()) {
-		return false;
-	}
 	for (size_t i : firsts_) {
+		if (!index_.passes_[i].search->SetCarried(set_)) {
+			return false;  // a group read on the way names an extent the set lacks
+		}
 		index_.passes_[i].dcm = set_;
 	}
 	return true;
@@ -1785,7 +2020,7 @@ bool PageIndex::FindIn(size_t i, const ExtentId &extent, uint64_t &position, boo
 	by_block = false;
 	if (pass.Searched()) {
 		if (pass.dcm && !pass.dcm->Contains(extent)) {
-			return false;  // a striped differential's: in none of its families
+			return false;  // a searched differential's: in none of its families
 		}
 		try {
 			by_block = pass.by_block;
@@ -1812,6 +2047,18 @@ std::vector<const IndexedPass *> PageIndex::SweepablePasses() const {
 	return out;
 }
 
+//! Those of `wanted` that a searched differential's pass carries (its DCM set): the others are its full's, and no read
+//! of the pass brings them.
+static std::vector<ExtentId> CarriedOf(const IndexedPass &pass, const std::vector<ExtentId> &wanted) {
+	std::vector<ExtentId> carried;
+	for (const auto &extent : wanted) {
+		if (pass.dcm->Contains(extent)) {
+			carried.push_back(extent);
+		}
+	}
+	return carried;
+}
+
 bool PageIndex::SweepWanted(const IndexedPass &pass, const std::vector<ExtentId> &wanted) {
 	// Half (owner, 2026-12-04): the sweep reads the rest of the pass, so the bytes read stay within twice what was
 	// wanted, and an open or an import that wants most of the pass reads it as parallel ranges, not probe by probe. A
@@ -1819,6 +2066,12 @@ bool PageIndex::SweepWanted(const IndexedPass &pass, const std::vector<ExtentId>
 	constexpr double SWEEP_SHARE = 0.5;
 	if (pass.groups > pass.search->MaxSamples()) {
 		return false;
+	}
+	if (pass.dcm) {
+		// None of them carried: nothing of the pass is wanted, however much of it was read. None given asks by what
+		// was read alone (SweepBuilt).
+		const auto carried = CarriedOf(pass, wanted);
+		return (wanted.empty() || !carried.empty()) && pass.search->CoveredShare(carried) >= SWEEP_SHARE;
 	}
 	// The share counted two ways. Where the pass carries every allocated extent, by the extents themselves, a group
 	// each (`wanted`: allocated, each once): placed by interpolating between the samples by extent number, they miss
@@ -1835,7 +2088,7 @@ bool PageIndex::SweepWanted(const IndexedPass &pass, const std::vector<ExtentId>
 uint64_t PageIndex::RegionsUnread(const std::vector<ExtentId> &wanted) const {
 	uint64_t regions = 0;
 	for (const IndexedPass *pass : SweepablePasses()) {
-		regions += pass->search->RegionsUnread(wanted);
+		regions += pass->search->RegionsUnread(pass->dcm ? CarriedOf(*pass, wanted) : wanted);
 	}
 	return regions;
 }
@@ -1874,13 +2127,25 @@ void PageIndex::FallBack(size_t i) const {
 	if (!pass.search || pass.fell_back.load(std::memory_order_acquire)) {
 		return;
 	}
-	const auto &stream = *families_[pass.family].stream;
-	PassMap map = mapper_ ? mapper_(stream, pass.data_offset, pass.data_length, pass.number)
-						  : BuildPassMap(stream, pass.data_offset, pass.data_length, pass.number);
-	map.number = pass.number;
-	map.family = pass.family;
-	pass.map = std::move(map);
-	pass.fell_back.store(true, std::memory_order_release);
+	// A searched differential's set speaks for every family's pass 1: at odds with one, it is given up for all of them.
+	std::vector<IndexedPass *> fallen;
+	for (auto &other : passes_) {
+		if (&other == &pass || (pass.dcm && other.dcm == pass.dcm && other.Searched())) {
+			fallen.push_back(&other);
+		}
+	}
+	std::vector<PassMap> maps;
+	for (const IndexedPass *other : fallen) {
+		const auto &stream = *families_[other->family].stream;
+		maps.push_back(mapper_ ? mapper_(stream, other->data_offset, other->data_length, other->number)
+							   : BuildPassMap(stream, other->data_offset, other->data_length, other->number));
+		maps.back().number = other->number;
+		maps.back().family = other->family;
+	}
+	for (size_t k = 0; k < fallen.size(); k++) {
+		fallen[k]->map = std::move(maps[k]);
+		fallen[k]->fell_back.store(true, std::memory_order_release);
+	}
 }
 
 bool PageIndex::Locate(uint16_t file, uint32_t page, PageLocation &location, bool expected) const {
@@ -1890,9 +2155,32 @@ bool PageIndex::Locate(uint16_t file, uint32_t page, PageLocation &location, boo
 	if (base_) {
 		// A differential's passes (its pass 1 ranked from its DCM, the others by their headers): what they lack is
 		// the base's.
-		return LocateOnce(file, page, location) || base_->Locate(file, page, location, expected);
+		return LocateOverlaid(file, page, location, expected) || base_->Locate(file, page, location, expected);
 	}
 	return LocateOwn(file, page, location, expected);
+}
+
+bool PageIndex::LocateOverlaid(uint16_t file, uint32_t page, PageLocation &location, bool expected) const {
+	if (LocateOnce(file, page, location)) {
+		return true;
+	}
+	if (!expected) {
+		return false;
+	}
+	// A live page of an extent the DCM set says the differential carries, and its search does not find: the base's
+	// copy would be an older one. The headers decide (every family's: the set does not say which should have it).
+	ExtentId extent;
+	extent.file = file;
+	extent.extent = page / PAGES_PER_EXTENT;
+	bool fell_back = false;
+	for (size_t i = 0; i < passes_.size(); i++) {
+		// Given up already, by another thread or by another family's search above, the map is still to be asked.
+		if (passes_[i].dcm && passes_[i].dcm->Contains(extent)) {
+			FallBack(i);  // and those that share its set
+			fell_back = true;
+		}
+	}
+	return fell_back && LocateOnce(file, page, location);
 }
 
 bool PageIndex::LocateOwn(uint16_t file, uint32_t page, PageLocation &location, bool expected) const {
@@ -1909,9 +2197,13 @@ bool PageIndex::LocateOwn(uint16_t file, uint32_t page, PageLocation &location, 
 	// have, so map every searched pass by its headers and ask again (E12: a full's pass 1 carries
 	// every live page and every allocation page). But an extent the backup's own GAM marks free is
 	// one its pass 1 did not copy: absent, with no pass read whole to say so.
+	// A searched differential's DCM set, as many extents as its passes carry, says it of its own.
+	ExtentId extent;
+	extent.file = file;
+	extent.extent = page / PAGES_PER_EXTENT;
 	bool searched = false;
 	for (const auto &p : passes_) {
-		searched = searched || p.Searched();
+		searched = searched || (p.Searched() && (!p.dcm || p.dcm->Contains(extent)));
 	}
 	if (!searched || FreeAsCopied(file, page)) {
 		return false;
@@ -2081,7 +2373,7 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 		return part->ReadPage(file, page, out, expected, part_key_.get());
 	}
 	PageLocation at;
-	if (base_ && !LocateOnce(file, page, at)) {
+	if (base_ && !LocateOverlaid(file, page, at, expected)) {
 		return base_->ReadPage(file, page, out, expected, given);
 	}
 	if (!base_ && !Locate(file, page, at, expected)) {
@@ -2402,7 +2694,7 @@ bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool e
 		return true;
 	}
 	PageLocation at;
-	if (base_ && !LocateOnce(file, first, at)) {
+	if (base_ && !LocateOverlaid(file, first, at, expected)) {
 		// The base's copy, the differential carrying none: `out` as it is, so the base takes the next extent of the
 		// chain it read the last from (review of #702: cleared here first, a scan of a differential took none).
 		return base_->ReadExtent(file, first, out, expected, given);
@@ -2782,11 +3074,20 @@ static bool MapOrSearchPass(const FamilyStream &family_stream, const MtfStream &
 									options.region_bytes);
 	}
 	if (number == 0 && !options.full_backup && single_family && !options.encrypted_pages) {
-		PlacedByStride(family_stream, bounds, options);	 // its groups' reads placed, not walked to (D3)
+		if (family_stream.container && !PlacedByStride(family_stream, bounds, options)) {
+			// A compressed differential whose blocks a resync finds: searched, its extents its DCM set
+			// (SearchedDcmBuilder, once its passes are added). Its groups read by rank would be read through the
+			// container's stream, the chain walked to each: the file read through (spec 097).
+			pass.search = SearchFor(family_stream, data, bounds, options.trust_layout, pass.by_block);
+			if (pass.by_block) {
+				return true;
+			}
+			pass.search.reset();
+		}
 		// A differential's pass 1, one family: from its own allocation and DCM pages, ranked as a full's
 		// (DQ-41 revisited: a large differential is not read through to map it; its "absent" as sure as the
-		// full's ranks, checked the same way); a rank that fails maps it by its headers. A compressed one's
-		// groups are read through its container's stream (the chain walked from known blocks, only the
+		// full's ranks, checked the same way); a rank that fails maps it by its headers. A compressed one's under
+		// strict_layout are read through its container's stream (the chain walked from known blocks, only the
 		// groups read decoded), so it is not decoded whole to be mapped.
 		mapped = BuildRankedPassMap(stream, data.data_offset, data.length, pass.map, nullptr, true);
 	}
@@ -2796,7 +3097,7 @@ static bool MapOrSearchPass(const FamilyStream &family_stream, const MtfStream &
 		mapped = true;
 	}
 	if (number == 0 && !options.full_backup && !single_family && !options.encrypted_pages) {
-		// A striped differential's pass 1: searched, its extents the families' DCM set (StripedDcmBuilder,
+		// A striped differential's pass 1: searched, its extents the families' DCM set (SearchedDcmBuilder,
 		// once every family is added); mapped by its headers when the set does not hold.
 		pass.search = SearchFor(family_stream, data, bounds, options.trust_layout, pass.by_block);
 		mapped = true;
@@ -2892,10 +3193,14 @@ PageIndex BuildPageIndex(const std::vector<FamilyStream> &families, const PageIn
 	// By pass number, so Locate meets the later pass first going backwards.
 	std::stable_sort(index.passes_.begin(), index.passes_.end(),
 					 [](const IndexedPass &a, const IndexedPass &b) { return a.number < b.number; });
-	if (!options.full_backup && families.size() > 1 && !options.encrypted_pages && !options.by_headers) {
+	bool searched_first = false;
+	for (const auto &pass : index.passes_) {
+		searched_first = searched_first || (pass.number == 0 && pass.search);
+	}
+	if (!options.full_backup && searched_first) {
 		bool built = false;
 		try {
-			built = StripedDcmBuilder::Build(index, options);
+			built = SearchedDcmBuilder::Build(index, options);
 		} catch (FormatError &) {
 			built = false;	// something read did not parse (an order broken included): the headers decide
 		}

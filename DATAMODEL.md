@@ -2153,7 +2153,10 @@ flowchart LR
   in waves each placed by every group read before it and in windows a share of the memory limit holds, a warm-up of
   the file layer's cache, `StartGamWarmUp`, spec 097 task 10) or searched by bisection rather than read (`PassSearch`: a
   striped set, a container, or a rank that failed), its order checked at every probe
-  (`OrderBroken` → mapped by headers); every other pass is mapped by its page headers. `AllocationMap` decides which pages are live
+  (`OrderBroken` → mapped by headers). A differential's first pass is ranked from its GAM and DCM (one plain family) or,
+  compressed or striped, searched with the set of extents its DCM marks (`DcmSet`, `SearchedDcmBuilder`: put right where
+  the database changed while the backup ran, its count checked against the pass's; spec 097 task 11): an extent the set
+  lacks is its full's. Every other pass is mapped by its page headers. `AllocationMap` decides which pages are live
   (GAM allocated, PFS 0x40; the file's Size is a lower bound). `PageStore` hands out a live page's
   latest copy with its header checked, or `Pending` for a page that became live while the backup ran
   (its content in the log tail; `Read` throws it as `PendingPageError`, which the catalog model names
