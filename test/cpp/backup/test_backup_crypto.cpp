@@ -124,6 +124,60 @@ static void RotatedDek(const PrivateKey &enc_key) {
 	Check(read(bytes, false, 19).empty(), "rotated: a page with no checksum decrypted");
 	Check(read(bytes, true, 19).find(earlier) != std::string::npos,
 		  "rotated: no allocation page under the DEK, a page with no checksum refused");
+	// Spec 101 E15: another backup's file, its own DEK one no secret opens: read under the version's when that is the
+	// same, else refused by name, a page with no checksum too.
+	auto part = [&](const std::vector<uint8_t> &file_bytes, bool other_dek, const std::string &missing) {
+		MemoryAccess file("rotated", file_bytes.data(), file_bytes.size());
+		PageIndex supplier = BuildPageIndex(file, WalkMtf(file), true), index;
+		std::vector<uint8_t> boot, out;
+		supplier.ReadPage(1, 9, boot, true);
+		uint32_t wrapped = 0;
+		std::memcpy(&wrapped, boot.data() + 936, 4);
+		auto dek = std::make_shared<ContentKey>(UnwrapContentKey(enc_key, boot.data() + 940, wrapped, "rotated"));
+		auto same = std::make_shared<PageKeys>(), other = std::make_shared<PageKeys>();
+		same->key = std::make_shared<ContentKey>(UnwrapContentKey(enc_key, boot.data() + 940, wrapped, "rotated"));
+		if (other_dek) {
+			dek->key.data()[0] ^= 0x5A;
+		}
+		other->key = dek;
+		auto own = std::make_shared<PageKeys>();
+		own->missing = missing;
+		PageIndex::Part given;
+		given.index = &supplier;
+		given.keys = own;
+		index.SetParts({{static_cast<uint16_t>(1), given}}, dek);
+		// Its secret made since: opened again only where the pages were not read under that DEK.
+		Check(index.ReadsUnder(1, own) && index.ReadsUnder(1, same) == !other_dek &&
+				  (missing.empty() || !other_dek || !index.ReadsUnder(1, other)),
+			  "rotated: a part's keys compared with those its secrets give now");
+		return ErrorOf([&]() { index.ReadPage(1, 19, out, true); });
+	};
+	bytes = original;
+	for (const uint32_t page : {2, 19}) {
+		each(bytes, page, [](uint8_t *unit) { unit[5] &= static_cast<uint8_t>(~0x02); });
+	}
+	for (const std::vector<uint8_t> *file_bytes : {&original, static_cast<const std::vector<uint8_t> *>(&bytes)}) {
+		Check(part(*file_bytes, false, "no secret").empty(), "rotated: a part under the version's DEK read");
+		Check(part(*file_bytes, true, "no secret").find("no secret opens it: no secret") != std::string::npos,
+			  "rotated: a part under another DEK refused, the secret named");
+	}
+	{
+		// The version of no DEK either: the part's missing one is named all the same.
+		MemoryAccess file("rotated", original.data(), original.size());
+		PageIndex supplier = BuildPageIndex(file, WalkMtf(file), true), index;
+		auto own = std::make_shared<PageKeys>();
+		own->missing = "no secret";
+		PageIndex::Part given;
+		given.index = &supplier;
+		given.keys = own;
+		index.SetParts({{static_cast<uint16_t>(1), given}}, nullptr);
+		std::vector<uint8_t> out;
+		Check(ErrorOf([&]() { index.ReadPage(1, 19, out, true); }).find("no secret opens it: no secret") !=
+				  std::string::npos,
+			  "rotated: a part's missing DEK named over a version of none");
+	}
+	Check(part(bytes, true, "").find("under a DEK its own backup does not name") != std::string::npos,
+		  "rotated: with none named the version's is not taken where it does not open the file's allocation pages");
 }
 
 //! Spec 101 E7: the DEK before the current one, from the boot page of a backup taken half way through a key change
@@ -149,7 +203,32 @@ static void EarlierDek(const PrivateKey &tde_key) {
 					  !UnwrapEarlierDek(*dek, boot.data() + 1372, 48, none) &&
 					  !UnwrapEarlierDek(*dek, boot.data() + 1356, 64, none),
 				  "regenerate: another key, length or place gives none");
-			index.SetPageKey(dek);
+			PageIndex over;	 // 6 and up: the file another backup's (spec 101 E15), that names no DEK of its own itself
+			if (with >= 6) {
+				auto older = std::make_shared<const ContentKey>(std::move(earlier));
+				auto own = std::make_shared<PageKeys>();
+				own->key = with == 7 ? older : with == 9 ? nullptr : dek;  // 6, 8: its log names the new one
+				if (with == 6) {
+					own->known.push_back(older);
+				}
+				if (with == 9) {  // with the primary file: its boot page names both
+					index.SetPageKey(dek);
+					index.FindKeyFlag();
+					index.SetEarlierPageKey(older, true);
+				}
+				if (with == 10) {
+					own->key.reset();
+					own->missing = "no secret";
+				}
+				PageIndex::Part part;
+				part.index = &index;
+				part.keys = own;
+				const auto dek_of_version = with == 10 ? older : with == 9 ? nullptr : dek;
+				over.SetParts({{static_cast<uint16_t>(1), part}},
+							  dek_of_version);	// 7: the version's is the newer; 8: the same
+			} else {
+				index.SetPageKey(dek);
+			}
 			if (with < 3) {
 				index.FindKeyFlag();  // 3, 4: as a backup carrying none of the allocation pages that tell the flag
 			}
@@ -163,7 +242,7 @@ static void EarlierDek(const PrivateKey &tde_key) {
 				base.FindKeyFlag();
 				base.SetEarlierPageKey(std::make_shared<const ContentKey>(std::move(earlier)), true);
 				index.TakeEarlierPageKeyOf(base);
-			} else if (with) {
+			} else if (with && with < 6) {
 				index.SetEarlierPageKey(std::make_shared<const ContentKey>(std::move(earlier)), with == 1);
 			}
 			// Every page of the flag, read; those that are not.
@@ -174,7 +253,7 @@ static void EarlierDek(const PrivateKey &tde_key) {
 				std::memcpy(&id, &file_bytes[at + 32], 4);
 				if (file_bytes[at] == 1 && (file_bytes[at + 5] & 0x0C) == flag && file_bytes[at + 36] == 1 &&
 					file_bytes[at + 37] == 0 && id < 200000 && file_bytes[at + 1] < 20 && ids.insert(id).second) {
-					const std::string error = ErrorOf([&]() { index.ReadPage(1, id, out, true); });
+					const std::string error = ErrorOf([&]() { (with >= 6 ? over : index).ReadPage(1, id, out, true); });
 					(error.empty() ? read.first : read.second)++;
 				}
 			}
@@ -216,6 +295,16 @@ static void EarlierDek(const PrivateKey &tde_key) {
 	Check(pages(none_checked, 5, 0x04).first == 0 && pages(none_checked, 5, 0x08).first == 0 &&
 			  pages(bytes, 5, 0x04) == now && pages(bytes, 5, 0x08) == before,
 		  "regenerate: over a backup under another DEK no flag is taken: read by checksum alone");
+	Check(pages(bytes, 6, 0x04) == now && pages(bytes, 6, 0x08) == before && pages(bytes, 7, 0x04) == now &&
+			  pages(bytes, 7, 0x08) == before,
+		  "regenerate: a part's pages of both flags read, its older DEK its log's or its newer the version's");
+	Check(pages(bytes, 8, 0x04) == now && pages(bytes, 8, 0x08) == refused && pages(none_checked, 8, 0x08).first == 0,
+		  "regenerate: a part's older DEK known to none, its pages refused, with no checksum too");
+	Check(
+		pages(unchecked, 9, 0x04) == now && pages(unchecked, 9, 0x08) == before,
+		"regenerate: a part with the primary file reads its older DEK's pages by its own boot page, no checksum asked");
+	Check(pages(bytes, 10, 0x08) == before && pages(bytes, 10, 0x04).first == 0,
+		  "regenerate: a part's newer DEK known to no secret: the version's older one reads its own pages alone");
 	Check(pages(bytes, 4, 0x04) == now && pages(bytes, 4, 0x08) == before,
 		  "regenerate: with checksums, both DEKs' pages read by that flag");
 	auto both = unchecked;

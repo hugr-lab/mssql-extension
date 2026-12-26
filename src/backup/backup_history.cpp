@@ -568,7 +568,10 @@ static void SkipUnused(BackupHistory &history, const PartsFinder &finder) {
 		}
 	}
 	for (const auto &b : history.aside) {
-		if (!used.count(b.set.backup_set_guid.bytes)) {
+		const std::string name = b.Name();
+		const bool named = std::any_of(history.skipped.begin(), history.skipped.end(),
+									   [&](const HistorySkipped &s) { return s.files_of_version && s.path == name; });
+		if (!used.count(b.set.backup_set_guid.bytes) && !named) {
 			std::string why = b.set.NoCatalog();
 			if (why.empty()) {
 				why = b.set.NotWholeDatabase();
@@ -626,9 +629,10 @@ private:
 //! hold the same records: a bulk-logged one's extents are in it alone. The records before are read from one tail, the
 //! one that starts first (OpenedBackup::TailSource). True when every file is there: one no backup has is when the
 //! path's first log backup does not list it, for the path then holds all that was ever written to it (E16). Not one of
-//! PRIMARY: the catalog is read from the copies first, and the primary file's point into it.
+//! PRIMARY: the catalog is read from the copies first, and the primary file's point into it. `lost`: the parts no path
+//! leads from, each with its path's first log backup, the one after the hole.
 static bool BringParts(const BackupHistory &history, const PartsFinder &finder, const LogPaths &paths,
-					   HistoryVersion &v, const Lsn &end) {
+					   HistoryVersion &v, const Lsn &end, std::vector<std::pair<HistoryPart, size_t>> *lost = nullptr) {
 	const BackupSetHeader &base = history.backups[v.IsDifferential() ? v.diff : v.full].set;
 	if (base.AbsentDataFiles().empty()) {
 		return true;
@@ -659,10 +663,29 @@ static bool BringParts(const BackupHistory &history, const PartsFinder &finder, 
 			v.logs = std::move(path);
 			return all_there();
 		}
-		// Its files stay left out: the others are read all the same.
+		// Its files stay left out: the others are read all the same. An older backup of them has the same hole.
+		if (lost) {
+			lost->emplace_back(*first, path.front());
+		}
 		v.parts.erase(v.parts.begin() + (first - v.parts.data()));
 		whole = false;
 	}
+}
+
+//! Why the data files of `part` are left out of the version at the end of log backup `path`: `after`, the log backup
+//! after the hole.
+static std::string LostFiles(const BackupHistory &history, const HistoryPart &part, size_t after,
+							 const std::string &path) {
+	std::string names;
+	for (const auto &f : part.Last().set.files) {
+		if (f.type == 'D' && std::find(part.files.begin(), part.files.end(), f.file_id) != part.files.end()) {
+			names += (names.empty() ? "" : ", ") + f.logical_name;
+		}
+	}
+	const auto &next = history.backups[after];
+	return "data files " + names + " are left out of the version at the end of \"" + path +
+		   "\" and of any after it over the same log backups: no log backup among the files ends at LSN " +
+		   next.set.first_lsn.ToDecimal() + ", where \"" + next.Name() + "\" begins";
 }
 
 //! Spec 101 E15: a version at the end of log backup `log` over backups of files alone, for one no state reaches: the
@@ -748,6 +771,8 @@ static void AddLogVersions(BackupHistory &history, const PartsFinder &finder) {
 	}
 	// Those that are no version, each named unless a version's path goes through it.
 	std::vector<std::pair<size_t, HistorySkipped>> left;
+	std::vector<HistorySkipped> gaps;
+	std::set<std::pair<SetGuid, size_t>> told;	// `gaps`': the backup, the log backup after the hole
 	for (size_t i = 0; i < backups; i++) {
 		const BackupSetHeader set = history.backups[i].set;
 		const std::string path = history.backups[i].Name();
@@ -795,9 +820,17 @@ static void AddLogVersions(BackupHistory &history, const PartsFinder &finder) {
 			}
 			continue;
 		}
-		BringParts(history, finder, paths, v, set.last_lsn);
+		std::vector<std::pair<HistoryPart, size_t>> lost;
+		BringParts(history, finder, paths, v, set.last_lsn, &lost);
+		for (const auto &l : lost) {
+			// Once a backup and hole, at the first version.
+			if (told.emplace(l.first.Last().set.backup_set_guid.bytes, l.second).second) {
+				gaps.push_back({l.first.Last().Name(), LostFiles(history, l.first, l.second, path), true});
+			}
+		}
 		history.versions.push_back(std::move(v));
 	}
+	history.skipped.insert(history.skipped.end(), gaps.begin(), gaps.end());
 	std::set<size_t> used;
 	for (const auto &v : history.versions) {
 		used.insert(v.logs.begin(), v.logs.end());
@@ -978,6 +1011,8 @@ HistoryPoint PointAt(const BackupHistory &history, const MtfDate &when, const Fi
 	}
 	std::stable_sort(of_files.begin(), of_files.end(),
 					 [&](const HistoryVersion &a, const HistoryVersion &b) { return LsnLess(last(&b), last(&a)); });
+	std::unique_ptr<const PartsFinder> finder;	// made once, where a base leaves files out
+	std::unique_ptr<const LogPaths> paths;
 	// Whether the log backups from `base` on lead to the state, into `point`. `state`: it is one itself.
 	auto reach = [&](const HistoryVersion &base, bool state) {
 		HistoryVersion path;
@@ -1032,8 +1067,11 @@ HistoryPoint PointAt(const BackupHistory &history, const MtfDate &when, const Fi
 				path.logs.push_back(log);
 				path.stop = stop;
 				if (!history.Last(base).set.AbsentDataFiles().empty()) {
-					const PartsFinder finder(history.backups, history.aside);
-					if (!BringParts(history, finder, LogPaths(history), path, stop) && !state) {
+					if (!paths) {
+						finder.reset(new PartsFinder(history.backups, history.aside));
+						paths.reset(new LogPaths(history));
+					}
+					if (!BringParts(history, *finder, *paths, path, stop) && !state) {
 						return false;
 					}
 				}

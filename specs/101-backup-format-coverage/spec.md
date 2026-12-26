@@ -1613,7 +1613,8 @@ by L's end, of the same family and fork. They are `HistoryPart`s with `brought` 
   though a later backup's tail may hold the same records: under BULK_LOGGED the extents a log backup carries are in it
   alone. Before them one log tail, that with the least `first_lsn` (`OpenedBackup::TailSource`). Redo skips a record by
   its page's LSN, as over any fuzzy backup, so each file takes the records after its own copy.
-- A backup the log does not reach is dropped and its files stay left out (E11). The base alone is a version, of its files.
+- A backup the log does not reach is dropped and its files stay left out (E11), a WARNING naming the backup, the files, the
+  first such version and the hole. The base alone is a version, of its files.
 - **Past a hole** after a full, or with no full, a version is built from the files' backups alone (`AddFromFiles`), and
   only when every file is there: with less the log backup is left out with its WARNING, as before. A file with no backup
   is there when the path's first log backup does not list it: it was added on the path, which holds all of it (E16); not one of PRIMARY, for the
@@ -1628,9 +1629,14 @@ by L's end, of the same family and fork. They are `HistoryPart`s with `brought` 
 - **A point in time**: the backups that end by the stop. Carried to the files read again at a refresh while each file still
   has a backup by it (`CarryPoint`).
 - **TDE**: each brought backup's pages are under the DEK its own log's last VLF names (`LatestLogKey`), which may be
-  another than the version's: `REGENERATE` between two of them. One wrapped by a certificate no secret has: the version's
-  DEK, for a rotated certificate leaves the DEK as it was. Were the DEK changed as well, the page checksums fail, not the
-  key by name. A secret made or dropped since that settles another DEK has the version opened again
+  another than the version's: `REGENERATE` between two of them. One wrapped by a certificate no secret has, or named by
+  no log: that of the version's DEKs which opens the file's allocation pages (a changed certificate leaves the DEK as it
+  was). Where none does, only pages whose checksum holds under one are read, and a table with another is refused, the
+  missing key named. Those pages also tell which DEK a page's flag stands for, as E7's do for the primary file (a backup
+  with that file goes by its own boot page): a file backup taken while the server re-encrypts, right after `REGENERATE`,
+  has pages under both, the older one among the DEKs the version's backups were opened with. Measured on 2017 (PAGE_VERIFY
+  CHECKSUM and NONE, compressed and not): every row read, but for uncompressed NONE, where the pages under the older DEK
+  are passed over with a WARNING when no allocation page is still under it. A secret made or dropped since that settles another DEK has the version opened again
   (`OpenedBackup::RequireKeysHeld`).
 - **Changes with no `start_version`** want the end version's full as the older state. Past a hole, and for a differential
   over the primary file's own backup (E13), that is no version: refused, asking for `start_version`.

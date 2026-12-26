@@ -2416,6 +2416,14 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 	if (!base_ && !Locate(file, page, at, expected)) {
 		return false;
 	}
+	if (!ReadStored(at, file, page, out)) {
+		return ReadPage(file, page, out, expected, given);
+	}
+	DecryptPage(out.data(), file, page, given);
+	return true;
+}
+
+bool PageIndex::ReadStored(const PageLocation &at, uint16_t file, uint32_t page, std::vector<uint8_t> &out) const {
 	out.resize(PAGE_SIZE);
 	if (at.block == PageLocation::NO_BLOCK) {
 		families_[at.family].stream->ReadAt(at.offset, out.data(), PAGE_SIZE);
@@ -2425,7 +2433,6 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 		if (verify_checksums_ && families_[at.family].container) {
 			VerifyChecksum(out.data(), file, page, at.family);
 		}
-		DecryptPage(out.data(), file, page, given);
 		return true;
 	}
 	// A block a resync found (trust_layout): decode its group, take the page's unit.
@@ -2435,14 +2442,12 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 		auto units = std::make_shared<std::vector<uint8_t>>();
 		size_t pass_index = 0;
 		if (!DecodeLocatedGroup(at, file, first, *units, nullptr, pass_index)) {
-			return ReadPage(file, page, out, expected,
-							given);	 // the pass mapped by its headers: located again from the map
+			return false;  // the pass mapped by its headers: located again from the map
 		}
 		group = std::move(units);
 		recent_->Keep(at.family, at.block, file, first, group);
 	}
 	std::memcpy(out.data(), group->data() + static_cast<size_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE, PAGE_SIZE);
-	DecryptPage(out.data(), file, page, given);
 	return true;
 }
 
@@ -2812,21 +2817,144 @@ static bool ChecksumHolds(const uint8_t *page) {
 	return PageChecksum(page) == stored;
 }
 
-bool PageKeys::Same(const PageKeys *a, const PageKeys *b) {
-	const ContentKey *x = a ? a->key.get() : nullptr, *y = b ? b->key.get() : nullptr;
-	const bool same = x == y || (x && y && x->algorithm == y->algorithm && x->key.size() == y->key.size() &&
-								 std::memcmp(x->key.data(), y->key.data(), x->key.size()) == 0);
-	const PageKeys *below_a = a ? a->base.get() : nullptr, *below_b = b ? b->base.get() : nullptr;
-	return same && ((!below_a && !below_b) || Same(below_a, below_b));
+static bool SameKey(const ContentKey *x, const ContentKey *y) {
+	return x == y || (x && y && x->algorithm == y->algorithm && x->key.size() == y->key.size() &&
+					  std::memcmp(x->key.data(), y->key.data(), x->key.size()) == 0);
+}
+
+//! The first record's status and size, 94 bytes, of a file's GAM, SGAM, DCM and BCM pages: the same in all four on
+//! 2017, 2019, 2022 and 2025 (measured). The page's end is not looked at: TORN_PAGE_DETECTION changes it.
+static constexpr uint8_t ALLOCATION_RECORD[] = {0x00, 0x00, 0x5E, 0x00};
+
+//! Whether `key` opens `page`, one of those as stored.
+static bool OpensAllocationPage(const ContentKey &key, std::vector<uint8_t> page) {
+	PutBackTornBits(page.data());
+	DecryptWhole(key, page.data());
+	return (HasChecksum(page.data()) && ChecksumHolds(page.data())) ||
+		   std::memcmp(&page[PAGE_CLEAR_HEADER], ALLOCATION_RECORD, sizeof(ALLOCATION_RECORD)) == 0;
+}
+
+void PageIndex::SetParts(std::map<uint16_t, Part> parts, std::shared_ptr<const ContentKey> key) {
+	parts_ = std::move(parts);
+	std::vector<std::shared_ptr<const ContentKey>> known;
+	for (const PageIndex *index = this; index; index = index->base_) {
+		known.push_back(index->page_key_);
+		known.push_back(index->earlier_key_);
+	}
+	for (auto *all : {&parts_, &file_bases_}) {
+		for (auto &part : *all) {
+			part.second.own = part.second.keys;
+			part.second.keys = WithKey(*part.second.index, part.first, part.second.own.get(), key, known);
+		}
+	}
+	part_key_ = std::move(key);
+}
+
+std::shared_ptr<const PageKeys> PageIndex::WithKey(const PageIndex &index, uint16_t file, const PageKeys *own,
+												   const std::shared_ptr<const ContentKey> &key,
+												   const std::vector<std::shared_ptr<const ContentKey>> &known) {
+	auto filled = std::make_shared<PageKeys>();
+	if (own && own->base) {
+		const PageIndex *below = index.BaseOf(file);
+		filled->base = WithKey(below ? *below : index, file, own->base.get(), key, known);
+	}
+	// Its own: the one its file list names, or its log. It is the newest, where there are two.
+	const std::shared_ptr<const ContentKey> first = index.page_key_ ? index.page_key_ : own ? own->key : nullptr;
+	filled->key = first ? first : key;
+	filled->missing = own && !first ? own->missing : std::string();
+	if (index.page_key_ && (index.key_flag_ || index.earlier_key_)) {
+		return filled;	// with the primary file: it knows its DEKs' flags itself, and the earlier DEK by its boot page
+	}
+	std::vector<std::shared_ptr<const ContentKey>> all;	 // each once, the likeliest first
+	auto add = [&all](const std::shared_ptr<const ContentKey> &k) {
+		if (k && std::none_of(all.begin(), all.end(), [&](const std::shared_ptr<const ContentKey> &have) {
+				return SameKey(have.get(), k.get());
+			})) {
+			all.push_back(k);
+		}
+	};
+	add(first);
+	if (own) {
+		std::for_each(own->known.begin(), own->known.end(), add);
+	}
+	add(key);
+	std::for_each(known.begin(), known.end(), add);
+	if (all.empty()) {
+		return filled;
+	}
+	uint8_t closed = 0;	 // the flags of allocation pages none opens
+	for (const uint32_t id : {GAM_PAGE, SGAM_PAGE, DCM_PAGE, BCM_PAGE}) {
+		PageLocation at;
+		std::vector<uint8_t> page;
+		bool there = false;
+		try {
+			// Twice: the first may find its pass must be mapped by its headers.
+			for (int i = 0; i < 2 && !there; i++) {
+				there = index.LocateOwn(file, id, at, id == GAM_PAGE) && index.ReadStored(at, file, id, page);
+			}
+		} catch (PageVerifyError &) {
+			there = false;	// damaged (strict_layout): said when it is read for itself
+		}
+		const uint8_t flag = there ? page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH : 0;
+		if (!there || page[0] != PAGE_HEADER_VERSION || (flag != 0x08 && flag != 0x04) || flag == filled->flag) {
+			continue;
+		}
+		const auto k = std::find_if(all.begin(), all.end(), [&](const std::shared_ptr<const ContentKey> &candidate) {
+			return OpensAllocationPage(*candidate, page);
+		});
+		if (k == all.end()) {
+			closed |= flag;
+		} else if (!filled->flag) {
+			filled->key = *k;
+			filled->flag = flag;
+		} else {
+			filled->other = *k;
+		}
+	}
+	if (filled->flag) {
+		if (!filled->other && !closed && first && !SameKey(first.get(), filled->key.get())) {
+			filled->other = first;	// the file's pages are under two at most, its own the newer
+		}
+	} else if (first && (closed == 0x08 || closed == 0x04)) {
+		// As FindKeyFlag: the server had not come to them yet, their flag is the earlier DEK's.
+		filled->flag = PAGE_FLAG_ENCRYPTED_HIGH ^ closed;
+	} else {
+		filled->closed = closed != 0;
+	}
+	filled->known = std::move(all);
+	return filled;
+}
+
+//! Whether each of `keys` is one of `among`.
+static bool AllAmong(const std::vector<std::shared_ptr<const ContentKey>> &keys,
+					 const std::vector<std::shared_ptr<const ContentKey>> &among) {
+	return std::all_of(keys.begin(), keys.end(), [&](const std::shared_ptr<const ContentKey> &k) {
+		return std::any_of(among.begin(), among.end(), [&](const std::shared_ptr<const ContentKey> &other) {
+			return SameKey(k.get(), other.get());
+		});
+	});
+}
+
+bool PageIndex::SameKeys(const PageKeys *own, const PageKeys *was, const PageKeys &given) const {
+	static const PageKeys NONE;
+	const PageKeys &now = own ? *own : NONE, &then = was ? *was : NONE;
+	const bool unchanged =
+		SameKey(now.key.get(), then.key.get()) && AllAmong(now.known, then.known) && AllAmong(then.known, now.known);
+	// A secret made or dropped of the one DEK its pages are read under all the same.
+	const bool made = !then.key && now.key && SameKey(now.key.get(), given.key.get()) &&
+					  AllAmong(now.known, {given.key}) && !given.closed;
+	const bool dropped =
+		then.key && !now.key && SameKey(then.key.get(), part_key_.get()) && AllAmong(then.known, {part_key_});
+	if (!unchanged && !made && !dropped) {
+		return false;
+	}
+	return !given.base || SameKeys(own ? own->base.get() : nullptr, was ? was->base.get() : nullptr, *given.base);
 }
 
 void PageIndex::FindKeyFlag() {
 	if (!page_key_) {
 		return;
 	}
-	// The first record's status and size, 94 bytes: the same in all four on 2017, 2019, 2022 and 2025 (measured). The
-	// page's end is not looked at: TORN_PAGE_DETECTION changes it.
-	static constexpr uint8_t RECORD[] = {0x00, 0x00, 0x5E, 0x00};
 	uint8_t earlier = 0;
 	for (const uint32_t id : {GAM_PAGE, SGAM_PAGE, DCM_PAGE, BCM_PAGE}) {
 		PageLocation at;
@@ -2840,10 +2968,7 @@ void PageIndex::FindKeyFlag() {
 		if (page[0] != PAGE_HEADER_VERSION || (flag != 0x08 && flag != 0x04)) {
 			continue;
 		}
-		PutBackTornBits(page.data());
-		DecryptWhole(*page_key_, page.data());
-		if ((HasChecksum(page.data()) && ChecksumHolds(page.data())) ||
-			std::memcmp(&page[PAGE_CLEAR_HEADER], RECORD, sizeof(RECORD)) == 0) {
+		if (OpensAllocationPage(*page_key_, page)) {
 			key_flag_ = flag;
 			return;
 		}
@@ -2876,7 +3001,38 @@ void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id, const Pag
 	if (page[0] != PAGE_HEADER_VERSION || !(page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH)) {
 		return;
 	}
-	const ContentKey *key = page_key_ ? page_key_.get() : given ? given->key.get() : nullptr;
+	const bool told = given && (given->flag || given->closed);	// another backup's file (SetParts)
+	const ContentKey *key = page_key_ && !told ? page_key_.get() : given ? given->key.get() : nullptr;
+	const uint8_t key_flag = told ? given->flag : key_flag_;
+	const ContentKey *earlier_key = told ? given->other.get() : earlier_key_.get();
+	const bool earlier_named = told || earlier_named_;
+	const uint8_t flag = page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH;
+	const bool earlier = key_flag && flag != key_flag;
+	auto where = [&]() { return "backup: page (" + std::to_string(file) + ":" + std::to_string(id) + ")"; };
+	if (told && (given->closed || (earlier && !earlier_key))) {
+		if (HasChecksum(page)) {
+			uint8_t opened[PAGE_SIZE];
+			for (const auto &k : given->known) {
+				std::memcpy(opened, page, PAGE_SIZE);
+				DecryptWhole(*k, opened);
+				if (ChecksumHolds(opened)) {
+					std::memcpy(page, opened, PAGE_SIZE);
+					return;
+				}
+			}
+		}
+		if (given->missing.empty() && given->closed) {
+			throw FormatError("page (" + std::to_string(file) + ":" + std::to_string(id) +
+							  ") is encrypted (TDE) under a DEK its own backup does not name, not the one of the "
+							  "version it is read in");
+		}
+	}
+	if (given && !given->missing.empty() && (!key || (told && (given->closed || (earlier && !earlier_key))))) {
+		throw FormatError("page (" + std::to_string(file) + ":" + std::to_string(id) +
+						  ") is encrypted (TDE) under a DEK of its own backup's, not the one of the version it is "
+						  "read in, and no secret opens it: " +
+						  given->missing);
+	}
 	if (!key) {
 		// Review of 087: never ciphertext read as a page -- a TDE backup whose DEK the reader did not find (its
 		// SFIN and boot page in a layout it does not know, another version's) is refused by name.
@@ -2887,31 +3043,28 @@ void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id, const Pag
 						  ") is encrypted (TDE, by its header's flags) and the reader found no DEK for the "
 						  "backup: neither its data files' SFIN nor its boot page names one in a form it knows");
 	}
-	const uint8_t flag = page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH;
-	const bool earlier = key_flag_ && flag != key_flag_;
-	auto where = [&]() { return "backup: page (" + std::to_string(file) + ":" + std::to_string(id) + ")"; };
-	if (earlier && (!earlier_key_ || flag == PAGE_FLAG_ENCRYPTED_HIGH)) {
+	if (earlier && (!earlier_key || flag == PAGE_FLAG_ENCRYPTED_HIGH)) {
 		throw PageVerifyError(where() +
 								  " is encrypted (TDE) under an earlier DEK than the backup's (taken while the server "
 								  "re-encrypted the database after its DEK was regenerated), which the reader "
 								  "did not find",
 							  file, id);
 	}
-	if (earlier_key_ && !HasChecksum(page) && (earlier ? !earlier_named_ : !key_flag_)) {
+	if (earlier_key && !HasChecksum(page) && (earlier ? !earlier_named : !key_flag)) {
 		throw PageVerifyError(where() +
 								  " is encrypted (TDE) under one of two DEKs (taken while the server re-encrypted the "
 								  "database after its DEK was regenerated), and it has no checksum to tell which",
 							  file, id);
 	}
 	uint8_t stored[PAGE_SIZE];
-	const bool either = !key_flag_ && earlier_key_ && HasChecksum(page);
+	const bool either = !key_flag && earlier_key && HasChecksum(page);
 	if (either) {
 		std::memcpy(stored, page, PAGE_SIZE);
 	}
-	DecryptWhole(earlier ? *earlier_key_ : *key, page);
+	DecryptWhole(earlier ? *earlier_key : *key, page);
 	if (either && !ChecksumHolds(page)) {
 		// Its flag does not say which of the two (a backup carrying no allocation page that would): its checksum does.
-		DecryptWhole(*earlier_key_, stored);
+		DecryptWhole(*earlier_key, stored);
 		if (ChecksumHolds(stored)) {
 			std::memcpy(page, stored, PAGE_SIZE);
 			return;

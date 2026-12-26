@@ -463,9 +463,18 @@ struct IndexedPass {
 struct PageKeys {
 	std::shared_ptr<const ContentKey> key;
 	std::shared_ptr<const PageKeys> base;
-
-	//! Whether both read every page under the same key; null is no keys.
-	static bool Same(const PageKeys *a, const PageKeys *b);
+	//! Why its own DEK, one its log names, is not known (no secret has its certificate); empty when it names none.
+	std::string missing;
+	//! The other DEKs its log names, whose secrets there are.
+	std::vector<std::shared_ptr<const ContentKey>> known;
+	//! PageIndex::SetParts': the flag of `key`'s pages (byte 5), told by the file's allocation pages; 0: not told. A
+	//! page of the other flag is under another DEK, the server having been re-encrypting the database, its DEK changed,
+	//! as the file was copied: `other`; that one null, the one of `known` its checksum tells, no page without one.
+	uint8_t flag = 0;
+	std::shared_ptr<const ContentKey> other;
+	//! The allocation pages are encrypted and none of `known` opens them: `key` is proven for no page, each is read as
+	//! one of the other flag.
+	bool closed = false;
 };
 
 class PageIndex {
@@ -595,6 +604,7 @@ public:
 		const PageIndex *index = nullptr;
 		bool changed = false;
 		std::shared_ptr<const PageKeys> keys;  // those its own log names (E15); one it has not is SetParts' `key`
+		std::shared_ptr<const PageKeys> own = nullptr;	// SetParts': `keys` as given
 	};
 	//! Spec 101 E13: the bases of a differential's files that are not SetBase's: a file or filegroup backup taken since
 	//! it, not copy-only. Must outlive this index. Before SetParts, which gives them its key.
@@ -603,16 +613,13 @@ public:
 	}
 	//! `key`: the database's DEK, null for none, for the pages of a part (or a file's base) that knows none of its own:
 	//! a backup without the primary file carries no boot page, which alone names it in a compressed backup of encrypted
-	//! pages (2017), and its log may name none.
-	void SetParts(std::map<uint16_t, Part> parts, std::shared_ptr<const ContentKey> key) {
-		parts_ = std::move(parts);
-		for (auto *all : {&parts_, &file_bases_}) {
-			for (auto &part : *all) {
-				part.second.keys = WithKey(part.second.keys, key);
-			}
-		}
-		part_key_ = std::move(key);
-	}
+	//! pages (2017), and its log may name none. Which of the two a page is under its flag says, once the file's
+	//! allocation pages tell the flag of one: a backup taken while the server re-encrypted the database, its DEK
+	//! changed, has pages of both. Where none
+	//! of the version's DEKs opens them, only a page whose checksum holds under one is read; the others are refused,
+	//! PageKeys::missing said when its log names a DEK no secret opens. A supplier with the primary file goes by its
+	//! own boot page.
+	void SetParts(std::map<uint16_t, Part> parts, std::shared_ptr<const ContentKey> key);
 	//! Whether file `file`, a part's or one with a base of its own, is read under the keys SetParts would give it now
 	//! that its supplier's log gives `own`.
 	bool ReadsUnder(uint16_t file, const std::shared_ptr<const PageKeys> &own) const {
@@ -621,7 +628,7 @@ public:
 		if (!part && base != file_bases_.end()) {
 			part = &base->second;
 		}
-		return !part || PageKeys::Same(part->keys.get(), WithKey(own, part_key_).get());
+		return !part || SameKeys(own.get(), part->own.get(), *part->keys);
 	}
 	//! The index that supplies file `file`, or null: this backup's own passes, over its base's.
 	const PageIndex *PartOf(uint16_t file) const {
@@ -786,16 +793,16 @@ private:
 		}
 		return given && given->base ? given->base.get() : given;
 	}
-	//! `keys`, and those below them, `key` where one is missing.
-	static std::shared_ptr<const PageKeys> WithKey(const std::shared_ptr<const PageKeys> &keys,
-												   const std::shared_ptr<const ContentKey> &key) {
-		auto filled = std::make_shared<PageKeys>();
-		filled->key = keys && keys->key ? keys->key : key;
-		if (keys && keys->base) {
-			filled->base = WithKey(keys->base, key);
-		}
-		return filled;
-	}
+	//! `own`, and those below them, for the pages of `file` in `index`, with `key`, the version's (SetParts).
+	//! `known`: the other DEKs the version's backups were opened with.
+	static std::shared_ptr<const PageKeys> WithKey(const PageIndex &index, uint16_t file, const PageKeys *own,
+												   const std::shared_ptr<const ContentKey> &key,
+												   const std::vector<std::shared_ptr<const ContentKey>> &known);
+	//! Whether SetParts gives `own` now what it made of `was`, `given`.
+	bool SameKeys(const PageKeys *own, const PageKeys *was, const PageKeys &given) const;
+	//! The page at `at` as the backup stores it, encrypted when it is. False when its pass is mapped by its headers
+	//! now: to be located again.
+	bool ReadStored(const PageLocation &at, uint16_t file, uint32_t page, std::vector<uint8_t> &out) const;
 	const Part *FindPart(uint16_t file) const {
 		if (parts_.empty()) {
 			return nullptr;

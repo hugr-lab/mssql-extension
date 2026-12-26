@@ -807,7 +807,9 @@ void LogHistorySkipped(ClientContext &context, const std::string &reader, const 
 		if (said.count({skipped.path, skipped.reason})) {
 			continue;
 		}
-		const std::string message = reader + ": \"" + skipped.path + "\" is left out of the history: " + skipped.reason;
+		const std::string message = reader + ": \"" + skipped.path + "\"" +
+									(skipped.files_of_version ? ": " : " is left out of the history: ") +
+									skipped.reason;
 		{
 			std::lock_guard<std::mutex> guard(state.lock);
 			if (!state.given.insert(message).second) {
@@ -1563,11 +1565,17 @@ std::shared_ptr<const PageKeys> OpenedBackup::OwnPageKeys(ClientContext &context
 	try {
 		RequireLogKey(context);
 		keys->key = headers_->LatestLogKey();
+		if (const auto log = headers_->HeldLogKeys()) {
+			for (const auto &k : log->by_wrapped) {
+				keys->known.push_back(k.key);
+			}
+		}
 	} catch (HeldKeyMovedError &) {
 		throw;
-	} catch (MissingBackupKey &) {
-		// Its log's DEK is wrapped by a certificate no secret has: the version's then, the same one when only the
-		// certificate was changed.
+	} catch (MissingBackupKey &e) {
+		// Its log's DEK is wrapped by a certificate no secret has: the version's then, when it is the same one, the
+		// certificate alone changed (PageIndex::SetParts asks a page).
+		keys->missing = ErrorData(e).RawMessage();
 	}
 	return keys;
 }

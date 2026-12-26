@@ -126,6 +126,11 @@ struct HistoryVersion {
 struct HistorySkipped {
 	std::string path;
 	std::string reason;
+	//! Spec 101 E15: not the file itself, but data files it holds, left out of a version its other files are in.
+	bool files_of_version;
+
+	HistorySkipped(std::string path_p, std::string reason_p, bool files_of_version_p = false)
+		: path(std::move(path_p)), reason(std::move(reason_p)), files_of_version(files_of_version_p) {}
 };
 
 //! Spec 090 C6: a local file an automatic check found modified a moment ago, as it was then: the next check takes it

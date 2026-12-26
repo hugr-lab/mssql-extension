@@ -935,8 +935,8 @@ SELECT snapshot_id, full_files, part_files, log_files FROM mssql_backup_snapshot
 ```
 
 The log backups must run without a hole from the one that holds the end of the oldest of these backups. A file whose
-backups the log does not reach is left out, its tables named as above; a later backup of it, or the missing log
-backup, joins at the next refresh. Beside a full backup of the whole database such a version is not made at all: the
+backups the log does not reach is left out, its tables named as above and a WARNING naming its backup, the first version
+without it and where the log breaks; a later backup of it, or the missing log backup, joins at the next refresh. Beside a full backup of the whole database such a version is not made at all: the
 log backup is left out with a WARNING. A file outside PRIMARY added since the oldest of the backups needs none of its
 own: the log has all of it. The primary data file's backup by itself is a version with only its own files. A point in
 time (`snapshot_time`, `as_of`) takes the backups that end by it. The change functions want `start_version` for a

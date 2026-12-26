@@ -382,10 +382,14 @@ int main() {
 			"a log version reads each file from its own backup, its path from the log that holds the oldest one's end");
 		// RESTORE's rule: the log backup that holds a file backup's LastLSN is the first; its own tail has the rest.
 		h = BuildHistory({a, main, b, log2, log3});
-		Check(h.versions.size() == 3 && h.versions[1].parts.size() == 1 &&
-				  h.versions[1].parts[0].full->paths.front() == "b.bak" &&
-				  PathOf(h, h.versions[1]) == std::vector<std::string>{"log2.trn"} && !Reason(h, "a.bak").empty(),
-			  "one no log backup continues is left out, the others are read");
+		Check(
+			h.versions.size() == 3 && h.versions[1].parts.size() == 1 &&
+				h.versions[1].parts[0].full->paths.front() == "b.bak" &&
+				PathOf(h, h.versions[1]) == std::vector<std::string>{"log2.trn"} && h.skipped.size() == 1 &&
+				h.skipped[0].files_of_version &&
+				Reason(h, "a.bak").find("data files f3 are left out of the version at the end of \"log2.trn\"") == 0 &&
+				Reason(h, "a.bak").find("where \"log2.trn\" begins") != std::string::npos,
+			"one no log backup continues is left out, the others are read");
 		// One transaction open over both: their tails start together, and the path is from the one that ends first all
 		// the same, for a bulk-logged log backup's extents are in it alone.
 		const auto long_open = of(Backup("main.bak", BackupKind::Full, 11, At(3), 32), {1}, 11);
@@ -403,6 +407,15 @@ int main() {
 				  h.versions[2].parts[1].full->paths.front() == "a2.bak" &&
 				  PathOf(h, h.versions[2]) == std::vector<std::string>({"log2.trn", "log3.trn"}),
 			  "the newest backup of a file by the version's end");
+		// One read in a version before the hole and lost after it, a newer backup of the primary file there: said once.
+		const auto main_late = of(Backup("main_late.bak", BackupKind::Full, 14, At(8), 90), {1}, 89);
+		const auto log5 = Log("log5.trn", 25, At(9), 80, 100), log6 = Log("log6.trn", 26, At(10), 100, 110);
+		h = BuildHistory({a, main, b, log1, log2, main_late, log5, log6});
+		Check(h.versions.size() == 5 && h.versions[1].parts.size() == 2 && h.versions[4].parts.empty() &&
+				  h.skipped.size() == 2 &&
+				  Reason(h, "a.bak").find("\"log5.trn\" and of any after it") != std::string::npos &&
+				  Reason(h, "b.bak").find("data files f4") == 0,
+			  "files of a version lost past a hole are named, once a backup");
 		// Past a full whose log has a hole: the files' backups, no version of their own there.
 		const auto full = of(Backup("full.bak", BackupKind::Full, 9, At(0), 2), {1, 3, 4}, 1);
 		h = BuildHistory({full, a, main, b, log1, log2, log3});

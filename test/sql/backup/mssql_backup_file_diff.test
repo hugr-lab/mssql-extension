@@ -270,8 +270,7 @@ FROM fl_rows('t_a');
 ----
 no mssql_backup_key secret whose scope matches the path
 
-# A base with no secret is read under its version's DEK; one made since settles its own, and files read by path
-# are opened again.
+# A base with no secret is read under the DEK of its version's backups that opens its allocation pages.
 statement ok
 CREATE SECRET file_diff_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
     PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
@@ -300,11 +299,11 @@ SELECT count(*) FROM mssql_backup_scan([ft('full'), ft('base'), ft('diff_1'), ft
 ----
 2000
 
-# An attached one is refused, as over a key moved.
-statement error
-SELECT count(*) FROM small.dbo.t_a;
+# An attached one goes on: the base's own DEK is the full's, which its pages were read under already.
+query III
+SELECT count(*), count(*) FILTER (v = 'small 1'), count(*) FILTER (v = 'small 3') FROM small.dbo.t_a;
 ----
-the secrets there are now give another database encryption key for its pages
+2000	20	20
 
 statement ok
 DETACH small;
