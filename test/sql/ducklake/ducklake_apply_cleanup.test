@@ -506,3 +506,84 @@ SELECT parse_filename(file) FROM glob('{TEST_DIR}/cg_cf_*') ORDER BY 1;
 ----
 cg_cf_full2.bak
 cg_cf_log1.trn
+
+# Partial backups (spec 101 E12): the read-only files they leave out are read from a backup before them, so a partial one
+# is no last full. partial_parts' are copy-only, which the registry is made not to say. pp_old_1 / _2, a filegroup's
+# backup, are no version, and no file of theirs is listed.
+foreach f full diff partial_1 old_1 old_2 partial_2
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial_parts/pp_{f}.bak')) TO '{TEST_DIR}/cl_pp_{f}.bak' (FORMAT blob);
+
+endloop
+
+statement ok
+ATTACH '{TEST_DIR}/cl_pp_*.bak' AS parts (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cl_parts.ducklake' AS parts_lake (DATA_PATH '{TEST_DIR}/cl_parts/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('parts', 'parts_lake');
+
+query II
+SELECT parse_filename(full_files[1]), list_transform(part_files, lambda f: parse_filename(f)) FROM parts_lake.__mssql_backup.imports WHERE part_files IS NOT NULL ORDER BY 1;
+----
+cl_pp_partial_1.bak	[cl_pp_full.bak, cl_pp_diff.bak]
+cl_pp_partial_2.bak	[cl_pp_old_1.bak, cl_pp_old_2.bak]
+
+statement ok
+UPDATE parts_lake.__mssql_backup.imports SET is_copy_only = false;
+
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('parts_lake', cleanup_all := true, dry_run := true);
+----
+0
+
+query I
+SELECT DISTINCT parse_filename(oldest_file_needed) FROM mssql_backup_import_status('parts_lake') WHERE status = 'live';
+----
+cl_pp_full.bak
+
+# A whole full after the backup that supplies a needed one (by a change of the registry): that backup stays
+statement ok
+UPDATE parts_lake.__mssql_backup.imports SET backup_type = 'full', full_files = diff_files, diff_files = NULL WHERE backup_type = 'differential';
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('parts_lake', cleanup_all := true, dry_run := true);
+----
+
+statement ok
+UPDATE parts_lake.__mssql_backup.imports SET part_files = [f FOR f IN part_files IF NOT contains(f, 'cl_pp_full')] WHERE part_files IS NOT NULL;
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('parts_lake', cleanup_all := true, dry_run := true);
+----
+cl_pp_full.bak
+
+# A whole full after the partial ones: they and their full may go, but not after a copy-only one, as the partial ones are
+# the bases of the partial differentials to come
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/partial_parts/pp_whole_3.bak')) TO '{TEST_DIR}/cl_pp_whole_3.bak' (FORMAT blob);
+
+statement ok
+SELECT * FROM mssql_backup_apply('parts', 'parts_lake', refresh := true, foreign_writes := 'ignore');
+
+statement ok
+UPDATE parts_lake.__mssql_backup.imports SET is_copy_only = part_files IS NULL;
+
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('parts_lake', cleanup_all := true, dry_run := true);
+----
+0
+
+statement ok
+UPDATE parts_lake.__mssql_backup.imports SET is_copy_only = false;
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('parts_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
+----
+cl_pp_diff.bak
+cl_pp_full.bak
+cl_pp_partial_1.bak
+cl_pp_partial_2.bak

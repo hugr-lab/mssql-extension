@@ -55,7 +55,8 @@ const std::vector<std::string> &SnapshotColumns() {
 													 "log_files",
 													 "full_position",
 													 "diff_position",
-													 "log_positions"};
+													 "log_positions",
+													 "part_files"};
 	return columns;
 }
 
@@ -82,6 +83,9 @@ const std::vector<RegistryColumns> &RegistryLayout() {
 		  {"full_position", "INTEGER"},
 		  {"diff_position", "INTEGER"},
 		  {"log_positions", "INTEGER[]"},
+		  // spec 101 E12: the backups that supply the data files the version's own leaves out; NULL: it
+		  // leaves none out, or none supplies them
+		  {"part_files", "VARCHAR[]"},
 		  // snapshot (the step applied it) / skipped (a step passed over it) / loading (D11: its tables loaded a commit
 		  // each, its step not committed yet)
 		  {"role", "VARCHAR"},
