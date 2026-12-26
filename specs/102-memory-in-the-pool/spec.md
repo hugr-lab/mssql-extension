@@ -134,7 +134,7 @@ costs. It is for buffers, never for a value or a row.
   out is freed through it: leaked on purpose, so that no static destroyed later frees through a dead object. The switch is
   the first thing the loadable's entry point does, under `std::call_once`. It is not in the load code the two builds share:
   one linked into DuckDB has the process's allocator already and must not change it. This closes gap 2 for every `DataChunk` and `Vector`, ours and those DuckDB's code makes inside the extension.
-  It does not count them.
+  It does not count them. Measured on Linux and macOS; Windows (MSVC, MinGW) is not checked yet.
 - **D2 -- a buffer is allocated by `BufferAllocator`.** `mssql::WireBuffer`, a name for the vector above in one header,
   replaces the `std::vector` of each holder below, **and its reservation goes**: the same bytes must not be counted twice.
   - Spec 099 D1 rejected this because the blocks do not grow in place. A `std::vector` does not either, and the table shows
@@ -190,7 +190,9 @@ costs. It is for buffers, never for a value or a row.
     the 12 MB above about 5 stay, and 099's factor of four becomes more than enough.
   - The statement's text stays a `std::string`, reserved as now: DuckDB's own SQL text is one too.
 - **D6 -- the metadata cache is counted.** Its estimated bytes (a table's strings and columns, its entry) are
-  counted in the buffer pool when a load publishes and given back when an entry is dropped. It counts and never refuses: a statement must not fail because a listing was large. So other operators spill earlier, which is the point.
+  counted in the buffer pool when a load publishes and given back when an entry is dropped. As first planned it counted
+  and never refused; under D6b a load that does not fit is refused by name. Other operators spill earlier, which is the
+  point.
   - **Up to a quarter of `memory_limit`, the instance's catalogs together; the rest uncounted** (found while building PR 2).
     DuckDB cannot evict these bytes, so counted whole they stop everything else: 1,500 tables, 37 MB, under a limit of 32 MB
     made every later statement fail, `mssql_refresh_cache`, which frees them, among them. D6b is to lift the cap.
@@ -205,6 +207,12 @@ costs. It is for buffers, never for a value or a row.
     (the owner, 2026-12-26). What does not fit is refused, naming the setting,
     `mssql_invalidate_cache` and DETACH; those run when the cache has filled the
     memory, where an ordinary query no longer does. The quarter's cap of D6 goes.
+  - **What the default costs** (review of #942). Unset, and with a TTL of 0, the cache only grows, up to `memory_limit`,
+    and DuckDB cannot evict it: a cache near the limit leaves every other query of the instance short of memory, those
+    that never touch SQL Server included. That is D6's 1,500 tables under 32 MB, 37 MB of them. Accepted, because a
+    default limit would read tables again, round trips nobody asked for, in every instance whose cache passes it, and few
+    caches come near a usual `memory_limit` (25 KB a table there: 4,000 such tables are 100 MB). Who has many tables and
+    little memory sets `mssql_catalog_cache_limit`, such as `'10%'`, or a TTL; the documentation says so.
   - **Two values a table:** the table entry (about three quarters of the bytes, DuckDB's `ColumnList` most of it), built
     again from the metadata with no round trip; and the metadata's columns and key, read again by the table's one query.
     Its name, row count, kind and oid stay, so that a dropped table is known to exist.
@@ -226,6 +234,8 @@ costs. It is for buffers, never for a value or a row.
   - **The TDS paths' four in PR 1; the backup reader's in PR 5, with its reservations** (found while building PR 1). Its
     reservations cover part of these bytes already ("staged and then cast: twice", `2 * values` for a columnstore), so
     moved alone they would be counted twice.
+  - Not covered: DuckDB gives the child vector of an ARRAY column no allocator, so a `vector(n)` read as FLOAT[n] stays
+    uncounted.
   - A chunk that is kept is sized to its rows: `INSERT … RETURNING` keeps one per batch until the statement ends, and a
     batch of five columns is 200 rows, not a vector's 2048.
 - **D8 -- the backup reader.**
