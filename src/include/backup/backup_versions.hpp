@@ -206,7 +206,8 @@ private:
 	VersionPages &pages_;
 	std::list<std::pair<uint64_t, std::vector<uint8_t>>> kept_;	 // the page read last first
 	std::vector<uint8_t> step_;
-	std::vector<uint8_t> row_form_;	 // a PAGE record put in ROW form, and its rebuilt values
+	std::vector<uint8_t> row_form_;	 // a PAGE record put in ROW form (its rebuilt values below), or a moved row's
+									 // without its back pointer
 	std::vector<std::vector<uint8_t>> values_;
 	CdRecord cd_;
 };

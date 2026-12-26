@@ -44,6 +44,8 @@ constexpr uint8_t RECORD_BLOB_FRAGMENT = 4;
 constexpr uint8_t RECORD_GHOST_INDEX = 5;
 constexpr uint8_t RECORD_GHOST_DATA = 6;
 constexpr uint8_t RECORD_GHOST_VERSION = 7;
+//! statusA 0x20: variable columns' ends follow the null bitmap.
+constexpr uint8_t STATUS_VARIABLE = 0x20;
 //! statusA 0x40: a 14-byte version tag follows the record (E20).
 constexpr uint8_t STATUS_VERSION_TAG = 0x40;
 

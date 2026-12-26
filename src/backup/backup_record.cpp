@@ -10,7 +10,6 @@ namespace backup {
 
 static constexpr size_t PAGE_HEADER_BYTES = 96;
 static constexpr uint8_t STATUS_NULL_BITMAP = 0x10;
-static constexpr uint8_t STATUS_VARIABLE = 0x20;
 
 bool RecordView::IsNull(size_t column) const {
 	if (!null_bitmap || column >= column_count) {

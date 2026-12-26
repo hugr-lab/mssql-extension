@@ -1622,6 +1622,11 @@ log backups (R§8 phase 4 stays out).
     (`KeepUnwrittenPlaces`). Checked once by hiding that page's writes from the reader (two false inserts without it,
     none with it); no fixture has such a step.
 
+  - *Two forms of versions read wrong* (2026-12-26, found by 097's random workload; 085's `research/adr/README.md` has the
+    rules). A tag that points to the version store may have bit 0x2000 set in its slot: the version was not found, and
+    the aborted row was read with a WARNING. A difference of a heap's moved row is of the record without its back
+    pointer: a read failed, or could give wrong values. Fixture `adr_versions`.
+
 ## Rules
 
 Log-format facts are E3§6 and 085's log-tail reader: sector parity, record header, opcodes, contexts,

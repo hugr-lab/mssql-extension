@@ -43,6 +43,10 @@ constexpr size_t PART_BYTES = 16;
 //! A row's versions are walked this far: a crafted pointer could name its own row.
 constexpr size_t MAX_STEPS = 100000;
 constexpr size_t CD_MIN_RECORD = 9;
+//! A tag's slot has a bit that is no part of it: set in most tags beside their row, in a few that point to the version
+//! store (what it says is not known). A page has fewer slots than the bits below it count.
+constexpr uint16_t SLOT_FLAG = 0x2000;
+constexpr uint16_t SLOT_BITS = SLOT_FLAG - 1;
 //! A forwarding stub, FixedVar or CD: a byte, then the page, file and slot its row is at.
 constexpr size_t STUB_BYTES = 9;
 
@@ -51,6 +55,31 @@ bool Missing(ResolvedRecord &out, VersionMissing missing, const std::string &why
 	out.missing = missing;
 	out.why = why;
 	return false;
+}
+
+//! A FixedVar forwarded record (its version tag not in `r`) as its row's record would be at its first place, into
+//! `out`: the back pointer, its last variable column, left out, and the variable columns' section with it when it is
+//! the only one.
+void WithoutBackPointer(const RecordView &r, std::vector<uint8_t> &out) {
+	const size_t kept = r.var_count - 1u;
+	const size_t ends = static_cast<size_t>(r.var_ends - r.data);
+	const size_t data_end = r.VarStart(kept);
+	const size_t shift = kept ? 2 : 4;	// its end offset, and the count when nothing is left to count
+	out.assign(r.data, r.data + ends - (kept ? 0 : 2));
+	out[0] = static_cast<uint8_t>(out[0] & ~0x0E);	// RECORD_PRIMARY
+	if (kept) {
+		out[ends - 2] = static_cast<uint8_t>(kept);
+		out[ends - 1] = static_cast<uint8_t>(kept >> 8);
+	} else {
+		out[0] = static_cast<uint8_t>(out[0] & ~STATUS_VARIABLE);
+	}
+	for (size_t i = 0; i < kept; i++) {
+		const uint16_t raw = r.RawVarEnd(i);
+		const uint16_t end = static_cast<uint16_t>(((raw & 0x7FFF) - shift) | (raw & 0x8000));
+		out.push_back(static_cast<uint8_t>(end));
+		out.push_back(static_cast<uint8_t>(end >> 8));
+	}
+	out.insert(out.end(), r.data + ends + 2u * r.var_count, r.data + data_end);
 }
 
 //! The record before the difference that follows its tag: `record`'s `body` bytes with each part's old bytes put back.
@@ -118,8 +147,8 @@ VersionTag::Kind VersionTag::Which() const {
 	if (address & 0x80000000u) {
 		return Kind::Stored;
 	}
-	if ((slot | 0x2000) != 0xFFFC) {  // 0xFFFC and 0xDFFC are met, the same otherwise
-		return Kind::Other;			  // another database's row versioning, or a form not met
+	if ((slot | SLOT_FLAG) != 0xFFFC) {	 // 0xFFFC and 0xDFFC are met, the same otherwise
+		return Kind::Other;				 // another database's row versioning, or a form not met
 	}
 	switch (form & 0x1F) {	// the bits above are Length()
 	case 1:
@@ -138,6 +167,9 @@ VersionTag ReadVersionTag(const uint8_t *tag) {
 	t.address = U32(tag);
 	t.form = U16(tag + 4);
 	t.slot = U16(tag + 6);
+	if (t.Which() == VersionTag::Kind::Stored) {
+		t.slot &= SLOT_BITS;
+	}
 	t.transaction = TransactionId(tag + 8);
 	return t;
 }
@@ -534,6 +566,15 @@ void VersionResolver::Resolve(const uint8_t *record, size_t limit, TaggedForm fo
 				body = CdRecordRowForm(cd_, ci, row_form_, values_, what) - VERSION_TAG_BYTES;	// cd_ is `at`, tagged
 				now = row_form_.data();
 				out.row_form = true;
+			}
+			if (form == TaggedForm::FixedVar) {
+				// The difference is of the row's record, which a forwarded one's back pointer is no part of.
+				const RecordView r = ReadRecordBytes(at, p.body, 0, what);
+				if (r.Type() == RECORD_FORWARDED && r.var_count) {
+					WithoutBackPointer(r, row_form_);
+					now = row_form_.data();
+					body = row_form_.size();
+				}
 			}
 			// A CD record is padded to its least length, and the difference is of the padded one.
 			uint8_t padded[CD_MIN_RECORD] = {};

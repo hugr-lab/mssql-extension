@@ -1,0 +1,58 @@
+# name: test/sql/backup/mssql_backup_adr_versions.test
+# description: under accelerated database recovery, the versions of a heap's moved rows and of rows their own transaction loaded into an empty table, the transaction aborted
+# group: [mssql]
+#
+# test/backup/gen/adr_versions.sql (the committed sample, SQL Server 2019; compared with RESTORE on 2019, 2022 and 2025 in
+# the oracle lane, compare_rows.sh's QUIET_ADR). fuzzy := 'error' refuses a row whose version before is not found, so every
+# one is. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '16GB';
+
+statement ok
+ATTACH 'test/data/backup/adr_versions/adr_versions_full.bak' AS bk (TYPE mssql_backup, fuzzy 'error');
+
+# The version store holds rows: the transaction's rows were left on the pages
+query I
+SELECT count(*) > 1000 FROM mssql_backup_scan('test/data/backup/adr_versions/adr_versions_full.bak', 'sys', 'persistent_version_store');
+----
+true
+
+# A heap's moved rows, changed in 16 ways: each as it was before (<table>_want)
+foreach table f_heap f_heap_row f_heap_page
+
+query IIII
+SELECT (SELECT count(*) FROM bk.dbo.{table}), (SELECT count(DISTINCT id) FROM bk.dbo.{table}),
+       (SELECT count(*) FROM (FROM bk.dbo.{table} EXCEPT ALL FROM bk.dbo.{table}_want)),
+       (SELECT count(*) FROM (FROM bk.dbo.{table}_want EXCEPT ALL FROM bk.dbo.{table}));
+----
+1385	1385	0	0
+
+endloop
+
+# Rows inserted under keys deleted before, by a committed statement and by the transaction itself
+foreach table r_key r_key_row r_key_page
+
+query IIII
+SELECT (SELECT count(*) FROM bk.dbo.{table}), (SELECT count(DISTINCT id) FROM bk.dbo.{table}),
+       (SELECT count(*) FROM (FROM bk.dbo.{table} EXCEPT ALL FROM bk.dbo.{table}_want)),
+       (SELECT count(*) FROM (FROM bk.dbo.{table}_want EXCEPT ALL FROM bk.dbo.{table}));
+----
+1000	1000	0	0
+
+endloop
+
+# An empty table loaded and updated by the transaction is empty: 225 to 257 of its rows were read
+foreach table e_key e_key_row e_key_page
+
+query I
+SELECT count(*) FROM bk.dbo.{table};
+----
+0
+
+endloop
+
+statement ok
+DETACH bk;

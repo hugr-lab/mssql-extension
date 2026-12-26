@@ -42,10 +42,23 @@ ghost (0x4E) it is at byte 1. The low 5 bits of F are the kind, the
 
 | kind | the earlier version |
 |---|---|
-| any, A's top bit set | in `sys.persistent_version_store`: page `A & 0x7fffffff`, file F (the whole u16, no kind in it), slot S. The row there has the whole earlier record in `row_version`, with a tag of its own, and the nested id that changed it in `subid_push`. A long version goes on in the row `sec_version_rid` names. A PAGE table's stored versions are in ROW form |
+| any, A's top bit set | in `sys.persistent_version_store`: page `A & 0x7fffffff`, file F (the whole u16, no kind in it), slot `S & 0x1fff` (below). The row there has the whole earlier record in `row_version`, with a tag of its own, and the nested id that changed it in `subid_push`. A long version goes on in the row `sec_version_rid` names. A PAGE table's stored versions are in ROW form |
 | 1 with S = 0xfffc | of length 0, the record itself: a delete that changed no byte. Of another length, the whole record before: a short row's, where a difference would be longer (18 tables of short rows, clustered and heaps, uncompressed, ROW and PAGE, on 2019, 2022 and 2025). A is the nested id |
 | 2 | a difference after the tag: u32 count (0 to 8 seen; 0: only the tag changed), per part u32 new length and u32 old length, then per part u16 new offset and u16 old offset, 4 bytes a part not understood, the old bytes of each part: they begin at 4 + 16 * count (1,000 rows of each count from 1 to 8 on 2019, 2022 and 2025). A is the nested id |
 | 3 | none, the row was inserted. A is the nested id |
+
+**Bit 0x2000 of S is no part of the slot** (2026-12-26). It was met before in tags beside their row (0xfffc and 0xdffc),
+and is set in tags that point to the version store too: those of rows a transaction loads into an empty clustered table
+and then updates (of 300, 257 uncompressed, 237 ROW and 225 PAGE, the same on 2019, 2022 and 2025; none met where the
+table had rows). Taken for a part of the slot, the version was not found and the aborted row was read. What the bit says
+is not known.
+
+**A difference of a heap's moved row is of its record without the back pointer** (2026-12-26): the variable column that
+holds it is not counted, the ends are 2 less, and with no other variable column the section is not there. Applied to the
+record as it lies, the difference is 2 bytes off. ROW and PAGE records need nothing: their back pointer is after the
+values. Measured with 16 kinds of change of a heap's forwarded rows on 2019, 2022 and 2025 (`adr_versions`; the version
+cleaner run before, as a row with a tag keeps its version in the version store), and a random workload of 30 rounds on
+each, whose every table equals RESTORE's rows at 15 full backups.
 
 What lies beside a row of a PAGE page is of the row's ROW form, not of the page's bytes: the page may have been compressed
 after the change (found by session 090; k_late and w_late of the adr fixture). A row that had a tag already when it was
