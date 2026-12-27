@@ -150,7 +150,7 @@ SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('lake', cleanup_
 cl_cf_full1.bak
 
 query II
-SELECT count(*) FILTER (message LIKE '%cl_cf_log1.trn": it holds a backup the registry of no import%'), count(*) FILTER (message LIKE '%cl_cf_log2.trn" (%not read, so%') FROM duckdb_logs WHERE message LIKE 'mssql_backup_cleanup_old_files%';
+SELECT count(*) FILTER (message LIKE '%cl_cf_log1.trn": it holds a backup that is no version%'), count(*) FILTER (message LIKE '%cl_cf_log2.trn" (%not read, so%') FROM duckdb_logs WHERE message LIKE 'mssql_backup_cleanup_old_files%';
 ----
 1	1
 
@@ -275,6 +275,33 @@ SELECT max(version) FROM mssql_backup_apply('sets', 'sets_lake', refresh := true
 ----
 7
 
+# A base that is no version by itself (by a change of the registry) in a file of two sets: which of them a version was
+# read from is not known, so it stays, and that is said
+statement ok
+CREATE TABLE sets_imports AS FROM sets_lake.__mssql_backup.imports;
+
+statement ok
+UPDATE sets_lake.__mssql_backup.imports SET full_files = s.full_files, backup_finish_date = s.backup_finish_date, last_lsn = s.last_lsn FROM (FROM sets_imports WHERE backup_type = 'differential' AND full_files[1] LIKE '%stripe%') s WHERE imports.backup_type = 'log';
+
+statement ok
+DELETE FROM sets_lake.__mssql_backup.imports WHERE backup_type <> 'log' AND full_files[1] LIKE '%stripe%';
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('sets_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
+----
+cl_sets_comp.bak
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%cl_sets_stripe_1.bak"%cl_sets_stripe_2.bak": it holds a backup that is no version%';
+----
+1
+
+statement ok
+DELETE FROM sets_lake.__mssql_backup.imports;
+
+statement ok
+INSERT INTO sets_lake.__mssql_backup.imports FROM sets_imports;
+
 # One file of the striped backup does not read: the other stays with it
 statement ok
 COPY (SELECT 'no backup'::BLOB) TO '{TEST_DIR}/cl_sets_stripe_2.bak' (FORMAT blob);
@@ -323,6 +350,31 @@ SELECT count(*) FROM mssql_backup_cleanup_old_files('tail_lake', cleanup_all := 
 
 query I
 SELECT DISTINCT parse_filename(oldest_file_needed) FROM mssql_backup_import_status('tail_lake');
+----
+cl_stripe_tail_base.bak
+
+# A striped base that is no version by itself (by a change of the registry): its files go together
+statement ok
+UPDATE tail_lake.__mssql_backup.imports SET is_copy_only = false;
+
+statement ok
+UPDATE tail_lake.__mssql_backup.imports SET backup_type = 'differential', diff_files = imports.full_files, full_files = s.full_files, backup_finish_date = s.backup_finish_date, last_lsn = s.last_lsn FROM (FROM tail_lake.__mssql_backup.imports WHERE full_files[1] LIKE '%tail_1.bak' AND backup_type = 'full') s WHERE imports.full_files[1] LIKE '%tail_base.bak' AND imports.backup_type = 'full';
+
+statement ok
+DELETE FROM tail_lake.__mssql_backup.imports WHERE full_files[1] LIKE '%tail_1.bak' AND backup_type = 'full';
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('tail_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
+----
+cl_stripe_tail_1.bak
+cl_stripe_tail_2.bak
+cl_stripe_tail_base.bak
+
+statement ok
+COPY (SELECT 'no backup'::BLOB) TO '{TEST_DIR}/cl_stripe_tail_2.bak' (FORMAT blob);
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('tail_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
 ----
 cl_stripe_tail_base.bak
 
@@ -588,3 +640,196 @@ cl_pp_diff.bak
 cl_pp_full.bak
 cl_pp_partial_1.bak
 cl_pp_partial_2.bak
+
+# Files of a database backed up in turn (file_logs, spec 101 E15) after a whole backup and a hole: the primary file's
+# backup and the first log backup are no versions, but versions are read from them. They stay while one of those is needed,
+# and go with them. The filegroups' own (fl_a, fl_b) are never listed.
+foreach f full.bak a.bak main.bak b.bak log_2.trn log_3.trn log_4.trn log_5.trn whole_5.bak
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/file_logs/fl_{f}')) TO '{TEST_DIR}/cl_fl_{f}' (FORMAT blob);
+
+endloop
+
+statement ok
+ATTACH '{TEST_DIR}/cl_fl_*' AS unseen (TYPE mssql_backup, history true, recovery true);
+
+query IIII
+SELECT snapshot_id, backup_type, parse_filename(full_files[1]), list_transform(log_files, lambda f: parse_filename(f)) FROM mssql_backup_snapshots('unseen') ORDER BY 1;
+----
+1	full	cl_fl_full.bak	NULL
+2	log	cl_fl_main.bak	[cl_fl_log_2.trn, cl_fl_log_3.trn]
+3	log	cl_fl_main.bak	[cl_fl_log_2.trn, cl_fl_log_3.trn, cl_fl_log_4.trn]
+4	log	cl_fl_main.bak	[cl_fl_log_2.trn, cl_fl_log_3.trn, cl_fl_log_4.trn, cl_fl_log_5.trn]
+5	full	cl_fl_whole_5.bak	NULL
+
+statement ok
+SET VARIABLE v4 = (SELECT backup_set_guid FROM mssql_backup_snapshots('unseen') WHERE snapshot_id = 4);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cl_unseen.ducklake' AS unseen_lake (DATA_PATH '{TEST_DIR}/cl_unseen/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('unseen', 'unseen_lake', until := getvariable('v4'));
+
+query I
+SELECT count(*) FROM mssql_backup_cleanup_old_files('unseen_lake', cleanup_all := true, dry_run := true);
+----
+0
+
+# Needed though a whole full, by a change of the registry, comes between it and the version held
+statement ok
+UPDATE unseen_lake.__mssql_backup.imports SET backup_type = 'full', full_files = [log_files[-1]], log_files = NULL, part_files = NULL, is_copy_only = false WHERE backup_set_guid = (SELECT backup_set_guid FROM mssql_backup_snapshots('unseen') WHERE snapshot_id = 3);
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('unseen_lake', cleanup_all := true, dry_run := true);
+----
+cl_fl_full.bak
+
+statement ok
+DETACH unseen_lake;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cl_unseen2.ducklake' AS unseen_lake (DATA_PATH '{TEST_DIR}/cl_unseen2/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('unseen', 'unseen_lake');
+
+statement ok
+UPDATE unseen_lake.__mssql_backup.imports SET is_copy_only = false;
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('unseen_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
+----
+cl_fl_full.bak
+cl_fl_log_2.trn
+cl_fl_log_3.trn
+cl_fl_log_4.trn
+cl_fl_log_5.trn
+cl_fl_main.bak
+
+statement ok
+CREATE TABLE unseen_imports AS FROM unseen_lake.__mssql_backup.imports;
+
+# The base of one version supplies the files a later one leaves out (by a change of the registry): needed
+statement ok
+UPDATE unseen_lake.__mssql_backup.imports SET backup_type = 'full', full_files = [log_files[-1]], log_files = NULL, part_files = NULL WHERE backup_set_guid = (SELECT backup_set_guid FROM mssql_backup_snapshots('unseen') WHERE snapshot_id = 4);
+
+statement ok
+UPDATE unseen_lake.__mssql_backup.imports SET part_files = (SELECT any_value(full_files) FROM unseen_imports WHERE backup_type = 'log') WHERE backup_set_guid = (SELECT backup_set_guid FROM mssql_backup_snapshots('unseen') WHERE snapshot_id = 5);
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('unseen_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
+----
+cl_fl_full.bak
+cl_fl_log_2.trn
+cl_fl_log_3.trn
+cl_fl_log_4.trn
+
+statement ok
+DELETE FROM unseen_lake.__mssql_backup.imports;
+
+statement ok
+INSERT INTO unseen_lake.__mssql_backup.imports FROM unseen_imports;
+
+# What a file holds does not fit the version read from it, by its fork or by its LSNs alone (by changes of the registry)
+foreach c recovery_fork_id=uuid() first_lsn=1,last_lsn=1
+
+statement ok
+UPDATE unseen_lake.__mssql_backup.imports SET {c} WHERE backup_set_guid = (SELECT backup_set_guid FROM mssql_backup_snapshots('unseen') WHERE snapshot_id = 2);
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('unseen_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
+----
+cl_fl_full.bak
+cl_fl_log_4.trn
+cl_fl_log_5.trn
+
+statement ok
+DELETE FROM unseen_lake.__mssql_backup.imports;
+
+statement ok
+INSERT INTO unseen_lake.__mssql_backup.imports FROM unseen_imports;
+
+endloop
+
+# A second import that holds version 4 and names the files by another path (by a change of its registry), a whole full
+# between: it needs the two still
+statement ok
+SELECT * FROM mssql_backup_apply('unseen', 'unseen_lake', until := getvariable('v4'), parent_schema := 'crm');
+
+statement ok
+UPDATE unseen_lake.crm.__mssql_backup.imports SET backup_type = 'full', full_files = [log_files[-1]], log_files = NULL, part_files = NULL, is_copy_only = false WHERE backup_set_guid = (SELECT backup_set_guid FROM mssql_backup_snapshots('unseen') WHERE snapshot_id = 3);
+
+statement ok
+UPDATE unseen_lake.crm.__mssql_backup.imports SET full_files = [replace(f, 'cl_fl_', 'other/cl_fl_') FOR f IN full_files], log_files = [replace(f, 'cl_fl_', 'other/cl_fl_') FOR f IN log_files];
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('unseen_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
+----
+cl_fl_full.bak
+
+statement ok
+SELECT * FROM mssql_backup_apply('unseen', 'unseen_lake', parent_schema := 'crm', foreign_writes := 'ignore');
+
+statement ok
+UPDATE unseen_lake.crm.__mssql_backup.imports SET is_copy_only = false;
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('unseen_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
+----
+cl_fl_full.bak
+cl_fl_log_2.trn
+cl_fl_log_3.trn
+cl_fl_log_4.trn
+cl_fl_log_5.trn
+cl_fl_main.bak
+
+# Later backups of the same database written over the two: kept, with what goes with them, and said
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/file_logs/fl_whole_4.bak')) TO '{TEST_DIR}/cl_fl_main.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/file_logs/fl_whole_4.bak')) TO '{TEST_DIR}/cl_fl_log_2.trn' (FORMAT blob);
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('unseen_lake', cleanup_all := true, dry_run := true) ORDER BY 1;
+----
+cl_fl_full.bak
+cl_fl_log_4.trn
+cl_fl_log_5.trn
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%cl_fl_log_2.trn"%cl_fl_main.bak": it holds a backup that is no version%';
+----
+3
+
+foreach f main.bak log_2.trn
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/file_logs/fl_{f}')) TO '{TEST_DIR}/cl_fl_{f}' (FORMAT blob);
+
+endloop
+
+query I
+SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('unseen_lake', cleanup_all := true) ORDER BY 1;
+----
+cl_fl_full.bak
+cl_fl_log_2.trn
+cl_fl_log_3.trn
+cl_fl_log_4.trn
+cl_fl_log_5.trn
+cl_fl_main.bak
+
+query I
+SELECT parse_filename(file) FROM glob('{TEST_DIR}/cl_fl_*') ORDER BY 1;
+----
+cl_fl_a.bak
+cl_fl_b.bak
+cl_fl_whole_5.bak
+
+# Nothing more is said of the two than while they did not fit
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%cl_fl_%it holds a backup that is no version%';
+----
+3
