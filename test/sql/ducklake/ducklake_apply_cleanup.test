@@ -753,8 +753,8 @@ INSERT INTO unseen_lake.__mssql_backup.imports FROM unseen_imports;
 
 endloop
 
-# A second import that holds version 4 and names the files by another path (by a change of its registry), a whole full
-# between: it needs the two still
+# A second import that holds version 4 and names the files by another path, in another case too (by a change of its
+# registry), a whole full between: it needs the two still
 statement ok
 SELECT * FROM mssql_backup_apply('unseen', 'unseen_lake', until := getvariable('v4'), parent_schema := 'crm');
 
@@ -762,7 +762,7 @@ statement ok
 UPDATE unseen_lake.crm.__mssql_backup.imports SET backup_type = 'full', full_files = [log_files[-1]], log_files = NULL, part_files = NULL, is_copy_only = false WHERE backup_set_guid = (SELECT backup_set_guid FROM mssql_backup_snapshots('unseen') WHERE snapshot_id = 3);
 
 statement ok
-UPDATE unseen_lake.crm.__mssql_backup.imports SET full_files = [replace(f, 'cl_fl_', 'other/cl_fl_') FOR f IN full_files], log_files = [replace(f, 'cl_fl_', 'other/cl_fl_') FOR f IN log_files];
+UPDATE unseen_lake.crm.__mssql_backup.imports SET full_files = [replace(f, 'cl_fl_', 'other/CL_fl_') FOR f IN full_files], log_files = [replace(f, 'cl_fl_', 'other/CL_fl_') FOR f IN log_files];
 
 query I
 SELECT parse_filename(path) FROM mssql_backup_cleanup_old_files('unseen_lake', cleanup_all := true, dry_run := true) ORDER BY 1;

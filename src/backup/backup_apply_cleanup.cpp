@@ -48,12 +48,13 @@ bool StateBefore(const ImportedBackup &a, const ImportedBackup &b) {
 	return std::tie(a.finish_micros, a.last_lsn) < std::tie(b.finish_micros, b.last_lsn);
 }
 
-//! A path's last part, without the options of an object store's (?s3_region=…).
+//! A path's last part, without the options of an object store's (?s3_region=…), in lower case: on Windows and macOS two
+//! spellings name one file.
 std::string FileName(const std::string &path) {
 	const auto end = FileSystem::IsRemoteFile(path) ? path.find('?') : std::string::npos;
 	const auto file = path.substr(0, end);
 	const auto slash = file.find_last_of("/\\");
-	return slash == std::string::npos ? file : file.substr(slash + 1);
+	return StringUtil::Lower(slash == std::string::npos ? file : file.substr(slash + 1));
 }
 
 }  // namespace
@@ -231,8 +232,7 @@ bool ImportedBackups::ReadFrom(const std::string &file, const ImportedBackup &ba
 		return false;
 	}
 	// Another fork's LSNs say nothing, and its clock may be another server's.
-	return (backup.fork.empty() || b->fork.empty() || backup.fork == b->fork) &&
-		   backup.last_lsn <= (is_log ? b->first_lsn : b->last_lsn);
+	return backup.fork == b->fork && backup.last_lsn <= (is_log ? b->first_lsn : b->last_lsn);
 }
 
 std::vector<size_t> ImportedBackups::NeededFrom(size_t held) const {
