@@ -276,6 +276,10 @@ struct ColumnStaging {
 	//! out of line and cold; a bounded column can never touch it.
 	idx_t grow_events = 0;
 
+	//! Spec 099 D2: the chunk is a large part of what a low memory_limit leaves the scan, so a string column's output
+	//! is measured before it is asked for, not asked for at its worst case. Set by RowStager::FinalizeChunk.
+	bool measure_output = false;
+
 	//===--------------------------------------------------------------------===//
 	// Finalize outcome (D10 counters)
 	//===--------------------------------------------------------------------===//

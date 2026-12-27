@@ -193,7 +193,8 @@ public:
 	//! Spec 099 D3: the budget StagedBytesExceed is asked about, before Configure. The bounded Var columns are counted
 	//! beside the MAX-typed ones when their chunks' worst cases together reach it -- two full nvarchar(4000) columns
 	//! pass a low limit's 8 MB, three pass 32 MB, twenty nvarchar(500) pass 8 MB (review of #772: such a chunk never
-	//! closed early, and its staging's growth was refused as if one row did not fit). 0, the default: never counted.
+	//! closed early, and its staging's growth was refused as if one row did not fit). From half of it where the limit
+	//! cut the budget: a chunk that fills half has its strings measured (FinalizeChunk). 0, the default: never counted.
 	void SetPayloadBudget(idx_t budget) {
 		payload_budget_ = budget;
 	}

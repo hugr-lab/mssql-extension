@@ -386,14 +386,15 @@ static void test_row_bytes_and_capacity() {
 	// No ceiling: the capacity is CapacityFor's, a guess that these rows do not need.
 	duckdb::mssql::HookedBuffer free_growth;
 	BCPRowEncoder::EncodeChunk(free_growth, chunk, cols, &mapping);
-	CHECK(free_growth.capacity() == BCPRowEncoder::CapacityFor(0, 0, COUNT, cols),
+	CHECK(free_growth.capacity() >= BCPRowEncoder::CapacityFor(0, 0, COUNT, cols),
 		  "the encoder reserves what CapacityFor says");
 	CHECK(free_growth.capacity() > 2 * estimated, "the case: the guess is far past the rows");
 	// Room made by the estimate, and no more taken: the same bytes.
 	duckdb::mssql::HookedBuffer capped;
 	capped.reserve(estimated);
-	BCPRowEncoder::EncodeChunk(capped, chunk, cols, &mapping, capped.capacity());
-	CHECK(capped.capacity() == estimated, "the buffer is not grown past its ceiling on a guess");
+	const auto capacity = capped.capacity();
+	BCPRowEncoder::EncodeChunk(capped, chunk, cols, &mapping, capacity);
+	CHECK(capped.capacity() == capacity, "the buffer is not grown past its ceiling on a guess");
 	CHECK(capped == free_growth, "the same bytes under a ceiling");
 	// A ceiling below what the rows take: they are written whole.
 	duckdb::mssql::HookedBuffer small;

@@ -2,7 +2,7 @@
 # description: Spec 102 PR 3: rows held for a statement spill whatever their width; the read buffers are DuckDB's memory
 # group: [integration]
 #
-# REQUIRES: SQL Server 2022+ (GENERATE_SERIES). A scan in a transaction is held whole before it is served. DuckDB's
+# A scan in a transaction is held whole before it is served. DuckDB's
 # ColumnDataCollection pins the chunk it appends to until it has 2048 rows, so 64 values of 1 MB, one chunk of it, ran
 # out of a limit of 32 MB; the held rows of an UPDATE and of RETURNING are the same collection.
 
@@ -16,9 +16,9 @@ statement ok
 ATTACH '{MSSQL_TEST_DSN}' AS spilldb (TYPE mssql);
 
 statement ok
-SELECT mssql_exec('spilldb', 'DROP TABLE IF EXISTS dbo.spill_wide; SELECT CAST(value AS int) AS id,
-	CONCAT(CAST(value AS varchar(max)), REPLICATE(CAST(''x'' AS varchar(max)), 1048576)) AS v
-	INTO dbo.spill_wide FROM GENERATE_SERIES(1, 64);
+SELECT mssql_exec('spilldb', 'DROP TABLE IF EXISTS dbo.spill_wide; SELECT id,
+	CONCAT(CAST(id AS varchar(max)), REPLICATE(CAST(''x'' AS varchar(max)), 1048576)) AS v INTO dbo.spill_wide
+	FROM (SELECT TOP (64) CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS int) AS id FROM sys.all_objects) n;
 	ALTER TABLE dbo.spill_wide ALTER COLUMN id int NOT NULL;
 	ALTER TABLE dbo.spill_wide ADD PRIMARY KEY (id)');
 
@@ -101,10 +101,10 @@ statement ok
 ROLLBACK;
 
 # An UPDATE's rows, held until their number says how they go, spill as well (they do not where DuckDB's optimizer is off:
-# the VALUES path holds them itself). 64 MB, not the reads' 32: at 46 to 50 MB the chunk's buffers do not fit beside
-# what else the statement holds.
+# the VALUES path holds them itself). At 48 MB too: a chunk of six values, its strings asked for at their worst case,
+# took 32 MB there, while 32 MB and 64 MB passed. The CTAS below failed at 40, 48 and 56 MB.
 statement ok
-SET memory_limit = '64MB';
+SET memory_limit = '48MB';
 
 statement ok
 SET mssql_dml_pushdown = false;
@@ -127,7 +127,79 @@ statement ok
 RESET mssql_dml_pushdown;
 
 statement ok
+CREATE TEMP TABLE spill_copy AS SELECT 'y' || v AS v FROM spilldb.dbo.spill_wide;
+
+statement ok
 RESET memory_limit;
+
+query II
+SELECT count(*), sum(length(v)) FROM spill_copy;
+----
+64	67109047
+
+statement ok
+DROP TABLE spill_copy;
+
+# Strings measured first hold what their worst case held: characters of one to four bytes, an unpaired surrogate (read
+# as U+FFFD), a code page's, a double-byte one's, and a column of a declared length alone, which half a cut budget holds.
+statement ok
+SELECT mssql_exec('spilldb', 'DROP TABLE IF EXISTS dbo.spill_text; SELECT id,
+	REPLICATE(CAST(N''xя€'' AS nvarchar(max)) + NCHAR(55357) + NCHAR(56832) + CASE WHEN id % 3 = 0 THEN NCHAR(55357)
+		ELSE N'''' END, id * 500) AS n,
+	REPLICATE(CAST(N''aяЖ'' COLLATE Cyrillic_General_CI_AS AS varchar(max)), id * 1000) AS c,
+	CAST(REPLICATE(CAST(N''a漢字'' COLLATE Japanese_CI_AS AS varchar(max)), id) AS varchar(8000)) AS j,
+	CAST(REPLICATE(N''bя€'', 600) AS nvarchar(2000)) AS s
+	INTO dbo.spill_text
+	FROM (SELECT TOP (200) CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS int) AS id FROM sys.all_objects) n;
+	INSERT INTO dbo.spill_text (id, s) SELECT TOP (1800) id + 1000, s FROM dbo.spill_text CROSS JOIN
+	(SELECT TOP (9) 1 AS one FROM sys.all_objects) x');
+
+statement ok
+CREATE TEMP TABLE text_sums AS SELECT id, md5(n) AS n, md5(c) AS c, md5(j) AS j, md5(s) AS s
+FROM spilldb.dbo.spill_text;
+
+query IIIIII
+SELECT count(*), count(DISTINCT n), count(DISTINCT c), count(DISTINCT j), count(DISTINCT s), min(s) = md5(repeat('bя€', 600))
+FROM text_sums;
+----
+2000	200	200	200	1	true
+
+query II
+SELECT n = md5(repeat('xя€😀', 500)), c = md5(repeat('aяЖ', 1000)) FROM text_sums WHERE id = 1;
+----
+true	true
+
+query I
+SELECT j = md5(repeat('a漢字', 2)) FROM text_sums WHERE id = 2;
+----
+true
+
+# These need twice the room of the values above, and are measured up to a limit of 134 MB.
+statement ok
+SET memory_limit = '100MB';
+
+query I
+SELECT count(*) FROM (SELECT id, md5(n) AS n, md5(c) AS c, md5(j) AS j FROM spilldb.dbo.spill_text WHERE id <= 200) l
+JOIN text_sums t ON l.id = t.id AND l.n = t.n AND l.c = t.c AND l.j = t.j;
+----
+200
+
+statement ok
+SET memory_limit = '48MB';
+
+query II
+SELECT count(*), count(*) FILTER (md5(s) = md5(repeat('bя€', 600))) FROM spilldb.dbo.spill_text;
+----
+2000	2000
+
+statement ok
+RESET memory_limit;
+
+statement ok
+DROP TABLE text_sums;
+
+statement ok
+DROP TABLE spilldb.dbo.spill_text;
 
 statement ok
 DROP TABLE spilldb.dbo.spill_wide;

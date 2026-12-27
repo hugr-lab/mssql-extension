@@ -118,9 +118,9 @@ void DecodeChunkFromStaging(const staging::ColumnStaging &st, idx_t count, const
 	const CodePageTable &page = *col.code_page;
 	const size_t capacity = OutputCapacity(payload);
 	// Spec 099 D2: past what memory_limit leaves, the values measured instead (ExactCapacity).
-	string_t output = capacity == 0
-						  ? StringVector::EmptyString(out, ExactCapacity(page, st, count, col))
-						  : EmptyStringWithin(out, capacity, [&]() { return ExactCapacity(page, st, count, col); });
+	string_t output = capacity == 0 ? StringVector::EmptyString(out, ExactCapacity(page, st, count, col))
+									: EmptyStringWithin(out, capacity, st.measure_output,
+														[&]() { return ExactCapacity(page, st, count, col); });
 	// No bit tests per row in the chunk that has no NULL (DecodeColumn's contract).
 	const uint64_t *const validity = st.null_count == 0 ? nullptr : st.validity_words.data();
 	DecodeColumn(page, st.buffer.data(), payload, st.offsets.data(), st.lengths.data(), validity, count,

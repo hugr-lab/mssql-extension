@@ -709,7 +709,10 @@ static void PrepareLoad(ClientContext &context, MSSQLCatalog &mssql_catalog, MSS
 									   bdata.source_names, &existing_columns);
 	} catch (...) {
 		// It may have dropped or created the table before it failed (a clustered index refused).
-		InvalidateTargetSchema(context, mssql_catalog, bdata);
+		try {
+			InvalidateTargetSchema(context, mssql_catalog, bdata);
+		} catch (...) {	 // the server's error is the one to report
+		}
 		throw;
 	}
 

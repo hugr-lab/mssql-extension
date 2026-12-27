@@ -262,7 +262,10 @@ optional_ptr<CatalogEntry> MSSQLSchemaEntry::CreateTable(CatalogTransaction tran
 		try {
 			mssql_catalog.ExecuteDDL(transaction.GetContext(), sql);
 		} catch (...) {
-			forget();
+			try {
+				forget();
+			} catch (...) {	 // the server's error is the one to report
+			}
 			throw;
 		}
 		forget();
