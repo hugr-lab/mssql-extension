@@ -674,11 +674,12 @@ Before part 2 no backup of such a database got this far: the walk failed first, 
 - u16 @2 its count;
 - the next block 24 + count bytes on, at a 4 KB boundary. With exactly 24 bytes left the pad is its head alone, count 0:
   shorter than another block's 28-byte header (a 2019 differential of the oracle lane, 2026-12-26, refused until then:
-  "no block of the chain where its span goes on"). A pad of 25 to 27 bytes is
-  read too, not seen; which boundary it takes with fewer than 24 left was not seen either;
+  "no block of the chain where its span goes on"). A pad of 25 to 27 bytes is read too, not seen; one shorter than 28
+  is taken for a pad only when it ends at a boundary and is zeros. Which boundary it takes with fewer than 24 left was
+  not seen either;
 - zeros, and no output.
 
-The reader knew no such kind. Seen once in each compressed full (2022, 2025).
+The reader knew no such kind. Seen once in each compressed backup of such a database, logs included (2014 - 2025).
 
 **The checkpoint files (`$HKv2/*.hkckp`).**
 - Block 0 is the file header:
@@ -882,8 +883,8 @@ no output). A count leaving it shorter than a header is no block.
 - **C++ tests.**
   - `test_backup_mtf`: a synthetic PH6S block (a directory, a file in two pieces, an empty file, a gap, the end), a
     log backup's end record alone, every refusal above, and SFIN type 7 / 9.
-  - `test_backup_container`: pad blocks before blocks and mid-chain (the chain, `FindBlock`, the stream), and one
-    too short.
+  - `test_backup_container`: pad blocks before blocks and mid-chain (the chain, `FindBlock`, the stream), ones of
+    24 to 27 bytes, and those off a boundary or not of zeros, which are no block.
 
 ## E5 -- step B's measurements (2026-12-21, SQL Server 2022 16.0, a throwaway container)
 

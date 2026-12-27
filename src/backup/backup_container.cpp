@@ -29,7 +29,8 @@ static constexpr uint8_t KIND_TDE_ENCRYPTED_COMPRESSED = 0x71;
 // 24 + 2820 bytes on, at 4 KB). Its unit byte is 0. One that starts 24 bytes before the boundary is its head alone,
 // count 0 (a 2019 differential, 2026-12-26): shorter than any other block's header.
 static constexpr uint8_t KIND_PAD = 0x20;
-static constexpr uint32_t PAD_HEAD = 24;  // the bytes of a pad block besides its u16's count
+static constexpr uint32_t PAD_BOUNDARY = 4096;	// where the block after a pad starts
+static constexpr uint32_t PAD_HEAD = 24;		// the bytes of a pad block besides its u16's count
 // E4c: where such a header keeps the wrapped DEK, and its media label.
 static constexpr size_t TDE_DEK_AT = 0x214;
 static constexpr uint64_t TDE_TAPE_AT = 0x438;
@@ -180,9 +181,15 @@ static bool ParseBlockHeader(const RandomAccess &file, const uint8_t *bytes, uin
 		if (r.U8(1) != 0 || size > file.Size() - at) {
 			return false;
 		}
-		for (size_t i = 4; size < BLOCK_HEADER && i < PAD_HEAD; i++) {
-			if (bytes[i] != 0) {
-				return false;  // so short a one is told from other bytes by its zeros
+		if (size < BLOCK_HEADER) {
+			// So short a one is told from other bytes by where it ends and by its zeros.
+			if ((at + size) % PAD_BOUNDARY != 0) {
+				return false;
+			}
+			for (size_t i = 4; i < size; i++) {
+				if (bytes[i] != 0) {
+					return false;
+				}
 			}
 		}
 		block.kind = kind;

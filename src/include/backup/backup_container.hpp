@@ -72,7 +72,7 @@ bool IsContainer(const RandomAccess &file);
 //! The container's header. An unknown version or flag combination is refused naming the word.
 ContainerHeader ReadContainerHeader(const RandomAccess &file);
 
-//! One block of the chain, as its 28-byte header describes it.
+//! One block of the chain, as its header describes it (28 bytes; a pad's 24).
 struct ChainBlock {
 	uint8_t kind = 0;		 // 0x21 compressed, 0x23 stored; encrypted (spec 087): 0x31, 0x33; TDE (E4c): 0x61, 0x71;
 							 // 0x20 a pad of no output (spec 101 part 2, E4)
