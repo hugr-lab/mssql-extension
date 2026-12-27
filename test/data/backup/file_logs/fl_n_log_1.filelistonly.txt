@@ -1,0 +1,5 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+n1|/var/opt/mssql/data/fl_new_n1.mdf|D|PRIMARY|75497472|35184372080640|1|0|0|B75CC83D-5140-48AC-8D73-40DB8788CE8E|0|0|0|4096|1|NULL|39000000376800251|47B21C34-AB84-437C-98A1-D8D8044F674C|0|1|NULL|NULL
+na1|/var/opt/mssql/data/fl_new_a1.ndf|D|fg_a|2097152|35184372080640|3|39000000012000001|0|FDA6AC0F-7140-4900-A330-A00AA136F45F|0|0|0|4096|2|NULL|39000000393600034|10617016-AEE9-4A17-B7B5-83C0302B743E|0|1|NULL|NULL
+nl|/var/opt/mssql/data/fl_new_nl.ldf|L|NULL|8388608|2199023255552|2|0|0|33478004-8574-48B2-9FD5-38C7EA65E349|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

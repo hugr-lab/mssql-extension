@@ -590,8 +590,7 @@ void PrepareLists(ClientContext &context, ChangedTablesState &state, TableWork &
 	const bool every = !state.states.same_full || ((state.new_store->Undone() || state.old_store->Undone()) &&
 												   ChangedByOpen(context, *state.states.old_catalog, *t.old_table));
 	auto may_change = [&](const PagePointer &p) {
-		PageLocation location;
-		return every || own.LocateOwn(p.file, p.page, location) ||
+		return every || own.MayDifferFromBase(p.file, p.page) ||
 			   (state.recovery &&
 				(AllocationRecovered(state.old_stage.get(), p) || AllocationRecovered(state.new_stage.get(), p)));
 	};

@@ -2296,8 +2296,7 @@ private:
 		if (!data_.states.same_full) {
 			return true;
 		}
-		PageLocation location;
-		if (older_undone_ || now_.data.catalog->pages->index.LocateOwn(p.file, p.page, location)) {
+		if (older_undone_ || now_.data.catalog->pages->index.MayDifferFromBase(p.file, p.page)) {
 			return true;
 		}
 		if (!data_.recovery) {

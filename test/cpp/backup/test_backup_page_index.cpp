@@ -544,6 +544,9 @@ int main() {
 		MtfLayout two_streams;
 		two_streams.blocks.push_back(make_block(false, 2));
 		const PageIndex twice = BuildPageIndex(f, two_streams);
+		Check(twice.PassCount() == 2 && !twice.Pass(0).Searched() && !twice.Pass(1).Searched() &&
+				  twice.Pass(0).number == twice.Pass(1).number,
+			  "an MSDA block with two data streams is one pass in two runs, mapped by its headers");
 		PageLocation at;
 		Check(ErrorOf([&]() { twice.Locate(ascending[0].file, ascending[0].page, at); }).find("two data streams") !=
 				  std::string::npos,

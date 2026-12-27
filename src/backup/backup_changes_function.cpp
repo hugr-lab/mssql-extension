@@ -603,6 +603,13 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 					start = v.number;
 				}
 			}
+			if (start == 0) {
+				// Spec 101 E13, E15: its full is a backup of some of the files, no version of the history.
+				throw InvalidInputException(
+					"%s: version %llu is read over \"%s\" and backups of other files, and that "
+					"one alone is no version to compare it with: give start_version",
+					function, (unsigned long long)end, history->backups[e.full].Name());
+			}
 		}
 		if (start > end) {
 			throw InvalidInputException("%s: start_version %llu is after end_version %llu", function,
@@ -756,6 +763,16 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 				set.paths = b.paths;
 				set.position = b.position;
 				set.last = b.set.last_lsn;
+				states.logged_sets.push_back(std::move(set));
+			}
+		}
+		// Spec 101 E15: the backups of the older state's other files, whose tail may be the first on its path.
+		for (const auto &part : older.parts) {
+			if (older.IsLog() && part.brought && !(upto <= part.Last().set.first_lsn)) {
+				TwoStates::LoggedSet set;
+				set.paths = part.Last().paths;
+				set.position = part.Last().position;
+				set.last = part.Last().set.last_lsn;
 				states.logged_sets.push_back(std::move(set));
 			}
 		}

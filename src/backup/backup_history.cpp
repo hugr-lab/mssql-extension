@@ -197,6 +197,11 @@ static void KeepOneDatabase(BackupHistory &history, std::vector<HistoryBackup> &
 	}
 }
 
+static bool SameChain(const BackupSetHeader &a, const BackupSetHeader &b) {
+	return a.recovery_fork_id.bytes == b.recovery_fork_id.bytes &&
+		   (a.family_guid.IsZero() || b.family_guid.IsZero() || a.family_guid.bytes == b.family_guid.bytes);
+}
+
 //! Spec 101 E12: what the backups of a history give each other: by a backup's set GUID, the files it leaves out that
 //! others supply, and whether they are all of them.
 class PartsFinder {
@@ -240,6 +245,62 @@ public:
 			}
 			return StateBefore(a.Last().set, b.Last().set);
 		});
+		for (size_t s = 0; s < suppliers_.size(); s++) {
+			for (const auto &f : suppliers_[s].Last().set.files) {
+				if (f.present && f.type == 'D' && !f.unique_id.IsZero()) {
+					of_file_[f.unique_id.bytes].push_back(s);
+				}
+			}
+		}
+		// Newest last; of those that end together the first above, last.
+		for (auto &f : of_file_) {
+			std::stable_sort(f.second.begin(), f.second.end(), [this](size_t a, size_t b) {
+				const Lsn &x = suppliers_[a].Last().set.last_lsn, &y = suppliers_[b].Last().set.last_lsn;
+				return LsnLess(x, y) || (!LsnLess(y, x) && a > b);
+			});
+		}
+	}
+
+	//! Spec 101 E15: `parts` and, for each file `base` leaves out that none of them gives, the newest backup of it that
+	//! ends by `end` -- a record of `log`'s fork -- among them, `brought`. The files left, `base`'s.
+	std::vector<const DatabaseFile *> Bring(const BackupSetHeader &base, const BackupSetHeader &log, const Lsn &end,
+											std::vector<HistoryPart> &parts) const {
+		std::map<size_t, HistoryPart> found;  // by supplier
+		std::vector<const DatabaseFile *> left;
+		for (const DatabaseFile *file : base.AbsentDataFiles()) {
+			if (std::any_of(parts.begin(), parts.end(), [&](const HistoryPart &p) {
+					return std::find(p.files.begin(), p.files.end(), file->file_id) != p.files.end();
+				})) {
+				continue;
+			}
+			size_t best = suppliers_.size();
+			const auto of = of_file_.find(file->unique_id.bytes);
+			if (of != of_file_.end()) {
+				auto it = std::upper_bound(of->second.begin(), of->second.end(), end, [this](const Lsn &at, size_t s) {
+					return LsnLess(at, suppliers_[s].Last().set.last_lsn);
+				});
+				while (it != of->second.begin() && best == suppliers_.size()) {
+					--it;
+					if (SameChain(suppliers_[*it].Last().set, log) && suppliers_[*it].Has(*file, false)) {
+						best = *it;
+					}
+				}
+			}
+			if (best == suppliers_.size()) {
+				left.push_back(file);
+				continue;
+			}
+			auto &part = found[best];
+			part.full = suppliers_[best].full;
+			part.diff = suppliers_[best].diff;
+			part.brought = true;
+			part.files.push_back(file->file_id);
+		}
+		for (auto &p : found) {
+			std::sort(p.second.files.begin(), p.second.files.end());
+			parts.push_back(std::move(p.second));
+		}
+		return left;
 	}
 
 	//! The parts `set` is read with; `whole`: they are every file it leaves out.
@@ -249,8 +310,8 @@ public:
 		if (set.kind != BackupKind::Log) {
 			for (const DatabaseFile *file : set.AbsentDataFiles()) {
 				size_t s = 0;
-				while (s < suppliers_.size() &&
-					   !(suppliers_[s].Has(*file) && SharePast(suppliers_[s].Last().set, set, file->read_only_lsn))) {
+				while (s < suppliers_.size() && !(suppliers_[s].Has(*file, true) &&
+												  SharePast(suppliers_[s].Last().set, set, file->read_only_lsn))) {
 					s++;
 				}
 				if (s == suppliers_.size()) {
@@ -277,7 +338,7 @@ public:
 		return std::any_of(absent.begin(), absent.end(), [&](const DatabaseFile *file) {
 			bool other = false;
 			for (const auto &s : suppliers_) {
-				if (s.Has(*file)) {
+				if (s.Has(*file, true)) {
 					if (SharePast(s.Last().set, set, file->read_only_lsn)) {
 						return false;
 					}
@@ -324,20 +385,21 @@ private:
 		const HistoryBackup &Last() const {
 			return diff ? *diff : *full;
 		}
-		//! Whether it carries `file` as it is in every backup taken since its filegroup was made read-only.
-		bool Has(const DatabaseFile &file) const {
-			if (file.read_only_lsn.IsZero() || file.unique_id.IsZero() || !Carries(Last(), file, true)) {
+		//! Whether it carries `file` -- `read_only`: as it is in every backup taken since its filegroup was made so.
+		bool Has(const DatabaseFile &file, bool read_only) const {
+			if ((read_only && file.read_only_lsn.IsZero()) || file.unique_id.IsZero() ||
+				!Carries(Last(), file, read_only)) {
 				return false;
 			}
 			// A differential's file only over the backup its changes are since: a filegroup backup between the two, not
 			// copy-only, is that one's base from then on, and the pages it holds are not in the differential. Nor when
-			// another of its files has another base: such a set is not read yet (spec 101 3c).
-			return !diff || (Carries(*full, file, false) &&
-							 std::all_of(diff->set.files.begin(), diff->set.files.end(), [&](const DatabaseFile &f) {
-								 return f.type != 'D' || !f.present || f.marked_removed ||
-										(f.file_id != file.file_id && f.differential_base_guid.IsZero()) ||
-										f.differential_base_guid.bytes == full->set.backup_set_guid.bytes;
-							 }));
+			// another of its files has another base: such a set supplies none (spec 101 E13). One with no base was
+			// added since and is carried whole, in a filegroup's differential too (measured on 2017 to 2025).
+			return !diff || std::all_of(diff->set.files.begin(), diff->set.files.end(), [&](const DatabaseFile &f) {
+				return f.type != 'D' || !f.present || f.marked_removed || f.differential_base_guid.IsZero() ||
+					   (f.differential_base_guid.bytes == full->set.backup_set_guid.bytes &&
+						(f.file_id != file.file_id || Carries(*full, file, false)));
+			});
 		}
 		static bool Carries(const HistoryBackup &b, const DatabaseFile &file, bool read_only) {
 			return std::any_of(b.set.files.begin(), b.set.files.end(), [&](const DatabaseFile &f) {
@@ -348,6 +410,7 @@ private:
 		}
 	};
 	std::vector<Supplier> suppliers_;
+	std::map<SetGuid, std::vector<size_t>> of_file_;  // by a data file's unique id: those that carry it, by LastLSN
 };
 
 //! Spec 101 E11: a backup that leaves data files out is a state only before the first full backup of the database: past
@@ -378,6 +441,67 @@ static void LeavePartialsOut(BackupHistory &history, const PartsFinder &finder, 
 	history.backups = std::move(kept);
 }
 
+//! Spec 101 E13: the bases of a differential whose files have different ones into `v`: the primary data file's is its
+//! full, each other a part of the files it is the base of. "" or why it is not read. A base that is no state of its own
+//! (in `aside`) comes into `history.backups` when it is the full.
+static std::string TakeFileBases(BackupHistory &history, const std::vector<HistoryBackup> &aside, HistoryVersion &v) {
+	std::map<SetGuid, std::vector<const DatabaseFile *>> by_base;
+	SetGuid primary{};
+	const BackupSetHeader set = history.backups[v.diff].set;
+	for (const auto &f : set.files) {
+		if (f.type == 'L' || !f.present || f.marked_removed || f.differential_base_guid.IsZero()) {
+			continue;  // with no base, a file added since the last of them: the differential carries it whole
+		}
+		by_base[f.differential_base_guid.bytes].push_back(&f);
+		if (f.type == 'D' && f.file_id == 1) {
+			primary = f.differential_base_guid.bytes;
+		}
+	}
+	if (!by_base.count(primary)) {
+		return "a differential whose files have different bases, and its primary data file none";
+	}
+	for (const auto &base : by_base) {
+		std::shared_ptr<const HistoryBackup> found;
+		size_t at = HistoryVersion::NONE;
+		for (size_t i = 0; i < history.backups.size(); i++) {
+			if (history.backups[i].set.backup_set_guid.bytes == base.first) {
+				at = i;
+			}
+		}
+		if (at != HistoryVersion::NONE) {
+			found = std::make_shared<const HistoryBackup>(history.backups[at]);
+		}
+		for (size_t i = 0; i < aside.size() && !found; i++) {
+			if (aside[i].set.backup_set_guid.bytes == base.first) {
+				found = std::make_shared<const HistoryBackup>(aside[i]);
+			}
+		}
+		if (!found || found->set.kind != BackupKind::Full) {
+			return "a differential whose files have different bases: that of data file " +
+				   base.second.front()->logical_name + " (backup set " +
+				   base.second.front()->differential_base_guid.ToString() + ") is not among the files";
+		}
+		if (base.first == primary) {
+			if (at == HistoryVersion::NONE) {
+				at = history.backups.size();
+				history.backups.push_back(*found);
+			}
+			v.full = at;
+			continue;
+		}
+		HistoryPart part;
+		part.full = std::move(found);
+		for (const auto *f : base.second) {
+			part.files.push_back(f->file_id);
+		}
+		std::sort(part.files.begin(), part.files.end());
+		v.parts.push_back(std::move(part));
+	}
+	std::sort(v.parts.begin(), v.parts.end(),
+			  [](const HistoryPart &a, const HistoryPart &b) { return a.files.front() < b.files.front(); });
+	return std::string();
+}
+
 //! Each full is a state; a differential is one over its base, when the base is among the files.
 static void AddVersions(BackupHistory &history, const PartsFinder &finder, const std::vector<HistoryBackup> &aside) {
 	bool whole = false;
@@ -391,15 +515,22 @@ static void AddVersions(BackupHistory &history, const PartsFinder &finder, const
 			history.versions.push_back(v);
 		}
 	}
-	for (size_t i = 0; i < history.backups.size(); i++) {
-		const auto &set = history.backups[i].set;
+	const size_t states = history.backups.size();  // TakeFileBases adds bases, no states of their own
+	for (size_t i = 0; i < states; i++) {
+		const BackupSetHeader set = history.backups[i].set;
 		if (set.kind != BackupKind::Differential) {
 			continue;
 		}
 		if (set.differential_base_guid.IsZero()) {
-			history.skipped.push_back({history.backups[i].Name(),
-									   "a differential whose files have different bases (a file or filegroup backup, "
-									   "not copy-only, was taken since the full): it is not read yet"});
+			HistoryVersion v;
+			v.diff = i;
+			v.parts = finder.Of(set, whole);
+			const std::string why = TakeFileBases(history, aside, v);
+			if (why.empty()) {
+				history.versions.push_back(std::move(v));
+			} else {
+				history.skipped.push_back({history.backups[i].Name(), why});
+			}
 			continue;
 		}
 		auto base = fulls.find(set.differential_base_guid.bytes);
@@ -422,9 +553,13 @@ static void AddVersions(BackupHistory &history, const PartsFinder &finder, const
 }
 
 //! Spec 101 E12: the backups that are no version: named, unless a version reads files from them.
-static void SkipUnused(BackupHistory &history, const PartsFinder &finder, const std::vector<HistoryBackup> &aside) {
+static void SkipUnused(BackupHistory &history, const PartsFinder &finder) {
 	std::set<SetGuid> used;
 	for (const auto &v : history.versions) {
+		used.insert(history.backups[v.full].set.backup_set_guid.bytes);
+		if (v.IsDifferential()) {
+			used.insert(history.backups[v.diff].set.backup_set_guid.bytes);
+		}
 		for (const auto &p : v.parts) {
 			used.insert(p.full->set.backup_set_guid.bytes);
 			if (p.diff) {
@@ -432,8 +567,11 @@ static void SkipUnused(BackupHistory &history, const PartsFinder &finder, const 
 			}
 		}
 	}
-	for (const auto &b : aside) {
-		if (!used.count(b.set.backup_set_guid.bytes)) {
+	for (const auto &b : history.aside) {
+		const std::string name = b.Name();
+		const bool named = std::any_of(history.skipped.begin(), history.skipped.end(),
+									   [&](const HistorySkipped &s) { return s.files_of_version && s.path == name; });
+		if (!used.count(b.set.backup_set_guid.bytes) && !named) {
 			std::string why = b.set.NoCatalog();
 			if (why.empty()) {
 				why = b.set.NotWholeDatabase();
@@ -448,44 +586,209 @@ static void SkipUnused(BackupHistory &history, const PartsFinder &finder, const 
 	}
 }
 
-//! Spec 090 D12: each log backup a version when a base reaches it. Its base is the full or differential state
-//! with the highest LastLSN at or before its own, of its recovery fork and family; its path runs back from it by
-//! continuity -- the regular log backup that ends where the step after it begins -- until one begins at or
-//! before the base's LastLSN. A nearer base reaches whatever a farther one does, so a hole between the nearest
-//! and it leaves it out. A copy-only log backup is a version of its own and on no other's path; one across a
-//! recovery fork point (a restore) is left out until a path across a restore is measured (spec 090 C4).
-static void AddLogVersions(BackupHistory &history) {
-	using ForkLsn = std::pair<SetGuid, LsnKey>;
-	// The steps: regular log backups by fork and LastLSN. One that holds no record (FirstLSN not below its
-	// LastLSN) is none: a walk through it would not move.
-	std::map<ForkLsn, size_t> ending;
-	for (size_t i = 0; i < history.backups.size(); i++) {
-		const auto &set = history.backups[i].set;
-		if (set.kind == BackupKind::Log && !set.is_copy_only && !set.HasForkPoint() &&
-			LsnLess(set.first_lsn, set.last_lsn)) {
-			ending.emplace(ForkLsn(set.recovery_fork_id.bytes, KeyOf(set.last_lsn)), i);
+//! The regular log backups by recovery fork and LastLSN, those a path may go through. One that holds no record
+//! (FirstLSN not below its LastLSN) is none: a walk through it would not move.
+class LogPaths {
+public:
+	explicit LogPaths(const BackupHistory &history) : history_(history) {
+		for (size_t i = 0; i < history.backups.size(); i++) {
+			const auto &set = history.backups[i].set;
+			if (set.kind == BackupKind::Log && !set.is_copy_only && !set.HasForkPoint() &&
+				LsnLess(set.first_lsn, set.last_lsn)) {
+				ending_.emplace(ForkLsn(set.recovery_fork_id.bytes, KeyOf(set.last_lsn)), i);
+			}
 		}
 	}
-	const size_t states = history.versions.size();	// the full and differential states
-	for (size_t i = 0; i < history.backups.size(); i++) {
-		const auto &set = history.backups[i].set;
+	//! The path to log backup `last` from its first log backup that begins at or before `from`, by continuity: each the
+	//! one that ends where the next begins. False at a hole, `path` then from the log backup before which it is.
+	bool To(size_t last, const Lsn &from, std::vector<size_t> &path) const {
+		const auto &fork = history_.backups[last].set.recovery_fork_id.bytes;
+		std::deque<size_t> steps{last};
+		bool whole = true;
+		while (LsnLess(from, history_.backups[steps.front()].set.first_lsn)) {
+			auto previous = ending_.find(ForkLsn(fork, KeyOf(history_.backups[steps.front()].set.first_lsn)));
+			if (previous == ending_.end()) {
+				whole = false;
+				break;
+			}
+			steps.push_front(previous->second);
+		}
+		path.assign(steps.begin(), steps.end());
+		return whole;
+	}
+
+private:
+	using ForkLsn = std::pair<SetGuid, LsnKey>;
+	const BackupHistory &history_;
+	std::map<ForkLsn, size_t> ending_;
+};
+
+//! Spec 101 E15: the files the base of `v` -- a log version, or a point in one, its state at `end` -- leaves out, from
+//! the newest backups of them its log backups can bring to `end`; its path from the one of all these that ends first.
+//! RESTORE's rule: the log backups from the one that holds a file's backup's LastLSN on, though a later backup's tail
+//! hold the same records: a bulk-logged one's extents are in it alone. The records before are read from one tail, the
+//! one that starts first (OpenedBackup::TailSource). True when every file is there: one no backup has is when the
+//! path's first log backup does not list it, for the path then holds all that was ever written to it (E16). Not one of
+//! PRIMARY: the catalog is read from the copies first, and the primary file's point into it. `lost`: the parts no path
+//! leads from, each with its path's first log backup, the one after the hole.
+static bool BringParts(const BackupHistory &history, const PartsFinder &finder, const LogPaths &paths,
+					   HistoryVersion &v, const Lsn &end, std::vector<std::pair<HistoryPart, size_t>> *lost = nullptr) {
+	const BackupSetHeader &base = history.backups[v.IsDifferential() ? v.diff : v.full].set;
+	if (base.AbsentDataFiles().empty()) {
+		return true;
+	}
+	const auto left = finder.Bring(base, history.backups[v.logs.back()].set, end, v.parts);
+	bool whole = true;
+	const auto all_there = [&]() {
+		const auto &listed = history.backups[v.logs.front()].set.files;
+		return whole && std::all_of(left.begin(), left.end(), [&](const DatabaseFile *file) {
+				   return file->filegroup_id != 1 && !file->unique_id.IsZero() &&
+						  std::none_of(listed.begin(), listed.end(), [&](const DatabaseFile &f) {
+							  return f.unique_id.bytes == file->unique_id.bytes;
+						  });
+			   });
+	};
+	for (;;) {
+		const HistoryPart *first = nullptr;
+		for (const auto &p : v.parts) {
+			if (p.brought && LsnLess(p.Last().set.last_lsn, (first ? first->Last().set : base).last_lsn)) {
+				first = &p;
+			}
+		}
+		if (!first) {
+			return all_there();	 // the base ends first: its path
+		}
+		std::vector<size_t> path;
+		if (paths.To(v.logs.back(), first->Last().set.last_lsn, path)) {
+			v.logs = std::move(path);
+			return all_there();
+		}
+		// Its files stay left out: the others are read all the same. An older backup of them has the same hole.
+		if (lost) {
+			lost->emplace_back(*first, path.front());
+		}
+		v.parts.erase(v.parts.begin() + (first - v.parts.data()));
+		whole = false;
+	}
+}
+
+//! Why the data files of `part` are left out of the version at the end of log backup `path`: `after`, the log backup
+//! after the hole.
+static std::string LostFiles(const BackupHistory &history, const HistoryPart &part, size_t after,
+							 const std::string &path) {
+	std::string names;
+	for (const auto &f : part.Last().set.files) {
+		if (f.type == 'D' && std::find(part.files.begin(), part.files.end(), f.file_id) != part.files.end()) {
+			names += (names.empty() ? "" : ", ") + f.logical_name;
+		}
+	}
+	const auto &next = history.backups[after];
+	return "data files " + names + " are left out of the version at the end of \"" + path +
+		   "\" and of any after it over the same log backups: no log backup among the files ends at LSN " +
+		   next.set.first_lsn.ToDecimal() + ", where \"" + next.Name() + "\" begins";
+}
+
+//! Spec 101 E15: a version at the end of log backup `log` over backups of files alone, for one no state reaches: the
+//! newest of the primary data file among `history.aside`, the other files from theirs. That base comes into
+//! `history.backups`, no state of its own.
+static bool AddFromFiles(BackupHistory &history, const PartsFinder &finder, const LogPaths &paths,
+						 const std::map<SetGuid, std::shared_ptr<const HistoryBackup>> &fulls, size_t log) {
+	const BackupSetHeader set = history.backups[log].set;
+	const HistoryBackup *newest = nullptr, *newest_full = nullptr;
+	for (const auto &b : history.aside) {
+		if (!b.set.NoCatalog().empty() || !SameChain(b.set, set) || LsnLess(set.last_lsn, b.set.last_lsn) ||
+			(newest && !LsnLess(newest->set.last_lsn, b.set.last_lsn))) {
+			continue;
+		}
+		const HistoryBackup *full = &b;
+		if (b.set.kind == BackupKind::Differential) {
+			const auto base = fulls.find(b.set.differential_base_guid.bytes);
+			if (base == fulls.end()) {
+				continue;
+			}
+			full = base->second.get();
+		}
+		newest = &b;
+		newest_full = full;
+	}
+	if (!newest) {
+		return false;
+	}
+	auto place = [&](const HistoryBackup &b) {
+		for (size_t i = 0; i < history.backups.size(); i++) {
+			if (history.backups[i].set.backup_set_guid.bytes == b.set.backup_set_guid.bytes) {
+				return i;
+			}
+		}
+		const HistoryBackup copy = b;
+		history.backups.push_back(copy);
+		return history.backups.size() - 1;
+	};
+	const size_t known = history.backups.size();
+	HistoryVersion v;
+	const bool differential = newest->set.kind == BackupKind::Differential;
+	const HistoryBackup last = *newest;
+	v.full = place(*newest_full);
+	if (differential) {
+		v.diff = place(last);
+	}
+	bool whole = false;
+	v.parts = finder.Of(last.set, whole);
+	if (!paths.To(log, last.set.last_lsn, v.logs) || !BringParts(history, finder, paths, v, set.last_lsn)) {
+		history.backups.resize(known);
+		return false;
+	}
+	history.versions.push_back(std::move(v));
+	return true;
+}
+
+//! Spec 090 D12: each log backup a version when a base reaches it. Its base is the full or differential state
+//! with the highest LastLSN at or before its own, of its recovery fork and family; its path runs back from it by
+//! continuity (LogPaths) until one begins at or before the base's LastLSN. A nearer base reaches whatever a farther one
+//! does, so a hole between the nearest and it leaves it out -- unless backups of files alone reach it (AddFromFiles). A
+//! copy-only log backup is a version of its own and on no other's path; one across a recovery fork point (a restore) is
+//! left out until a path across a restore is measured (spec 090 C4).
+static void AddLogVersions(BackupHistory &history, const PartsFinder &finder) {
+	const LogPaths paths(history);
+	const size_t states = history.versions.size();					// the full and differential states
+	const size_t backups = history.backups.size();					// AddFromFiles adds bases
+	std::map<SetGuid, std::shared_ptr<const HistoryBackup>> fulls;	// the bases of `aside`'s differentials, by their id
+	for (const auto &b : history.aside) {
+		if (b.set.kind == BackupKind::Differential) {
+			fulls[b.set.differential_base_guid.bytes];
+		}
+	}
+	for (const auto *list : {&history.backups, &history.aside}) {
+		for (const auto &b : *list) {
+			const auto wanted = fulls.find(b.set.backup_set_guid.bytes);
+			if (b.set.kind == BackupKind::Full && wanted != fulls.end()) {
+				wanted->second = std::make_shared<const HistoryBackup>(b);
+			}
+		}
+	}
+	for (auto it = fulls.begin(); it != fulls.end();) {
+		it = it->second ? std::next(it) : fulls.erase(it);
+	}
+	// Those that are no version, each named unless a version's path goes through it.
+	std::vector<std::pair<size_t, HistorySkipped>> left;
+	std::vector<HistorySkipped> gaps;
+	std::set<std::pair<SetGuid, size_t>> told;	// `gaps`': the backup, the log backup after the hole
+	for (size_t i = 0; i < backups; i++) {
+		const BackupSetHeader set = history.backups[i].set;
 		const std::string path = history.backups[i].Name();
 		if (set.kind != BackupKind::Log) {
 			continue;
 		}
 		if (set.HasForkPoint()) {
-			history.skipped.push_back({path, "a log backup across the recovery fork point at LSN " +
-												 set.fork_point_lsn.ToDecimal() +
-												 " (a restore): a state across a restore is not read yet"});
+			left.emplace_back(i, HistorySkipped{path, "a log backup across the recovery fork point at LSN " +
+														  set.fork_point_lsn.ToDecimal() +
+														  " (a restore): a state across a restore is not read yet"});
 			continue;
 		}
 		size_t base = HistoryVersion::NONE;
 		for (size_t v = 0; v < states; v++) {
 			const auto &b = history.Last(history.versions[v]).set;
-			const bool same_family =
-				b.family_guid.IsZero() || set.family_guid.IsZero() || b.family_guid.bytes == set.family_guid.bytes;
-			if (!same_family || b.recovery_fork_id.bytes != set.recovery_fork_id.bytes ||
-				LsnLess(set.last_lsn, b.last_lsn)) {
+			if (!SameChain(b, set) || LsnLess(set.last_lsn, b.last_lsn)) {
 				continue;
 			}
 			if (base == HistoryVersion::NONE ||
@@ -494,37 +797,61 @@ static void AddLogVersions(BackupHistory &history) {
 			}
 		}
 		if (base == HistoryVersion::NONE) {
-			history.skipped.push_back({path,
-									   "a log backup no full or differential backup among the files reaches: "
-									   "none of its recovery fork ends at or before its LastLSN " +
-										   set.last_lsn.ToDecimal()});
-			continue;
-		}
-		const Lsn from = history.Last(history.versions[base]).set.last_lsn;
-		std::deque<size_t> steps{i};
-		bool hole = false;
-		while (LsnLess(from, history.backups[steps.front()].set.first_lsn)) {
-			const Lsn &begins = history.backups[steps.front()].set.first_lsn;
-			auto previous = ending.find(ForkLsn(set.recovery_fork_id.bytes, KeyOf(begins)));
-			if (previous == ending.end()) {
-				history.skipped.push_back(
-					{path, "a log backup past a hole: no log backup among the files ends at LSN " + begins.ToDecimal() +
-							   ", where \"" + history.backups[steps.front()].Name() +
-							   "\" begins, and no full or differential backup lies between them"});
-				hole = true;
-				break;
+			if (!AddFromFiles(history, finder, paths, fulls, i)) {
+				left.emplace_back(i,
+								  HistorySkipped{path,
+												 "a log backup no full or differential backup among the files reaches: "
+												 "none of its recovery fork ends at or before its LastLSN " +
+													 set.last_lsn.ToDecimal()});
 			}
-			steps.push_front(previous->second);
-		}
-		if (hole) {
 			continue;
 		}
 		HistoryVersion v;
 		v.full = history.versions[base].full;
 		v.diff = history.versions[base].diff;
 		v.parts = history.versions[base].parts;
-		v.logs.assign(steps.begin(), steps.end());
+		if (!paths.To(i, history.Last(history.versions[base]).set.last_lsn, v.logs)) {
+			if (!AddFromFiles(history, finder, paths, fulls, i)) {
+				const auto &after = history.backups[v.logs.front()];
+				left.emplace_back(
+					i, HistorySkipped{path, "a log backup past a hole: no log backup among the files ends at LSN " +
+												after.set.first_lsn.ToDecimal() + ", where \"" + after.Name() +
+												"\" begins, and no full or differential backup lies between them"});
+			}
+			continue;
+		}
+		std::vector<std::pair<HistoryPart, size_t>> lost;
+		BringParts(history, finder, paths, v, set.last_lsn, &lost);
+		for (const auto &l : lost) {
+			// Once a backup and hole, at the first version.
+			if (told.emplace(l.first.Last().set.backup_set_guid.bytes, l.second).second) {
+				gaps.push_back({l.first.Last().Name(), LostFiles(history, l.first, l.second, path), true});
+			}
+		}
 		history.versions.push_back(std::move(v));
+	}
+	history.skipped.insert(history.skipped.end(), gaps.begin(), gaps.end());
+	std::set<size_t> used;
+	for (const auto &v : history.versions) {
+		used.insert(v.logs.begin(), v.logs.end());
+	}
+	for (auto &skipped : left) {
+		if (!used.count(skipped.first)) {
+			history.skipped.push_back(std::move(skipped.second));
+		}
+	}
+	if (history.backups.size() > backups) {
+		// Every other backup of the primary data file too: a point in time may lie between two of them (PointAt).
+		std::set<SetGuid> known;
+		for (const auto &b : history.backups) {
+			known.insert(b.set.backup_set_guid.bytes);
+		}
+		for (const auto &b : history.aside) {
+			if (b.set.kind == BackupKind::Full && b.set.NoCatalog().empty() &&
+				known.insert(b.set.backup_set_guid.bytes).second) {
+				history.backups.push_back(b);
+			}
+		}
 	}
 }
 
@@ -552,13 +879,12 @@ BackupHistory BuildHistory(std::vector<HistoryFamily> families, const BackupHist
 	BackupHistory history;
 	history.families = families;
 	const std::string first_path = families.empty() ? std::string() : families.front().path;
-	std::vector<HistoryBackup> aside;  // no states of their own
+	auto &aside = history.aside;
 	AddBackups(families, history, aside);
 	KeepOneDatabase(history, aside, previous);
 	const PartsFinder finder(history.backups, aside);
 	LeavePartialsOut(history, finder, aside);
 	AddVersions(history, finder, aside);
-	SkipUnused(history, finder, aside);
 	if (history.versions.empty()) {
 		// The database named when the history has one and backups of another were left out (a refresh).
 		const bool others = std::any_of(history.skipped.begin(), history.skipped.end(), [](const HistorySkipped &s) {
@@ -568,7 +894,8 @@ BackupHistory BuildHistory(std::vector<HistoryFamily> families, const BackupHist
 						   (others && !history.database_name.empty() ? " of " + history.database_name : "") +
 						   " among them, so no state of the database to read");
 	}
-	AddLogVersions(history);
+	AddLogVersions(history, finder);
+	SkipUnused(history, finder);
 	OrderVersions(history);
 	return history;
 }
@@ -585,11 +912,6 @@ static int64_t Seconds(const MtfDate &d) {
 //! it.
 static bool MayReach(const BackupSetHeader &set, const MtfDate &when) {
 	return set.backup_finish_date.IsZero() || Seconds(set.backup_finish_date) + 3600 >= Seconds(when);
-}
-
-static bool SameChain(const BackupSetHeader &a, const BackupSetHeader &b) {
-	return a.recovery_fork_id.bytes == b.recovery_fork_id.bytes &&
-		   (a.family_guid.IsZero() || b.family_guid.IsZero() || a.family_guid.bytes == b.family_guid.bytes);
 }
 
 //! The log backup that continues a path of `chain` ending at `from`: the regular one, else the copy-only one that ends
@@ -650,19 +972,60 @@ HistoryPoint PointAt(const BackupHistory &history, const MtfDate &when, const Fi
 	if (before) {
 		bases.insert(bases.begin(), before);
 	}
-	// Whether the log backups from `base` on lead to the state, into `point`.
-	auto reach = [&](const HistoryVersion &base) {
+	// Spec 101 E15: past a hole, the backups of the primary data file that are no states themselves (AddLogVersions):
+	// asked last, the newest first.
+	std::vector<HistoryVersion> of_files;
+	if (!history.aside.empty()) {
+		std::set<SetGuid> states;
+		for (const auto &v : history.versions) {
+			if (!v.IsLog()) {
+				states.insert(history.Last(v).set.backup_set_guid.bytes);
+			}
+		}
+		const PartsFinder finder(history.backups, history.aside);
+		for (size_t i = 0; i < history.backups.size(); i++) {
+			const auto &set = history.backups[i].set;
+			if (set.kind == BackupKind::Log || states.count(set.backup_set_guid.bytes) || !SameChain(chain, set) ||
+				set.backup_finish_date.IsZero() || CompareDates(set.backup_finish_date, when) > 0) {
+				continue;
+			}
+			HistoryVersion base;
+			base.full = i;
+			if (set.kind == BackupKind::Differential) {
+				base.diff = i;
+				base.full = HistoryVersion::NONE;
+				for (size_t f = 0; f < history.backups.size(); f++) {
+					if (history.backups[f].set.kind == BackupKind::Full &&
+						history.backups[f].set.backup_set_guid.bytes == set.differential_base_guid.bytes) {
+						base.full = f;
+					}
+				}
+				if (base.full == HistoryVersion::NONE) {
+					continue;
+				}
+			}
+			bool whole = false;
+			base.parts = finder.Of(set, whole);
+			of_files.push_back(std::move(base));
+		}
+	}
+	std::stable_sort(of_files.begin(), of_files.end(),
+					 [&](const HistoryVersion &a, const HistoryVersion &b) { return LsnLess(last(&b), last(&a)); });
+	std::unique_ptr<const PartsFinder> finder;	// made once, where a base leaves files out
+	std::unique_ptr<const LogPaths> paths;
+	// Whether the log backups from `base` on lead to the state, into `point`. `state`: it is one itself.
+	auto reach = [&](const HistoryVersion &base, bool state) {
 		HistoryVersion path;
 		path.full = base.full;
 		path.diff = base.diff;
 		path.parts = base.parts;
 		path.number = by.number;
 		Lsn from = history.Last(base).set.last_lsn;
-		const HistoryVersion *reached = &base;
+		const HistoryVersion *reached = state ? &base : nullptr;
 		for (;;) {
 			const size_t log = NextLog(history, chain, from, path.logs.empty());
 			const HistoryVersion *whole = log == HistoryVersion::NONE ? nullptr : VersionOfLog(history, log);
-			if (!whole) {
+			if (log == HistoryVersion::NONE || (state && !whole)) {
 				return false;
 			}
 			const auto &backup = history.backups[log];
@@ -672,6 +1035,9 @@ HistoryPoint PointAt(const BackupHistory &history, const MtfDate &when, const Fi
 			const bool unsure = &base != before && path.logs.empty();
 			if (MayReach(backup.set, when) && find(backup, unsure ? Lsn() : from, stop)) {
 				if (!LsnLess(from, stop)) {
+					if (!reached) {
+						return false;
+					}
 					point.state = *reached;
 					if (LsnLess(stop, from)) {
 						point.inexact =
@@ -680,10 +1046,16 @@ HistoryPoint PointAt(const BackupHistory &history, const MtfDate &when, const Fi
 					return true;
 				}
 				if (!LsnLess(stop, backup.set.last_lsn)) {
+					if (!whole) {
+						return false;
+					}
 					point.state = *whole;
 					return true;
 				}
 				if (backup.set.has_bulk_logged_data) {
+					if (!reached || !whole) {
+						return false;
+					}
 					throw FormatError("the log backup \"" + backup.Name() +
 									  "\" holds bulk-logged changes, so no point in time inside it is read (as RESTORE "
 									  "refuses a STOPAT in it): the nearest are version " +
@@ -694,6 +1066,15 @@ HistoryPoint PointAt(const BackupHistory &history, const MtfDate &when, const Fi
 				}
 				path.logs.push_back(log);
 				path.stop = stop;
+				if (!history.Last(base).set.AbsentDataFiles().empty()) {
+					if (!paths) {
+						finder.reset(new PartsFinder(history.backups, history.aside));
+						paths.reset(new LogPaths(history));
+					}
+					if (!BringParts(history, *finder, *paths, path, stop) && !state) {
+						return false;
+					}
+				}
 				point.state = std::move(path);
 				return true;
 			}
@@ -701,6 +1082,9 @@ HistoryPoint PointAt(const BackupHistory &history, const MtfDate &when, const Fi
 			reached = whole;
 			from = backup.set.last_lsn;
 			if (CompareDates(backup.set.backup_finish_date, when) > 0) {
+				if (!whole) {
+					return false;
+				}
 				point.state = *whole;  // nothing it holds is past the time, and it finished after it
 				return true;
 			}
@@ -710,7 +1094,12 @@ HistoryPoint PointAt(const BackupHistory &history, const MtfDate &when, const Fi
 		}
 	};
 	for (const auto *base : bases) {
-		if (reach(*base)) {
+		if (reach(*base, true)) {
+			return point;
+		}
+	}
+	for (const auto &base : of_files) {
+		if (reach(base, false)) {
 			return point;
 		}
 	}
@@ -748,9 +1137,41 @@ bool CarryPoint(const BackupHistory &before, const HistoryVersion &point, const 
 		out.logs.push_back(to);
 	}
 	// Its files from other backups: as the base it starts from has them in `after`.
+	bool based = false;
 	for (const auto &v : after.versions) {
 		if (!v.IsLog() && v.full == out.full && v.diff == out.diff) {
 			out.parts = v.parts;
+			based = true;
+		}
+	}
+	const auto brought = [](const HistoryPart &p) { return p.brought; };
+	if (!based && std::none_of(point.parts.begin(), point.parts.end(), brought)) {
+		return false;  // a base of one of its files is gone (E13)
+	}
+	const auto &base = after.backups[out.IsDifferential() ? out.diff : out.full].set;
+	if (!base.AbsentDataFiles().empty()) {
+		// Spec 101 E15: over the files' backups there are now, the path from the oldest of them; none of its files
+		// gone.
+		const PartsFinder finder(after.backups, after.aside);
+		const LogPaths paths(after);
+		bool whole = false;
+		if (!based) {
+			out.parts = finder.Of(base, whole);
+		}
+		if (!paths.To(out.logs.back(), base.last_lsn, out.logs)) {
+			return false;
+		}
+		BringParts(after, finder, paths, out, out.stop);
+		const auto files = [](const HistoryVersion &v) {
+			std::set<uint32_t> ids;
+			for (const auto &p : v.parts) {
+				ids.insert(p.files.begin(), p.files.end());
+			}
+			return ids;
+		};
+		const std::set<uint32_t> now = files(out), had = files(point);
+		if (!std::includes(now.begin(), now.end(), had.begin(), had.end())) {
+			return false;
 		}
 	}
 	// The version it was numbered by, wherever it is now; one gone leaves the point's own log backup's.

@@ -837,10 +837,16 @@ public:
 			auto o = state_.owner.find(u.first);
 			const bool retaken = (o != state_.owner.end() && o->second != u.second) || state_.rowless.count(u.first);
 			if (live && !retaken && !state_.pages.count(u.first) && !handled_keys_.count(u.first)) {
-				Fail(u.second,
-					 "page " +
-						 PagePointer{static_cast<uint32_t>(u.first), static_cast<uint16_t>(u.first >> 32)}.ToString() +
-						 " changed by the tail with no copy to redo it over");
+				const PagePointer at{static_cast<uint32_t>(u.first), static_cast<uint16_t>(u.first >> 32)};
+				std::string why;
+				try {
+					fetch_(at.file, at.page, copy, false);	// asked again: a copy that does not read says why
+				} catch (FileChangedError &) {
+					throw;
+				} catch (FormatError &e) {
+					why = std::string(" (") + e.what() + ")";
+				}
+				Fail(u.second, "page " + at.ToString() + " changed by the tail with no copy to redo it over" + why);
 			}
 		}
 		if (spill_) {

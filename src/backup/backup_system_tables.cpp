@@ -947,7 +947,26 @@ PagePointer ValuePointer(const RowsetLayout &layout, size_t column, const System
 	return ReadPagePointer(r, 0);
 }
 
-void BootstrapTables::BuildIndexes() {
+// Spec 101 E15: `rows` with one of those of a key.
+template <class T, class KEY>
+static void DropRepeats(std::vector<T> &rows, const KEY &key) {
+	std::set<decltype(key(rows.front()))> seen;
+	rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const T &r) { return !seen.insert(key(r)).second; }),
+			   rows.end());
+}
+
+void BootstrapTables::BuildIndexes(bool copies) {
+	if (copies) {
+		DropRepeats(allocation_units, [](const SysAllocUnit &a) { return a.auid; });
+		DropRepeats(objects, [](const SysObject &o) { return o.id; });
+		DropRepeats(rowsets, [](const SysRowset &r) { return r.rowset_id; });
+		DropRepeats(columns, [](const SysColumn &c) {
+			return std::make_pair(c.object_id,
+								  std::make_pair(static_cast<int64_t>(c.number), static_cast<int64_t>(c.column_id)));
+		});
+		DropRepeats(rscols,
+					[](const SysRsCol &c) { return std::make_pair(c.rowset_id, static_cast<int64_t>(c.rscolid)); });
+	}
 	au_index_.clear();
 	object_index_.clear();
 	system_object_index_.clear();
@@ -962,7 +981,7 @@ void BootstrapTables::BuildIndexes() {
 			throw FormatError("backup: sysallocunits lists allocation unit " + std::to_string(a.auid) + " twice");
 		}
 		units_by_owner_[a.owner_id].push_back(i);
-		if (a.type == 1 && !in_row_index_.emplace(a.owner_id, i).second) {
+		if (a.type == 1 && !in_row_index_.emplace(a.owner_id, i).second && !copies) {
 			throw FormatError("backup: sysallocunits gives rowset " + std::to_string(a.owner_id) +
 							  " two in-row allocation units");
 		}
@@ -1619,6 +1638,10 @@ BootstrapTables ReadBootstrapTables(const PageStore &store, const BootPage &boot
 		out = ReadBootstrapTablesThroughLiterals(store, boot, self_au);
 		CheckBootstrapLayouts(out);
 		CheckBootstrapUnits(out, self_au);
+	} catch (LeftOutPageError &) {
+		throw;	// a file of the primary filegroup the backup leaves out: no layout is in doubt
+	} catch (FileChangedError &) {
+		throw;
 	} catch (FormatError &e) {
 		const bool measured = boot.version == 869 || boot.version == 904 || boot.version == 957 || boot.version == 998;
 		throw FormatError(std::string(e.what()) +
@@ -1716,7 +1739,7 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 			throw FormatError("backup: the boot page points to no sysallocunits page");
 		}
 	}
-	out.BuildIndexes();
+	out.BuildIndexes(store.LogVersionCopy());
 	// Its own row: the first page the boot page names, and an IAM chain listing the leaf chain's pages.
 	const SysAllocUnit *self = out.AllocationUnit(self_au);
 	if (!self) {
@@ -1753,7 +1776,7 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 			for (const auto &page : iam_pages) {
 				PageRows(page, l, add);
 			}
-			out.BuildIndexes();
+			out.BuildIndexes(store.LogVersionCopy());
 			self = out.AllocationUnit(self_au);
 			if (!self) {
 				throw FormatError("backup: sysallocunits has no row for its own allocation unit " +
@@ -1799,7 +1822,7 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 	read("sysschobjs", AU_SYSSCHOBJS);
 	read("syscolpars", AU_SYSCOLPARS);
 	read("sysrscols", AU_SYSRSCOLS);
-	out.BuildIndexes();
+	out.BuildIndexes(store.LogVersionCopy());
 	return out;
 }
 

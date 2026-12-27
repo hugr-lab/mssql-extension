@@ -67,7 +67,8 @@ public:
 	//! Whether the import still needs the backup, for the version of its head or of a table that lags. One it has not
 	//! seen is needed unless it ended before every full backup it goes on from: an import begun over later files.
 	bool Needs(const ImportedBackup &backup) const;
-	//! The oldest file needed to go on from the version `guid`; empty when it is not known.
+	//! The oldest file needed to go on from the version `guid`; empty when it is not known: a needed version read from
+	//! files that are no backup the import saw too, whose age the registry does not say.
 	std::string OldestFileNeeded(const std::string &guid) const;
 
 private:
