@@ -1,0 +1,3 @@
+an_full|an_full.bak
+an_log1|an_log1.trn
+an_log2|an_log2.trn

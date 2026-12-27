@@ -1606,6 +1606,14 @@ log backups (R§8 phase 4 stays out).
       4,000,000 rows just loaded, none aborted, NULL), and those recovery rebuilt --, else the count as ever; an
       indexed view's the same. An exact one would read the whole table: 850 MB took 0.06 s locally, and would take
       minutes over a slow link.
+    - once no aborted transaction is named, the count is the log's (2026-12-27; the oracle lane's `adr_chain` of 2019,
+      version 5: 1,401 listed for 1,240): the cleaner's records change it too, and until a checkpoint writes the count
+      nothing else says so. A STRIP_VERSION_INFO counts the ghosts it makes rows again (its second bitmap) less the
+      rows it removes (its third), of which its fifth element, a u64, counts those no count held (put on new pages by
+      an INSERT … SELECT rolled back: measured on a columnstore's delta store); a REVERT_ROW, from 2022 on, holds its
+      change as an i32 in its second element, empty when none; 2019 logs plain row records there (`RowsCleaned`). With
+      them the count is the server's, after the cleaner and after a RESTORE, in every table of `adr_counts` on 2019,
+      2022 and 2025, and in a draft of it whose heap rows had grown too: a heap's wrong 2,920 for 3,000.
     What stays: the cleaner can leave a heap's count wrong for good, with no mark on its pages and no transaction named
     (measured on 2022: rows inserted, then grown past their pages by an UPDATE, rolled back and cleaned: 1,364 for
     2,000, `sys.partitions.rows` and a RESTORE's the same; a clustered table's was right). The listing gives the

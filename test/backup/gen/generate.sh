@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem grown_file chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts file_diff file_logs versioned_chain iam_moves adr adr_versions adr_chain adr_on adr_columnstore adr_columnstore_chain adr_columnstore_bulk adr_forget in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem grown_file chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts file_diff file_logs versioned_chain iam_moves adr adr_versions adr_chain adr_on adr_columnstore adr_columnstore_chain adr_columnstore_bulk adr_forget adr_counts in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -132,7 +132,9 @@
 # adr_columnstore_log.sql, a small chain of the first's forms (not run by default; 2025's committed under
 # test/data/backup/adr_columnstore_log); adr_forget.sql, a full between an aborted transaction and the version cleaner
 # (spec 090: ff_full, ff_log1, ff_full2, ff_log2, ff_diff, chained in chains.txt; 2025's committed under
-# test/data/backup/adr_forget); in_memory.sql, a database with a memory-optimized filegroup beside
+# test/data/backup/adr_forget); adr_counts.sql, a log backup taken right after the version cleaner, whose records alone
+# say how it changed the tables' row counts (an_full, an_log1, an_log2, chained; 2025's committed under
+# test/data/backup/adr_counts); in_memory.sql, a database with a memory-optimized filegroup beside
 # disk-based tables, then in_memory_changes.sql's changes, a log backup and a differential (spec 101 part 2:
 # in_memory_full plain, in_memory_xpress compressed, in_memory_log, in_memory_diff paired as in_memory_over; every
 # version; 2025's committed under test/data/backup/in_memory); in_memory_alter.sql, rows
@@ -275,7 +277,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem grown_file chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts file_diff file_logs versioned_chain iam_moves adr adr_versions adr_chain adr_on adr_columnstore adr_columnstore_chain adr_columnstore_bulk adr_forget in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window undo_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change added_files added_mem grown_file chain_fulls chain_bulk chain_shapes chain_damaged undo_keys row_window page_window xml_window chain chain_open_ddl chain_tombstones chain_savepoint bulk_rows sets sets_many keys stripe_tail stripe_trunc init_over diff_base stripe_log_short moves vardecimal xml_compression table_kinds torn_page partial partial_parts file_diff file_logs versioned_chain iam_moves adr adr_versions adr_chain adr_on adr_columnstore adr_columnstore_chain adr_columnstore_bulk adr_forget adr_counts in_memory in_memory_alter in_memory_cci in_memory_chain always_encrypted schema_changes history_break lob_changes switch_in lake_identity lake_ddl lake_partitions lake_modes lake_history lake_keys lake_changes}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -1113,6 +1115,12 @@ for fixture in ${FIXTURES}; do
 		run_sql adr_forget.sql
 		sets+=("ff_full|ff_full.bak" "ff_log1|ff_log1.trn" "ff_full2|ff_full2.bak" "ff_log2|ff_log2.trn" "ff_diff|ff_diff.bak")
 		chains+=("adr_forget|ff_full,ff_log1,ff_full2,ff_log2,ff_diff")
+		;;
+	adr_counts)
+		# Spec 090: a table's count as the version cleaner's records change it.
+		run_sql adr_counts.sql
+		sets+=("an_full|an_full.bak" "an_log1|an_log1.trn" "an_log2|an_log2.trn")
+		chains+=("adr_counts|an_full,an_log1,an_log2")
 		;;
 	adr_columnstore_log)
 		# The small chain of adr_columnstore_chain's forms the SQL test reads (not run by default).

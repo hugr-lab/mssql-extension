@@ -253,7 +253,8 @@ struct RecoveredState {
 	//! Pass 1: by rowset, the LSN of the last record that set it (none in the stream: the copy's count stands, every
 	//! row the stream changes after it), and the rows a LOP_HOBT_DELTA logs for it after that (a rebuild's, whose pages
 	//! are logged as images), a transaction's open at LastLSN left out. The rows' pass: by in-row unit, the rows its
-	//! records insert and delete after its rowset's LSN, those undone taken back.
+	//! records insert and delete after its rowset's LSN, those undone taken back, and what the version cleaner's
+	//! records change (accelerated database recovery).
 	std::unordered_map<uint64_t, Lsn> row_count_base;
 	std::unordered_map<uint64_t, int64_t> rows_logged;
 	std::unordered_map<uint64_t, int64_t> row_delta;

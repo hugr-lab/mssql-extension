@@ -63,6 +63,7 @@ FIXTURES_2019 = (
     ("adr_columnstore_chain", "kc_full.bak", "kc_*.[bt][ar][kn]", "mover", ("false", "true"), 9),
     ("adr_columnstore_bulk", "kb_full.bak", "kb_*.[bt][ar][kn]", "src", ("false", "true"), 9),
     ("adr_forget", "ff_full.bak", "ff_*.[bt][ar][kn]", "heap_mv", ("false", "true"), 5),
+    ("adr_counts", "an_full.bak", "an_*.[bt][ar][kn]", "k", ("false", "true"), 3),
 )
 
 # The moves fixture's rows deleted for a cause between its first and last versions, by table, and none in any other

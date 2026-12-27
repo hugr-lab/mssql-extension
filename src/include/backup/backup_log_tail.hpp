@@ -48,10 +48,12 @@ constexpr uint8_t HOBT_DDL = 0x89;
 //! Accelerated database recovery (measured on 2019, 2022, 2025). A row an aborted transaction left changed is put back
 //! to its committed version before the next transaction changes it, in a system transaction named
 //! BTreeRow::RevertFromVersion: this record (2022 on; 2019 logs a MODIFY_ROW and a MARK_AS_GHOST), whose first element
-//! is the whole record the slot then holds.
+//! is the whole record the slot then holds; its second an i32, the change of the rowset's row count, empty when none.
 constexpr uint8_t REVERT_ROW = 0x7b;
 //! The version information dropped off rows of a page (context 0x1a, no transaction, slot -1): u32 @48 the bytes freed,
-//! u32 @52 the rows, then their slots as a bitmap.
+//! u32 @52 the rows, then their slots as a bitmap; or five elements: that one, the slots of ghosts made rows again,
+//! those of rows removed, its rowset's id, and a u64, how many of the removed no row count held (empty:
+//! none).
 constexpr uint8_t STRIP_VERSIONS = 0x7d;
 constexpr uint8_t BEGIN_XACT = 0x80;
 constexpr uint8_t COMMIT_XACT = 0x81;

@@ -2555,6 +2555,56 @@ static void RowCountChecks() {
 		Check(count(w) == 1,
 			  std::string(name) + "'s insert moves rows, the user's is one: " + std::to_string(count(w)));
 	}
+	// The version cleaner's records: a REVERT_ROW (in a system transaction of its own) counts what it says, a
+	// STRIP_VERSIONS (in none) the ghosts made rows again less the rows removed.
+	auto cleaned = [&](std::vector<BuiltRecord> records) {
+		BuiltTail tail;
+		tail.Mark(2, log_op::BEGIN_XACT, 69);
+		tail.Add(3, insert(0, 1), 69, 0, At(2));
+		tail.Add(4, insert(1, 2), 69, 0, At(3));
+		tail.Mark(5, log_op::COMMIT_XACT, 69);
+		uint32_t at = 6;
+		for (auto &b : records) {
+			if (b.record.op == log_op::REVERT_ROW) {
+				tail.Mark(at, log_op::BEGIN_XACT, 70 + at);
+				tail.Add(at + 1, std::move(b), 70 + at, 0, At(at));
+				tail.Mark(at + 2, log_op::COMMIT_XACT, 70 + at);
+			} else {
+				tail.Add(at, std::move(b), 0);
+			}
+			at += 3;
+		}
+		const RecoveredState s = RecoverBuilt(tail, {}, plan);
+		return s.unrecoverable.empty() ? count(s) : -100;
+	};
+	Check(cleaned({Row(log_op::REVERT_ROW, 0x01, 1, {Bytes(), {0xff, 0xff, 0xff, 0xff}})}) == 1,
+		  "a row the version cleaner takes away counts as its record says: -1");
+	Check(cleaned({Row(log_op::REVERT_ROW, 0x01, 2, {AsBytes(IntRow(3)), {1, 0, 0, 0}})}) == 3,
+		  "one it puts back in an empty slot: +1");
+	Check(cleaned({Row(log_op::REVERT_ROW, 0x01, 1, {AsBytes(IntRow(3)), Bytes()})}) == 2,
+		  "a row put back over another form of it: no change");
+	Check(cleaned({Row(log_op::REVERT_ROW, 0x01, 1, {AsBytes(IntRow(3)), {0xff, 0xff, 0xff, 0xff}})}) == 1,
+		  "a ghost put back over a row: -1");
+	auto strip = [&](const Bytes &dropped, const Bytes &ghosts, const Bytes &removed, uint8_t freed, uint8_t rows,
+					 const Bytes &uncounted_rows = Bytes()) {
+		BuiltRecord b = Row(log_op::STRIP_VERSIONS, 0x1a, 0, {dropped, ghosts, removed, Bytes(), uncounted_rows});
+		b.bytes[48] = freed;
+		b.bytes[52] = rows;
+		return b;
+	};
+	std::string ghost = IntRow(3);
+	ghost[0] = static_cast<char>((ghost[0] & ~0x0e) | (RECORD_GHOST_DATA << 1) | 0x40);
+	ghost.append(14, '\0');
+	const uint8_t row = static_cast<uint8_t>(IntRow(1).size());
+	Check(cleaned({strip({0}, {0}, {2}, row, 1)}) == 1, "a STRIP_VERSIONS that removes a row: -1");
+	Check(cleaned({strip({0}, {0}, {2}, row, 1, {1, 0, 0, 0, 0, 0, 0, 0})}) == 2,
+		  "one that removes a row no count held: no change");
+	Check(cleaned({strip({0}, {0}, {2}, row, 1, {0, 0, 0, 0x80, 0, 0, 0, 0})}) == 1 &&
+			  cleaned({strip({0}, {0}, {2}, row, 1, {1, 0, 0, 0, 1, 0, 0, 0})}) == 1,
+		  "more of them than it removes is no count of them");
+	Check(cleaned({uncounted(insert(2, 3)), Row(log_op::REVERT_ROW, 0x01, 2, {AsBytes(ghost), Bytes()}),
+				   strip({0}, {4}, {0}, 14, 1)}) == 3,
+		  "one that makes a ghost a row again: +1");
 	// A recovery under row versions is given the transactions it undoes, or is refused.
 	bool refused = false;
 	try {

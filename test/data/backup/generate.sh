@@ -96,6 +96,7 @@ OUT="${HERE}/adr_columnstore" VERSION="${VERSION}" FIXTURES="adr_columnstore adr
 OUT="${HERE}/adr_on" VERSION="${VERSION}" FIXTURES=adr_on "${HERE}/../../backup/gen/generate.sh"
 OUT="${HERE}/adr_columnstore_log" VERSION="${VERSION}" FIXTURES=adr_columnstore_log "${HERE}/../../backup/gen/generate.sh"
 OUT="${HERE}/adr_forget" VERSION="${VERSION}" FIXTURES=adr_forget "${HERE}/../../backup/gen/generate.sh"
+OUT="${HERE}/adr_counts" VERSION="${VERSION}" FIXTURES=adr_counts "${HERE}/../../backup/gen/generate.sh"
 # Rows that move between two states and rowsets a TRUNCATE empties or a SWITCH OUT takes, a full and a differential
 # (spec 089 PR 1c).
 OUT="${HERE}/moves" VERSION="${VERSION}" FIXTURES=moves "${HERE}/../../backup/gen/generate.sh"
