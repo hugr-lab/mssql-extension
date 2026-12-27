@@ -172,7 +172,8 @@ private:
 	}
 	std::shared_ptr<void> TakeValue() override {
 		// Only of one in use: the object's memory is not freed while a weak_ptr names it (make_shared_ptr), and an
-		// evicted one's is to be.
+		// evicted one's is to be. What stays then, uncounted, until the next Get or the slot's end is the object alone:
+		// its strings and vectors go with the last holder.
 		if (InUse()) {
 			dropped_ = value_;
 		}

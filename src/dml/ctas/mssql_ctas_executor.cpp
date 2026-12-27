@@ -333,7 +333,10 @@ void CTASExecutionState::RunDDL(ClientContext &context, const string &sql) {
 	try {
 		catalog->ExecuteDDL(context, sql, single_connection);
 	} catch (...) {
-		NoteTableChanged(context);	// the server may have run it: a connection lost before its answer
+		try {
+			NoteTableChanged(context);	// the server may have run it: a connection lost before its answer
+		} catch (...) {					// the server's error is the one to report
+		}
 		throw;
 	}
 	NoteTableChanged(context);

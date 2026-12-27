@@ -330,9 +330,11 @@ std::string MSSQLResultStream::InFlightMemory::Refusal(size_t bytes, size_t held
 void MSSQLResultStream::AccountMemory(BufferManager &buffers, uint64_t budget, idx_t threads) {
 	payload_budget_ = mssql::InFlightShare(budget, threads, mssql::codec::staging::STAGING_CHUNK_PAYLOAD_BUDGET_BYTES,
 										   MIN_PAYLOAD_BUDGET_BYTES);
-	memory_.reset(new InFlightMemory(buffers, context_name_));
-	parser_.SetMemoryHook(memory_.get());
-	stager_.SetMemoryHook(memory_.get());
+	// A former hook goes last: SetMemoryHook frees through it what it gave.
+	std::unique_ptr<InFlightMemory> memory(new InFlightMemory(buffers, context_name_));
+	parser_.SetMemoryHook(memory.get());
+	stager_.SetMemoryHook(memory.get());
+	memory_ = std::move(memory);
 	stager_.SetPayloadBudget(payload_budget_);
 }
 

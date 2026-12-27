@@ -5,7 +5,9 @@
 namespace duckdb {
 namespace mssql {
 
-//! The string bytes of each row, a column's added to `row_bytes`: what can make a row wide.
+//! The string bytes of each row, a column's added to `row_bytes`: what can make a row wide. Of columns stored as
+//! strings (VARCHAR, BLOB, GEOMETRY): a string inside a LIST, STRUCT or VARIANT is not counted (a sql_variant holds
+//! 8,000 bytes at most).
 static idx_t AddStringBytes(DataChunk &chunk, vector<idx_t> &row_bytes) {
 	const idx_t rows = chunk.size();
 	idx_t total = 0;

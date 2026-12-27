@@ -518,8 +518,8 @@ void DecodeChunkImpl(const staging::ColumnStaging &st, idx_t count, Vector &out)
 	// threshold too, so each string_t below copies rather than retains a pointer.
 	const char16_t *const src = reinterpret_cast<const char16_t *>(st.buffer.data());
 	// Spec 099 D2: past what memory_limit leaves, the units measured instead (TightUtf8Bound).
-	string_t blob_slot =
-		EmptyStringWithin(out, Utf8UpperBound(units), [src, units]() { return TightUtf8Bound(src, units); });
+	string_t blob_slot = EmptyStringWithin(out, Utf8UpperBound(units), st.measure_output,
+										   [src, units]() { return TightUtf8Bound(src, units); });
 	char *const blob = blob_slot.GetDataWriteable();
 
 	// The checked converter validates AND converts in the same pass and returns

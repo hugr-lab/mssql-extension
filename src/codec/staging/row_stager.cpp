@@ -446,7 +446,10 @@ void RowStager::Configure(const std::vector<tds::ColumnMetadata> &metadata, cons
 			bounded.insert(bounded.end(), weight, staging_[i]);
 		}
 	}
-	if (payload_budget_ > 0 && bounded_worst >= payload_budget_) {
+	// From half the budget where the limit cut it: what FinalizeChunk measures by.
+	const idx_t count_from =
+		payload_budget_ < STAGING_CHUNK_PAYLOAD_BUDGET_BYTES ? payload_budget_ / 2 : payload_budget_;
+	if (payload_budget_ > 0 && bounded_worst >= count_from) {
 		budgeted_columns_.insert(budgeted_columns_.end(), bounded.begin(), bounded.end());
 	}
 	has_budgeted_column_ = !budgeted_columns_.empty();
@@ -712,11 +715,17 @@ size_t RowStager::StageNBCRow(const uint8_t *row, size_t row_length, idx_t row_i
 }
 
 void RowStager::FinalizeChunk(idx_t row_count) {
+	// Spec 099 D2: 6 MB of a code page's values under memory_limit = '48MB' took 32 MB at the worst case (3 bytes a
+	// character, rounded up to a power of two), and the statement's next operator was refused. One more pass over the
+	// values, so only where the limit cut the budget and the chunk fills half of it.
+	const bool measure_output = payload_budget_ > 0 && payload_budget_ < STAGING_CHUNK_PAYLOAD_BUDGET_BYTES &&
+								StagedBytesExceed(payload_budget_ / 2);
 	for (idx_t c = 0; c < ops_.size(); c++) {
 		if (ops_[c].arm >= AppendArm::Unsupported) {
 			chunk_nulls_[c] = 0;
 			continue;
 		}
+		staging_[c]->measure_output = measure_output;
 		const ColumnStaging &st = *staging_[c];
 		const tds::ColumnMetadata &meta = (*metadata_)[c];
 		// A datetime2 read as TIMESTAMP_NS is NULL for not fitting (issue #168, spec 093 D8's warning),

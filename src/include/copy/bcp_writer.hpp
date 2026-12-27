@@ -252,7 +252,6 @@ private:
 
 	// Accumulator buffer for all BCP data (COLMETADATA + ROWs + DONE)
 	// Used to send all data in a single message
-	// Note: Memory is released via swap trick in ResetForNextBatch()
 	HookedBuffer accumulator_buffer_;
 	//! Spec 099 D7 (the constructor's): the bytes a slice of rows and the accumulator keep to.
 	idx_t write_budget_ = 0;
