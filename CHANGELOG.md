@@ -239,6 +239,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A query timeout is called one over an encrypted connection too.** A scan that waited past `mssql_query_timeout` under TLS
+  (the default) failed with "Connection closed while waiting for COLMETADATA", or "Connection closed unexpectedly" once it had
+  its columns; it now says "MSSQL query timed out after N seconds", as it did with `Encrypt=false`.
 - **After a CTAS that failed, `DROP TABLE IF EXISTS` drops the table it left.** A `CREATE TABLE … AS` that fails while it loads can leave its table on the server (`mssql_ctas_drop_on_failure` drops it), but the extension went on taking the name as absent: `DROP TABLE IF EXISTS` did nothing, with no error, and a `SELECT` said the table does not exist. The same after a `CREATE TABLE` or a `COPY` whose clustered index the server refused, after a `CREATE OR REPLACE TABLE` that dropped the old table and failed to make the new one, and after a CTAS that met a table another client had made.
 - **`mssql_catalog_cache_ttl` reaches a table already read** (spec 102 D6b). It reloaded the lists of tables but not a table a statement had used, whose columns stayed until `mssql_refresh_cache`; nor did it show a table created since, once the catalog had been listed.
 - **A differential backup is read over its own base only**. After a full, a backup of the database's files by themselves (`FILEGROUP = …` or `READ_WRITE_FILEGROUPS`, without `COPY_ONLY`) becomes the next differential's base. The reader took such a differential over the last full, which `RESTORE` refuses, and gave the rows changed between the two backups as the full had them, with no word. It is now refused over that full, by name, and read over its own base.
