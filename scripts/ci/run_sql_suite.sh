@@ -86,6 +86,19 @@ find "$SUITE_DIR" -name '*.test' \
     | grep -v -e '^test/sql/azure/' -e '^test/sql/fabric/' \
     | sort > "$WORK/our_files.txt" || true
 
+# A directory another CI step runs whole (MSSQL_TEST_EXCLUDE_DIR, set by integration_test.sh): taken out before the
+# counting and printed. One with no file under the suite fails the run, as a stale list does below.
+if [[ -n "${MSSQL_TEST_EXCLUDE_DIR:-}" ]]; then
+    awk -v dir="${MSSQL_TEST_EXCLUDE_DIR%/}/" 'index($0, dir) != 1' "$WORK/our_files.txt" > "$WORK/kept.txt"
+    left_out=$(($(wc -l < "$WORK/our_files.txt") - $(wc -l < "$WORK/kept.txt")))
+    if [ "$left_out" -eq 0 ]; then
+        echo "=== MSSQL_TEST_EXCLUDE_DIR has no .test file under $SUITE_DIR: $MSSQL_TEST_EXCLUDE_DIR ===" >&2
+        exit 1
+    fi
+    mv "$WORK/kept.txt" "$WORK/our_files.txt"
+    echo "Excluded, run by a step of its own: $MSSQL_TEST_EXCLUDE_DIR ($left_out files)"
+fi
+
 # Spec 098, the strict lane: files a lane cannot run, named with their reason in a list
 # (MSSQL_TEST_EXCLUDE_FILE: one path a line, then whitespace and the reason; # starts a comment). They are
 # taken out here, before the counting, and each is printed, so what a lane does not run is in its log.

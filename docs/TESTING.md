@@ -163,6 +163,8 @@ MSSQL_TEST_EXCLUDE_FILE=test/strict_lane_exclusions.txt \
 
   A file that spells `TrustServerCertificate` itself fails on the strict lane ("Connection closed by server
   … use Encrypt=Strict").
+- `integration_test.sh` leaves `test/sql/ducklake` out, on every lane: it needs no server, and CI's build job
+  runs it. Locally that is `make test-ducklake`, on a build made with `MSSQL_TEST_DUCKLAKE=1`.
 - `test/strict_lane_exclusions.txt` names the files the lane does not run, each with its reason. Only a
   file whose subject is a TLS option the lane fixes belongs there. The file itself is the list; it is
   not repeated here, where it would go stale.
