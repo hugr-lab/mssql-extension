@@ -92,6 +92,10 @@ OUT="${HERE}/table_kinds" VERSION="${VERSION}" FIXTURES=table_kinds "${HERE}/../
 OUT="${HERE}/adr" VERSION="${VERSION}" FIXTURES=adr "${HERE}/../../backup/gen/generate.sh"
 # Clustered columnstores of such databases; one whose column an aborted transaction dropped in a database of its own.
 OUT="${HERE}/adr_columnstore" VERSION="${VERSION}" FIXTURES="adr_columnstore adr_columnstore_drop" "${HERE}/../../backup/gen/generate.sh"
+# Log chains of such databases: the setting turned on and off, clustered columnstores, a full before the version cleaner.
+OUT="${HERE}/adr_on" VERSION="${VERSION}" FIXTURES=adr_on "${HERE}/../../backup/gen/generate.sh"
+OUT="${HERE}/adr_columnstore_log" VERSION="${VERSION}" FIXTURES=adr_columnstore_log "${HERE}/../../backup/gen/generate.sh"
+OUT="${HERE}/adr_forget" VERSION="${VERSION}" FIXTURES=adr_forget "${HERE}/../../backup/gen/generate.sh"
 # Rows that move between two states and rowsets a TRUNCATE empties or a SWITCH OUT takes, a full and a differential
 # (spec 089 PR 1c).
 OUT="${HERE}/moves" VERSION="${VERSION}" FIXTURES=moves "${HERE}/../../backup/gen/generate.sh"

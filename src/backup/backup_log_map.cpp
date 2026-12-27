@@ -88,6 +88,7 @@ void LogMapBuilder::Add(const LogRecord &r) {
 		}
 		t.last = r.lsn;
 		t.records++;
+		t.forgets += r.op == log_op::FORGET_XACT && r.context == log_context::ABORTED_CLEANED;
 	}
 	if (IsRowCountRecord(r)) {
 		// Spec 090 (row counts): pass 1 reads it among the allocation records, for it names no
@@ -441,6 +442,7 @@ LogMap MergeChainMaps(const std::vector<const LogMap *> &maps, const std::vector
 			if (into.last.IsZero() || Before(into.last, from.last)) {
 				into.last = from.last;
 			}
+			into.forgets += from.forgets;
 			into.records += from.records;  // a count only: the overlap with the base's tail is counted twice
 		}
 		for (const auto &f : m->formats) {

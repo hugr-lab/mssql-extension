@@ -1,0 +1,152 @@
+# name: test/sql/backup/mssql_backup_adr_columnstore_chain.test
+# description: log versions of clustered columnstores under accelerated database recovery: aborted transactions' rows in delta stores, delete bitmaps and off-row values, a rolled back ADD of a column and a load, before and after the version cleaner
+# group: [mssql]
+#
+# test/backup/gen/adr_columnstore_log.sql (the committed sample, SQL Server 2025), whose rows the script says. Its forms,
+# and more, are compared with RESTORE version by version on 2019, 2022 and 2025 in the oracle lane (adr_columnstore_chain,
+# adr_columnstore_bulk). No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '16GB';
+
+statement ok
+ATTACH 'test/data/backup/adr_columnstore_log/kl_*.[bt][ar][kn]' AS h (TYPE mssql_backup, history true, recovery true, fuzzy 'error');
+
+query II
+SELECT snapshot_id, backup_type FROM h.snapshots() ORDER BY snapshot_id;
+----
+1	full
+2	log
+3	log
+4	log
+5	log
+6	differential
+
+# (max) values off row in a delta store: two aborted transactions rewrote and deleted them, and the version cleaner put
+# each back at its slot of the LOB page. Version 5: v = 40 where id % 10 = 0, committed, and an aborted transaction over
+# every row; version 6 the same state as pages copied
+query IIIII
+SELECT 1, count(*), count(DISTINCT id), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (v NOT IN (1, 40) OR s IS DISTINCT FROM CASE WHEN id <= 300 THEN 'row' ELSE repeat(id || '.', 3000) END) FROM h.dbo.max_delta AT (VERSION => 1)
+UNION ALL
+SELECT 2, count(*), count(DISTINCT id), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (v NOT IN (1, 40) OR s IS DISTINCT FROM CASE WHEN id <= 300 THEN 'row' ELSE repeat(id || '.', 3000) END) FROM h.dbo.max_delta AT (VERSION => 2)
+UNION ALL
+SELECT 3, count(*), count(DISTINCT id), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (v NOT IN (1, 40) OR s IS DISTINCT FROM CASE WHEN id <= 300 THEN 'row' ELSE repeat(id || '.', 3000) END) FROM h.dbo.max_delta AT (VERSION => 3)
+UNION ALL
+SELECT 4, count(*), count(DISTINCT id), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (v NOT IN (1, 40) OR s IS DISTINCT FROM CASE WHEN id <= 300 THEN 'row' ELSE repeat(id || '.', 3000) END) FROM h.dbo.max_delta AT (VERSION => 4)
+UNION ALL
+SELECT 5, count(*), count(DISTINCT id), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (v NOT IN (1, 40) OR s IS DISTINCT FROM CASE WHEN id <= 300 THEN 'row' ELSE repeat(id || '.', 3000) END) FROM h.dbo.max_delta AT (VERSION => 5)
+UNION ALL
+SELECT 6, count(*), count(DISTINCT id), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (v NOT IN (1, 40) OR s IS DISTINCT FROM CASE WHEN id <= 300 THEN 'row' ELSE repeat(id || '.', 3000) END) FROM h.dbo.max_delta AT (VERSION => 6)
+ORDER BY 1;
+----
+1	400	400	0	0
+2	400	400	0	0
+3	400	400	0	0
+4	400	400	0	0
+5	400	400	40	0
+6	400	400	40	0
+
+# A column's ADD rolled back beside changed rows: the table's columns and rows are what they were
+query IIIII
+SELECT 1, count(*), count(DISTINCT id), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (v NOT IN (1, 40) OR s IS DISTINCT FROM CASE WHEN id <= 300 THEN 'row' ELSE 'delta' END) FROM h.dbo.ddl_add AT (VERSION => 1)
+UNION ALL
+SELECT 2, count(*), count(DISTINCT id), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (v NOT IN (1, 40) OR s IS DISTINCT FROM CASE WHEN id <= 300 THEN 'row' ELSE 'delta' END) FROM h.dbo.ddl_add AT (VERSION => 2)
+UNION ALL
+SELECT 3, count(*), count(DISTINCT id), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (v NOT IN (1, 40) OR s IS DISTINCT FROM CASE WHEN id <= 300 THEN 'row' ELSE 'delta' END) FROM h.dbo.ddl_add AT (VERSION => 3)
+UNION ALL
+SELECT 4, count(*), count(DISTINCT id), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (v NOT IN (1, 40) OR s IS DISTINCT FROM CASE WHEN id <= 300 THEN 'row' ELSE 'delta' END) FROM h.dbo.ddl_add AT (VERSION => 4)
+UNION ALL
+SELECT 5, count(*), count(DISTINCT id), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (v NOT IN (1, 40) OR s IS DISTINCT FROM CASE WHEN id <= 300 THEN 'row' ELSE 'delta' END) FROM h.dbo.ddl_add AT (VERSION => 5)
+UNION ALL
+SELECT 6, count(*), count(DISTINCT id), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (v NOT IN (1, 40) OR s IS DISTINCT FROM CASE WHEN id <= 300 THEN 'row' ELSE 'delta' END) FROM h.dbo.ddl_add AT (VERSION => 6)
+ORDER BY 1;
+----
+1	400	400	0	0
+2	400	400	0	0
+3	400	400	0	0
+4	400	400	0	0
+5	400	400	40	0
+6	400	400	40	0
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE FROM h.dbo.ddl_add AT (VERSION => 4));
+----
+id,v,s
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE FROM h.dbo.ddl_add AT (VERSION => 5));
+----
+id,v,s
+
+# A committed transaction that rolled back to savepoints twice: v = 20 where id % 5 = 0, 22 where id % 5 = 1, the rows
+# where id % 5 = 2 deleted; nothing of what it undid (v = 21, 24, 's' changed). Version 4 is after the version cleaner,
+# which freed the pages of the versions before; one row was committed before it
+query IIIIIII
+SELECT 2, count(*), count(DISTINCT id), count(*) FILTER (v = 20 AND id % 5 = 0), count(*) FILTER (v = 22 AND id % 5 = 1), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (id % 5 = 2 OR v IN (21, 24, 50) OR s NOT IN ('row', 'delta', 'before the cleaner')) FROM h.dbo.savepoint AT (VERSION => 2)
+UNION ALL
+SELECT 3, count(*), count(DISTINCT id), count(*) FILTER (v = 20 AND id % 5 = 0), count(*) FILTER (v = 22 AND id % 5 = 1), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (id % 5 = 2 OR v IN (21, 24, 50) OR s NOT IN ('row', 'delta', 'before the cleaner')) FROM h.dbo.savepoint AT (VERSION => 3)
+UNION ALL
+SELECT 4, count(*), count(DISTINCT id), count(*) FILTER (v = 20 AND id % 5 = 0), count(*) FILTER (v = 22 AND id % 5 = 1), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (id % 5 = 2 OR v IN (21, 24, 50) OR s NOT IN ('row', 'delta', 'before the cleaner')) FROM h.dbo.savepoint AT (VERSION => 4)
+UNION ALL
+SELECT 5, count(*), count(DISTINCT id), count(*) FILTER (v = 20 AND id % 5 = 0), count(*) FILTER (v = 22 AND id % 5 = 1), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (id % 5 = 2 OR v IN (21, 24, 50) OR s NOT IN ('row', 'delta', 'before the cleaner')) FROM h.dbo.savepoint AT (VERSION => 5)
+UNION ALL
+SELECT 6, count(*), count(DISTINCT id), count(*) FILTER (v = 20 AND id % 5 = 0), count(*) FILTER (v = 22 AND id % 5 = 1), count(*) FILTER (v = 40 AND id % 10 = 0), count(*) FILTER (id % 5 = 2 OR v IN (21, 24, 50) OR s NOT IN ('row', 'delta', 'before the cleaner')) FROM h.dbo.savepoint AT (VERSION => 6)
+ORDER BY 1;
+----
+2	320	320	80	80	0	0
+3	320	320	80	80	0	0
+4	321	321	80	80	0	0
+5	321	321	40	80	41	0
+6	321	321	40	80	41	0
+
+# A point inside kl_log3, after that row and before the cleaner: the undone rows are still on the pages, and still undone
+statement ok
+SET VARIABLE before_cleaner = (SELECT snapshot_time + INTERVAL '4500 milliseconds' FROM h.snapshots() WHERE snapshot_id = 3);
+
+query IIIII
+SELECT count(*), count(*) FILTER (v = 70), count(*) FILTER (v = 20 AND id % 5 = 0), count(*) FILTER (v = 22 AND id % 5 = 1), count(*) FILTER (id % 5 = 2 OR v IN (21, 24) OR s = 'undone' OR s = 'undone too') FROM h.dbo.savepoint AT (TIMESTAMP => getvariable('before_cleaner'));
+----
+321	1	80	80	0
+
+query III
+SELECT count(*), count(*) FILTER (v <> 1), count(*) FILTER (s IS DISTINCT FROM CASE WHEN id <= 300 THEN 'row' ELSE repeat(id || '.', 3000) END) FROM h.dbo.max_delta AT (TIMESTAMP => getvariable('before_cleaner'));
+----
+400	0	0
+
+# A load straight into a compressed rowgroup rolled back (kl_log1), then one committed (kl_log2), some of its rows deleted
+query IIII
+SELECT 1, count(*), count(*) FILTER (v = 9), count(*) FILTER (v NOT IN (1, 9)) FROM h.dbo.load_again AT (VERSION => 1)
+UNION ALL
+SELECT 2, count(*), count(*) FILTER (v = 9), count(*) FILTER (v NOT IN (1, 9)) FROM h.dbo.load_again AT (VERSION => 2)
+UNION ALL
+SELECT 3, count(*), count(*) FILTER (v = 9), count(*) FILTER (v NOT IN (1, 9)) FROM h.dbo.load_again AT (VERSION => 3)
+UNION ALL
+SELECT 4, count(*), count(*) FILTER (v = 9), count(*) FILTER (v NOT IN (1, 9)) FROM h.dbo.load_again AT (VERSION => 4)
+UNION ALL
+SELECT 5, count(*), count(*) FILTER (v = 9), count(*) FILTER (v NOT IN (1, 9)) FROM h.dbo.load_again AT (VERSION => 5)
+UNION ALL
+SELECT 6, count(*), count(*) FILTER (v = 9), count(*) FILTER (v NOT IN (1, 9)) FROM h.dbo.load_again AT (VERSION => 6)
+ORDER BY 1;
+----
+1	100	0	0
+2	100	0	0
+3	108100	108000	0
+4	108100	108000	0
+5	99190	99090	0
+6	99190	99090	0
+
+# The steps: what committed alone. Nothing changed over the cleaner's log but the one row
+query I
+SELECT count(*) FROM mssql_backup_table_changes('h', 'dbo', 'max_delta', start_version := 1, end_version := 4);
+----
+0
+
+query II
+SELECT change_type, count(*) FROM mssql_backup_table_changes('h', 'dbo', 'savepoint', start_version := 3, end_version := 4) GROUP BY ALL;
+----
+insert	1
+
+statement ok
+DETACH h;

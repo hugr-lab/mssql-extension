@@ -1,0 +1,5 @@
+ff_full|ff_full.bak
+ff_log1|ff_log1.trn
+ff_full2|ff_full2.bak
+ff_log2|ff_log2.trn
+ff_diff|ff_diff.bak

@@ -60,6 +60,10 @@ constexpr uint8_t ABORT_XACT = 0x82;
 //! LOP_CTR_NEST_ABORT): its first and last nested ids u32 @24 and @28 (specs/085-backup-reader-core/research/adr).
 constexpr uint8_t XACT_CKPT = 0x98;
 constexpr uint8_t ABORT_NESTED = 0xF4;
+//! A transaction dropped from ADR's bookkeeping: in context ABORTED_CLEANED, one aborted -- whole or in part -- of
+//! which the version cleaner has left no change on any page (2022: logged after the REVERT_ROWs that put its rows
+//! back).
+constexpr uint8_t FORGET_XACT = 0x85;
 //! Spec 101 part 2: a transaction's changes of memory-optimized tables (LOP_HK; backup_in_memory).
 constexpr uint8_t HK = 0xE6;
 }  // namespace log_op
@@ -73,6 +77,8 @@ constexpr uint8_t VERSION_STORE = 0x23;
 //! ADR's aborted transactions, whole (a checkpoint's list, an ABORT_XACT not undone on the pages) and in part.
 constexpr uint8_t ABORTED = 0x16;
 constexpr uint8_t ABORTED_NESTED = 0x26;
+//! An aborted transaction the version cleaner is done with (LCX_CTR_XACT_CLEANUP).
+constexpr uint8_t ABORTED_CLEANED = 0x24;
 }  // namespace log_context
 
 //! An operation that changes a row a reader sees (D11: what flags (iii) and (iv) count): INSERT_ROWS,

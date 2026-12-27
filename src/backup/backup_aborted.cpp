@@ -32,6 +32,13 @@ constexpr size_t LIST_NESTED = 32;
 void AbortedTransactions::Take(const LogRecord &record) {
 	if (record.op == log_op::ABORT_XACT && record.context == log_context::ABORTED) {
 		undone_.Add(record.transaction);
+		forgotten_.erase(record.transaction);
+		return;
+	}
+	if (record.op == log_op::FORGET_XACT) {
+		if (record.context == log_context::ABORTED_CLEANED) {
+			forgotten_.insert(record.transaction);
+		}
 		return;
 	}
 	if (record.op == log_op::ABORT_NESTED) {
@@ -40,6 +47,7 @@ void AbortedTransactions::Take(const LogRecord &record) {
 			return;
 		}
 		undone_.AddNested(record.transaction, U32(record.bytes + 24), U32(record.bytes + 28));
+		forgotten_.erase(record.transaction);  // undone again since (not met: one is forgotten after its end)
 		return;
 	}
 	const bool nested = record.context == log_context::ABORTED_NESTED;
