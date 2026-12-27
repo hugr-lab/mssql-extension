@@ -97,7 +97,7 @@ Packed Pack(const Bytes &data, uint8_t units, const std::vector<size_t> &index_b
 		if (std::find(pad_before.begin(), pad_before.end(), p.block_physical.size()) != pad_before.end()) {
 			// Spec 101 part 2 (E4): a pad block, kind 0x20, no output, to the next 4 KB boundary (one past it when
 			// fewer than its 24 bytes are left): the next block 24 + its u16 bytes on. With `pad_size` one of that many
-			// bytes to a boundary, after another that leaves them.
+			// bytes to a boundary of 512 (BLOCKSIZE = 512), after another that leaves them.
 			const auto pad_to = [&p](size_t to) {
 				Bytes pad(to - p.file.size(), 0);
 				pad[0] = 0x20;
@@ -105,9 +105,10 @@ Packed Pack(const Bytes &data, uint8_t units, const std::vector<size_t> &index_b
 				Put16(pad, 2, static_cast<uint16_t>(pad.size() - 24));
 				p.file.insert(p.file.end(), pad.begin(), pad.end());
 			};
-			size_t to = (p.file.size() + 4095) / 4096 * 4096;
+			const size_t boundary = pad_size ? 512 : 4096;
+			size_t to = (p.file.size() + boundary - 1) / boundary * boundary;
 			if (to - p.file.size() < (pad_size ? pad_size + 28 : 24)) {
-				to += 4096;
+				to += boundary;
 			}
 			if (pad_size) {
 				pad_to(to - pad_size);
@@ -1515,7 +1516,11 @@ int main() {
 			Put16(moved, p.pad_physical[0] + 2, static_cast<uint16_t>(at + 4 - p.pad_physical[0] - 24));
 			MemoryAccess off("synthetic_pad_off.bak", moved.data(), moved.size());
 			same = same && WalkChain(off, LocateFilemarks(off, 4096)).block_count == 2;
-			Check(same,
+			bool off_4k = false;  // not every one at 4 KB, which a backup in smaller blocks does not keep to
+			for (size_t i = 1; i < p.pad_physical.size(); i += 2) {
+				off_4k = off_4k || (p.pad_physical[i] + size) % 4096 != 0;
+			}
+			Check(same && off_4k,
 				  "pad blocks: of " + std::to_string(size) +
 					  " bytes, walked and located from the tail; one of other bytes or off a boundary is no block");
 		}

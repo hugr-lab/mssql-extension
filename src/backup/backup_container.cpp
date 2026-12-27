@@ -24,13 +24,14 @@ static constexpr uint8_t KIND_ENCRYPTED_STORED = 0x33;
 // too when the backup is encrypted (0x71). Only compressed ones were seen.
 static constexpr uint8_t KIND_TDE_COMPRESSED = 0x61;
 static constexpr uint8_t KIND_TDE_ENCRYPTED_COMPRESSED = 0x71;
-// Spec 101 part 2 (E4): a block of no output, its zeros taking the file to a 4 KB boundary -- seen in a compressed
-// backup of a database with a memory-optimized filegroup, before its container's tree (u16 2820 @2, the next block
-// 24 + 2820 bytes on, at 4 KB). Its unit byte is 0. One that starts 24 bytes before the boundary is its head alone,
-// count 0 (a 2019 differential, 2026-12-26): shorter than any other block's header.
+// Spec 101 part 2 (E4): a block of no output, its zeros taking the file to a boundary of the backup's blocks
+// (BLOCKSIZE; measured at 512 to 65536) -- seen in a compressed backup of a database with a memory-optimized
+// filegroup, before its container's tree (u16 2820 @2, the next block 24 + 2820 bytes on, at 4 KB). Its unit byte is
+// 0. One that starts 24 bytes before the boundary is its head alone, count 0 (a 2019 differential, 2026-12-26):
+// shorter than any other block's header.
 static constexpr uint8_t KIND_PAD = 0x20;
-static constexpr uint32_t PAD_BOUNDARY = 4096;	// where the block after a pad starts
-static constexpr uint32_t PAD_HEAD = 24;		// the bytes of a pad block besides its u16's count
+static constexpr uint32_t PAD_BOUNDARY = 512;  // the block after a pad starts at one: the smallest BLOCKSIZE
+static constexpr uint32_t PAD_HEAD = 24;	   // the bytes of a pad block besides its u16's count
 // E4c: where such a header keeps the wrapped DEK, and its media label.
 static constexpr size_t TDE_DEK_AT = 0x214;
 static constexpr uint64_t TDE_TAPE_AT = 0x438;
