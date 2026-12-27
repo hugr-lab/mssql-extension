@@ -92,8 +92,9 @@ services:
       - |
         set -e
         echo '>>> Running smoke test...'
-        chmod +x scripts/ci/smoke_test.sh
-        scripts/ci/smoke_test.sh ./build/linux-ci/duckdb ./build/linux-ci/extension/mssql/mssql.duckdb_extension
+        # The script asks git for the DuckDB pin; the mounted repository belongs to another user.
+        git config --global --add safe.directory /workspace
+        scripts/ci/smoke_test.sh linux_amd64 build/linux-ci/extension/mssql/mssql.duckdb_extension
 
   # Integration tests (requires SQL Server)
   test:

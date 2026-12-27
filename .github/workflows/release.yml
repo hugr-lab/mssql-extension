@@ -671,10 +671,10 @@ jobs:
         shell: bash
         run: scripts/ci/check_duckdb_label.sh ./cli/duckdb extension/mssql.duckdb_extension
 
+      # Into the released DuckDB of the pinned version, as the release notes promise; our build's CLI has mssql
+      # linked in and never opens the file.
       - name: Run load-only smoke test
-        run: |
-          chmod +x scripts/ci/smoke_test.sh
-          scripts/ci/smoke_test.sh ./cli/duckdb extension/mssql.duckdb_extension
+        run: scripts/ci/smoke_test.sh ${{ matrix.platform.id }} extension/mssql.duckdb_extension
 
   # ============================================================================
   # Smoke Test Job - Windows (MSVC and MinGW)
@@ -727,9 +727,16 @@ jobs:
         run: scripts/ci/check_duckdb_label.sh ./cli/duckdb.exe extension/mssql.duckdb_extension
 
       - name: Run load-only smoke test
-        shell: pwsh
-        run: |
-          .\cli\duckdb.exe --unsigned -c "LOAD 'extension/mssql.duckdb_extension'; SELECT mssql_version();"
+        if: ${{ matrix.config.id == 'windows_amd64' }}
+        shell: bash
+        run: scripts/ci/smoke_test.sh windows_amd64 extension/mssql.duckdb_extension
+
+      # DuckDB releases no MinGW CLI. This one has mssql linked in, so the extension file itself is not opened: the
+      # step shows that the build runs, no more.
+      - name: Run the MinGW build (its extension file is not loaded)
+        if: ${{ matrix.config.id == 'windows_amd64_mingw' }}
+        shell: bash
+        run: ./cli/duckdb.exe -c "SELECT mssql_version();"
 
   # ============================================================================
   # Integration Test Job - Full SQL Server tests on Linux x64 only
