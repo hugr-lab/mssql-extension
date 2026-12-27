@@ -4,8 +4,8 @@
 --   sp_com   a committed transaction that rolled a part back to a savepoint: its own rows stay tagged with it
 --   heap_mv  a heap whose rows an aborted transaction made too long for their pages: once put back, the same rows in
 --            records of another form -- no change between two versions
---   af_full  the rows; af_log1 both transactions; af_full2 their rows still on the pages; af_log2 the cleaner;
---   af_diff  the same state as copied pages
+--   ff_full  the rows; ff_log1 both transactions; ff_full2 their rows still on the pages; ff_log2 the cleaner;
+--   ff_diff  the same state as copied pages
 -- 2025's committed under test/data/backup/adr_forget. Synthetic rows only (T4); every backup compressed.
 SET NOCOUNT ON;
 SET QUOTED_IDENTIFIER ON;
@@ -27,7 +27,7 @@ INSERT dbo.sp_com SELECT id, 1, REPLICATE('a', 100) FROM dbo.src;
 INSERT dbo.heap_mv SELECT id, 1, REPLICATE('a', 200) FROM dbo.src;
 CHECKPOINT;
 GO
-BACKUP DATABASE bak_adr_forget TO DISK = '$(DIR)/af_full.bak' WITH FORMAT, INIT, CHECKSUM, COMPRESSION, NAME = 'af_full';
+BACKUP DATABASE bak_adr_forget TO DISK = '$(DIR)/ff_full.bak' WITH FORMAT, INIT, CHECKSUM, COMPRESSION, NAME = 'ff_full';
 GO
 BEGIN TRAN;
 UPDATE dbo.sp_com SET v = 2 WHERE id % 2 = 0;
@@ -46,8 +46,8 @@ IF NOT EXISTS (SELECT 1 FROM sys.dm_tran_aborted_transactions WHERE database_id 
 	THROW 50000, 'no aborted transaction is kept: its rows were undone on the pages', 1;
 CHECKPOINT;
 GO
-BACKUP LOG bak_adr_forget TO DISK = '$(DIR)/af_log1.trn' WITH FORMAT, INIT, CHECKSUM, COMPRESSION, NAME = 'af_log1';
-BACKUP DATABASE bak_adr_forget TO DISK = '$(DIR)/af_full2.bak' WITH FORMAT, INIT, CHECKSUM, COMPRESSION, NAME = 'af_full2';
+BACKUP LOG bak_adr_forget TO DISK = '$(DIR)/ff_log1.trn' WITH FORMAT, INIT, CHECKSUM, COMPRESSION, NAME = 'ff_log1';
+BACKUP DATABASE bak_adr_forget TO DISK = '$(DIR)/ff_full2.bak' WITH FORMAT, INIT, CHECKSUM, COMPRESSION, NAME = 'ff_full2';
 IF NOT EXISTS (SELECT 1 FROM sys.dm_tran_aborted_transactions WHERE database_id = DB_ID())
 	THROW 50000, 'the version cleaner came before the full ended: the log after it would not test it', 1;
 GO
@@ -62,8 +62,8 @@ BEGIN
 END
 CHECKPOINT;
 GO
-BACKUP LOG bak_adr_forget TO DISK = '$(DIR)/af_log2.trn' WITH FORMAT, INIT, CHECKSUM, COMPRESSION, NAME = 'af_log2';
-BACKUP DATABASE bak_adr_forget TO DISK = '$(DIR)/af_diff.bak' WITH FORMAT, INIT, CHECKSUM, COMPRESSION, DIFFERENTIAL, NAME = 'af_diff';
+BACKUP LOG bak_adr_forget TO DISK = '$(DIR)/ff_log2.trn' WITH FORMAT, INIT, CHECKSUM, COMPRESSION, NAME = 'ff_log2';
+BACKUP DATABASE bak_adr_forget TO DISK = '$(DIR)/ff_diff.bak' WITH FORMAT, INIT, CHECKSUM, COMPRESSION, DIFFERENTIAL, NAME = 'ff_diff';
 GO
 USE master;
 GO

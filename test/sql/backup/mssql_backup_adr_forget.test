@@ -11,7 +11,7 @@ statement ok
 SET memory_limit = '16GB';
 
 statement ok
-ATTACH 'test/data/backup/adr_forget/af_*.[bt][ar][kn]' AS h (TYPE mssql_backup, history true, recovery true, fuzzy 'error');
+ATTACH 'test/data/backup/adr_forget/ff_*.[bt][ar][kn]' AS h (TYPE mssql_backup, history true, recovery true, fuzzy 'error');
 
 query II
 SELECT snapshot_id, backup_type FROM h.snapshots() ORDER BY snapshot_id;
@@ -24,7 +24,7 @@ SELECT snapshot_id, backup_type FROM h.snapshots() ORDER BY snapshot_id;
 
 # The cleaner's log backup holds one record of each transaction, whose BEGIN and end are before the full
 query II
-SELECT count(DISTINCT transaction_id), count(*) FROM mssql_backup_transaction_records('test/data/backup/adr_forget/af_log2.trn') WHERE transaction_id IN (SELECT transaction_id FROM mssql_backup_transaction_records('test/data/backup/adr_forget/af_log2.trn') WHERE operation = 'LOP_FORGET_XACT');
+SELECT count(DISTINCT transaction_id), count(*) FROM mssql_backup_transaction_records('test/data/backup/adr_forget/ff_log2.trn') WHERE transaction_id IN (SELECT transaction_id FROM mssql_backup_transaction_records('test/data/backup/adr_forget/ff_log2.trn') WHERE operation = 'LOP_FORGET_XACT');
 ----
 2	2
 

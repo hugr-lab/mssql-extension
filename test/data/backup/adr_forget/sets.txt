@@ -1,5 +1,5 @@
-af_full|af_full.bak
-af_log1|af_log1.trn
-af_full2|af_full2.bak
-af_log2|af_log2.trn
-af_diff|af_diff.bak
+ff_full|ff_full.bak
+ff_log1|ff_log1.trn
+ff_full2|ff_full2.bak
+ff_log2|ff_log2.trn
+ff_diff|ff_diff.bak

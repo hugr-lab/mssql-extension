@@ -126,7 +126,7 @@
 # columnstores under it, a table per case, the second's setting turned on, off and on and its loads under BULK_LOGGED;
 # adr_columnstore_log.sql, a small chain of the first's forms (not run by default; 2025's committed under
 # test/data/backup/adr_columnstore_log); adr_forget.sql, a full between an aborted transaction and the version cleaner
-# (spec 090: af_full, af_log1, af_full2, af_log2, af_diff, chained in chains.txt; 2025's committed under
+# (spec 090: ff_full, ff_log1, ff_full2, ff_log2, ff_diff, chained in chains.txt; 2025's committed under
 # test/data/backup/adr_forget); in_memory.sql, a database with a memory-optimized filegroup beside
 # disk-based tables, then in_memory_changes.sql's changes, a log backup and a differential (spec 101 part 2:
 # in_memory_full plain, in_memory_xpress compressed, in_memory_log, in_memory_diff paired as in_memory_over; every
@@ -1093,8 +1093,8 @@ for fixture in ${FIXTURES}; do
 	adr_forget)
 		# Spec 090: a transaction the log after a full names by its LOP_FORGET_XACT alone.
 		run_sql adr_forget.sql
-		sets+=("af_full|af_full.bak" "af_log1|af_log1.trn" "af_full2|af_full2.bak" "af_log2|af_log2.trn" "af_diff|af_diff.bak")
-		chains+=("adr_forget|af_full,af_log1,af_full2,af_log2,af_diff")
+		sets+=("ff_full|ff_full.bak" "ff_log1|ff_log1.trn" "ff_full2|ff_full2.bak" "ff_log2|ff_log2.trn" "ff_diff|ff_diff.bak")
+		chains+=("adr_forget|ff_full,ff_log1,ff_full2,ff_log2,ff_diff")
 		;;
 	adr_columnstore_log)
 		# The small chain of adr_columnstore_chain's forms the SQL test reads (not run by default).
@@ -2355,6 +2355,14 @@ for fixture in ${FIXTURES}; do
 		exit 1
 		;;
 	esac
+	# Two fixtures with one name for a set write over each other's file: said here, not by a comparison hours later.
+	if [ "${#sets[@]}" -gt 0 ]; then
+		twice=$(printf '%s\n' "${sets[@]%%|*}" | sort | uniq -d)
+		if [ -n "${twice}" ]; then
+			echo "ERROR: set names already taken when ${fixture} was made:" ${twice} >&2
+			exit 1
+		fi
+	fi
 done
 
 : >"${OUT}/sets.txt"
