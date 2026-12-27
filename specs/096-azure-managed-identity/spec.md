@@ -7,7 +7,8 @@ takes it at once). The fifteenth revision, of 2026-12-09, answers the design rev
 (roborev job 2876) and opened one question, Q23: ATTACH's collation login under `lazy_validation`.
 The sixteenth, of the same day, records the owner's answers to it and to Q22's narrowing; no question
 is open. The seventeenth, of 2026-12-22, answers the design review of the sixteenth (roborev job 3147)
-with no design change. Tracked in
+with no design change; the eighteenth, of 2026-12-27, the design review of the seventeenth (job 3360),
+with none either. Tracked in
 #515 (§ Azure AD authentication,
 next release); the report behind it is #656. Line references into the code were taken at main `adee0c29`
 (the files cited are unchanged at `b8694d7f`); § D7's references into the documents at `c2eb4fc0`. The
@@ -325,7 +326,7 @@ sharing goes.
     no budget, § D1, and nothing bounds it there), and a wrong client secret is tried once, silently, at
     ATTACH. And a collation login that fails at ATTACH leaves the catalog without its database's
     collation, code page and snapshot state until DETACH, as a lazy ATTACH to a server not reachable
-    yet already does today: `QueryDatabaseCollation` has one call site (`mssql_catalog.cpp:485`) and
+    yet already does today: `QueryDatabaseCollation` has one call site (`mssql_catalog.cpp:456`) and
     nothing sets them later. CTAS and COPY into a UTF-8 database then take `mssql_utf8_collation`
     rather than the database's own, `transaction_isolation 'auto'` never picks SNAPSHOT, and an explicit
     `snapshot` on a database with it OFF is not refused at ATTACH. The collation query stays where it is: no
@@ -1012,12 +1013,18 @@ relies on each.
   - a chain whose string holds `interactive`, first or after another step: ATTACH's token step
     reaches the source once, as without the option. The predicate is given the secret's chain
     string (`'cli;interactive'`, whose list before PR 5 is `cli` alone), not a list of stubs;
-  - (Q23, a SQL test on every PR, no stub and no Azure) a `PROVIDER access_token` secret holding an
+  - (Q23, a SQL test with no stub, in `test/sql/azure/`) a `PROVIDER access_token` secret holding an
     expired JWT, attached with `lazy_validation true`: the ATTACH succeeds, its collation login
-    failing in silence, and the first query fails naming the token's expiry; the same with `catalog
-    false`. The callable is a constructor argument no SQL reaches, so the source count and the
-    budget of a source that sleeps are not asserted through a real ATTACH: the `CatalogToken` cases
-    above pin them;
+    failing in silence, and the first query fails naming the token's expiry. With `catalog false` the
+    ATTACH makes no login and reaches no source, and the first query (a raw `mssql_scan`) fails naming
+    the token's expiry. The secret is the azure extension's (`require azure`), which only the
+    `azure-test` job installs, and the MSSQL-side `ACCESS_TOKEN` cannot stand in: its expiry is
+    refused at ATTACH under `lazy_validation` too. So the file runs in that lane, not on a pull
+    request. On every pull request the order it shows is the `CatalogToken` case above (a first login
+    whose acquisition fails reports its reason and the next one tries again); the ATTACH swallowing
+    the collation login's failure is today's `Initialize`, unchanged. The callable is a constructor
+    argument no SQL reaches, so the source count and the budget of a source that sleeps are not
+    asserted through a real ATTACH: the `CatalogToken` cases above pin them;
   - a renewal before any login is refused by name and does not reach the source; the first login
     after it acquires and sets the binding, and a renewal after that succeeds (Q16).
 - **Two catalogs on one secret,** in place of `test_token_cache_isolation`:
@@ -1263,7 +1270,14 @@ None.
 
 ## Revisions
 
-**Seventeenth (this one).** From the design review of the sixteenth revision (roborev job 3147:
+**Eighteenth (this one).** From the design review of the seventeenth revision (roborev job 3360: one
+medium, two low). No design change.
+- **Q23's SQL test runs in the `azure-test` lane:** its secret needs the azure extension, which no
+  pull-request lane installs; on pull requests the same order is the `CatalogToken` case (§ Tests);
+- the `catalog false` case is stated on its own: no login at ATTACH, the first query fails (§ Tests);
+- `QueryDatabaseCollation`'s call site is cited at `adee0c29`, as the other references are (§ D0b).
+
+**Seventeenth.** From the design review of the sixteenth revision (roborev job 3147:
 one medium, three low). No design change.
 - **What Q23's decision costs, stated in full:** a collation login that fails at ATTACH leaves the
   catalog without its collation, code page and snapshot state until DETACH, and a `cli` step is not
