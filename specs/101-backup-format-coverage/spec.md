@@ -672,10 +672,16 @@ Before part 2 no backup of such a database got this far: the walk failed first, 
 **A compressed backup pads to the block's tree.** A container block of kind 0x20 has:
 - unit byte 0;
 - u16 @2 its count;
-- the next block 24 + count bytes on, at a 4 KB boundary;
+- the next block 24 + count bytes on, at a multiple of the backup's BLOCKSIZE, counted from the file's start whatever
+  set of the file it is in (measured 2026-12-27 on 2022: 512, 1024, 2048, 4096 and 65536, six sets a file). With
+  exactly 24 bytes left the pad is its head alone, count 0: shorter than another block's 28-byte header (a 2019
+  differential of the oracle lane, 2026-12-26, refused until then: "no block of the chain where its span goes on").
+  With fewer than 24 left it goes to the next boundary (442 sets of BLOCKSIZE = 512: pads of 25 to 535 bytes, those of
+  25, 26 and 27 among them, none of 24). One shorter than 28 is taken for a pad only when it ends at a multiple of 512, the
+  smallest BLOCKSIZE, and is zeros;
 - zeros, and no output.
 
-The reader knew no such kind. Seen once in each compressed full (2022, 2025).
+The reader knew no such kind. Seen once in each compressed backup of such a database, logs included (2014 - 2025).
 
 **The checkpoint files (`$HKv2/*.hkckp`).**
 - Block 0 is the file header:
@@ -804,8 +810,8 @@ records' own lengths, and the next block starts where the end record says. Refus
 The tree's files are not kept: step B's.
 
 **The container's pad.** Kind 0x20 (`backup_container.cpp`) is a block of no output. Every chain walk takes it as
-any block: `logical += 0`, `at += 28 + payload`. It is never decoded (`DecodeBlock` / `DecodeBytes` give nothing for
-no output). A count leaving it shorter than a header is no block.
+any block: `logical += 0`, `at += 24 + count`. It is never decoded (`DecodeBlock` / `DecodeBytes` give nothing for
+no output). One of 24 to 27 bytes, shorter than another block's header, is a pad under the rule above (E4).
 
 **The file list.**
 - SFIN type 7 is `DatabaseFile::type` 'S', `mssql_backup_info`'s `files.type` 'filestream' (`compare_info.py`:
@@ -879,8 +885,8 @@ no output). A count leaving it shorter than a header is no block.
 - **C++ tests.**
   - `test_backup_mtf`: a synthetic PH6S block (a directory, a file in two pieces, an empty file, a gap, the end), a
     log backup's end record alone, every refusal above, and SFIN type 7 / 9.
-  - `test_backup_container`: pad blocks before blocks and mid-chain (the chain, `FindBlock`, the stream), and one
-    too short.
+  - `test_backup_container`: pad blocks before blocks and mid-chain (the chain, `FindBlock`, the stream), ones of
+    24 to 27 bytes, and those off a boundary or not of zeros, which are no block.
 
 ## E5 -- step B's measurements (2026-12-21, SQL Server 2022 16.0, a throwaway container)
 
@@ -1747,7 +1753,7 @@ Asked by the owner: every format and kind of backup read to the maximum. Sizes: 
 | 5 | backups of SQL Server 2016 and older | tried, never checked (measured on database versions 869, 904, 957, 998) | S to measure, then by what it shows |
 | 6 | a history across a restore's fork | the log over the fork point is left out, and those after it until a new full or differential | M |
 | 7 | tables recovery calls `unrecoverable` (a deleted row put back under a string key, among others) | read as copied, with a WARNING | first a list with how often each occurs |
-| 8 | blocks under 4 KB; a key changed along a log chain | read by the general rule, not measured | S |
+| 8 | blocks under 4 KB; a key changed along a log chain | 1 and 2 KB read (measured 2026-12-27 on 2022, compressed); 512 bytes refused, plain and compressed: the media label takes two blocks; the key read by the general rule, not measured | S |
 
 **Stage 3 -- samples from SQL Server on Windows** (asked of the session that has the Azure lab, 2026-12-23): QAT_DEFLATE
 (#822); FILESTREAM and FileTable (first the database's other tables, then the files); Always Encrypted columns; 2008 R2

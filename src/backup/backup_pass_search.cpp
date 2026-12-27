@@ -144,6 +144,9 @@ uint64_t ContainerPassMedium::FirstBlockBytes() const {
 	return BLOCK_HEADER + block.payload;
 }
 
+// No pad (kind 0x20, spec 101 E4) is taken for a block: a data pass holds none. Every sample's one pad comes
+// before the tree of its memory-optimized or FILESTREAM container, past the data passes: a resync near the last pass's
+// end that runs into it fails, and the pass is mapped by its headers.
 bool ContainerPassMedium::Plausible(const uint8_t *bytes, uint64_t base, uint64_t at, Block &block) const {
 	if (at + BLOCK_HEADER > chain_end_) {
 		return false;

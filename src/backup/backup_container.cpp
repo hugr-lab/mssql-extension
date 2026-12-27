@@ -24,11 +24,14 @@ static constexpr uint8_t KIND_ENCRYPTED_STORED = 0x33;
 // too when the backup is encrypted (0x71). Only compressed ones were seen.
 static constexpr uint8_t KIND_TDE_COMPRESSED = 0x61;
 static constexpr uint8_t KIND_TDE_ENCRYPTED_COMPRESSED = 0x71;
-// Spec 101 part 2 (E4): a block of no output, its zeros taking the file to a 4 KB boundary -- seen in a compressed
-// backup of a database with a memory-optimized filegroup, before its container's tree (u16 2820 @2, the next block
-// 24 + 2820 bytes on, at 4 KB). Its unit byte is 0.
+// Spec 101 part 2 (E4): a block of no output, its zeros taking the file to a boundary of the backup's blocks
+// (BLOCKSIZE; measured at 512 to 65536) -- seen in a compressed backup of a database with a memory-optimized
+// filegroup, before its container's tree (u16 2820 @2, the next block 24 + 2820 bytes on, at 4 KB). Its unit byte is
+// 0. One that starts 24 bytes before the boundary is its head alone, count 0 (a 2019 differential, 2026-12-26):
+// shorter than any other block's header.
 static constexpr uint8_t KIND_PAD = 0x20;
-static constexpr uint32_t PAD_HEAD = 24;  // the bytes of a pad block besides its u16's count
+static constexpr uint32_t PAD_BOUNDARY = 512;  // the block after a pad starts at one: the smallest BLOCKSIZE
+static constexpr uint32_t PAD_HEAD = 24;	   // the bytes of a pad block besides its u16's count
 // E4c: where such a header keeps the wrapped DEK, and its media label.
 static constexpr size_t TDE_DEK_AT = 0x214;
 static constexpr uint64_t TDE_TAPE_AT = 0x438;
@@ -175,15 +178,28 @@ static bool ParseBlockHeader(const RandomAccess &file, const uint8_t *bytes, uin
 	const uint8_t kind = r.U8(0);
 	if (kind == KIND_PAD) {
 		const uint32_t count = r.U16(2);
-		if (r.U8(1) != 0 || PAD_HEAD + count < BLOCK_HEADER || PAD_HEAD + count > file.Size() - at) {
+		const uint32_t size = PAD_HEAD + count;
+		if (r.U8(1) != 0 || size > file.Size() - at) {
 			return false;
+		}
+		if (size < BLOCK_HEADER) {
+			// So short a one is told from other bytes by where it ends and by its zeros.
+			if ((at + size) % PAD_BOUNDARY != 0) {
+				return false;
+			}
+			for (size_t i = 4; i < size; i++) {
+				if (bytes[i] != 0) {
+					return false;
+				}
+			}
 		}
 		block.kind = kind;
 		block.physical = at;
 		block.logical = logical;
 		block.output = 0;
 		block.plain = 0;
-		block.payload = PAD_HEAD + count - BLOCK_HEADER;
+		block.payload = size > BLOCK_HEADER ? size - static_cast<uint32_t>(BLOCK_HEADER) : 0;
+		block.size = size;
 		return true;
 	}
 	if (kind != KIND_COMPRESSED && kind != KIND_STORED && kind != KIND_ENCRYPTED_COMPRESSED &&
@@ -209,6 +225,7 @@ static bool ParseBlockHeader(const RandomAccess &file, const uint8_t *bytes, uin
 	if (block.output == 0 || block.output > MAX_BLOCK) {
 		r.Fail(1, "a block whose output is " + std::to_string(block.output) + " bytes, not 1..65536");
 	}
+	block.size = static_cast<uint32_t>(BLOCK_HEADER) + block.payload;
 	if (block.payload > file.Size() - at - BLOCK_HEADER) {
 		r.Fail(2, "a block whose " + std::to_string(block.payload) + "-byte payload runs past the end of the file");
 	}
@@ -432,7 +449,7 @@ static void WalkPiece(const RandomAccess &file, uint64_t mark, uint32_t block_si
 		// Counted only after WalkChain, which counted the first part's: a chain located from its tail keeps 0.
 		chain.block_count += chain.block_count > 0 ? 1 : 0;
 		chain.logical_size += block.output;
-		at += BLOCK_HEADER + block.payload;
+		at = block.Next();
 	}
 	if (at == start || at > stop) {
 		throw FormatError(Where(file, start) + ": a piece of a data set's end that is not blocks up to its filemark");
@@ -476,8 +493,7 @@ bool FirstBlockWithOutput(const RandomAccess &file, const BlockChain &chain, Cha
 		return true;
 	}
 	HeaderWindow headers(file, chain.FirstEnd());
-	for (uint64_t at = chain.start; at < chain.FirstEnd() && headers.Read(at, 0, block);
-		 at += BLOCK_HEADER + block.payload) {
+	for (uint64_t at = chain.start; at < chain.FirstEnd() && headers.Read(at, 0, block); at = block.Next()) {
 		if (block.output > 0) {
 			return true;
 		}
@@ -505,7 +521,7 @@ BlockChain WalkChain(const RandomAccess &file, const ContainerFilemarks &marks) 
 		since++;
 		chain.block_count++;
 		logical += block.output;
-		at += BLOCK_HEADER + block.payload;
+		at = block.Next();
 	}
 	if (chain.block_count == 0) {
 		throw FormatError(Where(file, start) + ": a container with no block where its chain starts (its block size " +
@@ -546,7 +562,7 @@ ChainBlock FindBlock(const RandomAccess &file, const BlockChain &chain, uint64_t
 			return block;
 		}
 		ChainBlock next;
-		const uint64_t at = block.physical + BLOCK_HEADER + block.payload;
+		const uint64_t at = block.Next();
 		if (!headers.Read(at, block.logical + block.output, next)) {
 			break;
 		}
@@ -661,7 +677,7 @@ static std::vector<uint8_t> DecodeBlock(const RandomAccess &file, const ChainBlo
 	if (block.output == 0) {
 		return {};	// a pad block (E4)
 	}
-	auto bytes = Read(file, block.physical, BLOCK_HEADER + block.payload, what);
+	auto bytes = Read(file, block.physical, block.size, what);
 	std::vector<uint8_t> scratch;
 	const uint8_t *payload = Plaintext(file, block, bytes.data(), bytes.data() + BLOCK_HEADER, keys, scratch);
 	std::vector<uint8_t> out(block.output);
@@ -759,7 +775,7 @@ bool OpenChainFromTail(const RandomAccess &file, const ContainerFilemarks &marks
 			// (the trailer's: a few blocks), whose data-set offset the walk gives; its checkpoint the block's start.
 			uint32_t n = 0;
 			while (block.physical != entry.physical) {
-				const uint64_t next = block.physical + BLOCK_HEADER + block.payload;
+				const uint64_t next = block.Next();
 				if (next > entry.physical || ++n > MAX_TRAILER_BLOCKS ||
 					!ReadBlockHeader(file, next, block.logical + block.output, block)) {
 					throw FormatError(Where(file, entry.physical) + ": a seek index entry at data-set offset " +
@@ -788,7 +804,7 @@ bool OpenChainFromTail(const RandomAccess &file, const ContainerFilemarks &marks
 		}
 		located.checkpoints.push_back(block);
 	}
-	uint64_t at = block.physical + BLOCK_HEADER + block.payload;
+	uint64_t at = block.Next();
 	uint64_t logical = block.logical + block.output;
 	for (uint32_t n = 0; at < end; n++) {
 		if (n == MAX_TRAILER_BLOCKS) {
@@ -799,7 +815,7 @@ bool OpenChainFromTail(const RandomAccess &file, const ContainerFilemarks &marks
 			throw FormatError(Where(file, at) + ": the chain's trailer does not end where its tail says");
 		}
 		logical += block.output;
-		at += BLOCK_HEADER + block.payload;
+		at = block.Next();
 	}
 	if (at != end) {
 		throw FormatError(Where(file, at) + ": the chain's last block runs past where its tail says it ends");
@@ -890,7 +906,7 @@ ContainerStream::Shared ContainerStream::RecentLocked(uint64_t logical) const {
 }
 
 ContainerStream::Shared ContainerStream::Decode(const ChainBlock &block) const {
-	return DecodeBytes(block, Window(block.physical, BLOCK_HEADER + block.payload));
+	return DecodeBytes(block, Window(block.physical, block.size));
 }
 
 ContainerStream::Shared ContainerStream::DecodeBytes(const ChainBlock &block, const uint8_t *bytes) const {
@@ -995,8 +1011,7 @@ uint64_t ContainerStream::SpanStop(size_t i) const {
 
 ChainBlock ContainerStream::HeaderAt(uint64_t at, uint64_t logical, uint64_t stop) const {
 	ChainBlock block;
-	if (at >= stop || stop - at < BLOCK_HEADER ||
-		!ParseBlockHeader(file_, Window(at, BLOCK_HEADER), at, logical, block)) {
+	if (at >= stop || !ParseBlockHeader(file_, Window(at, BLOCK_HEADER), at, logical, block)) {
 		throw FormatError(Where(file_, at) + ": no block of the chain where its span (to offset " +
 						  std::to_string(stop) + ") goes on");
 	}
@@ -1018,7 +1033,7 @@ void ContainerStream::WalkOnLocked(size_t i, Span &span, uint64_t logical) const
 			span.marks.push_back(at);
 		}
 		Mark next;
-		next.physical = at.physical + BLOCK_HEADER + block.payload;
+		next.physical = block.Next();
 		next.logical = at.logical + block.output;
 		if (next.physical > stop ||
 			(next.physical == stop && !last && next.logical != chain_.checkpoints[i + 1].logical)) {
@@ -1065,7 +1080,7 @@ ChainBlock ContainerStream::Locate(uint64_t logical) const {
 	Mark from;
 	if (last_here && logical - last.block.logical < static_cast<uint64_t>(last.block.output) + NEAR_OUTPUT &&
 		logical < span.walked.load(std::memory_order_acquire)) {
-		from.physical = last.block.physical + BLOCK_HEADER + last.block.payload;
+		from.physical = last.block.Next();
 		from.logical = last.block.logical + last.block.output;
 	} else {
 		{
@@ -1083,7 +1098,7 @@ ChainBlock ContainerStream::Locate(uint64_t logical) const {
 			from = *(mark - 1);	 // marks[0] is the checkpoint, at or before `logical`
 		}
 		if (last_here && last.block.physical >= from.physical) {
-			from.physical = last.block.physical + BLOCK_HEADER + last.block.payload;
+			from.physical = last.block.Next();
 			from.logical = last.block.logical + last.block.output;
 		}
 	}
@@ -1094,7 +1109,7 @@ ChainBlock ContainerStream::Locate(uint64_t logical) const {
 			last.block = block;
 			return block;
 		}
-		from.physical += BLOCK_HEADER + block.payload;
+		from.physical = block.Next();
 		from.logical += block.output;
 	}
 }
@@ -1122,7 +1137,7 @@ bool ContainerStream::PlaceByStride(uint64_t from, uint64_t to) const {
 	if (first.logical != from || !first.Stored() || first.output != MAX_BLOCK || first.physical >= end->physical) {
 		return false;
 	}
-	const uint64_t size = BLOCK_HEADER + first.payload;
+	const uint64_t size = first.size;
 	if ((end->physical - first.physical) % size != 0) {
 		return false;
 	}
@@ -1162,7 +1177,7 @@ bool ContainerStream::Placed(uint64_t logical, ChainBlock &block, const StrideRu
 		}
 		const uint64_t k = (logical - first.logical) / first.output;
 		block = first;
-		block.physical = first.physical + k * (BLOCK_HEADER + first.payload);
+		block.physical = first.physical + k * first.size;
 		block.logical = first.logical + k * first.output;
 		run = r.get();
 		return true;
@@ -1180,7 +1195,7 @@ bool ContainerStream::PrefetchPlaced(uint64_t logical, uint64_t count) const {
 			return false;
 		}
 		// DecodePlaced's read, the same bytes: its header checked there, where the block is decoded.
-		const uint64_t n = BLOCK_HEADER + block.payload;
+		const uint64_t n = block.size;
 		if (block.physical > file_.Size() || n > file_.Size() - block.physical) {
 			return false;
 		}
@@ -1195,7 +1210,7 @@ ContainerStream::Shared ContainerStream::DecodePlaced(const ChainBlock &block, c
 	// Its own bytes, not the thread's window: a block placed by arithmetic is read where it is wanted, as a plain
 	// backup's group is (a window is 256 KB: four blocks fetched for one over a remote file).
 	static thread_local std::vector<uint8_t> bytes;
-	const uint64_t n = BLOCK_HEADER + block.payload;
+	const uint64_t n = block.size;
 	ChainBlock read;
 	bool same = false;
 	if (block.physical <= file_.Size() && n <= file_.Size() - block.physical) {

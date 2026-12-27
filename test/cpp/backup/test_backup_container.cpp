@@ -76,7 +76,7 @@ struct Packed {
 //! the blocks of `block_units` of their own sizes), with a seek index naming `index_blocks`.
 Packed Pack(const Bytes &data, uint8_t units, const std::vector<size_t> &index_blocks, uint32_t flags = 0x3,
 			bool xor_compress = false, bool tail = false, const std::map<size_t, uint8_t> &block_units = {},
-			const std::vector<size_t> &pad_before = {}) {
+			const std::vector<size_t> &pad_before = {}, size_t pad_size = 0) {
 	Packed p;
 	p.file.assign(8192, 0);
 	std::memcpy(&p.file[0], "MSSQLBAK", 8);
@@ -96,16 +96,24 @@ Packed Pack(const Bytes &data, uint8_t units, const std::vector<size_t> &index_b
 	while (logical < data.size()) {
 		if (std::find(pad_before.begin(), pad_before.end(), p.block_physical.size()) != pad_before.end()) {
 			// Spec 101 part 2 (E4): a pad block, kind 0x20, no output, to the next 4 KB boundary (one past it when
-			// fewer than its 28 bytes are left): the next block 24 + its u16 bytes on.
-			size_t to = (p.file.size() + 4095) / 4096 * 4096;
-			if (to - p.file.size() < 28) {
-				to += 4096;
+			// fewer than its 24 bytes are left): the next block 24 + its u16 bytes on. With `pad_size` one of that many
+			// bytes to a boundary of 512 (BLOCKSIZE = 512), after another that leaves them.
+			const auto pad_to = [&p](size_t to) {
+				Bytes pad(to - p.file.size(), 0);
+				pad[0] = 0x20;
+				p.pad_physical.push_back(p.file.size());
+				Put16(pad, 2, static_cast<uint16_t>(pad.size() - 24));
+				p.file.insert(p.file.end(), pad.begin(), pad.end());
+			};
+			const size_t boundary = pad_size ? 512 : 4096;
+			size_t to = (p.file.size() + boundary - 1) / boundary * boundary;
+			if (to - p.file.size() < (pad_size ? pad_size + 28 : 24)) {
+				to += boundary;
 			}
-			Bytes pad(to - p.file.size(), 0);
-			pad[0] = 0x20;
-			p.pad_physical.push_back(p.file.size());
-			Put16(pad, 2, static_cast<uint16_t>(pad.size() - 24));
-			p.file.insert(p.file.end(), pad.begin(), pad.end());
+			if (pad_size) {
+				pad_to(to - pad_size);
+			}
+			pad_to(to);
 		}
 		const auto own = block_units.find(p.block_physical.size());
 		const size_t block_units_here = own == block_units.end() ? units : own->second;
@@ -1452,8 +1460,7 @@ int main() {
 	{
 		// Spec 101 part 2 (E4): pad blocks (0x20, no output, to a 4 KB boundary) in the chain -- before blocks 1, 20,
 		// 21 (two in a row) and 50 -- are walked over: the chain, FindBlock and the stream
-		// give the data set as if they were not there; a pad whose count leaves it shorter than a header, or that runs
-		// past the file, is no block.
+		// give the data set as if they were not there.
 		Bytes data = DataSet();
 		auto packed = Pack(data, 1, {}, 0x3, false, false, {}, {1, 20, 21, 50});
 		MemoryAccess file("synthetic_pad.bak", packed.file.data(), packed.file.size());
@@ -1473,12 +1480,50 @@ int main() {
 		Check(all == data, "pad blocks: the stream returns the data set");
 		Check(packed.pad_physical.size() == 4 && packed.block_physical[1] % 4096 == 0,
 			  "pad blocks: four, the block after each on a 4 KB boundary");
-		Bytes broken = packed.file;
-		Put16(broken, packed.pad_physical[0] + 2, 2);  // 24 + 2 bytes: shorter than a block header
-		MemoryAccess short_pad("synthetic_pad_short.bak", broken.data(), broken.size());
-		auto cut = WalkChain(short_pad, LocateFilemarks(short_pad, 4096));
-		Check(cut.block_count == 1 && cut.logical_size == packed.block_logical[1],
-			  "pad blocks: one shorter than a header is no block -- the chain ends before it");
+		// A boundary 24 to 27 bytes on: a pad shorter than any other block's header -- inside a span, before a block
+		// the seek index names, and among the blocks after the last of those (OpenChainFromTail's walk to the end).
+		for (size_t size = 24; size < 28; size++) {
+			const size_t last = packed.block_physical.size() - 2;
+			const auto p = Pack(data, 1, {30, last}, 0x3, false, true, {}, {1, 20, 21, 30, last, last + 1}, size);
+			MemoryAccess f("synthetic_pad_head.bak", p.file.data(), p.file.size());
+			const auto walked = WalkChain(f, LocateFilemarks(f, 4096));
+			BlockChain located;
+			std::vector<SeekEntry> seek;
+			const bool from_tail = OpenChainFromTail(f, LocateFilemarks(f, 4096), located, seek);
+			bool same = from_tail && located.end == walked.end && located.logical_size == data.size() &&
+						walked.block_count == p.block_physical.size() + 12 && walked.logical_size == data.size();
+			for (size_t w = 0; same && w < 2; w++) {
+				const BlockChain *c = w ? &located : &walked;
+				ContainerStream stream(f, *c, BlockDecoder());
+				Bytes read(data.size());
+				stream.ReadAt(0, read.data(), read.size());
+				same = same && read == data;
+				for (size_t b = 0; b < p.block_logical.size(); b++) {
+					same = same && FindBlock(f, *c, p.block_logical[b]).physical == p.block_physical[b];
+				}
+			}
+			// With a byte that is no zero, in its head or its last: no block, and the chain ends before it.
+			for (const size_t set : {size_t(8), size - 1}) {
+				Bytes marked = p.file;
+				marked[p.pad_physical[1] + set] = 1;
+				MemoryAccess m("synthetic_pad_marked.bak", marked.data(), marked.size());
+				same = same && WalkChain(m, LocateFilemarks(m, 4096)).block_count == 2;
+			}
+			// Nor four bytes on, where it ends off a boundary.
+			Bytes moved = p.file;
+			const size_t at = p.pad_physical[1];
+			moved.insert(moved.begin() + static_cast<std::ptrdiff_t>(at), 4, 0);
+			Put16(moved, p.pad_physical[0] + 2, static_cast<uint16_t>(at + 4 - p.pad_physical[0] - 24));
+			MemoryAccess off("synthetic_pad_off.bak", moved.data(), moved.size());
+			same = same && WalkChain(off, LocateFilemarks(off, 4096)).block_count == 2;
+			bool off_4k = false;  // not every one at 4 KB, which a backup in smaller blocks does not keep to
+			for (size_t i = 1; i < p.pad_physical.size(); i += 2) {
+				off_4k = off_4k || (p.pad_physical[i] + size) % 4096 != 0;
+			}
+			Check(same && off_4k,
+				  "pad blocks: of " + std::to_string(size) +
+					  " bytes, walked and located from the tail; one of other bytes or off a boundary is no block");
+		}
 	}
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;
