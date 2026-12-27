@@ -39,7 +39,7 @@ using namespace duckdb::tds::encoding;
 // Helper Functions
 //==============================================================================
 
-std::string BytesToHex(const duckdb::vector<uint8_t> &bytes) {
+std::string BytesToHex(const duckdb::mssql::HookedBuffer &bytes) {
 	std::stringstream ss;
 	for (size_t i = 0; i < bytes.size(); i++) {
 		if (i > 0)
@@ -76,10 +76,10 @@ void test_encode_int8() {
 	std::cout << "\n=== Test: EncodeInt8 ===" << std::endl;
 
 	// Positive value: 42
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeInt8(buffer, 42);
 	// Expected: [01] (length) [2A] (42)
-	duckdb::vector<uint8_t> expected = {0x01, 0x2A};
+	duckdb::mssql::HookedBuffer expected = {0x01, 0x2A};
 	ASSERT_BYTES_EQ(buffer, expected);
 
 	// Zero
@@ -116,10 +116,10 @@ void test_encode_int16() {
 	std::cout << "\n=== Test: EncodeInt16 ===" << std::endl;
 
 	// Value: 1000 (0x03E8)
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeInt16(buffer, 1000);
 	// Expected: [02] (length) [E8 03] (little-endian)
-	duckdb::vector<uint8_t> expected = {0x02, 0xE8, 0x03};
+	duckdb::mssql::HookedBuffer expected = {0x02, 0xE8, 0x03};
 	ASSERT_BYTES_EQ(buffer, expected);
 
 	// Negative: -1000
@@ -151,10 +151,10 @@ void test_encode_int32() {
 	std::cout << "\n=== Test: EncodeInt32 ===" << std::endl;
 
 	// Value: 123456 (0x0001E240)
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeInt32(buffer, 123456);
 	// Expected: [04] [40 E2 01 00] (little-endian)
-	duckdb::vector<uint8_t> expected = {0x04, 0x40, 0xE2, 0x01, 0x00};
+	duckdb::mssql::HookedBuffer expected = {0x04, 0x40, 0xE2, 0x01, 0x00};
 	ASSERT_BYTES_EQ(buffer, expected);
 
 	// Negative: -123456
@@ -174,10 +174,10 @@ void test_encode_int64() {
 	std::cout << "\n=== Test: EncodeInt64 ===" << std::endl;
 
 	// Value: 1234567890123 (0x0000011F71FB04CB)
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeInt64(buffer, 1234567890123LL);
 	// Expected: [08] [CB 04 FB 71 1F 01 00 00] (little-endian)
-	duckdb::vector<uint8_t> expected = {0x08, 0xCB, 0x04, 0xFB, 0x71, 0x1F, 0x01, 0x00, 0x00};
+	duckdb::mssql::HookedBuffer expected = {0x08, 0xCB, 0x04, 0xFB, 0x71, 0x1F, 0x01, 0x00, 0x00};
 	ASSERT_BYTES_EQ(buffer, expected);
 
 	// Negative
@@ -196,9 +196,9 @@ void test_encode_uint8() {
 	std::cout << "\n=== Test: EncodeUInt8 ===" << std::endl;
 
 	// Value: 255
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeUInt8(buffer, 255);
-	duckdb::vector<uint8_t> expected = {0x01, 0xFF};
+	duckdb::mssql::HookedBuffer expected = {0x01, 0xFF};
 	ASSERT_BYTES_EQ(buffer, expected);
 
 	// Value: 0
@@ -217,9 +217,9 @@ void test_encode_bit() {
 	std::cout << "\n=== Test: EncodeBit ===" << std::endl;
 
 	// True
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeBit(buffer, true);
-	duckdb::vector<uint8_t> expected = {0x01, 0x01};
+	duckdb::mssql::HookedBuffer expected = {0x01, 0x01};
 	ASSERT_BYTES_EQ(buffer, expected);
 
 	// False
@@ -238,7 +238,7 @@ void test_encode_float() {
 	std::cout << "\n=== Test: EncodeFloat ===" << std::endl;
 
 	// Value: 3.14f (IEEE 754: 0x4048F5C3)
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeFloat(buffer, 3.14f);
 	// Expected: [04] [C3 F5 48 40] (little-endian)
 	ASSERT_EQ(buffer.size(), 5u);
@@ -254,7 +254,7 @@ void test_encode_float() {
 	// Zero
 	buffer.clear();
 	BCPRowEncoder::EncodeFloat(buffer, 0.0f);
-	duckdb::vector<uint8_t> expected = {0x04, 0x00, 0x00, 0x00, 0x00};
+	duckdb::mssql::HookedBuffer expected = {0x04, 0x00, 0x00, 0x00, 0x00};
 	ASSERT_BYTES_EQ(buffer, expected);
 
 	std::cout << "PASSED!" << std::endl;
@@ -267,7 +267,7 @@ void test_encode_double() {
 	std::cout << "\n=== Test: EncodeDouble ===" << std::endl;
 
 	// Value: 3.141592653589793 (IEEE 754: 0x400921FB54442D18)
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeDouble(buffer, 3.141592653589793);
 	ASSERT_EQ(buffer.size(), 9u);
 	ASSERT_EQ(buffer[0], 0x08);	 // length
@@ -290,7 +290,7 @@ void test_encode_decimal() {
 
 	// Value: 12345 with precision 5, scale 2 -> represents 123.45
 	// The internal value is stored as the scaled integer
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	hugeint_t value;
 	value.upper = 0;
 	value.lower = 12345;
@@ -298,7 +298,7 @@ void test_encode_decimal() {
 
 	// Precision 5 -> byte_size = 5 (1 sign + 4 mantissa)
 	// Expected: [05] [01 (positive)] [39 30 00 00] (12345 LE in 4 bytes)
-	duckdb::vector<uint8_t> expected = {0x05, 0x01, 0x39, 0x30, 0x00, 0x00};
+	duckdb::mssql::HookedBuffer expected = {0x05, 0x01, 0x39, 0x30, 0x00, 0x00};
 	ASSERT_BYTES_EQ(buffer, expected);
 
 	// Negative value: -12345
@@ -338,12 +338,12 @@ void test_encode_binary() {
 	std::cout << "\n=== Test: EncodeBinary ===" << std::endl;
 
 	// Simple bytes
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	std::string data = "\x01\x02\x03\x04";
 	BCPRowEncoder::EncodeBinary(buffer, string_t(data));
 
 	// Expected: [04 00] (length) [01 02 03 04]
-	duckdb::vector<uint8_t> expected = {0x04, 0x00, 0x01, 0x02, 0x03, 0x04};
+	duckdb::mssql::HookedBuffer expected = {0x04, 0x00, 0x01, 0x02, 0x03, 0x04};
 	ASSERT_BYTES_EQ(buffer, expected);
 
 	// Empty binary
@@ -370,7 +370,7 @@ void test_encode_guid() {
 	hugeint_t uuid;
 	UUID::FromString("550e8400-e29b-41d4-a716-446655440000", uuid);
 
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeGUID(buffer, uuid);
 
 	// Expected wire format (mixed-endian):
@@ -379,8 +379,8 @@ void test_encode_guid() {
 	// Data2 (e29b) as LE: 9b e2
 	// Data3 (41d4) as LE: d4 41
 	// Data4 (a716446655440000) as BE: a7 16 44 66 55 44 00 00
-	duckdb::vector<uint8_t> expected = {0x10, 0x00, 0x84, 0x0E, 0x55, 0x9B, 0xE2, 0xD4, 0x41,
-										0xA7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00};
+	duckdb::mssql::HookedBuffer expected = {0x10, 0x00, 0x84, 0x0E, 0x55, 0x9B, 0xE2, 0xD4, 0x41,
+											0xA7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00};
 	ASSERT_BYTES_EQ(buffer, expected);
 
 	std::cout << "PASSED!" << std::endl;
@@ -396,7 +396,7 @@ void test_encode_date() {
 	// Days since 1970-01-01 for this date
 	date_t date = Date::FromDate(2024, 1, 15);
 
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeDate(buffer, date);
 
 	// Days since 0001-01-01 = 719162 (epoch offset) + date.days
@@ -422,7 +422,7 @@ void test_encode_time() {
 	// 14:30:00 = 52200 seconds = 52200000000 microseconds
 	dtime_t time = Time::FromTime(14, 30, 0, 0);
 
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeTime(buffer, time, 6);
 
 	// Scale 6 -> 5 bytes for time value
@@ -452,7 +452,7 @@ void test_encode_datetime2() {
 	// Timestamp: 2024-01-15 14:30:00
 	timestamp_t ts = Timestamp::FromDatetime(Date::FromDate(2024, 1, 15), Time::FromTime(14, 30, 0, 0));
 
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeDatetime2(buffer, ts, 6);
 
 	// Scale 6: time (5 bytes) + date (3 bytes) = 8 bytes total
@@ -475,7 +475,7 @@ void test_encode_datetimeoffset() {
 	// Timestamp: 2024-01-15 14:30:00 with offset +05:30 (330 minutes)
 	timestamp_t ts = Timestamp::FromDatetime(Date::FromDate(2024, 1, 15), Time::FromTime(14, 30, 0, 0));
 
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeDatetimeOffset(buffer, ts, 330, 6);
 
 	// Scale 6: time (5 bytes) + date (3 bytes) + offset (2 bytes) = 10 bytes
@@ -502,9 +502,9 @@ void test_encode_null() {
 	std::cout << "\n=== Test: NULL Encoding ===" << std::endl;
 
 	// Fixed-length NULL
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 	BCPRowEncoder::EncodeNullFixed(buffer);
-	duckdb::vector<uint8_t> expected = {0x00};
+	duckdb::mssql::HookedBuffer expected = {0x00};
 	ASSERT_BYTES_EQ(buffer, expected);
 
 	// Variable-length NULL (USHORTLEN)
@@ -534,7 +534,7 @@ void test_encode_null() {
 void test_encode_multiple_values() {
 	std::cout << "\n=== Test: Multiple Values in Sequence ===" << std::endl;
 
-	duckdb::vector<uint8_t> buffer;
+	duckdb::mssql::HookedBuffer buffer;
 
 	// Encode: int32(42), bool(true), binary("hi"), NULL (fixed)
 	BCPRowEncoder::EncodeInt32(buffer, 42);
@@ -547,7 +547,7 @@ void test_encode_multiple_values() {
 	// Bit:   [01] [01]
 	// BIN:   [02 00] [68 69] ("hi" as varbinary: 2-byte length, raw bytes)
 	// NULL:  [00]
-	duckdb::vector<uint8_t> expected = {
+	duckdb::mssql::HookedBuffer expected = {
 		0x04, 0x2A, 0x00, 0x00, 0x00,  // int32(42)
 		0x01, 0x01,					   // bit(true)
 		0x02, 0x00, 0x68, 0x69,		   // binary("hi")

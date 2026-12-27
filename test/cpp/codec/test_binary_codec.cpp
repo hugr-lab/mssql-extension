@@ -73,7 +73,7 @@ int failures = 0;
 		}                                                         \
 	} while (0)
 
-std::string ToHex(const duckdb::vector<uint8_t> &buf) {
+std::string ToHex(const duckdb::mssql::HookedBuffer &buf) {
 	static constexpr char hex_chars[] = "0123456789abcdef";
 	std::string out;
 	out.reserve(buf.size() * 3);
@@ -145,7 +145,7 @@ void TestEncodeNonPLP() {
 	data[0] = duckdb::StringVector::AddStringOrBlob(vec, bytes, sizeof(bytes));
 
 	BCPColumnMetadata col = MakeBCPColumn(/*plp=*/false);
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::binary::EncodeToBcp(vec, 0, col, buf);
 
 	CHECK_EQ(ToHex(buf), std::string("04 00 de ad be ef"));
@@ -158,7 +158,7 @@ void TestEncodePLPEmpty() {
 	data[0] = duckdb::StringVector::AddStringOrBlob(vec, "", 0);
 
 	BCPColumnMetadata col = MakeBCPColumn(/*plp=*/true);
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::binary::EncodeToBcp(vec, 0, col, buf);
 
 	// PLP header (0xFFFFFFFFFFFFFFFE LE) + 4-byte zero terminator.
@@ -172,7 +172,7 @@ void TestEncodePLPHello() {
 	data[0] = duckdb::StringVector::AddStringOrBlob(vec, "Hello", 5);
 
 	BCPColumnMetadata col = MakeBCPColumn(/*plp=*/true);
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::binary::EncodeToBcp(vec, 0, col, buf);
 
 	CHECK_EQ(ToHex(buf), std::string("fe ff ff ff ff ff ff ff 05 00 00 00 48 65 6c 6c 6f 00 00 00 00"));
@@ -183,7 +183,7 @@ void TestEncodeValueOverload() {
 	std::string payload(1, (char)0xff);
 	auto value = Value::BLOB_RAW(payload);
 	BCPColumnMetadata col = MakeBCPColumn(/*plp=*/false);
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::binary::EncodeToBcp(value, col, buf);
 	CHECK_EQ(ToHex(buf), std::string("01 00 ff"));
 }

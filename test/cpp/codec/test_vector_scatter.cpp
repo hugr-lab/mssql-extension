@@ -76,10 +76,10 @@ Counts Now() {
 void Compare(DataChunk &chunk, const std::string &label, bool expect_strided) {
 	const auto columns = Columns();
 	const auto before = Now();
-	duckdb::vector<uint8_t> columnar;
+	duckdb::mssql::HookedBuffer columnar;
 	BCPRowEncoder::EncodeChunk(columnar, chunk, columns);
 	const auto after = Now();
-	duckdb::vector<uint8_t> rows;
+	duckdb::mssql::HookedBuffer rows;
 	for (idx_t r = 0; r < chunk.size(); r++) {
 		rows.push_back(0xD1);
 		BCPRowEncoder::EncodeRow(rows, chunk, r, columns);
@@ -151,10 +151,10 @@ void TestShapes() {
 			mssql::BCPColumnMetadata::FromServerColumn("v", "vector", 20, 0, 0, true, ""),
 			mssql::BCPColumnMetadata::FromServerColumn("h", "vector", 14, 0, 1, true, "")};
 		const auto before = Now();
-		duckdb::vector<uint8_t> columnar;
+		duckdb::mssql::HookedBuffer columnar;
 		BCPRowEncoder::EncodeChunk(columnar, chunk, columns);
 		const auto after = Now();
-		duckdb::vector<uint8_t> rows;
+		duckdb::mssql::HookedBuffer rows;
 		for (idx_t r = 0; r < 500; r++) {
 			rows.push_back(0xD1);
 			BCPRowEncoder::EncodeRow(rows, chunk, r, columns);
@@ -180,7 +180,7 @@ void TestRefusals() {
 		chunk.SetValue(2, 2,
 					   Value::ARRAY(LogicalType::FLOAT, {Value::FLOAT(1), Value(LogicalType::FLOAT), Value::FLOAT(3)}));
 		const auto e = Throws([&] {
-			duckdb::vector<uint8_t> out;
+			duckdb::mssql::HookedBuffer out;
 			BCPRowEncoder::EncodeChunk(out, chunk, columns);
 		});
 		Check(e.find("column \"v\"") != std::string::npos && e.find("row 3 of the chunk") != std::string::npos &&
@@ -193,7 +193,7 @@ void TestRefusals() {
 		Fill(chunk, 10, false);
 		chunk.SetValue(3, 4, VecValue({1, 70000, 1}));
 		const auto e = Throws([&] {
-			duckdb::vector<uint8_t> out;
+			duckdb::mssql::HookedBuffer out;
 			BCPRowEncoder::EncodeChunk(out, chunk, columns);
 		});
 		Check(e.find("column \"h\"") != std::string::npos && e.find("row 5 of the chunk") != std::string::npos &&
@@ -206,7 +206,7 @@ void TestRefusals() {
 		Fill(chunk, 4, false);
 		chunk.SetValue(2, 0, VecValue({1, NAN, 3}));
 		const auto e = Throws([&] {
-			duckdb::vector<uint8_t> out;
+			duckdb::mssql::HookedBuffer out;
 			BCPRowEncoder::EncodeChunk(out, chunk, columns);
 		});
 		Check(e.find("row 1 of the chunk, element 2") != std::string::npos && e.find("NaN") != std::string::npos,

@@ -64,7 +64,7 @@ int main(int argc, char **argv) {
 		while (auto chunk = result->Fetch()) {
 			chunks.push_back(std::move(chunk));
 		}
-		vector<uint8_t> out;
+		duckdb::mssql::HookedBuffer out;
 		out.reserve(64);
 		double best = 1e30;
 		uint64_t sink = 0;

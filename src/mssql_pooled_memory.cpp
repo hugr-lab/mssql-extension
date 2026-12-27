@@ -52,5 +52,11 @@ std::string ConnectionMemory::Refusal(size_t bytes, size_t held, const std::stri
 		catalog_, StringUtil::BytesToHumanReadableString(held + bytes), why);
 }
 
+std::string BulkLoadMemory::Refusal(size_t bytes, size_t held, const std::string &why) const {
+	return StringUtil::Format(
+		"MSSQL: a bulk load's encoded rows in flight (%s) passes what DuckDB's memory_limit leaves: %s",
+		StringUtil::BytesToHumanReadableString(held + bytes), why);
+}
+
 }  // namespace mssql
 }  // namespace duckdb

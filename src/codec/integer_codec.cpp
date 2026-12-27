@@ -47,30 +47,30 @@ namespace integer {
 
 namespace {
 
-void AppendInt8Bcp(duckdb::vector<uint8_t> &buf, int8_t value) {
+void AppendInt8Bcp(HookedBuffer &buf, int8_t value) {
 	buf.push_back(1);
 	buf.push_back(static_cast<uint8_t>(value));
 }
 
-void AppendUInt8Bcp(duckdb::vector<uint8_t> &buf, uint8_t value) {
+void AppendUInt8Bcp(HookedBuffer &buf, uint8_t value) {
 	buf.push_back(1);
 	buf.push_back(value);
 }
 
-void AppendInt16Bcp(duckdb::vector<uint8_t> &buf, int16_t value) {
+void AppendInt16Bcp(HookedBuffer &buf, int16_t value) {
 	buf.push_back(2);
 	buf.push_back(static_cast<uint8_t>(value & 0xFF));
 	buf.push_back(static_cast<uint8_t>((value >> 8) & 0xFF));
 }
 
-void AppendInt32Bcp(duckdb::vector<uint8_t> &buf, int32_t value) {
+void AppendInt32Bcp(HookedBuffer &buf, int32_t value) {
 	buf.push_back(4);
 	for (int i = 0; i < 4; ++i) {
 		buf.push_back(static_cast<uint8_t>((value >> (i * 8)) & 0xFF));
 	}
 }
 
-void AppendInt64Bcp(duckdb::vector<uint8_t> &buf, int64_t value) {
+void AppendInt64Bcp(HookedBuffer &buf, int64_t value) {
 	buf.push_back(8);
 	for (int i = 0; i < 8; ++i) {
 		buf.push_back(static_cast<uint8_t>((value >> (i * 8)) & 0xFF));
@@ -212,7 +212,7 @@ void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata 
 }
 
 void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata &col,
-				 duckdb::vector<uint8_t> &buf) {
+				 HookedBuffer &buf) {
 	// The source's storage width, which the target is under no obligation to
 	// match (issue #153). Each arm below keeps its exact-match case byte-identical
 	// and only converts when the widths actually differ — so the common path pays
@@ -299,11 +299,11 @@ void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const ms
 	}
 }
 
-void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	EncodeToBcpViaFormat(EncodeToBcp, in, row, col, buf);
 }
 
-void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	switch (col.duckdb_type.id()) {
 	case LogicalTypeId::TINYINT:
 		// Widened to smallint, as in the Vector overload above.

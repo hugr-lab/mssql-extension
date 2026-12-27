@@ -966,6 +966,12 @@ void BCPCopySink(ExecutionContext &context, FunctionData &bind_data, GlobalFunct
 		// arriving out of 1000000 — no error anywhere, on either side. The
 		// session does both inside one call now, and the lock is around the call.
 		std::unique_lock<std::mutex> shared_lock(gdata.write_mutex);
+		// Asked again under the lock, as INSERT does: a thread that waited while the holder failed must not write
+		// after the part of a row the failure left in the shared buffer.
+		if (gdata.has_error.load(std::memory_order_acquire)) {
+			std::lock_guard<std::mutex> error_lock(gdata.error_mutex);
+			throw IOException("MSSQL COPY: Previous error occurred: %s", gdata.error_message);
+		}
 		if (gdata.shared.IsDeferred()) {
 			mssql::LoginContextScope login_scope(&context.client);	// issue #481
 			gdata.shared.AdoptDeferred();

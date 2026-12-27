@@ -167,7 +167,7 @@ static string_t ClampBlobToBound(const string_t &blob, const mssql::BCPColumnMet
 }
 
 void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata &col,
-				 duckdb::vector<uint8_t> &buf) {
+				 HookedBuffer &buf) {
 	// Format-based access (was FlatVector::GetData — wrong for dictionary/
 	// constant inputs; fixed as part of the W1 hoisting, spec 054).
 	(void)in;
@@ -179,11 +179,11 @@ void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const ms
 	}
 }
 
-void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	EncodeToBcpViaFormat(EncodeToBcp, in, row, col, buf);
 }
 
-void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	// A reference to the Value's own storage: a string_t over a temporary
 	// std::string pointed into freed memory past 12 bytes (spec 083 review --
 	// unreachable until RPC parameters encoded blobs from a Value).

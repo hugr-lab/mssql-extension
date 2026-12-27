@@ -104,7 +104,7 @@ BCPColumnMetadata MakeBCPColumn(LogicalType ddb_type, uint8_t scale = 7) {
 	return col;
 }
 
-std::string ToHex(const duckdb::vector<uint8_t> &buf) {
+std::string ToHex(const duckdb::mssql::HookedBuffer &buf) {
 	static constexpr char hex_chars[] = "0123456789abcdef";
 	std::string out;
 	out.reserve(buf.size() * 3);
@@ -431,7 +431,7 @@ void TestEncodeDateVector() {
 	auto target = duckdb::Date::FromDate(2024, 1, 15);
 	duckdb::FlatVector::GetDataMutable<date_t>(vec)[0] = target;
 	auto col = MakeBCPColumn(LogicalType::DATE, 0);
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::datetime::EncodeToBcp(vec, 0, col, buf);
 	// Expected: [3][days_from_0001 LE]
 	int32_t days_from_0001 = target.days + DAYS_0001_TO_EPOCH;
@@ -446,7 +446,7 @@ void TestEncodeDateVector() {
 //===----------------------------------------------------------------------===//
 
 bool EncodeThrows(const Value &value, const BCPColumnMetadata &col) {
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	try {
 		duckdb::mssql::codec::datetime::EncodeToBcp(value, col, buf);
 	} catch (const duckdb::InvalidInputException &) {
@@ -496,7 +496,7 @@ void TestEncodeDateValue() {
 	auto target = duckdb::Date::FromDate(2024, 1, 15);
 	auto value = Value::DATE(target);
 	auto col = MakeBCPColumn(LogicalType::DATE, 0);
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::datetime::EncodeToBcp(value, col, buf);
 	int32_t days_from_0001 = target.days + DAYS_0001_TO_EPOCH;
 	int32_t recovered = buf[1] | (buf[2] << 8) | (buf[3] << 16);
@@ -509,7 +509,7 @@ void TestEncodeTimeScale7Vector() {
 	auto target = duckdb::Time::FromTime(14, 30, 0, 0);
 	duckdb::FlatVector::GetDataMutable<dtime_t>(vec)[0] = target;
 	auto col = MakeBCPColumn(LogicalType::TIME, 7);
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::datetime::EncodeToBcp(vec, 0, col, buf);
 	CHECK_EQ(static_cast<int>(buf[0]), 5);	// 5-byte time at scale 7
 	int64_t expected_ticks = 522000000000LL;
@@ -527,7 +527,7 @@ void TestEncodeTimestampVector() {
 	auto target = duckdb::Timestamp::FromDatetime(target_date, duckdb::Time::FromTime(14, 30, 0, 0));
 	duckdb::FlatVector::GetDataMutable<timestamp_t>(vec)[0] = target;
 	auto col = MakeBCPColumn(LogicalType::TIMESTAMP, 7);
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::datetime::EncodeToBcp(vec, 0, col, buf);
 	CHECK_EQ(static_cast<int>(buf[0]), 8);	// 5 time + 3 date
 }
@@ -538,7 +538,7 @@ void TestEncodeTimestampTZValue() {
 	auto ts = duckdb::Timestamp::FromDatetime(target_date, duckdb::Time::FromTime(14, 30, 0, 0));
 	auto value = Value::TIMESTAMPTZ(duckdb::timestamp_tz_t(ts.value));
 	auto col = MakeBCPColumn(LogicalType::TIMESTAMP_TZ, 7);
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::datetime::EncodeToBcp(value, col, buf);
 	CHECK_EQ(static_cast<int>(buf[0]), 10);	 // 5 time + 3 date + 2 offset
 	// Trailing 2 bytes are signed offset minutes (always 0 from our encoder).
@@ -560,14 +560,14 @@ void TestEncodeTimestampMSandSEC() {
 	duckdb::Vector vec_ms(LogicalType::TIMESTAMP_MS, 1);
 	duckdb::FlatVector::GetDataMutable<timestamp_t>(vec_ms)[0] = timestamp_t(ts.value / 1000);
 	auto col_ms = MakeBCPColumn(LogicalType::TIMESTAMP_MS, 3);
-	duckdb::vector<uint8_t> buf_ms;
+	duckdb::mssql::HookedBuffer buf_ms;
 	duckdb::mssql::codec::datetime::EncodeToBcp(vec_ms, 0, col_ms, buf_ms);
 	CHECK_EQ(static_cast<int>(buf_ms[0]), 7);  // 4 time @ scale 3 + 3 date
 
 	duckdb::Vector vec_sec(LogicalType::TIMESTAMP_S, 1);
 	duckdb::FlatVector::GetDataMutable<timestamp_t>(vec_sec)[0] = timestamp_t(ts.value / 1000000);
 	auto col_sec = MakeBCPColumn(LogicalType::TIMESTAMP_S, 0);
-	duckdb::vector<uint8_t> buf_sec;
+	duckdb::mssql::HookedBuffer buf_sec;
 	duckdb::mssql::codec::datetime::EncodeToBcp(vec_sec, 0, col_sec, buf_sec);
 	CHECK_EQ(static_cast<int>(buf_sec[0]), 6);	// 3 time @ scale 0 + 3 date
 }

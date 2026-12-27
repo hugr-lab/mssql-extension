@@ -8,9 +8,12 @@
 #include "codec/type_family.hpp"
 #include "copy/target_resolver.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
-#include "mssql_reserved_bytes.hpp"
+#include "mssql_memory_hook.hpp"
+#include "mssql_pooled_memory.hpp"
 
 namespace duckdb {
+
+class BufferManager;
 
 namespace tds {
 class TdsConnection;
@@ -63,7 +66,7 @@ public:
 	//! TYPE_INFO of `col`: the token and its type-specific metadata, exactly as
 	//! COLMETADATA carries it. Shared with RPC parameters (spec 083), whose
 	//! TYPE_INFO has the same layout.
-	static void WriteTypeInfo(vector<uint8_t> &buffer, const BCPColumnMetadata &col);
+	static void WriteTypeInfo(HookedBuffer &buffer, const BCPColumnMetadata &col);
 
 	// Write COLMETADATA token to start the bulk load
 	// Must be called once before any WriteRows calls
@@ -149,17 +152,17 @@ private:
 	//===----------------------------------------------------------------------===//
 
 	// Build COLMETADATA token into buffer
-	void BuildColmetadataToken(vector<uint8_t> &buffer);
+	void BuildColmetadataToken(HookedBuffer &buffer);
 
 	// Build DONE token into buffer
-	void BuildDoneToken(vector<uint8_t> &buffer, idx_t row_count);
+	void BuildDoneToken(HookedBuffer &buffer, idx_t row_count);
 
 	//===----------------------------------------------------------------------===//
 	// Type-specific Encoding
 	//===----------------------------------------------------------------------===//
 
 	// Encode a column value into the buffer
-	void EncodeColumnValue(vector<uint8_t> &buffer, DataChunk &chunk, idx_t col_idx, idx_t row_idx,
+	void EncodeColumnValue(HookedBuffer &buffer, DataChunk &chunk, idx_t col_idx, idx_t row_idx,
 						   const BCPColumnMetadata &col);
 
 	//===----------------------------------------------------------------------===//
@@ -178,9 +181,13 @@ private:
 	//! allocated per frame.
 	void WriteFrames(const uint8_t *data, size_t length, bool eom);
 
+	//! Spec 099 D7 / 102 D5: what the two buffers are allocated by, DuckDB's buffer allocator. Before them: it outlives
+	//! them. Used, as they are, by one thread at a time: WriteRows takes write_mutex_, the rest is the session's owner.
+	BulkLoadMemory memory_;
+
 	//! Reused across every frame of every batch; sized at the negotiated packet
-	//! size on first use.
-	vector<uint8_t> frame_buffer_;
+	//! size when the writer is built, so that a load is not refused over it once rows are on their way.
+	HookedBuffer frame_buffer_;
 
 	//! Push whole frames out of the accumulator, keeping only the tail that does
 	//! not fill one.
@@ -190,14 +197,14 @@ private:
 	idx_t chunks_since_drain_ = 0;
 
 	// Write little-endian integers
-	static void WriteUInt8(vector<uint8_t> &buffer, uint8_t value);
-	static void WriteUInt16LE(vector<uint8_t> &buffer, uint16_t value);
-	static void WriteUInt32LE(vector<uint8_t> &buffer, uint32_t value);
-	static void WriteUInt64LE(vector<uint8_t> &buffer, uint64_t value);
-	static void WriteInt16LE(vector<uint8_t> &buffer, int16_t value);
+	static void WriteUInt8(HookedBuffer &buffer, uint8_t value);
+	static void WriteUInt16LE(HookedBuffer &buffer, uint16_t value);
+	static void WriteUInt32LE(HookedBuffer &buffer, uint32_t value);
+	static void WriteUInt64LE(HookedBuffer &buffer, uint64_t value);
+	static void WriteInt16LE(HookedBuffer &buffer, int16_t value);
 
 	// Write string as UTF-16LE with B_VARCHAR format (length prefix + data)
-	static void WriteUTF16LEString(vector<uint8_t> &buffer, const string &str);
+	static void WriteUTF16LEString(HookedBuffer &buffer, const string &str);
 
 	//===----------------------------------------------------------------------===//
 	// Member Variables
@@ -246,18 +253,14 @@ private:
 	// Accumulator buffer for all BCP data (COLMETADATA + ROWs + DONE)
 	// Used to send all data in a single message
 	// Note: Memory is released via swap trick in ResetForNextBatch()
-	vector<uint8_t> accumulator_buffer_;
-	//! Spec 099 D7 (the constructor's): the bytes a slice of rows and the accumulator keep to; what is reserved for the
-	//! accumulator and the frame buffer.
+	HookedBuffer accumulator_buffer_;
+	//! Spec 099 D7 (the constructor's): the bytes a slice of rows and the accumulator keep to.
 	idx_t write_budget_ = 0;
-	std::unique_ptr<mssql::ReservedBytes> memory_;
 	//! `chunk` encoded a slice of rows at a time, each within write_budget_ by its estimate, the accumulator drained
 	//! once it reaches the budget.
 	void EncodeWithin(DataChunk &chunk, const vector<int32_t> *mapping);
-	//! Room for `bytes` more in the accumulator, reserved first (the old buffer held beside the new one while it is
-	//! copied); then what it holds.
+	//! Room for `bytes` more in the accumulator; DuckDB counts the old buffer beside the new one while it is copied.
 	void ReserveAccumulator(size_t bytes);
-	void HoldAccumulator();
 
 	//! Chunks to accumulate before whole frames are pushed to the socket.
 	//!
@@ -289,7 +292,8 @@ private:
 	uint64_t counter_plp_values_ = 0;
 	uint64_t counter_utf16_fallbacks_ = 0;
 	uint64_t counter_write_rows_us_ = 0;
-	//! Spec 099 task 1: the accumulator's capacity at its peak (what the process holds; not seen by memory_limit).
+	//! Spec 099 task 1: the accumulator's capacity at its peak (what the writer holds of DuckDB's pool, its frame
+	//! buffer aside).
 	uint64_t counter_peak_accumulator_ = 0;
 	uint64_t family_col_count_[codec::TYPE_FAMILY_COUNT] = {};	// columns per family (per row)
 	uint64_t unknown_family_col_count_ = 0;

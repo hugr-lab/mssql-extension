@@ -396,7 +396,7 @@ void TestPlanOneLength() {
 //! would cost the scan's hot path). That is what makes the cold path in
 //! EncodeNVarcharFromUtf8 reachable at all, and it is the path COPY / INSERT
 //! take.
-duckdb::vector<uint8_t> EncodeNVarcharMax(const std::string &value) {
+duckdb::mssql::HookedBuffer EncodeNVarcharMax(const std::string &value) {
 	duckdb::Vector vec(LogicalType::VARCHAR, 1);
 	auto *slots = duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec);
 	slots[0] = duckdb::StringVector::AddString(vec, value.data(), value.size());
@@ -408,18 +408,18 @@ duckdb::vector<uint8_t> EncodeNVarcharMax(const std::string &value) {
 	col.tds_type_token = duckdb::tds::TDS_TYPE_NVARCHAR;
 	col.max_length = 0xFFFF;  // the PLP sentinel: nvarchar(max)
 	col.duckdb_type = LogicalType::VARCHAR;
-	duckdb::vector<uint8_t> buf;
+	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::string::EncodeToBcp(vec, fmt, 0, col, buf);
 	return buf;
 }
 
-uint32_t ChunkLengthAt8(const duckdb::vector<uint8_t> &buf) {
+uint32_t ChunkLengthAt8(const duckdb::mssql::HookedBuffer &buf) {
 	return static_cast<uint32_t>(buf[8]) | (static_cast<uint32_t>(buf[9]) << 8) |
 		   (static_cast<uint32_t>(buf[10]) << 16) | (static_cast<uint32_t>(buf[11]) << 24);
 }
 
 //! The 8-byte UNKNOWN-length header every PLP value opens with.
-bool HasPlpHeader(const duckdb::vector<uint8_t> &buf) {
+bool HasPlpHeader(const duckdb::mssql::HookedBuffer &buf) {
 	if (buf.size() < 8) {
 		return false;
 	}

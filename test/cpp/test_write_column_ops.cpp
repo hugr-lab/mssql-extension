@@ -96,7 +96,7 @@ std::string EncodeError(const LogicalType &source, const BCPColumnMetadata &targ
 	}
 	chunk.SetChildCardinality(rows);
 	vector<BCPColumnMetadata> columns = {target};
-	vector<uint8_t> bytes;
+	duckdb::mssql::HookedBuffer bytes;
 	try {
 		tds::encoding::BCPRowEncoder::EncodeChunk(bytes, chunk, columns, nullptr);
 	} catch (std::exception &e) {

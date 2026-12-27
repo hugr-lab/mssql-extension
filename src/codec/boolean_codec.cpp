@@ -36,18 +36,18 @@ void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata 
 }
 
 void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata & /*col*/,
-				 duckdb::vector<uint8_t> &buf) {
+				 HookedBuffer &buf) {
 	(void)in;
 	bool v = FormatValue<bool>(fmt, row);
 	buf.push_back(1);
 	buf.push_back(v ? 0x01 : 0x00);
 }
 
-void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	EncodeToBcpViaFormat(EncodeToBcp, in, row, col, buf);
 }
 
-void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata & /*col*/, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata & /*col*/, HookedBuffer &buf) {
 	bool v = value.GetValue<bool>();
 	buf.push_back(1);
 	buf.push_back(v ? 0x01 : 0x00);

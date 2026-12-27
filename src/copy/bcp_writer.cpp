@@ -9,6 +9,7 @@
 
 #include "codec/type_family.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "mssql_counters.hpp"
 #include "tds/encoding/bcp_row_encoder.hpp"
 #include "tds/encoding/utf16.hpp"
@@ -89,13 +90,16 @@ static double ElapsedMs(TimePoint start) {
 
 BCPWriter::BCPWriter(tds::TdsConnection &conn, const BCPCopyTarget &target, vector<BCPColumnMetadata> columns,
 					 vector<int32_t> column_mapping, BufferManager &buffers, idx_t write_budget)
-	: conn_(conn),
+	: memory_(buffers.GetBufferAllocator()),
+	  frame_buffer_(&memory_),
+	  conn_(conn),
 	  target_(target),
 	  columns_(std::move(columns)),
 	  column_mapping_(std::move(column_mapping)),
+	  accumulator_buffer_(&memory_),
 	  write_budget_(write_budget),
-	  memory_(new mssql::ReservedBytes(buffers, "MSSQL: a bulk load's encoded rows in flight", 256 * 1024)),
 	  counters_enabled_(mssql::CountersEnabled() || GetBCPDebugLevel() >= 2) {	// spec 099: MSSQL_COUNTERS too
+	frame_buffer_.resize(conn_.GetNegotiatedPacketSize());
 	// Pre-allocate enough to hold what the buffer ACTUALLY holds, which since the
 	// streaming change is STREAM_BLOCK_CHUNKS chunks and not a batch: WriteRows
 	// drains whole frames once that many have accumulated.
@@ -456,7 +460,7 @@ void BCPWriter::ResetForNextBatch() {
 // Token Builders
 //===----------------------------------------------------------------------===//
 
-void BCPWriter::WriteTypeInfo(vector<uint8_t> &buffer, const BCPColumnMetadata &col) {
+void BCPWriter::WriteTypeInfo(HookedBuffer &buffer, const BCPColumnMetadata &col) {
 	WriteUInt8(buffer, col.tds_type_token);
 
 	switch (col.tds_type_token) {
@@ -533,7 +537,7 @@ void BCPWriter::WriteTypeInfo(vector<uint8_t> &buffer, const BCPColumnMetadata &
 	}
 }
 
-void BCPWriter::BuildColmetadataToken(vector<uint8_t> &buffer) {
+void BCPWriter::BuildColmetadataToken(HookedBuffer &buffer) {
 	// COLMETADATA token format:
 	// Token (1 byte): 0x81
 	// Count (2 bytes): Number of columns (USHORT)
@@ -565,7 +569,7 @@ void BCPWriter::BuildColmetadataToken(vector<uint8_t> &buffer) {
 	}
 }
 
-void BCPWriter::BuildDoneToken(vector<uint8_t> &buffer, idx_t row_count) {
+void BCPWriter::BuildDoneToken(HookedBuffer &buffer, idx_t row_count) {
 	// DONE token format:
 	// Token (1 byte): 0xFD
 	// Status (2 bytes): DONE_COUNT (0x0010)
@@ -589,10 +593,6 @@ void BCPWriter::BuildDoneToken(vector<uint8_t> &buffer, idx_t row_count) {
 // Wire Helpers
 //===----------------------------------------------------------------------===//
 
-void BCPWriter::HoldAccumulator() {
-	memory_->Hold(accumulator_buffer_.capacity() + frame_buffer_.capacity());
-}
-
 void BCPWriter::ReserveAccumulator(size_t bytes) {
 	const size_t needed = accumulator_buffer_.size() + bytes;
 	const size_t capacity = accumulator_buffer_.capacity();
@@ -604,9 +604,7 @@ void BCPWriter::ReserveAccumulator(size_t bytes) {
 	// copied.
 	const size_t cap = write_budget_ + conn_.GetNegotiatedPacketSize();
 	const size_t target = MaxValue<size_t>(needed, MinValue<size_t>(2 * capacity, cap));
-	memory_->Hold(capacity + target + frame_buffer_.capacity());  // throws to refuse: the buffer as it was
-	accumulator_buffer_.reserve(target);
-	HoldAccumulator();
+	accumulator_buffer_.reserve(target);  // throws to refuse: the buffer as it was
 }
 
 void BCPWriter::EncodeWithin(DataChunk &chunk, const vector<int32_t> *mapping) {
@@ -614,7 +612,7 @@ void BCPWriter::EncodeWithin(DataChunk &chunk, const vector<int32_t> *mapping) {
 	// accumulator drained before a slice it could not hold beside what it holds. A row past the budget is a slice of
 	// its own. The room is made here, so the encoder grows the accumulator only for rows past their estimate (spec 102
 	// D9): its own guess of a row, 80 bytes a (max) column whatever the value, would take several times the budget for
-	// a wide table of NULLs. An estimate short of the truth lets the accumulator grow, reserved after the fact.
+	// a wide table of NULLs. An estimate short of the truth lets the accumulator grow, counted as it does.
 	const idx_t count = chunk.size();
 	vector<idx_t> row_bytes;
 	const bool sliceable = tds::encoding::BCPRowEncoder::EstimateRowBytes(chunk, columns_, mapping, row_bytes);
@@ -629,7 +627,6 @@ void BCPWriter::EncodeWithin(DataChunk &chunk, const vector<int32_t> *mapping) {
 		ReserveAccumulator(total);
 		tds::encoding::BCPRowEncoder::EncodeChunk(accumulator_buffer_, chunk, columns_, mapping,
 												  accumulator_buffer_.capacity());
-		HoldAccumulator();
 		return;
 	}
 	DataChunk slice;
@@ -648,7 +645,6 @@ void BCPWriter::EncodeWithin(DataChunk &chunk, const vector<int32_t> *mapping) {
 		slice.Slice(chunk, begin, end);
 		tds::encoding::BCPRowEncoder::EncodeChunk(accumulator_buffer_, slice, columns_, mapping,
 												  accumulator_buffer_.capacity());
-		HoldAccumulator();
 		begin = end;
 	}
 }
@@ -721,33 +717,33 @@ void BCPWriter::WriteFrames(const uint8_t *data, size_t length, bool eom) {
 	}
 }
 
-void BCPWriter::WriteUInt8(vector<uint8_t> &buffer, uint8_t value) {
+void BCPWriter::WriteUInt8(HookedBuffer &buffer, uint8_t value) {
 	buffer.push_back(value);
 }
 
-void BCPWriter::WriteUInt16LE(vector<uint8_t> &buffer, uint16_t value) {
+void BCPWriter::WriteUInt16LE(HookedBuffer &buffer, uint16_t value) {
 	buffer.push_back(static_cast<uint8_t>(value & 0xFF));
 	buffer.push_back(static_cast<uint8_t>((value >> 8) & 0xFF));
 }
 
-void BCPWriter::WriteUInt32LE(vector<uint8_t> &buffer, uint32_t value) {
+void BCPWriter::WriteUInt32LE(HookedBuffer &buffer, uint32_t value) {
 	buffer.push_back(static_cast<uint8_t>(value & 0xFF));
 	buffer.push_back(static_cast<uint8_t>((value >> 8) & 0xFF));
 	buffer.push_back(static_cast<uint8_t>((value >> 16) & 0xFF));
 	buffer.push_back(static_cast<uint8_t>((value >> 24) & 0xFF));
 }
 
-void BCPWriter::WriteUInt64LE(vector<uint8_t> &buffer, uint64_t value) {
+void BCPWriter::WriteUInt64LE(HookedBuffer &buffer, uint64_t value) {
 	for (int i = 0; i < 8; i++) {
 		buffer.push_back(static_cast<uint8_t>((value >> (i * 8)) & 0xFF));
 	}
 }
 
-void BCPWriter::WriteInt16LE(vector<uint8_t> &buffer, int16_t value) {
+void BCPWriter::WriteInt16LE(HookedBuffer &buffer, int16_t value) {
 	WriteUInt16LE(buffer, static_cast<uint16_t>(value));
 }
 
-void BCPWriter::WriteUTF16LEString(vector<uint8_t> &buffer, const string &str) {
+void BCPWriter::WriteUTF16LEString(HookedBuffer &buffer, const string &str) {
 	// B_VARCHAR format for column names in COLMETADATA:
 	// Length (1 byte): Number of characters (not bytes)
 	// Data: UTF-16LE encoded string

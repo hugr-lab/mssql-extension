@@ -147,7 +147,7 @@ inline idx_t Utf8UpperBound(idx_t units) {
 
 // Append a raw UTF-16LE non-PLP nvarchar payload to `buf` with a 2-byte
 // length prefix. Mirrors BCPRowEncoder::EncodeNVarchar bit-for-bit.
-void AppendNVarcharNonPlp(duckdb::vector<uint8_t> &buf, const char *input, size_t input_len) {
+void AppendNVarcharNonPlp(HookedBuffer &buf, const char *input, size_t input_len) {
 	size_t start_pos = buf.size();
 	buf.resize(start_pos + 2 + input_len * 2);
 	size_t utf16_len = tds::encoding::Utf16LEEncodeDirect(input, input_len, buf.data() + start_pos + 2);
@@ -182,7 +182,7 @@ void WritePlpHeader(uint8_t *out) {
 // the next column or the next token -- a session desync, the #323 class. Both
 // callers below route through here rather than laying the bytes out themselves,
 // for the same reason WriteLe32/WritePlpHeader exist: one place, no drift.
-void AppendEmptyPlp(duckdb::vector<uint8_t> &buf) {
+void AppendEmptyPlp(HookedBuffer &buf) {
 	const size_t start_pos = buf.size();
 	buf.resize(start_pos + 8 + 4);
 	WritePlpHeader(buf.data() + start_pos);
@@ -191,7 +191,7 @@ void AppendEmptyPlp(duckdb::vector<uint8_t> &buf) {
 
 // Append a PLP-framed nvarchar(max) payload to `buf`. Mirrors
 // BCPRowEncoder::EncodeNVarcharPLP bit-for-bit.
-void AppendNVarcharPlp(duckdb::vector<uint8_t> &buf, const char *input, size_t input_len) {
+void AppendNVarcharPlp(HookedBuffer &buf, const char *input, size_t input_len) {
 	if (input_len == 0) {
 		AppendEmptyPlp(buf);
 		return;
@@ -247,7 +247,7 @@ void AppendNVarcharPlp(duckdb::vector<uint8_t> &buf, const char *input, size_t i
 // allocated a temporary std::string per value. Invalid UTF-8 (cold path)
 // keeps the legacy append flow bit-for-bit.
 void EncodeNVarcharFromUtf8(const char *utf8_data, size_t utf8_len, const mssql::BCPColumnMetadata &col,
-							duckdb::vector<uint8_t> &buf) {
+							HookedBuffer &buf) {
 	bool valid_utf8 = false;
 	size_t utf16_byte_len = tds::encoding::Utf16LEByteLengthView(utf8_data, utf8_len, valid_utf8);
 
@@ -961,8 +961,7 @@ void DecodeChunkFromStaging(const staging::ColumnStaging &st, idx_t count, const
 // against a UTF-8 varchar the column holds BYTES, and comparing code units to a
 // byte bound is what let an over-long value past the client and into a
 // server-side truncation error (spec 060 § 3).
-void EncodeVarcharUtf8(const char *utf8_data, size_t utf8_len, const mssql::BCPColumnMetadata &col,
-					   duckdb::vector<uint8_t> &buf) {
+void EncodeVarcharUtf8(const char *utf8_data, size_t utf8_len, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	// Truncated to the column's bound, in BYTES — which is the unit SQL Server
 	// states a UTF-8 varchar(n) in, and the reason this guard lives here rather
 	// than being shared with the nvarchar one. Backs off to a code-point boundary
@@ -1003,7 +1002,7 @@ void EncodeVarcharUtf8(const char *utf8_data, size_t utf8_len, const mssql::BCPC
 }
 
 void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata &col,
-				 duckdb::vector<uint8_t> &buf) {
+				 HookedBuffer &buf) {
 	(void)in;
 	switch (col.duckdb_type.id()) {
 	case LogicalTypeId::VARCHAR: {
@@ -1026,7 +1025,7 @@ void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const ms
 }
 
 void EncodeToBcpUtf8(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata &col,
-					 duckdb::vector<uint8_t> &buf) {
+					 HookedBuffer &buf) {
 	(void)in;
 	switch (col.duckdb_type.id()) {
 	case LogicalTypeId::VARCHAR: {
@@ -1046,11 +1045,11 @@ void EncodeToBcpUtf8(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, cons
 	}
 }
 
-void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(Vector &in, idx_t row, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	EncodeToBcpViaFormat(EncodeToBcp, in, row, col, buf);
 }
 
-void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, duckdb::vector<uint8_t> &buf) {
+void EncodeToBcp(const Value &value, const mssql::BCPColumnMetadata &col, HookedBuffer &buf) {
 	switch (col.duckdb_type.id()) {
 	case LogicalTypeId::VARCHAR: {
 		auto str_val = value.ToString();

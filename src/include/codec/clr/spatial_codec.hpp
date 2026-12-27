@@ -22,6 +22,7 @@
 #include "codec/clr/ssclrt_write.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/vector.hpp"
+#include "mssql_memory_hook.hpp"
 
 namespace duckdb {
 namespace tds {
@@ -98,7 +99,7 @@ void ScatterBlock(uint8_t *dst, size_t *cursor, idx_t r0, idx_t rend, const Unif
 				  const SpatialColumnPlan &plan, const duckdb::vector<uint32_t> &wire, const std::string &column);
 //! One row, for the row path (the chunk went row-major for another column's sake).
 void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata &col,
-				 duckdb::vector<uint8_t> &buf);
+				 HookedBuffer &buf);
 
 }  // namespace spatial
 }  // namespace codec

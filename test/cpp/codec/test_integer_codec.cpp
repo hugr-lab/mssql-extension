@@ -225,7 +225,7 @@ duckdb::mssql::BCPColumnMetadata MakeDecimal38Col(const LogicalType &type) {
 
 // Wire layout produced by BCPRowEncoder::EncodeDecimal for precision 38:
 // [byte_size=17][sign: 0x01 non-negative / 0x00 negative][16-byte LE mantissa].
-bool DecodeDecimal38Wire(const duckdb::vector<uint8_t> &buf, hugeint_t &out_abs, bool &out_negative) {
+bool DecodeDecimal38Wire(const duckdb::mssql::HookedBuffer &buf, hugeint_t &out_abs, bool &out_negative) {
 	if (buf.size() != 18 || buf[0] != 17) {
 		return false;
 	}
@@ -259,7 +259,7 @@ void TestEncodeToBcpHugeintRoundTrip() {
 		hugeint_t expect_abs = expect_negative ? duckdb::Hugeint::Negate(v) : v;
 
 		// Value overload.
-		duckdb::vector<uint8_t> buf;
+		duckdb::mssql::HookedBuffer buf;
 		duckdb::mssql::codec::integer::EncodeToBcp(Value::HUGEINT(v), col, buf);
 		hugeint_t abs;
 		bool negative;
@@ -271,7 +271,7 @@ void TestEncodeToBcpHugeintRoundTrip() {
 		// Vector overload must produce identical bytes.
 		duckdb::Vector vec(LogicalType::HUGEINT);
 		vec.SetValue(0, Value::HUGEINT(v));
-		duckdb::vector<uint8_t> vec_buf;
+		duckdb::mssql::HookedBuffer vec_buf;
 		duckdb::mssql::codec::integer::EncodeToBcp(vec, 0, col, vec_buf);
 		CHECK_TRUE(vec_buf == buf);
 	}
@@ -287,7 +287,7 @@ void TestEncodeToBcpHugeintRangeGuard() {
 	auto col = MakeDecimal38Col(LogicalType::HUGEINT);
 
 	for (const auto &v : out_of_range) {
-		duckdb::vector<uint8_t> buf;
+		duckdb::mssql::HookedBuffer buf;
 		bool threw = false;
 		try {
 			duckdb::mssql::codec::integer::EncodeToBcp(Value::HUGEINT(v), col, buf);
@@ -311,7 +311,7 @@ void TestEncodeToBcpUhugeint() {
 	// In-range: 0, 1, 10^38-1 round-trip with the non-negative sign byte.
 	const uhugeint_t ok[] = {uhugeint_t(0), uhugeint_t(1), max38};
 	for (const auto &v : ok) {
-		duckdb::vector<uint8_t> buf;
+		duckdb::mssql::HookedBuffer buf;
 		duckdb::mssql::codec::integer::EncodeToBcp(Value::UHUGEINT(v), col, buf);
 		hugeint_t abs;
 		bool negative;
@@ -321,7 +321,7 @@ void TestEncodeToBcpUhugeint() {
 
 		duckdb::Vector vec(LogicalType::UHUGEINT);
 		vec.SetValue(0, Value::UHUGEINT(v));
-		duckdb::vector<uint8_t> vec_buf;
+		duckdb::mssql::HookedBuffer vec_buf;
 		duckdb::mssql::codec::integer::EncodeToBcp(vec, 0, col, vec_buf);
 		CHECK_TRUE(vec_buf == buf);
 	}
@@ -330,7 +330,7 @@ void TestEncodeToBcpUhugeint() {
 	const uhugeint_t bad[] = {duckdb::Uhugeint::POWERS_OF_TEN[38],
 							  uhugeint_t(std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max())};
 	for (const auto &v : bad) {
-		duckdb::vector<uint8_t> buf;
+		duckdb::mssql::HookedBuffer buf;
 		bool threw = false;
 		try {
 			duckdb::mssql::codec::integer::EncodeToBcp(Value::UHUGEINT(v), col, buf);
@@ -353,7 +353,7 @@ void TestEncodeToBcpHugeintMinEdge() {
 
 	// Value overload.
 	{
-		duckdb::vector<uint8_t> buf;
+		duckdb::mssql::HookedBuffer buf;
 		bool threw = false;
 		try {
 			duckdb::mssql::codec::integer::EncodeToBcp(Value::HUGEINT(int128_min), col, buf);
@@ -369,7 +369,7 @@ void TestEncodeToBcpHugeintMinEdge() {
 	{
 		duckdb::Vector vec(LogicalType::HUGEINT);
 		vec.SetValue(0, Value::HUGEINT(int128_min));
-		duckdb::vector<uint8_t> buf;
+		duckdb::mssql::HookedBuffer buf;
 		bool threw = false;
 		try {
 			duckdb::mssql::codec::integer::EncodeToBcp(vec, 0, col, buf);
@@ -390,7 +390,7 @@ void TestEncodeToBcpDictionaryConstantVectors() {
 	auto encode_flat = [&](const hugeint_t &v) {
 		duckdb::Vector fv(LogicalType::HUGEINT);
 		fv.SetValue(0, Value::HUGEINT(v));
-		duckdb::vector<uint8_t> b;
+		duckdb::mssql::HookedBuffer b;
 		duckdb::mssql::codec::integer::EncodeToBcp(fv, 0, col, b);
 		return b;
 	};
@@ -399,7 +399,7 @@ void TestEncodeToBcpDictionaryConstantVectors() {
 	// (A raw FlatVector::GetData[row] read would walk off the 1-element array.)
 	{
 		duckdb::Vector cv(Value::HUGEINT(vals[1]), duckdb::count_t(1));	 // Value ctor → constant vector
-		duckdb::vector<uint8_t> b;
+		duckdb::mssql::HookedBuffer b;
 		duckdb::mssql::codec::integer::EncodeToBcp(cv, 3, col, b);
 		CHECK_TRUE(b == encode_flat(vals[1]));
 	}
@@ -419,7 +419,7 @@ void TestEncodeToBcpDictionaryConstantVectors() {
 		duckdb::Vector dv(LogicalType::HUGEINT);
 		dv.Slice(child, sel, 4);
 		for (idx_t i = 0; i < 4; i++) {
-			duckdb::vector<uint8_t> b;
+			duckdb::mssql::HookedBuffer b;
 			duckdb::mssql::codec::integer::EncodeToBcp(dv, i, col, b);
 			CHECK_TRUE(b == encode_flat(vals[3 - i]));
 		}
