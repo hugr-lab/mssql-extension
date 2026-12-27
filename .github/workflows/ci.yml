@@ -1041,27 +1041,16 @@ jobs:
           name: mssql-extension-${{ matrix.platform.id }}
           path: extension
 
-      - name: Download DuckDB CLI artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: duckdb-cli-${{ matrix.platform.id }}
-          path: cli
-
-      - name: Setup executables
-        run: |
-          chmod +x cli/duckdb
-          chmod +x scripts/ci/smoke_test.sh
-
+      # Into the released DuckDB of the pinned version, not our build's CLI: that one has mssql linked in and never
+      # opens the file.
       - name: Run load-only smoke test
-        run: |
-          scripts/ci/smoke_test.sh ./cli/duckdb ./extension/mssql.duckdb_extension
+        run: scripts/ci/smoke_test.sh ${{ matrix.platform.id }} extension/mssql.duckdb_extension
 
       - name: Log integration test status (non-Linux)
         if: matrix.platform.docker_available == false
         run: |
           echo "============================================"
           echo "Integration test skipped - Docker not available on ${{ matrix.platform.id }}"
-          echo "Load-only smoke test passed successfully"
           echo "============================================"
 
   # ============================================================================
@@ -1730,17 +1719,23 @@ jobs:
           path: extension
 
       - name: Download DuckDB CLI artifact
+        if: ${{ matrix.config.name == 'MinGW' }}
         uses: actions/download-artifact@v8
         with:
           name: duckdb-cli-${{ matrix.config.artifact_suffix }}
           path: cli
 
       - name: Run load-only smoke test
+        if: ${{ matrix.config.name == 'MSVC' }}
         shell: bash
-        run: |
-          echo "Testing extension load for ${{ matrix.config.name }} build..."
-          ./cli/duckdb.exe -unsigned -c "LOAD 'extension/mssql.duckdb_extension'; SELECT mssql_version();"
-          echo "Smoke test passed!"
+        run: scripts/ci/smoke_test.sh windows_amd64 extension/mssql.duckdb_extension
+
+      # DuckDB releases no MinGW CLI. This one has mssql linked in, so the extension file itself is not opened: the
+      # step shows that the build runs, no more.
+      - name: Run the MinGW build (its extension file is not loaded)
+        if: ${{ matrix.config.name == 'MinGW' }}
+        shell: bash
+        run: ./cli/duckdb.exe -c "SELECT mssql_version();"
 
   # ============================================================================
   # Windows integration (MSVC) -- dispatch-only, beside the Windows builds
