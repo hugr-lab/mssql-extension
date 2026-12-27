@@ -878,7 +878,9 @@ public:
 			// again) holds none: this one's change of it is not its row any more.
 			auto o = state_.owner.find(u.first);
 			const bool retaken = (o != state_.owner.end() && o->second != u.second) || state_.rowless.count(u.first);
-			if (live && !retaken && !state_.pages.count(u.first) && !handled_keys_.count(u.first)) {
+			// (A unit already given up keeps its cause: no page is asked for again for another.)
+			if (live && !retaken && !state_.pages.count(u.first) && !handled_keys_.count(u.first) &&
+				!state_.unrecoverable.count(u.second)) {
 				const PagePointer at{static_cast<uint32_t>(u.first), static_cast<uint16_t>(u.first >> 32)};
 				std::string why;
 				try {
@@ -887,6 +889,10 @@ public:
 					throw;
 				} catch (FormatError &e) {
 					why = std::string(" (") + e.what() + ")";
+				} catch (...) {
+					// Asked for the wording alone: the page has no copy, whatever this one says. A statement
+					// interrupted ends here all the same.
+					Grow();
 				}
 				Fail(u.second, "page " + at.ToString() + " changed by the tail with no copy to redo it over" + why);
 			}

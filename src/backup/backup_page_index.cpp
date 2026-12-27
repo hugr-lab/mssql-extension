@@ -2913,7 +2913,10 @@ std::shared_ptr<const PageKeys> PageIndex::WithKey(const PageIndex &index, uint1
 	}
 	if (filled->flag) {
 		if (!filled->other && !closed && first && !SameKey(first.get(), filled->key.get())) {
-			filled->other = first;	// the file's pages are under two at most, its own the newer
+			// Inferred, no page having shown it: the file's pages are under two DEKs at most, its own the newer. Were
+			// there a third, its pages would be read under this one: refused by their checksum, but with none
+			// (PAGE_VERIFY NONE, TORN_PAGE_DETECTION) as wrong bytes, and nothing here would tell.
+			filled->other = first;
 		}
 	} else if (first && (closed == 0x08 || closed == 0x04)) {
 		// As FindKeyFlag: the server had not come to them yet, their flag is the earlier DEK's.

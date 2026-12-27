@@ -394,8 +394,9 @@ jobs:
     # theirs to DuckLakes (spec 089 task 13). One leg doing the first four took 49-68 minutes in December 2026 (#835 raised its limit to
     # 90); in #834's run, 2025's parts took 22, 20, 14 and 14 minutes, and the longest, 2017's reads, 27. 2025's chain has
     # grown since: 39-56 minutes in late December 2026, past 60 with spec 090 C5's times (7 minutes) in #924's run, and
-    # past 90 on 2026-12-27, on main too (35-59 minutes on the other versions): 120 until that leg is split.
-    timeout-minutes: 120
+    # past 90 on 2026-12-27, on main too. One DuckDB for a whole compare_rows.py (#961) took it to 40; the longest are the
+    # logs now, 42-50 minutes.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
