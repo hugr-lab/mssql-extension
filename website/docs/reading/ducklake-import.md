@@ -442,7 +442,8 @@ A file is deleted only when the lake can go on without it. The lake needs:
 - the backups that supply the files another among these leaves out: a partial backup's (`READ_WRITE_FILEGROUPS`)
   read-only ones, and those of file and filegroup backups taken at different times, with the log backups they need. A
   partial backup does not count as the last full one: the full backup before it stays until the next whole one. A
-  filegroup's backup that is no version by itself is never deleted.
+  filegroup's backup that is no version by itself is never deleted. The primary file's, or a log backup, that is none
+  goes when no version read from it is needed.
 
 A database that has only copy-only full backups, and no partial ones, counts from the last of them. Where one ordinary
 full backup was followed by copy-only ones, everything from the ordinary one on stays until the next ordinary one. Once
@@ -456,7 +457,8 @@ from a filegroup's backup that is no version by itself: the lake does not record
 older than all the others.
 
 Before a file is deleted it is read again. One that holds a backup the lake has not applied (written over the old one, or
-appended to it), or that cannot be read, is kept, with a warning. A file the lake never applied is not looked at.
+appended to it), or that cannot be read, is kept, with a warning. So is a file of several backups when one of them is no
+version by itself. A file the lake never applied is not looked at.
 
 All the files are read before the first is deleted. Do not run it while a backup is being written over one of them: a new
 backup that lands in between is deleted with the file.

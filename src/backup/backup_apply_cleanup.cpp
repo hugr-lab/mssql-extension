@@ -48,6 +48,15 @@ bool StateBefore(const ImportedBackup &a, const ImportedBackup &b) {
 	return std::tie(a.finish_micros, a.last_lsn) < std::tie(b.finish_micros, b.last_lsn);
 }
 
+//! A path's last part, without the options of an object store's (?s3_region=…), in lower case: on Windows and macOS two
+//! spellings name one file.
+std::string FileName(const std::string &path) {
+	const auto end = FileSystem::IsRemoteFile(path) ? path.find('?') : std::string::npos;
+	const auto file = path.substr(0, end);
+	const auto slash = file.find_last_of("/\\");
+	return StringUtil::Lower(slash == std::string::npos ? file : file.substr(slash + 1));
+}
+
 }  // namespace
 
 ImportedBackups::ImportedBackups(ApplySession &session, const LakeTarget &lake, const char *function) {
@@ -78,6 +87,8 @@ ImportedBackups::ImportedBackups(ApplySession &session, const LakeTarget &lake, 
 		b.parts = Texts(row[11]);
 		const auto full = Texts(row[6]), diff = Texts(row[7]), logs = Texts(row[8]);
 		b.own = b.kind == "log" ? logs : b.kind == "differential" ? diff : full;
+		b.last_log = b.kind == "log" && !logs.empty() ? logs.back() : std::string();
+		b.bases = {full, diff};
 		for (const auto *files : {&full, &diff, &logs}) {
 			b.path.insert(b.path.end(), files->begin(), files->end());
 		}
@@ -102,6 +113,11 @@ ImportedBackups::ImportedBackups(ApplySession &session, const LakeTarget &lake, 
 		// None left: a file of several sets, a version before it in the same one.
 		b.own = own.empty() && !b.own.empty() ? std::vector<std::string>{b.own.back()} : own;
 	}
+	for (const auto &b : backups_) {
+		owned_.insert(b.own.begin(), b.own.end());
+		named_.insert(b.path.begin(), b.path.end());
+		named_.insert(b.parts.begin(), b.parts.end());
+	}
 	// The versions held: the head's, and those of the tables that lag behind it or were loaded ahead (D8, D11).
 	std::set<std::string> held;
 	if (registry.head.applied) {
@@ -123,6 +139,14 @@ ImportedBackups::ImportedBackups(ApplySession &session, const LakeTarget &lake, 
 		fulls_.push_back(FullPassed(at->second));
 		for (const auto i : NeededFrom(at->second)) {
 			needed_.insert(backups_[i].guid);
+			for (const auto *files : {&backups_[i].path, &backups_[i].parts}) {
+				for (const auto &file : *files) {
+					needed_names_.insert(FileName(file));
+					if (!owned_.count(file)) {
+						needed_unseen_.insert(file);
+					}
+				}
+			}
 		}
 	}
 }
@@ -180,6 +204,35 @@ bool ImportedBackups::Needs(const ImportedBackup &backup) const {
 	}
 	return !by_guid_.count(backup.guid) &&
 		   std::any_of(fulls_.begin(), fulls_.end(), [&](size_t full) { return NeededAfter(full, backup); });
+}
+
+bool ImportedBackups::NeedsUnseen(const std::string &file) const {
+	return !owned_.count(file) && (needs_all_ || needed_unseen_.count(file));
+}
+
+bool ImportedBackups::NeedsNamesake(const std::string &file) const {
+	return !named_.count(file) && needed_names_.count(FileName(file));
+}
+
+bool ImportedBackups::ReadFrom(const std::string &file, const ImportedBackup &backup) const {
+	if (by_guid_.count(backup.guid) || backup.finish_micros == ImportedBackup::NO_FINISH) {
+		return false;
+	}
+	const bool owned = owned_.count(file) > 0, is_log = backup.kind == "log";
+	if (owned != is_log) {
+		return false;  // a base no version is of is in a file of its own; a log's is of the first version read from it
+	}
+	// The first version that lists it: what was written over the file since is no older than that one.
+	const auto b = std::find_if(backups_.begin(), backups_.end(), [&](const ImportedBackup &version) {
+		const auto &files = is_log ? version.own : version.path;
+		return std::find(files.begin(), files.end(), file) != files.end();
+	});
+	if (b == backups_.end() || (is_log && (b->kind != "log" || b->last_log == file)) ||
+		backup.finish_micros > b->finish_micros) {
+		return false;
+	}
+	// Another fork's LSNs say nothing, and its clock may be another server's.
+	return backup.fork == b->fork && backup.last_lsn <= (is_log ? b->first_lsn : b->last_lsn);
 }
 
 std::vector<size_t> ImportedBackups::NeededFrom(size_t held) const {
@@ -367,13 +420,19 @@ std::vector<DoneFile> FilesDone(ClientContext &context, ApplySession &session, c
 			}
 		}
 	}
+	for (auto &file : done) {
+		file.second = file.second && std::none_of(imports.begin(), imports.end(), [&](const ImportedBackups &import) {
+						  return import.NeedsUnseen(file.first);
+					  });
+	}
 	std::vector<std::string> candidates;
 	for (const auto &file : done) {
 		if (file.second) {
 			candidates.push_back(file.first);
 		}
 	}
-	// What they hold now: every backup set in them is one an import of its database has seen and none needs.
+	// What they hold now: every backup set in them is one an import of its database has seen, or read a version from,
+	// and none needs.
 	std::map<std::string, int64_t> files;
 	std::map<std::string, std::set<std::string>> files_of;	// a set's, in more than one when striped or copied
 	std::set<std::string> kept_sets, read;
@@ -394,10 +453,12 @@ std::vector<DoneFile> FilesDone(ClientContext &context, ApplySession &session, c
 			bool seen = false;
 			for (const auto &import : imports) {
 				const auto *b = import.Find(set.guid);
-				seen = seen || b;
 				if (b || import.Family() == family) {
-					goes = goes && !import.Needs(b ? *b : set);
+					goes = goes && !import.Needs(b ? *b : set) && (b || !import.NeedsNamesake(file.path));
 				}
+				// Beside others in the file, which of them a version was read from is not recorded.
+				seen = seen || b ||
+					   (import.Family() == family && file.sets.size() == 1 && import.ReadFrom(file.path, set));
 			}
 			goes = goes && !young(set);
 			finish = std::max(finish, set.finish_micros);
@@ -428,6 +489,14 @@ std::vector<DoneFile> FilesDone(ClientContext &context, ApplySession &session, c
 				files_of[b.guid].insert(file);
 			}
 		}
+		// The stripes of a base that is no version by itself.
+		for (size_t base = 0; base < b.bases.size(); base++) {
+			for (const auto &file : b.bases[base]) {
+				if (!own.Owns(file) && (!done[file] || read.count(file))) {
+					files_of["base " + std::to_string(base) + " of " + b.guid].insert(file);
+				}
+			}
+		}
 	}
 	// A striped backup's files go together, a file of several sets with all of theirs.
 	for (bool changed = true; changed;) {
@@ -444,7 +513,8 @@ std::vector<DoneFile> FilesDone(ClientContext &context, ApplySession &session, c
 	WarnKept(session, function, unread, "not read, so what it holds is not known");
 	WarnKept(
 		session, function, unseen,
-		"it holds a backup the registry of no import in this lake names (written over the one it held, or appended)");
+		"it holds a backup that is no version of an import in this lake (written over the one it held, appended to "
+		"it, or one of several in the file)");
 	std::vector<DoneFile> result;
 	for (const auto &file : files) {
 		result.push_back({file.first, file.second});

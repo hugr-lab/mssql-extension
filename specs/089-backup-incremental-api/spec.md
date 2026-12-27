@@ -896,6 +896,15 @@ those of a lake applied with every file.
   version's are needed. A filegroup backup that only supplies files is no version, so it is in no `imports` row and is
   never listed. Where no other full but copy-only ones was passed, every file stays: the partial one is the base of the
   partial differentials to come.
+- A backup that is no version by itself but is in a version's path (`full_files`, `diff_files`, `log_files`: file backups
+  of different times brought to one point by the logs, spec 101 E15) has no `imports` row either. Its file goes when no
+  needed version lists it (2026-12-27; until then it was kept for good, with a WARNING that it had been written over).
+  What the file holds must fit: one backup set, of the import's database and the version's recovery fork, no later than
+  the first version that lists the file, a log backup in `log_files` and before that version's own. Anything else is
+  taken for a backup written over it, and kept. `part_files` count as a version's path here. Nothing in the registry
+  identifies such a set, so another import that needs a file of the same name by another path keeps it, with nothing
+  said. One import that names a file by two paths is not looked for: it matters only where the version held is read over
+  a base older than the last full passed.
 - A file that cannot be deleted holds back no other; it is named in a WARNING, and the call fails when none could be.
 - An object store's files go in one request, and one by one when that fails, by `RemoveFile`: httpfs's `FileExists`
   answers false for any failure, so `TryRemoveFile` would call a file deleted that could not be reached. An object that
