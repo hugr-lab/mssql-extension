@@ -1041,6 +1041,12 @@ ssize_t TdsSocket::ReceiveTls(uint8_t *buffer, size_t max_length, int timeout_ms
 		connected_ = false;
 		return -1;
 	}
+	if (received == 0) {
+		// The plain path's words (WaitForReady): a caller tells a timeout from a lost connection by them
+		// (MSSQLResultStream::IsTimeoutError, the login's error). Without them a query timeout read as a
+		// closed connection.
+		last_error_ = "Socket timeout waiting for data";
+	}
 	return received;
 }
 

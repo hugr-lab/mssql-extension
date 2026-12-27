@@ -1,5 +1,5 @@
 # name: test/sql/query/exec_query_timeout.test
-# description: mssql_exec() must honor the mssql_query_timeout setting for long-running server-side queries (regression for issues #90 and #145)
+# description: mssql_exec() must honor the mssql_query_timeout setting for long-running server-side queries (regression for issues #90 and #145); a scan names the timeout over TLS too
 # group: [mssql]
 # issue: 90, 145
 #
@@ -33,6 +33,26 @@ statement error
 SELECT mssql_exec('mssql', 'WAITFOR DELAY ''00:00:05''');
 ----
 Query timeout
+
+# A scan that waits past the timeout says so. Over TLS (this DSN's transport) it said "Connection closed while
+# waiting for COLMETADATA": the socket's TLS read gave no reason for a timeout.
+statement error
+SELECT * FROM mssql_scan('mssql', 'WAITFOR DELAY ''00:00:05''; SELECT 1 AS done');
+----
+MSSQL query timed out after 2 seconds
+
+# The same once the scan has its columns, where it said "Connection closed unexpectedly". RAISERROR WITH NOWAIT
+# makes the server send the row before it waits; the row in hand is followed by a second wait of 2 s.
+statement error
+SELECT * FROM mssql_scan('mssql', 'SELECT 1 AS done; RAISERROR(''sent'', 0, 1) WITH NOWAIT; WAITFOR DELAY ''00:00:20''');
+----
+MSSQL query timed out after 2 seconds
+
+# The next scan is not touched by them.
+query I
+SELECT * FROM mssql_scan('mssql', 'SELECT 1 AS done');
+----
+1
 
 # A timeout comfortably larger than the query lets it complete (returns 0 affected rows).
 statement ok
