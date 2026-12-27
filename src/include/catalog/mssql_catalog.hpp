@@ -179,7 +179,14 @@ public:
 	//! like the shared one -- filters, collation, timeouts -- but owned by the
 	//! transaction, so what it loads on the pinned connection never reaches
 	//! another connection.
-	unique_ptr<MSSQLMetadataCache> CreateTransactionMetadataCache(ClientContext &context);
+	unique_ptr<MSSQLMetadataCache> CreateTransactionMetadataCache(ClientContext &context,
+																  const shared_ptr<mssql::TransactionMemory> &memory);
+
+	//! mssql_catalog_cache_ttl = -1: nothing read by one statement serves the next.
+	bool MetadataPerStatement() const;
+	//! Whether metadata is read into, and from, the transaction's own layer (MSSQLTransactionMetadata): in an explicit
+	//! transaction, and in an autocommit statement under -1, whose layer ends with it.
+	bool UsesTransactionMetadata(ClientContext &context) const;
 
 	//! Record that the context's explicit transaction changed a table, a schema
 	//! (empty table) or possibly anything (empty schema): the transaction stops
@@ -364,6 +371,11 @@ public:
 
 	// Get metadata cache
 	MSSQLMetadataCache &GetMetadataCache();
+
+	//! Spec 102 D6b: what keeps the cache's columns and the table entries, and counts them; the instance's.
+	const shared_ptr<mssql::MetadataPool> &GetMetadataPool() const {
+		return metadata_pool_;
+	}
 
 	// Get statistics provider
 	MSSQLStatisticsProvider &GetStatisticsProvider();
@@ -695,6 +707,8 @@ private:
 	//! inside a transaction the transaction's own when the shared list is not
 	//! loaded or the transaction changed everything (issue #380).
 	MSSQLMetadataCache &SchemaListCache(ClientContext *context);
+	//! The session's mssql_catalog_cache_ttl and mssql_catalog_cache_limit put to use.
+	void ApplyCacheSettings(ClientContext &context);
 
 	//! See MaterializeMutexFor(): autocommit's lock. Not the transaction's
 	//! connection_mutex_: that one guards the pinned-connection member accessors and is taken and released
@@ -751,6 +765,7 @@ private:
 	// lock() during a racing teardown at most defers ~ConnectionPool to that
 	// release call, never past it.
 	shared_ptr<tds::ConnectionPool> connection_pool_;
+	shared_ptr<mssql::MetadataPool> metadata_pool_;			   // GetMetadataPool; set by the constructor
 	unique_ptr<MSSQLMetadataCache> metadata_cache_;			   // Metadata cache
 	unique_ptr<MSSQLStatisticsProvider> statistics_provider_;  // Statistics provider
 	//! Spec 079 PR E2: the shapes of the statements remote pushdown sends.

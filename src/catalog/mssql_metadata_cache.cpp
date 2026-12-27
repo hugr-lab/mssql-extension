@@ -464,9 +464,10 @@ static void RunMetadataQuerySets(optional_ptr<ClientContext> context, tds::TdsCo
 	auto start = std::chrono::steady_clock::now();
 	for (int attempt = 1;; attempt++) {
 		idx_t rows_delivered = 0;
+		std::exception_ptr failed;
 		auto result = MSSQLSimpleQuery::ExecuteWithSetCallback(
 			connection, sql,
-			[&callback, &rows_delivered](idx_t result_set, const std::vector<std::string> &row) {
+			[&callback, &rows_delivered, &failed](idx_t result_set, const std::vector<std::string> &row) {
 				// Convert std::vector to duckdb::vector
 				vector<string> duckdb_row;
 				duckdb_row.reserve(row.size());
@@ -474,10 +475,20 @@ static void RunMetadataQuerySets(optional_ptr<ClientContext> context, tds::TdsCo
 					duckdb_row.push_back(val);
 				}
 				rows_delivered++;
-				callback(result_set, duckdb_row);
+				// Thrown out of here it would leave the response half read, and with it a transaction's pinned
+				// connection unusable: the query is cancelled and the error thrown after.
+				try {
+					callback(result_set, duckdb_row);
+				} catch (...) {
+					failed = std::current_exception();
+					return false;
+				}
 				return true;  // continue processing
 			},
 			timeout_ms);
+		if (failed) {
+			std::rethrow_exception(failed);
+		}
 
 		auto elapsed =
 			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
@@ -542,6 +553,61 @@ MSSQLMetadataCache::MSSQLMetadataCache(int64_t ttl_seconds, MSSQLDatetime2Read d
 // Cache Access (with lazy loading) - T016, T017, T018
 //===----------------------------------------------------------------------===//
 
+//! What a node of an unordered_map adds to its pair: the link, the hash and its share of the buckets.
+static constexpr idx_t MAP_NODE_BYTES = 4 * sizeof(void *);
+
+idx_t MSSQLTableMetadata::MemoryBytes() const {
+	// The map's key is the name again.
+	idx_t bytes = sizeof(MSSQLTableMetadata) + sizeof(string) + MAP_NODE_BYTES;
+	if (kept) {
+		bytes += sizeof(*kept) + 3 * sizeof(void *);  // and its place in the pool's list
+	}
+	bytes += 2 * mssql::HeapBytes(name) + mssql::HeapBytes(server_name);
+	bytes += MSSQLColumnInfo::MemoryBytes(columns) + pk_info.MemoryBytes();
+	return bytes;
+}
+
+void MSSQLMetadataCache::Keep(MSSQLTableMetadata &table, optional_ptr<MSSQLMetadataPins> pins) {
+	if (pool_) {
+		auto columns = make_shared_ptr<MSSQLTableColumns>();
+		columns->columns = std::move(table.columns);
+		columns->pk_info = std::move(table.pk_info);
+		table.columns = vector<MSSQLColumnInfo>();
+		table.pk_info = mssql::RowIdKeyInfo();
+		const idx_t bytes =
+			sizeof(MSSQLTableColumns) + MSSQLColumnInfo::MemoryBytes(columns->columns) + columns->pk_info.MemoryBytes();
+		columns->counted.Count(account_, bytes);
+		if (pins) {
+			pins->push_back(columns);
+		}
+		table.kept = make_shared_ptr<mssql::Kept<MSSQLTableColumns>>(pool_, std::move(columns), bytes,
+																	 table.columns_last_refresh);
+	}
+	if (account_) {
+		table.counted.Count(account_, table.MemoryBytes());
+	}
+}
+
+bool MSSQLMetadataCache::Read(const MSSQLTableMetadata &kept, MSSQLTableMetadata &out) {
+	if (kept.columns_load_state != CacheLoadState::LOADED) {
+		return false;
+	}
+	shared_ptr<MSSQLTableColumns> columns;
+	if (kept.kept) {
+		columns = kept.kept->Get();
+		if (!columns) {
+			return false;
+		}
+	}
+	out = kept;
+	if (columns) {
+		out.columns = columns->columns;
+		out.pk_info = columns->pk_info;
+		out.kept.reset();
+	}
+	return true;
+}
+
 void MSSQLMetadataCache::SetFilter(const MSSQLCatalogFilter *filter) {
 	filter_ = filter;
 }
@@ -585,10 +651,10 @@ bool MSSQLMetadataCache::GetTableMetadata(optional_ptr<ClientContext> context, t
 
 	// Check if table already cached with columns loaded
 	auto table_it = schema.tables.find(table_name);
-	if (table_it != schema.tables.end() && IsColumnsFreshLocked(table_it->second)) {
+	if (table_it != schema.tables.end() && IsColumnsFreshLocked(table_it->second) &&
+		Read(table_it->second, out_meta)) {	 // copied under mutex_ — see header contract
 		CACHE_DEBUG(2, "GetTableMetadata('%s.%s') — cache hit (%zu columns)", schema_name.c_str(), table_name.c_str(),
-					table_it->second.columns.size());
-		out_meta = table_it->second;  // copy under mutex_ — see header contract
+					out_meta.columns.size());
 		return true;
 	}
 
@@ -608,115 +674,94 @@ bool MSSQLMetadataCache::GetTableMetadata(optional_ptr<ClientContext> context, t
 							mssql::RowIdKeyInfo::DiscoverySqlTemplate(),
 						"@s sysname, @t sysname", {{"s", schema_name}, {"t", table_name}});
 
-	// Populate the cache slot in place so we never take the address of a stack
-	// local that gets moved out. GCC's -Wreturn-local-addr can't prove the
-	// lambda's `&table_meta` capture doesn't escape via the std::function
-	// inside ExecuteMetadataQuery, so it flagged this as a false-positive
-	// even though both return paths returned addresses of map elements (post
-	// std::move). Building directly in the map sidesteps the analysis and
-	// avoids one move per call.
-	//
-	// C++11-compatible: erase any stale entry first, then emplace a fresh
-	// default-constructed one. Schema mutex is held for the duration so
-	// partial state isn't visible to other threads.
-	// (NOTE: insert_or_assign is C++17; the project targets C++11 for ODR
-	//  compat with DuckDB.)
-	schema.tables.erase(table_name);
-	auto insert_result = schema.tables.emplace(table_name, MSSQLTableMetadata());
-	auto slot_it = insert_result.first;
-	MSSQLTableMetadata &table_meta = slot_it->second;
+	// Built aside and put in place once whole: a load that fails leaves the slot as it was, so a table whose columns
+	// the pool dropped is not forgotten by a listing, and no listing sees a half-filled one.
+	MSSQLTableMetadata table_meta;
 	table_meta.name = table_name;
 
 	bool have_object = false;
-	// Restartable: the slot was created empty by the erase/emplace above, so
-	// putting it back to that state is the whole undo.
-	auto reset_slot = [&table_meta, &table_name, &have_object]() {
+	// Restartable: back to how it began.
+	auto reset_table = [&table_meta, &table_name, &have_object]() {
 		table_meta = MSSQLTableMetadata();
 		table_meta.name = table_name;
 		have_object = false;
 	};
-	// A failure that is not retried must not leave the half-filled slot in the
-	// shared map: a concurrent listing would copy it and build an entry with
-	// partial columns and no key (review of spec 084 step 4). The slot was this
-	// call's own, so erasing it is the whole undo.
-	try {
-		ExecuteMetadataQuerySets(
-			context, connection, query_request,
-			[this, &table_meta, &have_object](idx_t result_set, const vector<string> &values) {
-				// Routed by which statement of the batch produced the row, never by
-				// its width (review of #345 -- a column added to one query must not
-				// silently land in another's parser).
-				if (result_set == 0) {
-					// The object row: object_type, approx_rows, index_type,
-					// is_partitioned. approx_rows has to stay --
-					// MSSQLCatalogScanCardinality reads the catalog's copy before
-					// anything else, so removing it plans every direct query at ~1 row.
-					if (values.size() < 4) {
-						return;
-					}
-					have_object = true;
-					table_meta.object_type =
-						(!values[0].empty() && values[0][0] == 'V') ? MSSQLObjectType::VIEW : MSSQLObjectType::TABLE;
-					try {
-						table_meta.approx_row_count = static_cast<idx_t>(std::stoll(values[1]));
-					} catch (...) {
-						table_meta.approx_row_count = 0;
-					}
-					// values[2] is sys.indexes.type -- 1 clustered rowstore, 5 clustered
-					// COLUMNSTORE, 0 heap -- and values[3] says whether the object sits
-					// on a partition scheme. Both drive the write path's TABLOCK and
-					// sort decisions.
-					ParseTableShape(values, 2, 3, table_meta);
-					if (values.size() >= 6) {
-						table_meta.server_name = values[4];
-						string type = values[0];
-						StringUtil::Trim(type);
-						table_meta.listed = (type == "U" || type == "V") && !FlagIsSet(values[5]);
-					}
-					CACHE_DEBUG(2, "table shape: %s kind=%d partitioned=%d", table_meta.name.c_str(),
-								(int)table_meta.index_kind, (int)table_meta.is_partitioned);
+	ExecuteMetadataQuerySets(
+		context, connection, query_request,
+		[this, &table_meta, &have_object](idx_t result_set, const vector<string> &values) {
+			// Routed by which statement of the batch produced the row, never by
+			// its width (review of #345 -- a column added to one query must not
+			// silently land in another's parser).
+			if (result_set == 0) {
+				// The object row: object_type, approx_rows, index_type,
+				// is_partitioned. approx_rows has to stay --
+				// MSSQLCatalogScanCardinality reads the catalog's copy before
+				// anything else, so removing it plans every direct query at ~1 row.
+				if (values.size() < 4) {
 					return;
 				}
-				if (result_set == 1) {
-					// ColumnDiscoverySql: the eight column fields, then
-					// is_identity and code_page.
-					if (values.size() >= 8) {
-						table_meta.columns.push_back(ColumnFromRow(values, 0, 8, 9, database_collation_,
-																   database_code_page_, datetime2_read_, geometry_as_));
-					}
-					return;
+				have_object = true;
+				table_meta.object_type =
+					(!values[0].empty() && values[0][0] == 'V') ? MSSQLObjectType::VIEW : MSSQLObjectType::TABLE;
+				try {
+					table_meta.approx_row_count = static_cast<idx_t>(std::stoll(values[1]));
+				} catch (...) {
+					table_meta.approx_row_count = 0;
 				}
-				if (result_set == 2) {
-					mssql::RowIdKeyInfo::AppendCandidateRow(table_meta.pk_info, values);
+				// values[2] is sys.indexes.type -- 1 clustered rowstore, 5 clustered
+				// COLUMNSTORE, 0 heap -- and values[3] says whether the object sits
+				// on a partition scheme. Both drive the write path's TABLOCK and
+				// sort decisions.
+				ParseTableShape(values, 2, 3, table_meta);
+				if (values.size() >= 6) {
+					table_meta.server_name = values[4];
+					string type = values[0];
+					StringUtil::Trim(type);
+					table_meta.listed = (type == "U" || type == "V") && !FlagIsSet(values[5]);
 				}
-			},
-			reset_slot);
-	} catch (...) {
-		schema.tables.erase(slot_it);
-		throw;
-	}
+				CACHE_DEBUG(2, "table shape: %s kind=%d partitioned=%d", table_meta.name.c_str(),
+							(int)table_meta.index_kind, (int)table_meta.is_partitioned);
+				return;
+			}
+			if (result_set == 1) {
+				// ColumnDiscoverySql: the eight column fields, then
+				// is_identity and code_page.
+				if (values.size() >= 8) {
+					table_meta.columns.push_back(ColumnFromRow(values, 0, 8, 9, database_collation_,
+															   database_code_page_, datetime2_read_, geometry_as_));
+				}
+				return;
+			}
+			if (result_set == 2) {
+				mssql::RowIdKeyInfo::AppendCandidateRow(table_meta.pk_info, values);
+			}
+		},
+		reset_table);
 
 	// Found means an object row AND at least one column, as when the columns were
 	// a join on the object: OBJECT_ID also resolves a synonym, a procedure or a
 	// scalar function, which have no columns and are not tables.
 	if (!have_object || table_meta.columns.empty()) {
-		schema.tables.erase(slot_it);
+		schema.tables.erase(table_name);
 		CACHE_DEBUG(1, "GetTableMetadata('%s.%s') — table not found on SQL Server", schema_name.c_str(),
 					table_name.c_str());
 		return false;
 	}
 
-	// Cache the result (slot is already in the map)
 	// Spec 077 W1: the key result set was every unique index; choose now.
 	table_meta.pk_info.FinalizeChoice(database_collation_, datetime2_read_, &table_meta.columns);
 	table_meta.pk_loaded = true;
 	table_meta.columns_load_state = CacheLoadState::LOADED;
 	table_meta.columns_last_refresh = std::chrono::steady_clock::now();
-
 	CACHE_DEBUG(1, "GetTableMetadata('%s.%s') — loaded %zu columns, PK with %zu column(s)", schema_name.c_str(),
 				table_name.c_str(), table_meta.columns.size(), table_meta.pk_info.columns.size());
 
 	out_meta = table_meta;	// copy under mutex_ — see header contract
+	Keep(table_meta);
+	schema.tables[table_name] = std::move(table_meta);
+	if (pool_) {
+		pool_->Trim();
+	}
 	return true;
 }
 
@@ -763,59 +808,71 @@ bool MSSQLMetadataCache::TryGetCachedSchemaNames(vector<string> &out_names) {
 	return true;
 }
 
-void MSSQLMetadataCache::LoadAllTableMetadata(optional_ptr<ClientContext> context, tds::TdsConnection &connection,
-											  const string &schema_name) {
-	EnsureSchemasLoaded(context, connection);
-
-	// Check if all tables in this schema already have columns loaded
-	{
-		std::lock_guard<std::mutex> lock(mutex_);
-		auto schema_it = schemas_.find(schema_name);
-		if (schema_it == schemas_.end()) {
-			CACHE_DEBUG(1, "LoadAllTableMetadata('%s') — schema not found", schema_name.c_str());
-			return;
+bool MSSQLMetadataCache::HasAllTablesLocked(const MSSQLSchemaMetadata &schema, MSSQLMetadataPins &pins) {
+	if (schema.tables_load_state != CacheLoadState::LOADED || IsTTLExpired(schema.tables_last_refresh, ttl_seconds_)) {
+		return false;
+	}
+	// An EMPTY schema counts too (issue #412): the whole-catalog load marks it LOADED for exactly this, and every Scan
+	// of it -- DuckDB's "did you mean" walks every schema on a missing table -- reloaded the whole catalog. A failed
+	// load publishes nothing (issue #317), so an empty LOADED schema is a genuinely empty one.
+	for (const auto &table_pair : schema.tables) {
+		const auto &table = table_pair.second;
+		if (!IsColumnsFreshLocked(table)) {
+			return false;
 		}
-
-		auto &schema = schema_it->second;
-
-		// If tables are loaded and all have columns loaded (not invalidated), use cache
-		if (schema.tables_load_state == CacheLoadState::LOADED &&
-			!IsTTLExpired(schema.tables_last_refresh, ttl_seconds_)) {
-			bool all_columns_loaded = true;
-			for (const auto &table_pair : schema.tables) {
-				if (table_pair.second.columns_load_state != CacheLoadState::LOADED ||
-					IsTTLExpired(table_pair.second.columns_last_refresh, ttl_seconds_)) {
-					all_columns_loaded = false;
-					break;
-				}
-			}
-			// An EMPTY schema counts too (issue #412): the whole-catalog load marks
-			// it LOADED for exactly this, and every Scan of it -- DuckDB's "did you
-			// mean" walks every schema on a missing table -- reloaded the whole
-			// catalog. A failed load publishes nothing (issue #317), so an empty
-			// LOADED schema is a genuinely empty one.
-			if (all_columns_loaded) {
-				CACHE_DEBUG(1, "LoadAllTableMetadata('%s') — all %zu tables already loaded", schema_name.c_str(),
-							schema.tables.size());
-				return;
+		if (table.kept) {
+			pins.push_back(table.kept->Get());
+			if (!pins.back()) {
+				pins.pop_back();
+				return false;
 			}
 		}
 	}
+	return true;
+}
 
-	// Not cached: load the WHOLE catalog, not just this schema (spec 071 W2).
-	//
-	// Counter-intuitive only until the cost is measured. Listing one schema costs
-	// a full pass over sys.objects whatever the predicate says, because metadata
-	// visibility is filtered per object in the DATABASE — an EMPTY schema measured
-	// 484 ms of server CPU at 200K objects. DuckDB drives this once per schema, so
-	// the per-schema shape is O(schemas x objects); one query for all of them
-	// measured 1917 ms total. Break-even is under five schemas.
-	//
-	// The plain `SELECT * FROM db.sch.tbl` path does NOT come here — it goes to
-	// GetTableMetadata, one table, one seek — so ordinary queries stay lazy.
-	CACHE_DEBUG(1, "LoadAllTableMetadata('%s') — loading every schema in one query", schema_name.c_str());
-	idx_t all_schemas = 0, all_tables = 0, all_columns = 0;
-	LoadAllSchemasMetadata(context, connection, all_schemas, all_tables, all_columns);
+std::chrono::steady_clock::time_point MSSQLMetadataCache::ListTables(optional_ptr<ClientContext> context,
+																	 tds::TdsConnection &connection,
+																	 const string &schema_name, MSSQLMetadataPins &pins,
+																	 bool &loaded, const TableCallback &callback) {
+	loaded = false;
+	std::lock_guard<std::mutex> lock(mutex_);
+	EnsureSchemasLoadedLocked(context, connection);
+	auto schema_it = schemas_.find(schema_name);
+	if (schema_it == schemas_.end()) {
+		CACHE_DEBUG(1, "ListTables('%s') — schema not found", schema_name.c_str());
+		return schemas_last_refresh_;
+	}
+	if (HasAllTablesLocked(schema_it->second, pins)) {
+		CACHE_DEBUG(1, "ListTables('%s') — all %zu tables already loaded", schema_name.c_str(),
+					schema_it->second.tables.size());
+	} else {
+		// Not cached: load the WHOLE catalog, not just this schema (spec 071 W2).
+		//
+		// Counter-intuitive only until the cost is measured. Listing one schema costs
+		// a full pass over sys.objects whatever the predicate says, because metadata
+		// visibility is filtered per object in the DATABASE — an EMPTY schema measured
+		// 484 ms of server CPU at 200K objects. DuckDB drives this once per schema, so
+		// the per-schema shape is O(schemas x objects); one query for all of them
+		// measured 1917 ms total. Break-even is under five schemas.
+		//
+		// The plain `SELECT * FROM db.sch.tbl` path does NOT come here — it goes to
+		// GetTableMetadata, one table, one seek — so ordinary queries stay lazy.
+		CACHE_DEBUG(1, "ListTables('%s') — loading every schema in one query", schema_name.c_str());
+		pins.clear();
+		loaded = true;
+		idx_t all_schemas = 0, all_tables = 0, all_columns = 0;
+		LoadAllSchemasMetadataLocked(context, connection, all_schemas, all_tables, all_columns, &pins);
+		schema_it = schemas_.find(schema_name);
+	}
+	for (const auto &table_pair : schema_it->second.tables) {
+		callback(table_pair.first, table_pair.second);
+	}
+	return schema_it->second.tables_last_refresh;
+}
+
+bool MSSQLMetadataCache::Expired(std::chrono::steady_clock::time_point loaded_at) const {
+	return IsTTLExpired(loaded_at, ttl_seconds_);
 }
 
 //===----------------------------------------------------------------------===//
@@ -826,15 +883,10 @@ void MSSQLMetadataCache::LoadAllTableMetadata(optional_ptr<ClientContext> contex
 // Whole-catalog metadata load (spec 071 W2)
 //===----------------------------------------------------------------------===//
 
-void MSSQLMetadataCache::LoadAllSchemasMetadata(optional_ptr<ClientContext> context, tds::TdsConnection &connection,
-												idx_t &schema_count, idx_t &table_count, idx_t &column_count) {
-	std::lock_guard<std::mutex> lock(mutex_);
-	LoadAllSchemasMetadataLocked(context, connection, schema_count, table_count, column_count);
-}
-
 void MSSQLMetadataCache::LoadAllSchemasMetadataLocked(optional_ptr<ClientContext> context,
 													  tds::TdsConnection &connection, idx_t &schema_count,
-													  idx_t &table_count, idx_t &column_count) {
+													  idx_t &table_count, idx_t &column_count,
+													  optional_ptr<MSSQLMetadataPins> pins) {
 	schema_count = 0;
 	table_count = 0;
 	column_count = 0;
@@ -855,7 +907,7 @@ void MSSQLMetadataCache::LoadAllSchemasMetadataLocked(optional_ptr<ClientContext
 	// here: the publication of each table's columns_load_state is ALSO deferred
 	// to after the query, so a touched schema comes out of a failed load either
 	// empty or holding tables whose columns say NOT_LOADED -- and
-	// LoadAllTableMetadata rejected both (`all_columns_loaded &&
+	// LoadAllTableMetadata (ListTables now) rejected both (`all_columns_loaded &&
 	// !tables.empty()`) and reloaded. The emptiness half of that test is gone
 	// (issue #412: it reloaded the whole catalog on every Scan of an empty
 	// schema); the staging below is what keeps a failed load from publishing.
@@ -878,6 +930,9 @@ void MSSQLMetadataCache::LoadAllSchemasMetadataLocked(optional_ptr<ClientContext
 	BulkLoadStage stage;
 	LoadObjectsAndColumnsLocked(context, connection, nullptr, stage);
 	auto &staged = stage.tables;
+	if (pins) {
+		pins->insert(pins->end(), stage.pins.begin(), stage.pins.end());
+	}
 	table_count = stage.table_count;
 	column_count = stage.column_count;
 	const auto now = std::chrono::steady_clock::now();
@@ -946,6 +1001,9 @@ void MSSQLMetadataCache::BulkLoadAll(optional_ptr<ClientContext> context, tds::T
 	// and could not rescue issue #86 however often it was recommended.
 	if (schema_name.empty()) {
 		LoadAllSchemasMetadataLocked(context, connection, schema_count, table_count, column_count);
+		if (pool_) {
+			pool_->Trim();	// no query holds what was loaded
+		}
 		return;
 	}
 
@@ -1011,6 +1069,10 @@ void MSSQLMetadataCache::BulkLoadAll(optional_ptr<ClientContext> context, tds::T
 	schema.tables_load_state = CacheLoadState::LOADED;
 	schema.tables_last_refresh = now;
 	schema_count = 1;
+	stage.pins.clear();
+	if (pool_) {
+		pool_->Trim();
+	}
 }
 
 void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext> context,
@@ -1051,6 +1113,20 @@ void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext>
 	// object_id -> the entry it owns, pointing into stage.tables. Valid across
 	// insertion because both containers are node-based unordered_maps.
 	unordered_map<string, MSSQLTableMetadata *> by_object_id;
+	// Spec 102 D6b: the memory is reserved as the rows come, before anything is kept, so a catalog that does not fit is
+	// refused with what is cached left as it was; what the limit has to give up goes right after. Not asked again once
+	// that is not enough: the rest is in use.
+	constexpr idx_t LOADING_STEP = 256 * 1024;
+	idx_t loaded_bytes = 0;
+	bool make_room = pool_ != nullptr;
+	const auto charge = [&](idx_t bytes) {
+		loaded_bytes += bytes;
+		if (!account_ || loaded_bytes <= stage.loading.Bytes()) {
+			return;
+		}
+		stage.loading.Count(account_, loaded_bytes + LOADING_STEP);
+		make_room = make_room && pool_->Trim();
+	};
 	ExecuteMetadataQuerySets(
 		context, connection, request,
 		[&](idx_t result_set, const vector<string> &values) {
@@ -1080,6 +1156,7 @@ void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext>
 				// partition scheme: the write path's TABLOCK and sort decisions.
 				ParseTableShape(values, 5, 6, slot);
 				by_object_id[values[0]] = &slot;
+				charge(slot.MemoryBytes());
 				return;
 			}
 			if (result_set == 1) {
@@ -1096,6 +1173,7 @@ void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext>
 				}
 				found->second->columns.push_back(ColumnFromRow(values, 1, 9, 10, database_collation_,
 															   database_code_page_, datetime2_read_, geometry_as_));
+				charge(sizeof(MSSQLColumnInfo) + mssql::HeapBytes(values[1]));
 				stage.column_count++;
 				return;
 			}
@@ -1111,6 +1189,9 @@ void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext>
 			// Restartable (PR #308): a deadlock victim reruns from the top, so the
 			// grouping state goes back. Nothing is published yet (issue #317).
 			stage.tables.clear();
+			stage.pins.clear();
+			stage.loading = mssql::CountedBytes();
+			loaded_bytes = 0;
 			stage.table_count = 0;
 			stage.column_count = 0;
 			by_object_id.clear();
@@ -1140,10 +1221,17 @@ void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext>
 			it->second.pk_loaded = true;
 			it->second.columns_load_state = CacheLoadState::LOADED;
 			it->second.columns_last_refresh = now;
+			// The table's own count in place of its part of the loading's.
+			const idx_t bytes = it->second.MemoryBytes();
+			if (account_) {
+				stage.loading.Count(account_, stage.loading.Bytes() - MinValue(bytes, stage.loading.Bytes()));
+			}
+			Keep(it->second, stage.pins);
 			stage.table_count++;
 			++it;
 		}
 	}
+	stage.loading = mssql::CountedBytes();
 }
 
 void MSSQLMetadataCache::ForEachTable(
@@ -1153,18 +1241,6 @@ void MSSQLMetadataCache::ForEachTable(
 		for (const auto &table_pair : schema_pair.second.tables) {
 			callback(schema_pair.first, table_pair.first, table_pair.second.approx_row_count);
 		}
-	}
-}
-
-void MSSQLMetadataCache::ForEachTableInSchema(
-	const string &schema_name, const std::function<void(const string &, const MSSQLTableMetadata &)> &callback) const {
-	std::lock_guard<std::mutex> lock(mutex_);
-	auto schema_it = schemas_.find(schema_name);
-	if (schema_it == schemas_.end()) {
-		return;
-	}
-	for (const auto &table_pair : schema_it->second.tables) {
-		callback(table_pair.first, table_pair.second);
 	}
 }
 
@@ -1193,6 +1269,10 @@ void MSSQLMetadataCache::Refresh(optional_ptr<ClientContext> context, tds::TdsCo
 		// (200k round trips on a 200k-object catalog, and no keys).
 		idx_t schema_count = 0, table_count = 0, column_count = 0;
 		LoadAllSchemasMetadataLocked(context, connection, schema_count, table_count, column_count);
+
+		if (pool_) {
+			pool_->Trim();
+		}
 
 		// Update state and timestamp (backward-compat)
 		state_ = MSSQLCacheState::LOADED;
@@ -1253,8 +1333,8 @@ MSSQLCacheState MSSQLMetadataCache::GetState() const {
 	return state_;
 }
 
-void MSSQLMetadataCache::SetTTL(int64_t ttl_seconds) {
-	ttl_seconds_ = ttl_seconds;
+int64_t MSSQLMetadataCache::SetTTL(int64_t ttl_seconds) {
+	return ttl_seconds_.exchange(ttl_seconds);
 }
 
 int64_t MSSQLMetadataCache::GetTTL() const {
@@ -1524,8 +1604,7 @@ bool MSSQLMetadataCache::TryGetLoadedTableMetadata(const string &schema_name, co
 	if (table_it == schema_it->second.tables.end() || !IsColumnsFreshLocked(table_it->second)) {
 		return false;
 	}
-	out_meta = table_it->second;
-	return true;
+	return Read(table_it->second, out_meta);
 }
 
 bool MSSQLMetadataCache::PublishTableMetadata(const string &schema_name, const MSSQLTableMetadata &meta,
@@ -1540,10 +1619,13 @@ bool MSSQLMetadataCache::PublishTableMetadata(const string &schema_name, const M
 	}
 	auto &tables = schema_it->second.tables;
 	auto table_it = tables.find(meta.name);
-	if (table_it != tables.end() && IsColumnsFreshLocked(table_it->second)) {
+	if (table_it != tables.end() && IsColumnsFreshLocked(table_it->second) &&
+		(!table_it->second.kept || table_it->second.kept->Get())) {
 		return false;
 	}
-	tables[meta.name] = meta;
+	MSSQLTableMetadata published = meta;
+	Keep(published);
+	tables[meta.name] = std::move(published);
 	return true;
 }
 
@@ -1675,6 +1757,16 @@ void MSSQLMetadataCache::LoadAllTableNames(optional_ptr<ClientContext> context, 
 			staged[values[0]].push_back(values[1]);
 		},
 		[&]() { staged.clear(); });
+	if (account_) {
+		idx_t bytes = 0;
+		for (const auto &schema : staged) {
+			bytes += schema.second.capacity() * sizeof(string);
+			for (const auto &name : schema.second) {
+				bytes += mssql::HeapBytes(name);
+			}
+		}
+		table_names_counted_.Count(account_, bytes);
+	}
 	table_names_ = std::move(staged);
 	table_names_loaded_ = true;
 	table_names_epoch_ = invalidation_epoch_.load();

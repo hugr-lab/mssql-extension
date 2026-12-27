@@ -138,8 +138,11 @@ MSSQLTransaction &MSSQLTransaction::Get(ClientContext &context, Catalog &catalog
 MSSQLTransactionMetadata &MSSQLTransaction::Metadata(ClientContext &context) {
 	lock_guard<mutex> lock(metadata_mutex_);
 	if (!metadata_) {
-		metadata_ = make_uniq<MSSQLTransactionMetadata>(catalog_.CreateTransactionMetadataCache(context),
-														catalog_.GetMetadataCache().GetInvalidationEpoch());
+		auto memory = make_shared_ptr<mssql::TransactionMemory>(context, catalog_.GetContextName());
+		metadata_ = make_uniq<MSSQLTransactionMetadata>(catalog_.CreateTransactionMetadataCache(context, memory),
+														memory, catalog_.GetMetadataCache().GetInvalidationEpoch());
+	} else {
+		metadata_->Memory()->Refresh(context);
 	}
 	return *metadata_;
 }

@@ -7,6 +7,7 @@
 #include "catalog/mssql_column_info.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "mssql_counted_bytes.hpp"
 
 // Debug logging controlled by MSSQL_DEBUG environment variable
 static int GetPKDebugLevel() {
@@ -150,6 +151,26 @@ vector<string> RowIdKeyInfo::GetColumnNames() const {
 		names.push_back(col.name);
 	}
 	return names;
+}
+
+idx_t RowIdKeyInfo::MemoryBytes() const {
+	idx_t bytes = HeapBytes(index_name) + rejections.capacity() * sizeof(RowIdKeyRejection);
+	for (const auto &rejection : rejections) {
+		bytes += HeapBytes(rejection.index_name) + HeapBytes(rejection.reason);
+	}
+	bytes += columns.capacity() * sizeof(PKColumnInfo);
+	for (const auto &col : columns) {
+		bytes += HeapBytes(col.name) + HeapBytes(col.collation_name) + HeapBytes(col.key_compare_type) +
+				 HeapBytes(col.duckdb_type);
+	}
+	bytes += candidates_.capacity() * sizeof(RowIdKeyCandidate);
+	for (const auto &candidate : candidates_) {
+		bytes += HeapBytes(candidate.index_name) + candidate.columns.capacity() * sizeof(RowIdKeyColumn);
+		for (const auto &col : candidate.columns) {
+			bytes += HeapBytes(col.name) + HeapBytes(col.type_name) + HeapBytes(col.collation_name);
+		}
+	}
+	return bytes;
 }
 
 void RowIdKeyInfo::ComputeRowIdType() {

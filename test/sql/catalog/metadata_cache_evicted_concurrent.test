@@ -1,0 +1,105 @@
+# name: test/sql/catalog/metadata_cache_evicted_concurrent.test
+# description: spec 102 D6b -- tables looked up and listed on many threads while mssql_catalog_cache_limit drops them and the cache is refreshed and preloaded
+# group: [mssql]
+
+require mssql
+
+require-env MSSQL_TEST_DSN
+
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS evictdb (TYPE mssql, table_filter '^evict_');
+
+# Forty tables of 200 columns: about 5 MB of metadata.
+statement ok
+SELECT mssql_exec('evictdb', 'DECLARE @t int = 0, @i int, @q nvarchar(max);
+	WHILE @t < 40 BEGIN
+		SET @q = N''DROP TABLE IF EXISTS dbo.evict_'' + CONVERT(nvarchar(9), @t) + N''; CREATE TABLE dbo.evict_'' + CONVERT(nvarchar(9), @t) + N'' (id int PRIMARY KEY'';
+		SET @i = 1;
+		WHILE @i < 200 BEGIN SET @q += N'', a_column_with_a_long_name_'' + CONVERT(nvarchar(9), @i) + N'' varchar(50)''; SET @i += 1; END;
+		SET @q += N''); INSERT INTO dbo.evict_'' + CONVERT(nvarchar(9), @t) + N'' (id) VALUES ('' + CONVERT(nvarchar(9), @t) + N'')'';
+		EXEC(@q); SET @t += 1; END');
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 'evictdb';
+----
+8000
+
+concurrentloop th 0 12
+
+loop round 0 10
+
+# Nothing may fail: what is dropped is read again.
+onlyif th=0
+statement ok
+SET GLOBAL mssql_catalog_cache_limit = '0%';
+
+onlyif th=0
+statement ok
+SELECT mssql_preload_catalog('evictdb');
+
+onlyif th=0
+statement ok
+SET GLOBAL mssql_catalog_cache_limit = '3MB';
+
+onlyif th=1
+statement ok
+SELECT mssql_refresh_cache('evictdb');
+
+onlyif th<=1
+statement ok
+SELECT max(id) FROM evictdb.dbo.evict_1{th};
+
+onlyif th=2
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 'evictdb';
+----
+8000
+
+onlyif th=3
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'evictdb';
+----
+40
+
+onlyif th>=4
+statement ok
+SELECT max(id), max(a_column_with_a_long_name_199) FROM evictdb.dbo.evict_{th};
+
+onlyif th>=4
+statement ok
+SELECT max(id) FROM evictdb.dbo.evict_3{round};
+
+endloop
+
+endloop
+
+# Nothing is lost: every table is found and listed.
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 'evictdb';
+----
+8000
+
+loop t 0 40
+
+query I
+SELECT id = {t} FROM evictdb.dbo.evict_{t};
+----
+true
+
+endloop
+
+statement ok
+SELECT mssql_exec('evictdb', 'DECLARE @t int = 0, @q nvarchar(max);
+	WHILE @t < 40 BEGIN SET @q = N''DROP TABLE dbo.evict_'' + CONVERT(nvarchar(9), @t); EXEC(@q); SET @t += 1; END');
+
+statement ok
+DETACH evictdb;
+
+query I
+SELECT coalesce(sum(memory_usage_bytes), 0) < 100000 FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+true
+
+statement ok
+RESET GLOBAL mssql_catalog_cache_limit;
