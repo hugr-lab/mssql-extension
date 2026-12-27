@@ -1729,6 +1729,29 @@ backup does not list the file. So one log step never both drops a left-out file 
 **Not measured:** an IAM chain of a loaded heap that goes on, past 8,088
 pages, in a page the log backup does not carry (it would be refused by name); a split differential of a TDE database.
 
+## E17 -- backups in blocks of 512 bytes and 1 KB, as built (2026-12-27, SQL Server 2022; 2025 for the fixture)
+
+A server takes the disk's sector for a backup's blocks when no BLOCKSIZE is given: 512 bytes on a disk of 512-byte
+sectors. Every backup of 512-byte blocks was refused; those of 1 KB read. Measured on a loop device of such sectors:
+twenty backups at each of the two sizes -- plain, compressed, encrypted, of a TDE database, striped, differentials, logs,
+written over (INIT), three sets a file (NOINIT).
+
+- **The media label takes 1 KB at least**: a block, and two at 512 bytes, in a plain file (the TAPE block) and in a
+  container (its output). BackupSize counts it for the first set, whatever the layout; one written over with INIT and a
+  later set leave it out.
+- **The head's filemark** is at the first block past the header and the label. At 512 bytes: 1024, plain and
+  compressed; 1536, a TDE database's compressed; 2048, encrypted and stored. At 1 KB: 1024, or 2048 for the last two. Media names that
+  do not compress (128 and 255 CJK characters) leave the label stored: 2048, and 2560 / 3072 (at 512 / 1 KB) for a TDE
+  database's, in a block of kind 0x63, or 0x73 under the backup's key too: stored, where E4c saw only compressed ones.
+- The rest -- the filemark list, the chain one block after its filemark, the tail -- follows the block size as before.
+
+**Built.** `MediaLabelBytes`, the label's size by the block's: `ContainerBlockSize`'s check and `ReadBackupSet`'s
+BackupSize. `HeadFilemarks`: the boundaries up to two blocks, or 3 KB. An encrypted container's label does not say its
+blocks without the key, and 1 KB of it is either size: `CheckPositionInClear` takes the one the file's last block fits.
+
+Every one read: its BackupSize HEADERONLY's (46 sets), and the forms of one state of the database the same rows.
+**Not measured:** a FILESTREAM database's, and 2016's and 2017's containers written in pieces (E14).
+
 ## Plan: what is left to read (2026-12-23)
 
 Asked by the owner: every format and kind of backup read to the maximum. Sizes: S up to a day, M a few days, L more.
@@ -1753,7 +1776,7 @@ Asked by the owner: every format and kind of backup read to the maximum. Sizes: 
 | 5 | backups of SQL Server 2016 and older | tried, never checked (measured on database versions 869, 904, 957, 998) | S to measure, then by what it shows |
 | 6 | a history across a restore's fork | the log over the fork point is left out, and those after it until a new full or differential | M |
 | 7 | tables recovery calls `unrecoverable` (a deleted row put back under a string key, among others) | read as copied, with a WARNING | first a list with how often each occurs |
-| 8 | blocks under 4 KB; a key changed along a log chain | 1 and 2 KB read (measured 2026-12-27 on 2022, compressed); 512 bytes refused, plain and compressed: the media label takes two blocks; the key read by the general rule, not measured | S |
+| 8 | a key changed along a log chain (blocks under 4 KB: E17) | read by the general rule, not measured | S |
 
 **Stage 3 -- samples from SQL Server on Windows** (asked of the session that has the Azure lab, 2026-12-23): QAT_DEFLATE
 (#822); FILESTREAM and FileTable (first the database's other tables, then the files); Always Encrypted columns; 2008 R2

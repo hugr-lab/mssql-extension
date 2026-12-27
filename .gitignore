@@ -144,6 +144,8 @@ Thumbs.db
 !test/data/backup/in_memory_cci/*.bak
 !test/data/backup/in_memory_chain/*.bak
 !test/data/backup/blocksize/*.trn
+!test/data/backup/blocksize_512/*.bak
+!test/data/backup/blocksize_512/*.trn
 
 # Environment
 .env

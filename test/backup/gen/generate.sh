@@ -254,6 +254,8 @@
 # size the server takes, MAXTRANSFERSIZE, BUFFERCOUNT, names, NO_CHECKSUM, a stripe, MIRROR TO, a differential and a
 # log in 64 KB blocks, ZSTD's levels on 2025; the sets are msdb's, a refused one in backup_options.refused.txt);
 # blocksize.sql, containers in 4 / 16 / 64 KB blocks (not run by default; committed under test/data/backup/blocksize);
+# blocksize_512.sql, backups in 512-byte blocks, on a disk of such sectors made for it (a privileged container; not run
+# by default; committed under test/data/backup/blocksize_512);
 # bench_changes.sql, a benchmark of 10 million rows and differentials of 10k / 110k / 1.1M changes and an index rebuild
 # (PR 4c-3: bench_full, bench_diff_*, each also compressed as *_x; not run by default). A fixture's backups come with the server's own catalog of them where it holds
 # still (<set>.tables.txt / .columns.txt / .views.txt: catalog_golden.sql, run by golden() below).
@@ -306,7 +308,11 @@ echo ">> starting ${IMAGE} as ${CONTAINER}"
 # other containers hold, a server sized at 80% of it was killed mid-script (exit 137). Unset, as in CI: its default.
 memory=()
 [ -z "${MSSQL_MEMORY_LIMIT_MB:-}" ] || memory=(-e MSSQL_MEMORY_LIMIT_MB)
-id="$(docker create --name "${CONTAINER}" -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD ${memory[@]+"${memory[@]}"} "${IMAGE}")"
+# blocksize_512's disk of 512-byte sectors is a loop device, which only a privileged container makes.
+privileged=()
+for fixture in ${FIXTURES}; do [ "${fixture}" != blocksize_512 ] || privileged=(--privileged); done
+id="$(docker create --name "${CONTAINER}" -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD ${memory[@]+"${memory[@]}"} \
+	${privileged[@]+"${privileged[@]}"} "${IMAGE}")"
 cleanup() { docker rm -f "${id}" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 docker start "${id}" >/dev/null
@@ -559,7 +565,14 @@ for fixture in ${FIXTURES}; do
 		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no ${fixture} type (2025 on)"
 		continue
 	fi
-	if [ "${fixture}" = encrypted_blocksize ] || [ "${fixture}" = stripe_log_enc ] || [ "${fixture}" = tde_tail ] ||
+	if [ "${fixture}" = blocksize_512 ]; then
+		docker exec -u 0 "${CONTAINER}" sh -c 'set -e; mkdir -p /bak512; dd if=/dev/zero of=/bak512.img bs=1M count=128 status=none
+			mkfs.ext4 -q -b 1024 /bak512.img; mount -o loop /bak512.img /bak512
+			if id mssql >/dev/null 2>&1; then chown mssql /bak512; fi
+			[ "$(blockdev --getss "$(findmnt -n -o SOURCE /bak512)")" = 512 ]' ||
+			{ echo "ERROR: no disk of 512-byte sectors for ${fixture}.sql" >&2; exit 1; }
+	fi
+	if [ "${fixture}" = blocksize_512 ] || [ "${fixture}" = encrypted_blocksize ] || [ "${fixture}" = stripe_log_enc ] || [ "${fixture}" = tde_tail ] ||
 		[ "${fixture}" = in_memory_tde ] || [ "${fixture}" = torn_page_tde ] || [ "${fixture}" = tde_regenerate ] ||
 		[ "${fixture}" = tde_2017 ] || [ "${fixture}" = partial_parts_tde ] || [ "${fixture}" = file_diff_tde ]; then
 		for k in sample_enc_cert.cer sample_enc_cert.pvk sample_tde_cert.cer sample_tde_cert.pvk; do
@@ -2362,6 +2375,21 @@ for fixture in ${FIXTURES}; do
 			"bs_zstd_64k|bs_zstd_64k.bak" "bs_stripe_64k|bs_stripe_64k_1.bak,bs_stripe_64k_2.bak"
 			"bs_diff_64k|bs_diff_64k.bak" "bs_log_64k|bs_log_64k.trn")
 		overlays+=("bs_over|bs_full_4k|bs_diff_64k")
+		;;
+	blocksize_512)
+		# Spec 101 E17: backups in 512-byte blocks (blocksize_512.sql; committed under test/data/backup/blocksize_512,
+		# 2025's). Out of their disk first: docker cp does not see it, and RESTORE reads them from any.
+		docker exec -u 0 "${CONTAINER}" sh -c "cp -p /bak512/s512_* '${DIR}/'"
+		sets+=("s512_full_x|s512_full_x.bak" "s512_diff_plain|s512_diff_plain.bak" "s512_diff_enc|s512_diff_enc.bak"
+			"s512_log_1|s512_log.trn" "s512_log_2|s512_log.trn" "s512_tde_x|s512_tde_x.bak")
+		positions+=("s512_log_1|1" "s512_log_2|2")
+		overlays+=("s512_over|s512_full_x|s512_diff_plain" "s512_enc_over|s512_full_x|s512_diff_enc")
+		for k in sample_enc_cert.cer sample_enc_cert.pvk sample_tde_cert.cer sample_tde_cert.pvk; do
+			docker exec -u 0 "${CONTAINER}" cp "/tmp/gen/${k}" "${DIR}/${k}"
+			extras+=("${k}")
+		done
+		# The test-only keys' password, public by design, for compare_info.py --keys.
+		printf '%s\n' 'test-only sample key 087!' >"${OUT}/pvk_password"
 		;;
 	backup_options)
 		# The options of BACKUP that may change the file's layout (backup_options.sql), the sets the server took, from

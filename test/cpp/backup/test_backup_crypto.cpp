@@ -565,6 +565,60 @@ int main() {
 				  "tde_sample_xpress: its blocks decrypt under the DEK, the SSET names " + set.database_name);
 		}
 	}
+	{
+		// Spec 101 E17: a media label that did not compress, stored under the DEK (kind 0x63), and under the
+		// backup's key outside it (0x73); synthetic, 1 KB, the layers of two keys that differ.
+		auto dek = std::make_shared<ContentKey>();
+		auto backup = std::make_shared<ContentKey>();
+		const std::vector<uint8_t> dek_bytes(32, 0x11), backup_bytes(32, 0x22);
+		dek->key = SecretBytes(dek_bytes.data(), dek_bytes.size());
+		backup->key = SecretBytes(backup_bytes.data(), backup_bytes.size());
+		std::vector<uint8_t> label(1024);
+		for (size_t i = 0; i < label.size(); i++) {
+			label[i] = static_cast<uint8_t>(i * 7);
+		}
+		std::memcpy(label.data(), "TAPE", 4);
+		for (const uint8_t kind : {uint8_t(0x63), uint8_t(0x73)}) {
+			std::vector<uint8_t> bytes(4096, 0);
+			uint8_t *head = bytes.data() + 0x438;
+			head[0] = kind;
+			head[1] = 2;
+			head[3] = 4;  // u16 1024
+			for (int i = 0; i < 16; i++) {
+				head[4 + i] = static_cast<uint8_t>(0xC0 + i);
+			}
+			head[21] = 4;  // u32 1024
+			std::vector<uint8_t> cipher = label;
+			for (const auto &key : {dek, backup}) {
+				if (key == backup && kind == 0x63) {
+					continue;
+				}
+				EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+				std::vector<uint8_t> out(cipher.size() + 16);
+				int n = 0;
+				const bool encrypted =
+					ctx && EVP_EncryptInit_ex(ctx, EVP_aes_256_cbc(), nullptr, key->key.data(), head + 4) == 1 &&
+					EVP_CIPHER_CTX_set_padding(ctx, 0) == 1 &&
+					EVP_EncryptUpdate(ctx, out.data(), &n, cipher.data(), static_cast<int>(cipher.size())) == 1;
+				EVP_CIPHER_CTX_free(ctx);
+				if (!encrypted || n != 1024) {
+					throw std::runtime_error("the synthetic label's encryption");
+				}
+				out.resize(1024);
+				cipher = out;
+			}
+			std::memcpy(head + 28, cipher.data(), cipher.size());
+			MemoryAccess file("stored_label.bak", bytes.data(), bytes.size());
+			ContainerKeys keys;
+			keys.dek = dek;
+			if (kind == 0x73) {
+				keys.backup = backup;
+			}
+			Check(ReadContainerTape(file, BlockDecoder(), keys, true) == label,
+				  std::string("a stored media label under the DEK") + (kind == 0x73 ? " and the backup's key" : "") +
+					  ": decrypted");
+		}
+	}
 	const char *dir_env = std::getenv("MSSQL_BACKUP_087_FIXTURES");
 	const char *password_env = std::getenv("MSSQL_BACKUP_087_PASSWORD_FILE");
 	if (!dir_env || !password_env) {

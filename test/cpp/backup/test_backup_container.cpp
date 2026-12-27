@@ -752,6 +752,19 @@ int main() {
 				  "a block size the label's own block does not have: refused by name");
 			t.resize(65536);
 			Check(ContainerBlockSize(t) == 65536, "64 KB, the label's block 64 KB too: taken");
+			// Spec 101 E17: the label takes 1 KB at least, two blocks at 512 bytes.
+			const uint16_t one = 1;
+			std::memcpy(t.data() + 64, &one, 2);
+			t.resize(1024);
+			Check(ContainerBlockSize(t) == 512, "512 bytes, the label's block two of them: taken");
+			const uint16_t two = 2;
+			std::memcpy(t.data() + 64, &two, 2);
+			Check(ContainerBlockSize(t) == 1024, "1 KB, the label's block one of them: taken");
+			std::memcpy(t.data() + 64, &one, 2);
+			t.resize(512);
+			Check(ErrorOf([&]() { ContainerBlockSize(t); }).find("the media label's block holds 512") !=
+					  std::string::npos,
+				  "512 bytes and a label of one block: refused by name");
 		}
 		for (uint16_t blocks : {uint16_t(0), uint16_t(48), uint16_t(256)}) {
 			auto t = tape;
@@ -789,6 +802,87 @@ int main() {
 		}
 	}
 	{
+		// Spec 101 E17: containers in 512-byte blocks (test/data/backup/blocksize_512, SQL Server 2025): the head's
+		// SFMB two, three (TDE) or four (encrypted, stored) blocks in, listed by the last one and found with it cut
+		// off.
+		const std::string dir = "test/data/backup/blocksize_512/";
+		for (const auto &sample : {std::make_pair("s512_full_x.bak", 1024u), std::make_pair("s512_tde_x.bak", 1536u),
+								   std::make_pair("s512_diff_enc.bak", 2048u)}) {
+			const std::string name = sample.first;
+			std::ifstream in(dir + name, std::ios::binary);
+			const Bytes bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			if (bytes.empty()) {
+				Check(false, name + ": read (run from the repository's root)");
+				continue;
+			}
+			MemoryAccess f(name, bytes.data(), bytes.size());
+			const auto marks = LocateFilemarks(f, 512);
+			BlockChain located;
+			std::vector<SeekEntry> seek;
+			const bool found = OpenChainFromTail(f, marks, located, seek);
+			const auto walked = WalkChain(f, marks);
+			Check(marks.listed && marks.head == sample.second && found && located.start == marks.head + 512 &&
+					  located.logical_size == walked.logical_size && located.end == walked.end,
+				  name + ": 512-byte blocks, its head's SFMB, the chain located from its tail as walked");
+			MemoryAccess cut(name, bytes.data(), bytes.size() - 512);
+			const auto cut_marks = LocateFilemarks(cut, 512);
+			Check(!cut_marks.listed && cut_marks.head == sample.second && WalkChain(cut, cut_marks).end == walked.end,
+				  name + " cut short: its head's SFMB found, its chain walked");
+			// Without its key: the label's 1 KB is of either size.
+			const bool tde = sample.second == 1536;
+			Check(
+				ErrorOf([&]() { CheckPositionInClear(f, tde, 1); }).empty() &&
+					ErrorOf([&]() { CheckPositionInClear(cut, tde, 1); }).empty() &&
+					ErrorOf([&]() { CheckPositionInClear(f, tde, 2); }).find("holds 1 backup set") != std::string::npos,
+				name + ": a position checked in clear");
+		}
+	}
+	{
+		// Spec 101 E17, synthetic: a media label of 1 KB is of 512-byte blocks or of 1 KB ones, and the head's SFMB
+		// stands past the label, up to 3 KB in (a TDE database's of long media names, stored: kind 0x63); whole and cut
+		// short, no key.
+		struct Head {
+			uint32_t block;
+			uint32_t at;
+			bool tde;
+		};
+		for (const Head &c : {Head{1024, 1024, false}, Head{1024, 2048, false}, Head{1024, 3072, true},
+							  Head{512, 1024, false}, Head{512, 2560, true}}) {
+			const uint32_t tail = 8192, last = tail + 2 * c.block;
+			Bytes b(last + c.block, 0);
+			std::memcpy(&b[0], "MSSQLBAK", 8);
+			Put32(b, 8, 2);
+			Put32(b, 0x0C, c.tde ? 0x2B : 0x3);
+			const size_t label = c.tde ? 0x438 : 0x1E0;
+			b[label] = c.tde ? 0x63 : 0x21;
+			b[label + 1] = 2;
+			Put16(b, label + 2, c.tde ? 1024 : 256);
+			Put32(b, label + 20, c.tde ? 1024 : 0);
+			for (const uint32_t at : {c.at, tail, last}) {
+				PutTag(b, at, "SFMB");
+				Put16(b, at + 50, Xor16(b, at, 50));
+			}
+			Put32(b, last + 52, (c.block - 72) / 8);
+			Put32(b, last + 56, 2);
+			Put32(b, last + 60, 72);
+			Put64(b, last + 72, tail);
+			Put64(b, last + 80, c.at);
+			const std::string what =
+				std::to_string(c.block) + "-byte blocks, the head's SFMB at " + std::to_string(c.at) + ": ";
+			MemoryAccess f("label_1k.bak", b.data(), b.size());
+			MemoryAccess cut("label_1k_cut.bak", b.data(), last);
+			const auto marks = LocateFilemarks(f, c.block);
+			const auto cut_marks = LocateFilemarks(cut, c.block);
+			Check(marks.listed && marks.head == c.at && marks.tail == tail, what + "listed");
+			Check(!cut_marks.listed && cut_marks.head == c.at, what + "found in a file cut short");
+			Check(ErrorOf([&]() { CheckPositionInClear(f, c.tde, 1); }).empty() &&
+					  ErrorOf([&]() { CheckPositionInClear(cut, c.tde, 1); }).empty() &&
+					  ErrorOf([&]() { CheckPositionInClear(f, c.tde, 2); }).find("holds 1 backup set") !=
+						  std::string::npos,
+				  what + "a position checked in clear");
+		}
+	}
+	{
 		// A last SFMB that names nothing (its list out of the block, a wrapping offset), or no last SFMB: the head
 		// found as the first SFMB one block in, no tail (the chain walked); no SFMB one or two blocks in: refused.
 		const size_t blocks = 200;
@@ -808,8 +902,9 @@ int main() {
 		Bytes none = t.file;
 		none[4096] = 'X';
 		MemoryAccess nf("none.bak", none.data(), none.size());
-		Check(ErrorOf([&]() { LocateFilemarks(nf, 16384); }).find("no SFMB one or two blocks in") != std::string::npos,
-			  "no SFMB one or two blocks in: refused by name");
+		Check(
+			ErrorOf([&]() { LocateFilemarks(nf, 16384); }).find("no SFMB where its head's stands") != std::string::npos,
+			"no SFMB where the head's may stand: refused by name");
 	}
 
 	{
