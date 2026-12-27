@@ -2170,9 +2170,16 @@ for fixture in ${FIXTURES}; do
 		;;
 	stripe_log_short)
 		# Spec 101 part 4 (oluies's review of #821): a striped log backup whose second file holds no unit of the log --
-		# checked, so a version whose log came out longer does not quietly test something else.
-		if [ "$(docker exec "${CONTAINER}" sh -c "grep -c MQTL '${DIR}/stripe_log_short_2.trn'" || true)" != 0 ]; then
-			echo "ERROR: stripe_log_short_2.trn holds a log stream: the log backup was not short enough" >&2
+		# checked, so a version whose log came out longer does not quietly test something else. It came out
+		# longer once (2025, 2026-12-27): then the script again, which makes its database anew, 3 times at most.
+		for attempt in 1 2 3; do
+			[ "${attempt}" = 1 ] || run_sql stripe_log_short.sql
+			streams="$(docker exec "${CONTAINER}" sh -c "grep -c MQTL '${DIR}/stripe_log_short_2.trn'" || true)"
+			[ "${streams}" != 0 ] || break
+			echo "stripe_log_short_2.trn holds a log stream: the log backup was not short enough (attempt ${attempt})" >&2
+		done
+		if [ "${streams}" != 0 ]; then
+			echo "ERROR: stripe_log_short: no short log backup in 3 attempts" >&2
 			exit 1
 		fi
 		sets+=("stripe_log_short|stripe_log_short_1.trn,stripe_log_short_2.trn")
