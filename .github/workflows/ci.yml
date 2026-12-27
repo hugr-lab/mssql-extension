@@ -934,7 +934,8 @@ jobs:
 
       # Spec 089 task 7: what the applier assumes of DuckLake (the promotion rule, the statements over inlined data,
       # the conflict rule and the snapshot log's kinds, the types, an encrypted lake), at the DuckLake the duckdb
-      # submodule pins; no server. Selected by name and counted as the lanes above.
+      # submodule pins; no server. Selected by name and counted as the lanes above. The integration lanes leave these
+      # files out (integration_test.sh): this step alone runs them.
       - name: DuckLake SQL tests (make test-ducklake)
         run: make test-ducklake
 
@@ -1185,6 +1186,9 @@ jobs:
           MSSQL_TEST_USER: sa
           MSSQL_TEST_PASS: TestPassword1
           MSSQL_TEST_DB: master
+          # 447 run (472 on 2026-12-27, less test/sql/ducklake's 25, which the build job runs; 13 more skip by
+          # their require-env). The count itself, as on the strict lane below: a file that starts skipping fails.
+          MSSQL_MIN_TEST_CASES: "447"
         run: |
           export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           scripts/ci/integration_test.sh ./cli/duckdb ./extension/mssql.duckdb_extension ./unittest/unittest
@@ -1398,11 +1402,11 @@ jobs:
           MSSQL_TEST_SQLSERVER_2025: "1"
           MSSQL_TEST_STRICT: "1"
           MSSQL_TEST_EXCLUDE_FILE: test/strict_lane_exclusions.txt
-          # 344 ran when this was set (343 before strict_lane_negotiated.test; 5 more skip by their
+          # 451 run (476 on 2026-12-27, less test/sql/ducklake's 25, which the build job runs; 5 more skip by their
           # require-env: MSSQL_COUNTERS, _KERBEROS_TEST, _NAMED_INSTANCE_HOST, _TEST_CLR, _WINSSPI_TEST).
-          # One below the count: a file that starts skipping fails the lane (review of #729: the floor
+          # The count itself: a file that starts skipping fails the lane (review of #729: the floor
           # was 8 under it).
-          MSSQL_MIN_TEST_CASES: "343"
+          MSSQL_MIN_TEST_CASES: "451"
         run: |
           export SSL_CERT_FILE="$RUNNER_TEMP/strict-ca.pem"
           # The server's own certificate, for ServerCertificate (attach_server_certificate_live.test).

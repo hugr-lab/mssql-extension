@@ -240,8 +240,15 @@ cd "$REPO_ROOT"
 # MSSQL_TEST_SUITE_DIR narrows the suite to one directory: the SQL Server 2025 job (ci.yml's
 # integration-test-2025) runs test/sql/types_2025 alone, whose files need the 2025 types and skip
 # elsewhere (require-env MSSQL_TEST_SQLSERVER_2025); it sets MSSQL_MIN_TEST_CASES to their count.
+#
+# test/sql/ducklake needs no server, and the build job this lane waits for runs all of it (make test-ducklake, in
+# ci.yml): here it only repeated that, for 18 to 26 minutes of a lane's 26 to 37 (2026-12-27).
+suite_dir="${MSSQL_TEST_SUITE_DIR:-test/sql}"
+if [[ "$suite_dir" == test/sql ]]; then
+    export MSSQL_TEST_EXCLUDE_DIR=test/sql/ducklake
+fi
 # Not `exec`: that replaces this shell, and its EXIT trap (the temporary SQL files) never ran (review of #729).
 MSSQL_TEST_DUCKDB="$DUCKDB_CLI" MSSQL_TEST_EXTENSION="$EXTENSION_PATH" "$SCRIPT_DIR/test_db.sh" run \
-    "$SCRIPT_DIR/run_sql_suite.sh" "$UNITTEST_BIN" "${MSSQL_TEST_SUITE_DIR:-test/sql}" \
+    "$SCRIPT_DIR/run_sql_suite.sh" "$UNITTEST_BIN" "$suite_dir" \
     "${MSSQL_MIN_TEST_CASES:-165}" "Integration Test"
 exit $?
