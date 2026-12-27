@@ -414,6 +414,22 @@ SELECT snapshot_id FROM mssql_backup_lake_snapshot('lake', TIMESTAMP '2026-12-22
 
 An import made under a `parent_schema` is asked for with the same `parent_schema := 'crm'`.
 
+### mssql_backup_compare()
+
+How the tables of a DuckLake import differ from the backup, each at the version it holds. Nothing is written.
+[What each status means](../reading/ducklake-import.md#comparing-the-lake-with-the-backup).
+
+**Signature:** `mssql_backup_compare(source VARCHAR, lake VARCHAR [, tables := VARCHAR | VARCHAR[], parent_schema := VARCHAR]) -> TABLE`
+
+One row per table: `object_id`, `schema_name`, `table_name`, `lake_schema`, `lake_table`, `version`, `backup_set_guid`,
+`status` (`equal`, `differs`, `gone`, `columns_differ`, `not_compared`, `not_followed`), `rows_missing`, `rows_changed`,
+`rows_extra`, `rows_in_backup`, `rows_in_lake`, `reason`.
+
+```sql
+FROM mssql_backup_compare('bk', 'lake') WHERE status <> 'equal';
+FROM mssql_backup_compare('bk', 'lake', tables := ['dbo.orders', 'sales.*']);
+```
+
 ### mssql_backup_cleanup_old_files()
 
 Delete the backup files `mssql_backup_apply` is done with: those no import of the lake needs to go on. One row per file:

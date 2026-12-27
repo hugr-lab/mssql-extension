@@ -44,6 +44,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 
 namespace duckdb {
 namespace mssql {
@@ -56,6 +57,7 @@ constexpr const char *APPLY_PLAN = "mssql_backup_apply_plan";
 constexpr const char *LAKE_SNAPSHOT = "mssql_backup_lake_snapshot";
 constexpr const char *IMPORT_STATUS = "mssql_backup_import_status";
 constexpr const char *CLEANUP = "mssql_backup_cleanup_old_files";
+constexpr const char *COMPARE = "mssql_backup_compare";
 //! The `transition` of schema_only's row, which applies no version.
 constexpr const char *SCHEMA_ONLY = "schema_only";
 //! The one of repair's row, which applies none either.
@@ -281,27 +283,40 @@ LakeColumns MadeColumns(ApplySession &session, const LakeTarget &lake, const Reg
 	return columns;
 }
 
-//! Whether a lake table has the columns the applier made, all nullable. A partition, sort or comment change, or a
-//! rename of the table, keeps them.
-bool ColumnsAsMade(ApplySession &session, const LakeTarget &lake, const std::string &lake_schema,
-				   const std::string &lake_table, const LakeColumns &columns) {
+//! How a lake table's columns differ from those the applier made, all nullable; empty when they do not. A partition,
+//! sort or comment change, or a rename of the table, keeps them.
+std::string ColumnsDiffer(ApplySession &session, const LakeTarget &lake, const std::string &lake_schema,
+						  const std::string &lake_table, const LakeColumns &columns) {
 	const auto described = session.Query("SELECT column_name, column_type, \"null\" FROM (DESCRIBE " +
 										 LakeTableName(lake, lake_schema, lake_table) + ")");
 	// In any order: a column added in place comes last in the lake (D5).
-	std::map<std::string, std::string> held;
+	std::map<std::string, std::pair<std::string, bool>> held;
 	for (const auto &row : described) {
-		held[row[0].ToString()] = StringUtil::Replace(row[1].ToString(), " ", "") + "," + row[2].ToString();
+		held[row[0].ToString()] = {row[1].ToString(), row[2].ToString() == "YES"};
 	}
-	if (described.size() != columns.size()) {
-		return false;
-	}
+	vector<std::string> differ;
 	for (const auto &c : columns) {
 		auto found = held.find(c.first);
-		if (found == held.end() || found->second != StringUtil::Replace(c.second, " ", "") + ",YES") {
-			return false;
+		if (found == held.end()) {
+			differ.push_back(c.first + " is gone");
+			continue;
 		}
+		if (StringUtil::Replace(found->second.first, " ", "") != StringUtil::Replace(c.second, " ", "")) {
+			differ.push_back(c.first + " is " + found->second.first + ", not " + c.second);
+		} else if (!found->second.second) {
+			differ.push_back(c.first + " is NOT NULL");
+		}
+		held.erase(found);
 	}
-	return true;
+	for (const auto &c : held) {
+		differ.push_back(c.first + " is not the import's");
+	}
+	return StringUtil::Join(differ, ", ");
+}
+
+bool ColumnsAsMade(ApplySession &session, const LakeTarget &lake, const std::string &lake_schema,
+				   const std::string &lake_table, const LakeColumns &columns) {
+	return ColumnsDiffer(session, lake, lake_schema, lake_table, columns).empty();
 }
 
 //! Whether repair has a version to put the table back to: not one read as the backup copied it, never loaded, or gone
@@ -460,6 +475,8 @@ std::vector<ForeignWrite> ImportedForeignWrites(ApplySession &session, const Lak
 enum class ForeignPolicy { REFUSE, IGNORE };
 
 struct ApplyBindData : public TableFunctionData {
+	//! The function called, which the errors of the checks others share name.
+	const char *function = APPLY;
 	std::string source;
 	LakeTarget lake;
 	StepOptions options;
@@ -869,7 +886,7 @@ void RequireUsableRegistry(ApplySession &session, const ApplyBindData &bind, con
 		throw InvalidInputException(
 			"%s: the lake's registry (schema %s) is of layout %lld, made by an earlier build; this one reads layout "
 			"%lld: apply into another lake",
-			APPLY, bind.lake.SchemaLabel(REGISTRY_SCHEMA), static_cast<long long>(registry.version),
+			bind.function, bind.lake.SchemaLabel(REGISTRY_SCHEMA), static_cast<long long>(registry.version),
 			static_cast<long long>(REGISTRY_VERSION));
 	}
 	if (registry.exists) {
@@ -877,14 +894,14 @@ void RequireUsableRegistry(ApplySession &session, const ApplyBindData &bind, con
 			"%s: the lake's registry (schema %s) lacks a table of imports, config, tables, columns, history_columns, "
 			"views: it was "
 			"dropped or renamed (or made by a build before spec 089 PR 2c); put it back, or apply into another lake",
-			APPLY, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
+			bind.function, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
 	}
 	if (HasApplierSnapshots(session, bind.lake)) {
 		throw InvalidInputException(
 			"%s: the lake holds snapshots mssql_backup_apply committed, but no registry (schema %s): it was dropped or "
 			"renamed. The applier does not make it again over a lake it applied (every version would be applied from "
 			"the first); put it back, or apply into another lake",
-			APPLY, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
+			bind.function, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
 	}
 	if (warned) {
 		return;	 // a step tried again
@@ -900,31 +917,31 @@ void RequireUsableRegistry(ApplySession &session, const ApplyBindData &bind, con
 		session.Warn(StringUtil::Format(
 			"%s: the lake holds imports under a parent_schema (%s); this call, which gives none, starts another "
 			"at the lake's root",
-			APPLY, imports[0][0].ToString()));
+			bind.function, imports[0][0].ToString()));
 	}
 	if (!bind.lake.parent.empty() && imports[0][1].GetValue<int64_t>() > 0) {
 		session.Warn(StringUtil::Format(
 			"%s: the lake holds an import at its root; this call, which gives parent_schema := '%s', starts another "
 			"under that schema",
-			APPLY, bind.lake.parent));
+			bind.function, bind.lake.parent));
 	}
 }
 
 //! A registry follows one database: a version of another (a lake fed from two sources) is refused.
-void RequireSameSource(const RegistryState &registry, const SourceVersion &q) {
+void RequireSameSource(const ApplyBindData &bind, const RegistryState &registry, const SourceVersion &q) {
 	if (!registry.source_family.empty() && q.family != registry.source_family) {
 		throw InvalidInputException(
 			"%s: the lake's registry follows the backups of database %s (family GUID %s); version %lld of the "
 			"source is of database %s (family GUID %s)",
-			APPLY, registry.source_database, registry.source_family, static_cast<long long>(q.number), q.database_name,
-			q.family);
+			bind.function, registry.source_database, registry.source_family, static_cast<long long>(q.number),
+			q.database_name, q.family);
 	}
 }
 
 //! Nothing to apply: a source holding no version of the registry's database is refused -- another database's backups
 //! all older than the head plan no step, and would read as a lake up to date. Not its newest version: a history keeps
 //! a database recreated under its name (another family GUID), which a step refuses only once it is planned.
-void RequireSourceOfRegistry(const RegistryState &registry, const ApplyState &state) {
+void RequireSourceOfRegistry(const ApplyBindData &bind, const RegistryState &registry, const ApplyState &state) {
 	if (registry.source_family.empty() || state.versions.empty()) {
 		return;
 	}
@@ -933,7 +950,7 @@ void RequireSourceOfRegistry(const RegistryState &registry, const ApplyState &st
 			return;
 		}
 	}
-	RequireSameSource(registry, state.versions.back());
+	RequireSameSource(bind, registry, state.versions.back());
 }
 
 void Initialize(ClientContext &context, const ApplyBindData &bind, ApplyState &state) {
@@ -3763,7 +3780,7 @@ TableScope ScopeOf(const ApplyBindData &bind, const RegistryState &registry) {
 	}
 	if (bind.scope_given && !(bind.scope == registry.scope)) {
 		throw InvalidInputException("%s: the lake's registry follows %s, fixed at its first step; this call gives %s",
-									APPLY, registry.scope.Describe(), bind.scope.Describe());
+									bind.function, registry.scope.Describe(), bind.scope.Describe());
 	}
 	return registry.scope;
 }
@@ -3795,7 +3812,7 @@ SchemaWork PlanSchema(ApplySession &session, const ApplyBindData &bind, ApplySta
 	const auto &registry = state.registry;
 	const auto scope = ScopeOf(bind, registry);
 	const auto steps = Plan(state, bind.options);
-	RequireSourceOfRegistry(registry, state);
+	RequireSourceOfRegistry(bind, registry, state);
 	if (steps.empty()) {
 		RequireJsonTypeApplied(bind, registry);
 	}
@@ -3808,7 +3825,7 @@ SchemaWork PlanSchema(ApplySession &session, const ApplyBindData &bind, ApplySta
 		return work;
 	}
 	const auto &q = *work.q;
-	RequireSameSource(registry, q);
+	RequireSameSource(bind, registry, q);
 	const auto registered =
 		registry.complete ? ReadRegisteredTables(session, bind.lake) : std::vector<RegisteredTable>();
 	RequireModeTables(session, bind, state, steps, scope, registered, work.q);
@@ -4128,6 +4145,73 @@ std::vector<std::string> MakeAnewSql(ApplySession &session, const ApplyBindData 
 	return sql;
 }
 
+//! The source's tables at each version read so far, by its backup set.
+typedef std::map<std::string, std::vector<SourceTable>> TablesAt;
+
+const std::vector<SourceTable> &ReadTablesAt(ApplySession &session, const ApplyBindData &bind, const ApplyState &state,
+											 const SourceVersion &version, TablesAt &at) {
+	auto tables = at.find(version.backup_set);
+	if (tables == at.end()) {
+		tables = at.emplace(version.backup_set,
+							ReadSourceTables(session, bind.source, version.number, ScopeOf(bind, state.registry),
+											 JsonTypeOf(bind, state.registry) == "variant", false, false))
+					 .first;
+	}
+	return tables->second;
+}
+
+//! A table of the registry with the source's at the version it holds, to compare the two there.
+struct HeldTable {
+	//! The version it holds: its backup set (empty: none), and that version in the attached history.
+	std::string backup_set;
+	const SourceVersion *version = nullptr;
+	//! It is not in the attached history.
+	bool lost = false;
+	//! Why the two cannot be compared, else empty, and `table` the source's as the lake holds it (AsHeld).
+	std::string why;
+	bool say = false;  // a table with no version is not news
+	SourceTable table;
+};
+
+HeldTable ReadHeld(ApplySession &session, const ApplyBindData &bind, const ApplyState &state, const RegisteredTable &r,
+				   TablesAt &at) {
+	HeldTable held;
+	if (!r.InLake() || r.status == "inactive") {
+		held.why = "the source dropped it";
+		return held;
+	}
+	if (r.IsEmpty()) {
+		held.why = "no version is loaded into it yet";
+		return held;
+	}
+	held.backup_set = r.applied_backup_set.empty() ? state.registry.head.backup_set : r.applied_backup_set;
+	held.version = VersionOf(state, held.backup_set);
+	held.say = true;
+	if (r.as_read) {
+		held.why =
+			"its rows are the backup's copies, read as they are: the version that recovers it compares it as a whole";
+		return held;
+	}
+	if (!held.version) {
+		held.lost = true;
+		held.why = "the version it holds is not in the history attached as " + bind.source;
+		return held;
+	}
+	const SourceTable *found = nullptr;
+	for (const auto &t : ReadTablesAt(session, bind, state, *held.version, at)) {
+		found = t.object_id == r.object_id ? &t : found;
+	}
+	if (!found) {
+		held.why = "the source has no such table at the version it holds";
+	} else if (!found->unreadable.empty() || found->unrecoverable) {
+		held.why = found->unreadable.empty() ? found->reason : found->unreadable;
+	} else {
+		held.table = *found;
+		held.why = AsHeld(r, held.table);
+	}
+	return held;
+}
+
 //! The tables `repair` names, and what puts each back; refused when a foreign write would stay unseen behind it: the
 //! repair moves the snapshot the lake was checked through, which is one for all its tables.
 RepairWork PlanRepair(ApplySession &session, const ApplyBindData &bind, const ApplyState &state) {
@@ -4137,7 +4221,7 @@ RepairWork PlanRepair(ApplySession &session, const ApplyBindData &bind, const Ap
 		throw InvalidInputException("%s: the lake %s holds no version yet: there is nothing to repair", APPLY,
 									bind.lake.catalog);
 	}
-	RequireSourceOfRegistry(registry, state);
+	RequireSourceOfRegistry(bind, registry, state);
 	const auto registered = ReadRegisteredTables(session, bind.lake);
 	for (const auto &key : bind.repair) {
 		bool found = false;
@@ -4149,7 +4233,7 @@ RepairWork PlanRepair(ApplySession &session, const ApplyBindData &bind, const Ap
 		}
 	}
 	// The version each table holds, and the source's tables there.
-	std::map<std::string, std::vector<SourceTable>> at;
+	TablesAt at;
 	std::vector<std::pair<const RegisteredTable *, SourceTable>> named;
 	std::set<int32_t> ids;
 	std::map<int32_t, std::string> passed;
@@ -4161,62 +4245,28 @@ RepairWork PlanRepair(ApplySession &session, const ApplyBindData &bind, const Ap
 		if (!IsListed(bind.repair, StringUtil::Lower(name))) {
 			continue;
 		}
-		std::string why;
-		bool say = false;  // a table with no version is not news
-		SourceTable held;
-		if (!r.InLake() || r.status == "inactive") {
-			why = "the source dropped it";
-		} else if (r.IsEmpty()) {
-			why = "no version is loaded into it yet";
-		} else if (r.as_read) {
-			why =
-				"its rows are the backup's copies, read as they are: the version that recovers it compares it as a "
-				"whole";
-			say = true;
-		} else {
-			const auto &backup_set = r.applied_backup_set.empty() ? registry.head.backup_set : r.applied_backup_set;
-			const auto *version = VersionOf(state, backup_set);
-			if (!version) {
-				throw InvalidInputException(
-					"%s: repair needs the version table %s holds (backup set %s), which is not in the history attached "
-					"as %s: attach it with that version's files, or apply the next version with foreign_writes := "
-					"'ignore', which compares the table as a whole",
-					APPLY, name, backup_set, bind.source);
-			}
-			auto tables = at.find(backup_set);
-			if (tables == at.end()) {
-				tables = at.emplace(backup_set,
-									ReadSourceTables(session, bind.source, version->number, ScopeOf(bind, registry),
-													 JsonTypeOf(bind, registry) == "variant", false, false))
-							 .first;
-			}
-			const SourceTable *found = nullptr;
-			for (const auto &t : tables->second) {
-				found = t.object_id == r.object_id ? &t : found;
-			}
-			say = true;
-			if (!found) {
-				why = "the source has no such table at the version it holds";
-			} else if (!found->unreadable.empty() || found->unrecoverable) {
-				why = found->unreadable.empty() ? found->reason : found->unreadable;
-			} else {
-				held = *found;
-				why = AsHeld(r, held);
-			}
+		auto at_held = ReadHeld(session, bind, state, r, at);
+		if (at_held.lost) {
+			throw InvalidInputException(
+				"%s: repair needs the version table %s holds (backup set %s), which is not in the history attached "
+				"as %s: attach it with that version's files, or apply the next version with foreign_writes := "
+				"'ignore', which compares the table as a whole",
+				APPLY, name, at_held.backup_set, bind.source);
 		}
+		const auto &why = at_held.why;
 		if (!why.empty()) {
 			if (bind.repair.count(StringUtil::Lower(name))) {
 				refused[name] = why;
 			}
 			passed[r.object_id] = why;
-			if (say) {
+			if (at_held.say) {
 				work.skipped.emplace_back(name, why);
 			}
 			continue;
 		}
 		repairable.insert(name);
 		ids.insert(r.object_id);
-		named.emplace_back(&r, std::move(held));
+		named.emplace_back(&r, std::move(at_held.table));
 	}
 	for (const auto &t : refused) {
 		if (!repairable.count(t.first)) {
@@ -4385,7 +4435,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 	const auto scope = ScopeOf(bind, state.registry);
 	auto steps = Plan(state, bind.options);
 	if (steps.empty()) {
-		RequireSourceOfRegistry(state.registry, state);
+		RequireSourceOfRegistry(bind, state.registry, state);
 		RequireJsonTypeApplied(bind, state.registry);
 		RequireModesApplied(session, bind, state);
 	}
@@ -4398,7 +4448,7 @@ void PlanExecute(ApplyState &state, const ApplyBindData &bind) {
 	int32_t number = 0;
 	for (const auto &step : steps) {
 		const auto &q = state.versions[step.q];
-		RequireSameSource(state.registry, q);
+		RequireSameSource(bind, state.registry, q);
 		state.registry.rules = registry.rules;	// what the commits before it record
 		state.rules = RulesOf(bind, registry);
 		state.registry.histories = registry.histories;
@@ -4546,14 +4596,14 @@ bool ApplyNextStep(const ApplyBindData &bind, ApplyState &state, vector<Value> &
 				scope = ScopeOf(bind, state.registry);
 				const auto steps = Plan(state, bind.options);
 				if (steps.empty()) {
-					RequireSourceOfRegistry(state.registry, state);
+					RequireSourceOfRegistry(bind, state.registry, state);
 					RequireJsonTypeApplied(bind, state.registry);
 					RequireModesApplied(session, bind, state);
 					session.Rollback();
 					return false;
 				}
 				step = steps.front();
-				RequireSameSource(state.registry, state.versions[step.q]);
+				RequireSameSource(bind, state.registry, state.versions[step.q]);
 				const auto registered =
 					state.registry.complete ? ReadRegisteredTables(session, bind.lake) : std::vector<RegisteredTable>();
 				RequireModeTables(session, bind, state, steps, scope, registered);
@@ -5116,6 +5166,7 @@ void ImportStatusExecute(ClientContext &context, TableFunctionInput &input, Data
 		const auto registry = ReadRegistry(session, bind.lake);
 		if (registry.complete) {
 			ApplyBindData target;
+			target.function = IMPORT_STATUS;
 			target.lake = bind.lake;
 			bool named = true;	// it starts no import
 			RequireUsableRegistry(session, target, registry, named);
@@ -5152,6 +5203,326 @@ void ImportStatusExecute(ClientContext &context, TableFunctionInput &input, Data
 		} else if (!bind.lake.parent.empty()) {
 			throw InvalidInputException("%s: %s holds no registry of mssql_backup_apply (schema %s)", IMPORT_STATUS,
 										bind.lake.catalog, bind.lake.SchemaLabel(REGISTRY_SCHEMA));
+		}
+	}
+	idx_t count = 0;
+	while (state.next < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
+		const auto &row = state.rows[state.next++];
+		for (idx_t c = 0; c < row.size(); c++) {
+			output.data[c].SetValue(count, row[c]);
+		}
+		count++;
+	}
+	output.SetChildCardinality(count);
+}
+
+// mssql_backup_compare(source, lake [, tables :=, parent_schema :=]): how each lake table's rows differ from the
+// backup's at the version it holds, as a repair would find them, and nothing written.
+struct CompareState : public GlobalTableFunctionState {
+	bool read = false;
+	std::vector<std::vector<Value>> rows;
+	idx_t next = 0;
+};
+
+unique_ptr<FunctionData> CompareBind(ClientContext &context, TableFunctionBindInput &input,
+									 vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto data = make_uniq<ApplyBindData>();
+	data->function = COMPARE;
+	data->refresh = false;
+	data->lake.parent = ParentSchemaOf(input, COMPARE);
+	data->source = RequireSource(context, COMPARE, StringArgument(input.inputs[0], COMPARE, "source"));
+	data->lake.catalog = RequireLake(context, COMPARE, StringArgument(input.inputs[1], COMPARE, "lake"), false);
+	const auto tables = input.named_parameters.find("tables");
+	if (tables != input.named_parameters.end() && !tables->second.IsNull()) {
+		for (const auto &table : Patterns(tables->second, COMPARE, "tables")) {
+			data->repair.insert(StringUtil::Lower(table));
+		}
+		if (data->repair.empty()) {
+			throw InvalidInputException("%s: tables names no table (schema.table, or a pattern)", COMPARE);
+		}
+	}
+	const std::vector<std::pair<const char *, LogicalType>> columns = {
+		{"object_id", LogicalType::INTEGER},	{"schema_name", LogicalType::VARCHAR},
+		{"table_name", LogicalType::VARCHAR},	{"lake_schema", LogicalType::VARCHAR},
+		{"lake_table", LogicalType::VARCHAR},	{"version", LogicalType::BIGINT},
+		{"backup_set_guid", LogicalType::UUID}, {"status", LogicalType::VARCHAR},
+		{"rows_missing", LogicalType::BIGINT},	{"rows_changed", LogicalType::BIGINT},
+		{"rows_extra", LogicalType::BIGINT},	{"rows_in_backup", LogicalType::BIGINT},
+		{"rows_in_lake", LogicalType::BIGINT},	{"reason", LogicalType::VARCHAR}};
+	for (const auto &c : columns) {
+		names.emplace_back(c.first);
+		return_types.push_back(c.second);
+	}
+	return std::move(data);
+}
+
+//! A table's row: what is not set is NULL.
+struct TableComparison {
+	int32_t object_id = 0;
+	std::string schema_name;
+	std::string table_name;
+	Value lake_schema = Value(LogicalType::VARCHAR);
+	Value lake_table = Value(LogicalType::VARCHAR);
+	Value version = Value(LogicalType::BIGINT);
+	Value backup_set = Value(LogicalType::UUID);
+	std::string status;
+	Value missing = Value(LogicalType::BIGINT);
+	Value changed = Value(LogicalType::BIGINT);
+	Value extra = Value(LogicalType::BIGINT);
+	Value in_backup = Value(LogicalType::BIGINT);
+	Value in_lake = Value(LogicalType::BIGINT);
+	std::string reason;
+
+	std::vector<Value> Row() const {
+		return {Value::INTEGER(object_id),
+				Value(schema_name),
+				Value(table_name),
+				lake_schema,
+				lake_table,
+				version,
+				backup_set,
+				Value(status),
+				missing,
+				changed,
+				extra,
+				in_backup,
+				in_lake,
+				reason.empty() ? Value(LogicalType::VARCHAR) : Value(reason)};
+	}
+};
+
+//! The counts of a table that is there with its columns, as ApplyRepair would have them of its statements.
+void CompareRows(ApplySession &session, const ApplyBindData &bind, const RegisteredTable &r, const HeldTable &held,
+				 TableComparison &out) {
+	auto count = [&](const std::string &sql) { return session.Query(sql)[0][0].GetValue<int64_t>(); };
+	const auto name = LakeTableName(bind.lake, r.lake_schema, r.lake_table);
+	const auto in_lake = count("SELECT count(*) FROM " + name + " AS l WHERE true" + AndLive(held.table, "l"));
+	const auto second = held.table.key.empty() ? 0 : count(CountSecondRowsSql(name, held.table));
+	const auto sql = MatchedRowsSql(bind.lake, bind.source, held.version->number, held.table, r, second > 0);
+	if (!sql.before.empty()) {
+		session.Query(sql.before);
+	}
+	const auto counted = session.Query(sql.count);
+	const auto in_backup = counted[0][0].GetValue<int64_t>();
+	const auto matched = counted[0][1].GetValue<int64_t>();
+	const auto changed = counted[0][2].GetValue<int64_t>();
+	if (!sql.after.empty()) {
+		session.Query(sql.after);
+	}
+	out.missing = Value::BIGINT(in_backup - matched);
+	out.changed = Value::BIGINT(changed);
+	out.extra = Value::BIGINT(in_lake - matched);
+	out.in_backup = Value::BIGINT(in_backup);
+	out.in_lake = Value::BIGINT(in_lake);
+	out.status = in_backup == matched && in_lake == matched && !changed ? "equal" : "differs";
+}
+
+std::vector<TableComparison> CompareTables(ApplySession &session, const ApplyBindData &bind, ApplyState &state) {
+	const auto &registry = state.registry;
+	if (!registry.complete || !registry.head.applied) {
+		throw InvalidInputException("%s: the lake %s holds no version yet: there is nothing to compare%s", COMPARE,
+									bind.lake.catalog,
+									bind.lake.parent.empty() ? "" : " under parent_schema " + bind.lake.parent);
+	}
+	RequireSourceOfRegistry(bind, registry, state);
+	auto listed = [&](const std::string &name) {
+		return bind.repair.empty() || IsListed(bind.repair, StringUtil::Lower(name));
+	};
+	std::set<std::string> met;	// names given that are a table's
+	auto meet = [&](const std::string &name) {
+		for (const auto &key : bind.repair) {
+			if (MatchesName(key, StringUtil::Lower(name))) {
+				met.insert(key);
+			}
+		}
+	};
+	const auto registered = ReadRegisteredTables(session, bind.lake, false);
+	TablesAt at;
+	std::vector<TableComparison> out;
+	auto dropped = [](const RegisteredTable &r) { return !r.InLake() || r.status == "inactive"; };
+	// What the source has at the head's version and the lake has not: passed over by every step so far.
+	std::set<int32_t> followed;
+	std::set<std::string> there;  // the names of the source's tables of now
+	for (const auto &r : registered) {
+		if (!dropped(r)) {
+			followed.insert(r.object_id);
+			there.insert(StringUtil::Lower(QualifiedName(r.schema_name, r.table_name)));
+		}
+	}
+	std::set<int32_t> left_out;
+	state.rules = RulesOf(bind, registry);
+	state.histories = HistoriesOf(bind, registry);
+	const auto *head = VersionOf(state, registry.head.backup_set);
+	if (head) {
+		for (const auto &at_head : ReadTablesAt(session, bind, state, *head, at)) {
+			if (followed.count(at_head.object_id)) {
+				continue;
+			}
+			left_out.insert(at_head.object_id);
+			const auto name = QualifiedName(at_head.schema_name, at_head.table_name);
+			there.insert(StringUtil::Lower(name));
+			meet(name);
+			if (!listed(name)) {
+				continue;
+			}
+			auto t = at_head;
+			// A name its mode or its history needs for itself keeps a table out too.
+			SetMode(t, ModeAfter(RuleOf(bind, state, name, nullptr, t.columns), name, TableMode()), "");
+			SetHistory(t, KeepsHistory(state, name, nullptr, nullptr), TableHistory());
+			TableComparison c;
+			c.object_id = t.object_id;
+			c.schema_name = t.schema_name;
+			c.table_name = t.table_name;
+			c.version = Value::BIGINT(head->number);
+			c.backup_set = Value::UUID(head->backup_set);
+			c.status = "not_followed";
+			c.reason = !t.unreadable.empty() ? t.unreadable
+					   : !t.reason.empty()	 ? t.reason
+											 : "the import has no lake table for it";
+			out.push_back(std::move(c));
+		}
+	}
+	const auto present = session.LakeNames(bind.lake, false);
+	const auto taken = session.LakeNames(bind.lake, true);
+	//! An error names the table it was met in: a lake's data file that is gone says only its path.
+	auto named = [](const std::string &name, const std::function<void()> &read) {
+		try {
+			read();
+		} catch (std::exception &e) {
+			ErrorData error(e);
+			if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::INTERNAL ||
+				error.Type() == ExceptionType::FATAL) {
+				throw;
+			}
+			throw InvalidInputException("%s: table %s cannot be compared: %s (tables := [...] compares others)",
+										COMPARE, name, error.RawMessage());
+		}
+	};
+	for (const auto &r : registered) {
+		const auto name = QualifiedName(r.schema_name, r.table_name);
+		meet(name);
+		// One the source dropped has no version to compare with, and stays in the registry: told of only by its name,
+		// and only while no table of the source has that name again.
+		if (!listed(name) || left_out.count(r.object_id) ||
+			(dropped(r) && (!bind.repair.count(StringUtil::Lower(name)) || there.count(StringUtil::Lower(name))))) {
+			continue;
+		}
+		TableComparison c;
+		c.object_id = r.object_id;
+		c.schema_name = r.schema_name;
+		c.table_name = r.table_name;
+		c.lake_schema = Value(bind.lake.SchemaPath(r.lake_schema));
+		c.lake_table = Value(r.lake_table);
+		const auto held = ReadHeld(session, bind, state, r, at);
+		if (!held.backup_set.empty()) {
+			c.backup_set = Value::UUID(held.backup_set);
+		}
+		if (held.version) {
+			c.version = Value::BIGINT(held.version->number);
+		}
+		c.reason = held.why;
+		if (dropped(r)) {
+			c.status = "not_compared";
+		} else if (!present.count({r.lake_schema, r.lake_table})) {
+			c.status = "gone";
+			if (held.why.empty()) {
+				named(name, [&]() {
+					c.missing = session.Query("SELECT count(*) FROM " +
+											  SourceRowsAt(bind.source, held.table, held.version->number))[0][0];
+				});
+				c.in_backup = c.missing;
+				c.changed = c.extra = c.in_lake = Value::BIGINT(0);
+			}
+			for (const auto &other : taken) {
+				// By DuckLake's comparison of names, as a repair, which cannot make it again beside that one.
+				if (StringUtil::CIEquals(other.first, r.lake_schema) &&
+					StringUtil::CIEquals(other.second, r.lake_table)) {
+					c.reason = "another table or view of the lake holds its name: " +
+							   QualifiedName(bind.lake.SchemaLabel(other.first), other.second);
+				}
+			}
+		} else {
+			const auto differ =
+				ColumnsDiffer(session, bind.lake, r.lake_schema, r.lake_table, MadeColumns(session, bind.lake, r));
+			if (!differ.empty()) {
+				c.status = "columns_differ";
+				c.reason = differ;
+			} else if (!held.why.empty()) {
+				c.status = "not_compared";
+			} else {
+				named(name, [&]() { CompareRows(session, bind, r, held, c); });
+			}
+		}
+		out.push_back(std::move(c));
+	}
+	for (const auto &key : bind.repair) {
+		if (!met.count(key) && !head) {
+			throw InvalidInputException(
+				"%s: tables names %s, which the lake's import has no table of; whether the source "
+				"has one is not known: the version the lake holds is not in the history "
+				"attached as %s",
+				COMPARE, key, bind.source);
+		}
+		if (!met.count(key)) {
+			throw InvalidInputException(
+				"%s: tables names %s, and neither the lake's import nor the source at its "
+				"version has such a table",
+				COMPARE, key);
+		}
+	}
+	std::sort(out.begin(), out.end(), [](const TableComparison &a, const TableComparison &b) {
+		return std::tie(a.schema_name, a.table_name, a.object_id) < std::tie(b.schema_name, b.table_name, b.object_id);
+	});
+	return out;
+}
+
+unique_ptr<GlobalTableFunctionState> CompareInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<CompareState>();
+}
+
+void CompareExecute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<CompareState>();
+	const auto &bind = input.bind_data->Cast<ApplyBindData>();
+	if (!state.read) {
+		state.read = true;
+		ApplyState apply;
+		Initialize(context, bind, apply);
+		auto &session = *apply.session;
+		for (int32_t renumbered = 0;;) {
+			try {
+				// One transaction, never committed: the tables as one state of the lake, and nothing of it kept.
+				session.Begin();
+				apply.registry = ReadRegistry(session, bind.lake);
+				bool named = true;	// it starts no import
+				RequireUsableRegistry(session, bind, apply.registry, named);
+				std::vector<TableComparison> tables;
+				try {
+					tables = CompareTables(session, bind, apply);
+				} catch (std::exception &e) {
+					if (ErrorData(e).Type() == ExceptionType::INTERRUPT) {
+						throw;
+					}
+					// A number that names no version any more, or another's: compared again, not an error of a table.
+					session.Rollback();
+					RequireSameNumbers(session, bind, apply);
+					throw;
+				}
+				RequireSameNumbers(session, bind, apply);
+				session.Rollback();
+				for (const auto &t : tables) {
+					state.rows.push_back(t.Row());
+				}
+				break;
+			} catch (VersionsRenumbered &) {
+				session.Rollback();
+				if (++renumbered > 10) {
+					throw InvalidInputException(
+						"%s: the source's versions were renumbered while its tables were compared (a refresh in "
+						"another connection); try again",
+						COMPARE);
+				}
+				apply.versions = ReadVersions(session, bind.source, apply.version_rows);
+			}
 		}
 	}
 	idx_t count = 0;
@@ -5356,6 +5727,25 @@ void RegisterBackupApplyFunctions(ExtensionLoader &loader) {
 			 "unrecoverable step), whether its rows are as read (unrecoverable := 'as_read') and why, and the oldest "
 			 "backup file still needed to go on from there (spec 089 D2, D8).",
 			 {"SELECT * FROM mssql_backup_import_status('lake')"},
+			 {"backup"}});
+	}
+	{
+		TableFunctionSet set(COMPARE);
+		TableFunction f(COMPARE, {LogicalType::VARCHAR, LogicalType::VARCHAR}, CompareExecute, CompareBind,
+						CompareInit);
+		AddParentSchema(f);
+		f.GetSignature().AddKeywordOnly("tables", LogicalType::ANY, Value());
+		set.AddFunction(std::move(f));
+		mssql::RegisterDocumentedFunction(
+			loader, std::move(set),
+			{{},
+			 "Compares the tables mssql_backup_apply keeps in a DuckLake with the backup, each at the version it "
+			 "holds, and writes nothing: a row per table, its status (equal / differs / gone / columns_differ / "
+			 "not_compared / not_followed) and how many rows the lake lacks, holds with other values, or has beside "
+			 "the backup's -- what repair would add, update and delete. tables := names or patterns (default all); "
+			 "each table is read whole.",
+			 {"SELECT * FROM mssql_backup_compare('bk', 'lake') WHERE status <> 'equal'",
+			  "SELECT * FROM mssql_backup_compare('bk', 'lake', tables := ['dbo.orders', 'sales.*'])"},
 			 {"backup"}});
 	}
 	{

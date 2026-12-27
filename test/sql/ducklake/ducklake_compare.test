@@ -1,0 +1,478 @@
+# name: test/sql/ducklake/ducklake_compare.test
+# description: Spec 089, mssql_backup_compare: how each lake table's rows differ from the backup's at the version it holds -- the counts a repair then reports, in every mode, with a key and without --, the tables that cannot be compared beside the others, a table the import does not follow, nothing written
+# group: [ducklake]
+#
+# test/data/backup/chain_fulls: k has a key, h (a heap) none; no later version changes the rows 1500 - 1504 written here.
+
+require ducklake
+
+require parquet
+
+require mssql
+
+require icu
+
+require json
+
+statement ok
+SET memory_limit = '8GB';
+
+statement ok
+ATTACH 'test/data/backup/chain_fulls/cf_*.[bt][ar][kn]' AS src (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+SET VARIABLE v3 = (SELECT backup_set_guid FROM mssql_backup_snapshots('src') WHERE snapshot_id = 3);
+
+# ---- a lake nobody else wrote, then rows deleted, changed, added, given another key, a key's second row ----
+
+foreach mode mirror accumulate
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cmp_{mode}.ducklake' AS {mode} (DATA_PATH '{TEST_DIR}/cmp_{mode}/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', '{mode}', until := getvariable('v3'), modes := MAP {'dbo.k': '{mode}', 'dbo.h': '{mode}'});
+
+query I
+SELECT count(*) > 1 AND bool_and(status = 'equal' AND version = 3 AND backup_set_guid = getvariable('v3') AND rows_missing + rows_changed + rows_extra = 0 AND rows_in_backup = rows_in_lake AND reason IS NULL) FROM mssql_backup_compare('src', '{mode}');
+----
+true
+
+statement ok
+DELETE FROM {mode}.dbo.k WHERE id = 1500;
+
+statement ok
+UPDATE {mode}.dbo.k SET v = -1 WHERE id = 1501;
+
+statement ok
+INSERT INTO {mode}.dbo.k (id, v, note) SELECT id, v, note FROM {mode}.dbo.k WHERE id = 1502;
+
+statement ok
+INSERT INTO {mode}.dbo.k (id, v, note) VALUES (1503, -3, 'another row of the key'), (9001, 1, 'new'), (9001, 2, 'new, twice'), (NULL, 3, 'no key');
+
+statement ok
+UPDATE {mode}.dbo.k SET id = 9100 WHERE id = 1504;
+
+statement ok
+DELETE FROM {mode}.dbo.h WHERE id = 1500;
+
+statement ok
+UPDATE {mode}.dbo.h SET v = -1 WHERE id = 1501;
+
+statement ok
+INSERT INTO {mode}.dbo.h SELECT * FROM {mode}.dbo.h WHERE id = 1502;
+
+statement ok
+INSERT INTO {mode}.dbo.h (id, v, note) VALUES (9001, 1, 'new');
+
+statement ok
+SET VARIABLE s = (SELECT max(snapshot_id) FROM ducklake_snapshots('{mode}'));
+
+statement ok
+SET VARIABLE c = (SELECT max(checked_through) FROM {mode}.__mssql_backup.imports);
+
+statement ok
+CREATE OR REPLACE TEMP TABLE found AS FROM mssql_backup_compare('src', '{mode}');
+
+query IIIII
+SELECT table_name, status, rows_missing, rows_changed, rows_extra FROM found WHERE table_name IN ('h', 'k') ORDER BY 1;
+----
+h	differs	1	1	2
+k	differs	2	1	6
+
+query I
+SELECT bool_and(rows_in_lake - rows_in_backup = rows_extra - rows_missing) FROM found;
+----
+true
+
+# Nothing is written, and the next step still refuses the writes
+
+query II
+SELECT max(snapshot_id) = getvariable('s'), (SELECT max(checked_through) FROM {mode}.__mssql_backup.imports) = getvariable('c') FROM ducklake_snapshots('{mode}');
+----
+true	true
+
+statement error
+SELECT * FROM mssql_backup_apply('src', '{mode}');
+----
+puts the table back
+
+# The counts are a repair's, and after it nothing differs
+
+statement ok
+CREATE OR REPLACE TEMP TABLE repaired AS SELECT unnest(tables_repaired, max_depth := 2) FROM mssql_backup_apply('src', '{mode}', repair := '*');
+
+query I
+SELECT count(*) FROM (SELECT schema_name || '.' || table_name, rows_missing, rows_changed, rows_extra FROM found WHERE status = 'differs' EXCEPT ALL FROM repaired);
+----
+0
+
+query I
+SELECT count(*) = (SELECT count(*) FROM found WHERE status = 'differs') FROM repaired;
+----
+true
+
+query I
+SELECT bool_and(status = 'equal') FROM mssql_backup_compare('src', '{mode}');
+----
+true
+
+endloop
+
+# ---- archived rows are not compared; a write a step accepted is still found; a lake attached read-only ----
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'accumulate');
+
+query II
+SELECT bool_and(status = 'equal'), (SELECT count(*) > 0 FROM accumulate.dbo.k WHERE _mssql_deleted_at IS NOT NULL) FROM mssql_backup_compare('src', 'accumulate');
+----
+true	true
+
+statement ok
+DELETE FROM mirror.dbo.k WHERE id = 1500;
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'mirror', foreign_writes := 'ignore');
+
+query IIIII
+SELECT table_name, status, rows_missing, rows_changed, rows_extra FROM mssql_backup_compare('src', 'mirror') WHERE status <> 'equal';
+----
+k	differs	1	0	0
+
+statement ok
+DETACH mirror;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cmp_mirror.ducklake' AS mirror (DATA_PATH '{TEST_DIR}/cmp_mirror/', READ_ONLY);
+
+query II
+SELECT table_name, rows_missing FROM mssql_backup_compare('src', 'MIRROR') WHERE status <> 'equal';
+----
+k	1
+
+query I
+SELECT status FROM mssql_backup_compare('src', 'mirror', tables := 'dbo.h');
+----
+equal
+
+statement ok
+DETACH mirror;
+
+# ---- names and patterns ----
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cmp_names.ducklake' AS names (DATA_PATH '{TEST_DIR}/cmp_names/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'names');
+
+query I
+SELECT list(table_name ORDER BY table_name) FROM mssql_backup_compare('src', 'names', tables := ['DBO.K', 'dbo.h*']);
+----
+[h, k]
+
+statement error
+SELECT * FROM mssql_backup_compare('src', 'names', tables := ['dbo.k', 'dbo.nothing']);
+----
+tables names dbo.nothing
+
+statement error
+SELECT * FROM mssql_backup_compare('src', 'names', tables := []::VARCHAR[]);
+----
+names no table
+
+statement error
+SELECT * FROM mssql_backup_compare('src', 'names', parent_schema := 'erp');
+----
+holds no version yet
+
+statement error
+SELECT * FROM mssql_backup_compare('src', 'memory');
+----
+the target must be a DuckLake
+
+statement error
+SELECT * FROM mssql_backup_compare('memory', 'names');
+----
+is not a backup attached as a catalog
+
+# In the caller's transaction: committed rows alone
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM names.dbo.k WHERE id = 1500;
+
+query I
+SELECT status FROM mssql_backup_compare('src', 'names', tables := 'dbo.k');
+----
+equal
+
+statement ok
+ROLLBACK;
+
+# ---- what cannot be compared is said, beside the rest ----
+
+statement ok
+ALTER TABLE names.dbo.k ADD COLUMN mine INTEGER;
+
+statement ok
+ALTER TABLE names.dbo.k RENAME COLUMN note TO remark;
+
+statement ok
+DROP TABLE names.dbo.h;
+
+query IIIIIII
+SELECT table_name, status, rows_missing = rows_in_backup, rows_changed, rows_extra, rows_in_lake, reason FROM mssql_backup_compare('src', 'names', tables := ['dbo.h', 'dbo.k']) ORDER BY 1;
+----
+h	gone	true	0	0	0	NULL
+k	columns_differ	NULL	NULL	NULL	NULL	note is gone, mine is not the import's, remark is not the import's
+
+# The version held is not in the history attached
+
+statement ok
+ATTACH 'test/data/backup/chain_fulls/cf_full1.bak' AS first_file (TYPE mssql_backup, history true, recovery true);
+
+query IIII
+SELECT status, version, backup_set_guid IS NOT NULL, reason LIKE '%not in the history attached as first_file' FROM mssql_backup_compare('first_file', 'accumulate', tables := 'dbo.k');
+----
+not_compared	NULL	true	true
+
+statement error
+SELECT * FROM mssql_backup_compare('first_file', 'accumulate', tables := 'dbo.nothing');
+----
+whether the source has one is not known
+
+# A view under a dropped table's name
+
+statement ok
+CREATE VIEW names.dbo.H AS SELECT 1 AS one;
+
+query III
+SELECT status, rows_missing > 0, reason FROM mssql_backup_compare('src', 'names', tables := 'dbo.h');
+----
+gone	true	another table or view of the lake holds its name: dbo.H
+
+# ---- under a parent_schema; a scope: tables outside it are not the import's ----
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cmp_parent.ducklake' AS nested (DATA_PATH '{TEST_DIR}/cmp_parent/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'nested', parent_schema := 'erp', tables := ['dbo.k'], until := getvariable('v3'));
+
+statement ok
+DELETE FROM nested.erp.dbo.k WHERE id = 1500;
+
+query IIII
+SELECT table_name, lake_schema, status, rows_missing FROM mssql_backup_compare('src', 'nested', parent_schema := 'erp');
+----
+k	erp.dbo	differs	1
+
+statement error
+SELECT * FROM mssql_backup_compare('src', 'nested', parent_schema := 'erp', tables := 'dbo.h');
+----
+tables names dbo.h
+
+# ---- retain; a table of each status along a history of many (lake_modes): another writer's row, whatever its date ----
+
+statement ok
+ATTACH 'test/data/backup/lake_modes/lm_*.[bt][ar][kn]' AS modes (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cmp_retained.ducklake' AS retained (DATA_PATH '{TEST_DIR}/cmp_retained/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('modes', 'retained', tables := ['dbo.dated'], retain := MAP {'dbo.dated': {'column': 'at', 'older_than': INTERVAL 1 DAY}});
+
+statement ok
+INSERT INTO retained.dbo.dated (id) VALUES (9001);
+
+query IIII
+SELECT status, rows_missing, rows_changed, rows_extra FROM mssql_backup_compare('modes', 'retained');
+----
+differs	0	0	1
+
+# A table the source dropped is told of only by its name
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cmp_modes.ducklake' AS every (DATA_PATH '{TEST_DIR}/cmp_modes/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('modes', 'every', modes := MAP {'*': 'accumulate'});
+
+query III
+SELECT status, count(*) > 5, string_agg(table_name, ',' ORDER BY table_name) FILTER (status <> 'equal') FROM mssql_backup_compare('modes', 'every') GROUP BY ALL ORDER BY 1;
+----
+equal	true	NULL
+not_followed	false	named,nm
+
+query IIIII
+SELECT status, version = (SELECT max(snapshot_id) FROM mssql_backup_snapshots('modes')), lake_table, rows_missing, reason FROM mssql_backup_compare('modes', 'every', tables := 'dbo.named');
+----
+not_followed	true	NULL	NULL	its column _mssql_deleted_at is named as the one mode 'accumulate' marks kept rows in: not applied
+
+statement ok
+SET VARIABLE lost = (SELECT min(schema_name || '.' || table_name) FROM mssql_backup_import_status('every') WHERE status = 'inactive');
+
+query III
+SELECT status, version, reason FROM mssql_backup_compare('modes', 'every', tables := getvariable('lost'));
+----
+not_compared	NULL	the source dropped it
+
+# A table dropped and made again at the source is one table: the older one is not told of beside it
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cmp_again.ducklake' AS again (DATA_PATH '{TEST_DIR}/cmp_again/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('modes', 'again', tables := ['dbo.sw*']);
+
+query I
+SELECT list(status ORDER BY status) FROM again.__mssql_backup.tables WHERE table_name = 'sw';
+----
+[dropped, live]
+
+query III
+SELECT table_name, status, version = (SELECT max(snapshot_id) FROM mssql_backup_snapshots('modes')) FROM mssql_backup_compare('modes', 'again', tables := 'dbo.sw');
+----
+sw	equal	true
+
+# ---- an error names the table: a data file of the lake that is gone ----
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cmp_files.ducklake' AS files (DATA_PATH '{TEST_DIR}/cmp_files/', DATA_INLINING_ROW_LIMIT 0);
+
+statement ok
+SELECT * FROM mssql_backup_apply('src', 'files', tables := ['dbo.k', 'dbo.h'], until := getvariable('v3'));
+
+statement ok
+UPDATE __ducklake_metadata_files.ducklake_data_file SET path = path || '.gone' WHERE table_id = (SELECT max(table_id) FROM __ducklake_metadata_files.ducklake_table WHERE table_name = 'k');
+
+statement error
+SELECT * FROM mssql_backup_compare('src', 'files');
+----
+table dbo.k cannot be compared
+
+query I
+SELECT status FROM mssql_backup_compare('src', 'files', tables := 'dbo.h');
+----
+equal
+
+# ---- a keyless table's row under another rid; the errors of the checks shared with mssql_backup_apply name this function ----
+
+statement ok
+UPDATE files.dbo.h SET _mssql_rid = '\xFF\xFF'::BLOB WHERE id = 1500;
+
+query IIII
+SELECT status, rows_missing, rows_changed, rows_extra FROM mssql_backup_compare('src', 'files', tables := 'dbo.h');
+----
+differs	0	1	0
+
+statement error
+SELECT * FROM mssql_backup_compare('modes', 'files');
+----
+mssql_backup_compare: the lake's registry follows the backups of database
+
+# ---- a table that lags, compared at its own version; one read as copied; one unrecoverable since the first version ----
+
+statement ok
+CREATE MACRO damaged(f, l) AS TABLE (
+SELECT unhex(replace(h, rec, rec[1:44] || '7F' || rec[47:])) AS content
+FROM (SELECT upper(hex(content)) AS h FROM read_blob(f)), (SELECT upper(hex(record)) AS rec FROM mssql_backup_transaction_records(f) WHERE lsn = l));
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/backup/open_tail/open_tail_base.bak')) TO '{TEST_DIR}/cmp_ot_1.bak' (FORMAT blob);
+
+statement ok
+COPY (FROM damaged('test/data/backup/open_tail/open_tail_full.bak', 44000000066400009)) TO '{TEST_DIR}/cmp_ot_2.bak' (FORMAT blob);
+
+statement ok
+ATTACH '{TEST_DIR}/cmp_ot_*.bak' AS ot (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH '{TEST_DIR}/cmp_ot_2.bak' AS ot2 (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cmp_skip.ducklake' AS lags (DATA_PATH '{TEST_DIR}/cmp_skip/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('ot', 'lags', unrecoverable := 'skip');
+
+statement ok
+DELETE FROM lags.dbo.changed WHERE rowid % 5 = 0;
+
+statement ok
+CREATE TEMP TABLE lagging AS FROM mssql_backup_compare('ot', 'lags');
+
+query III
+SELECT status, version, rows_missing > 0 FROM lagging WHERE table_name = 'changed';
+----
+differs	1	true
+
+query I
+SELECT bool_and(status = 'equal' AND version = 2) FROM lagging WHERE table_name <> 'changed';
+----
+true
+
+query I
+SELECT rows_inserted = (SELECT rows_missing FROM lagging WHERE table_name = 'changed') FROM mssql_backup_apply('ot', 'lags', repair := 'dbo.changed');
+----
+true
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cmp_as_read.ducklake' AS copied (DATA_PATH '{TEST_DIR}/cmp_as_read/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('ot', 'copied', unrecoverable := 'as_read');
+
+query III
+SELECT status, version, reason LIKE '%the backup''s copies%' FROM mssql_backup_compare('ot', 'copied', tables := 'dbo.changed');
+----
+not_compared	2	true
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cmp_never.ducklake' AS never (DATA_PATH '{TEST_DIR}/cmp_never/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('ot2', 'never', unrecoverable := 'skip');
+
+query III
+SELECT status, version, reason IS NOT NULL FROM mssql_backup_compare('ot2', 'never', tables := 'dbo.changed');
+----
+not_followed	1	true
+
+# ---- the source attached with other types; VARIANT values ----
+
+statement ok
+ATTACH 'test/data/backup/datetime2/*.bak' AS ns (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'test/data/backup/datetime2/*.bak' AS us (TYPE mssql_backup, history true, recovery true, datetime2_7_as 'timestamp');
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cmp_dt.ducklake' AS dt (DATA_PATH '{TEST_DIR}/cmp_dt/');
+
+statement ok
+SELECT * FROM mssql_backup_apply('ns', 'dt');
+
+query II
+SELECT status, count(*) > 0 FROM mssql_backup_compare('us', 'dt') WHERE reason LIKE '%other types than it was loaded with%' GROUP BY ALL;
+----
+not_compared	true
+
+statement ok
+ATTACH 'test/data/backup/variant/*.bak' AS vs (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cmp_variant.ducklake' AS vl (DATA_PATH '{TEST_DIR}/cmp_variant/', DATA_INLINING_ROW_LIMIT 0);
+
+statement ok
+SELECT * FROM mssql_backup_apply('vs', 'vl');
+
+query II
+SELECT status, count(*) > 3 FROM mssql_backup_compare('vs', 'vl') GROUP BY ALL;
+----
+equal	true
