@@ -135,6 +135,7 @@ costs. It is for buffers, never for a value or a row.
   the first thing the loadable's entry point does, under `std::call_once`. It is not in the load code the two builds share:
   one linked into DuckDB has the process's allocator already and must not change it. This closes gap 2 for every `DataChunk` and `Vector`, ours and those DuckDB's code makes inside the extension.
   It does not count them. Measured on Linux and macOS; Windows (MSVC, MinGW) is not checked yet.
+  `test_loadable_allocator.cpp` loads the built file into a host with an allocator of its own (Linux, macOS; no server).
 - **D2 -- a buffer is allocated by `BufferAllocator`.** `mssql::WireBuffer`, a name for the vector above in one header,
   replaces the `std::vector` of each holder below, **and its reservation goes**: the same bytes must not be counted twice.
   - Spec 099 D1 rejected this because the blocks do not grow in place. A `std::vector` does not either, and the table shows

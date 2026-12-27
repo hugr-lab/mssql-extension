@@ -712,6 +712,7 @@ test-load-policy:
 # ---------------------------------------------------------------------------
 STANDALONE_TEST_SOURCES := \
     test/cpp/test_host_allocator.cpp \
+    test/cpp/test_loadable_allocator.cpp \
     test/cpp/test_counted_bytes.cpp \
     test/cpp/test_ddl_translator.cpp \
     test/cpp/test_ctas_type_mapping.cpp \
