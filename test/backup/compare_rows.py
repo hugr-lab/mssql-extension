@@ -36,6 +36,8 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import threading
 
 
 def sql_string(s):
@@ -51,10 +53,17 @@ def tsql_ident(s):
     return "[" + s.replace("]", "]]") + "]"
 
 
+QUERY_TIMEOUT = 1800  # seconds: a query still running then is stuck, its DuckDB killed
+
+
 class Session:
+    current = None  # the one main ends
+
     def __init__(self, binary, port, password, database, geometry_as="", datetime2_7_as=""):
         self.binary = binary
         self.password = password
+        self.duckdb = None
+        Session.current = self
         dsn = (f"Server=localhost,{port};Database={database};User Id=sa;Password={password};"
                "Encrypt=yes;TrustServerCertificate=yes")
         # No log on the console: a WARNING (a curve read as NULL, spec 093 T8) would be printed into the JSON.
@@ -68,13 +77,73 @@ class Session:
     def mask(self, text):
         return text.replace(self.password, "***") if self.password else text
 
+    def start(self):
+        """One DuckDB for every query: one login. A process a query cost 0.2 s and more of start and login each, most of
+        the time of a set of many small tables. The scans read the backup the listing opened (mssql_backup_cache): a scan
+        that is the first to open it is the SQL tests' to check (without the cache a chain took 4 to 5 times as long)."""
+        self.errors = tempfile.TemporaryFile()
+        self.queries, self.read, self.failed = 0, 0, False
+        self.duckdb = subprocess.Popen([self.binary, "-no-agent"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=self.errors, text=True)
+        self.duckdb.stdin.write(self.preamble + ".mode json\n")
+
+    def close(self):
+        """Ends the DuckDB: None, or what was wrong with its end (a crash as it closes its databases, or a hang)."""
+        duckdb, self.duckdb = self.duckdb, None
+        if duckdb is None:
+            return None
+        try:
+            duckdb.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            duckdb.kill()
+            duckdb.wait()
+            return "duckdb did not end within 120 s"
+        # 1 after a query that failed, which its caller was told.
+        if duckdb.returncode == 0 or (duckdb.returncode == 1 and self.failed):
+            return None
+        self.errors.seek(self.read)
+        return self.mask(f"duckdb ended with {duckdb.returncode}: {self.errors.read().decode(errors='replace').strip()}")
+
     def query(self, statement):
         """(True, rows) or (False, the error)."""
-        script = self.preamble + ".mode json\n" + statement.rstrip().rstrip(";") + ";\n"
-        run = subprocess.run([self.binary, "-no-agent", "-bail"], input=script, capture_output=True, text=True)
-        if run.returncode != 0:
-            return False, self.mask((run.stderr + run.stdout).strip())
-        out = run.stdout.strip()
+        if self.duckdb is None:
+            self.start()
+        self.queries += 1
+        # What the query prints ends with this line; what went wrong is on stderr, a file (a pipe not read could fill).
+        end = f"-- end of query {self.queries} --"
+        lines, ended = [], False
+        stuck = threading.Timer(QUERY_TIMEOUT, self.duckdb.kill)
+        stuck.start()
+        try:
+            self.duckdb.stdin.write(statement.rstrip().rstrip(";") + f"\n;\n.print {end}\n")
+            self.duckdb.stdin.flush()
+        except BrokenPipeError:
+            pass  # it has ended: no line below
+        for line in self.duckdb.stdout:
+            line = line.rstrip("\n")
+            if line.endswith(end):  # after the "[" of a result that failed, on its line
+                lines.append(line[:-len(end)])
+                ended = True
+                break
+            lines.append(line)
+        stuck.cancel()
+        code = None if ended else self.duckdb.wait()
+        self.errors.seek(self.read)
+        error = self.errors.read()
+        self.read += len(error)
+        out = "\n".join(lines).strip()
+        error = error.decode(errors="replace").strip()
+        if not ended:
+            self.duckdb = None  # the next query starts another
+            return False, self.mask(f"{error}\n{out}".strip() + f"\nduckdb ended with {code} (-9: killed, "
+                                    f"by this script after {QUERY_TIMEOUT} s)")
+        if error:
+            self.failed = True
+            if self.queries == 1 or "database has been invalidated" in error:
+                self.duckdb.kill()  # the ATTACH may be what failed, or nothing more runs: the next query starts another
+                self.duckdb.wait()
+                self.duckdb = None
+            return False, self.mask(f"{error}\n{out}".strip())
         try:
             return True, (json.loads(out) if out else [])
         except json.JSONDecodeError as e:
@@ -713,4 +782,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        wrong = Session.current.close() if Session.current else None
+        if wrong:
+            sys.exit(f"compare_rows: {wrong}")
