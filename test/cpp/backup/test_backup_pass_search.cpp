@@ -333,16 +333,20 @@ int main() {
 		// Block 100 of the pass claims 32 KB of output: not a pass's block.
 		odd[starts[100]] = 0x21;
 		odd[starts[100] + 1] = 64;
+		// Its payload shorter than that, as a compressed block's is: a longer one is no header at all.
+		odd[starts[100] + 2] = 0xE8;
+		odd[starts[100] + 3] = 0x03;
 		MemoryAccess oa("odd.bak", odd.data(), odd.size());
 		PassSearch odd_search(std::unique_ptr<PassMedium>(
 			new ContainerPassMedium(oa, starts.front(), pass_end, chain_end, BlockDecoder())));
-		Check(ErrorOf([&]() {
-				  uint64_t a;
-				  for (const auto &g : groups) {
-					  odd_search.Find(g, a);
-				  }
-			  }).find("OrderBroken") == 0,
-			  "a block of a pass that is not 64 KB: OrderBroken");
+		const std::string odd_error = ErrorOf([&]() {
+			uint64_t a;
+			for (const auto &g : groups) {
+				odd_search.Find(g, a);
+			}
+		});
+		Check(odd_error.find("OrderBroken") == 0 && odd_error.find("not 64 KB") != std::string::npos,
+			  "a block of a pass that is not 64 KB: OrderBroken: " + odd_error);
 	}
 
 	{

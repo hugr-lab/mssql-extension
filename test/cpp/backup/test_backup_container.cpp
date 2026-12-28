@@ -978,6 +978,46 @@ int main() {
 	}
 
 	{
+		// Stored blocks whose pages hold `21 0b 00 00` at one place, as the id of a LOB value put it in every page of a
+		// columnstore's segment and of a heap (2026-12-28): read as headers, compressed blocks of 64 KB each that
+		// decode to 5632 bytes, they chain at the real blocks' step. None is one, so a probe finds the real chain,
+		// wherever it starts.
+		Bytes data;
+		for (uint32_t k = 0; k < 12; k++) {
+			Bytes group(65536, 0);
+			for (uint32_t u = 0; u < 8; u++) {
+				uint8_t *page = group.data() + u * 8192;
+				page[0] = 1;
+				page[1] = 1;
+				const uint32_t page_id = (3000 + k) * 8 + u;
+				const uint16_t file_id = 1;
+				std::memcpy(page + 32, &page_id, 4);
+				std::memcpy(page + 36, &file_id, 2);
+				page[200] = 0x21;
+				page[201] = 0x0B;
+			}
+			data.insert(data.end(), group.begin(), group.end());
+		}
+		auto alike = Pack(data, 128, {});
+		MemoryAccess af("alike.bak", alike.file.data(), alike.file.size());
+		auto chain = WalkChain(af, LocateFilemarks(af, 4096));
+		const uint64_t begin = alike.block_physical[0];
+		ContainerPassMedium medium(af, begin, chain.end, chain.end, BlockDecoder());
+		size_t found = 0;
+		std::string error;
+		for (uint64_t at = 1; at < 65536; at += 1021) {
+			PassSample sample;
+			uint64_t resumed = 0;
+			error += ErrorOf([&]() {
+				found += medium.Probe(begin + at, chain.end, sample, resumed) &&
+						 sample.position == alike.block_physical[4] && sample.extent.extent == 3004;
+			});
+		}
+		Check(found == 65 && error.empty(), "stored blocks alike at a header's place: " + std::to_string(found) +
+												" of 65 probes on the real chain" + error);
+	}
+
+	{
 		// Spec 097 D1, the review of PR 1 (finding 2): what a scan gets, at PassSearch::Find's level, from a chain
 		// planted with COMPRESSED fake blocks (0x21: any length, so four chained fake headers and a payload that
 		// decodes to a whole group take 130 bytes of a row). 401 stored groups name extents 1:1000 .. 1:1400; groups
