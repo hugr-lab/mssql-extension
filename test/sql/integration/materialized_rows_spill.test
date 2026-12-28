@@ -174,8 +174,8 @@ SELECT j = md5(repeat('a漢字', 2)) FROM text_sums WHERE id = 2;
 ----
 true
 
-# 100 MB, not 48: a chunk's strings, the join and its digests did not fit there. Strings are still measured first: with
-# one thread they are at any limit below 134 MB, where the chunk's budget reaches its ceiling.
+# 100 MB, not 48: a chunk's strings, the join and its digests did not fit there. With one thread,
+# strings are measured first at any limit below 134 MB, where the chunk's budget reaches its ceiling.
 statement ok
 SET memory_limit = '100MB';
 

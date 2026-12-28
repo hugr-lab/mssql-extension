@@ -3,6 +3,10 @@
 // asked for by code inside the extension's file came through the extension's copy of Allocator, which knows the host's
 // only once its entry point has called UseHostAllocator (test_host_allocator.cpp tests the function itself). No SQL
 // Server.
+//
+// The loadable hides its DuckDB symbols (CMakeLists.txt: an exported symbols list, a version script), so here it has
+// its own copy of them whatever the host exports. Where a loader shares the host's, UseHostAllocator returns early:
+// only test_host_allocator.cpp covers that.
 #include "duckdb.hpp"
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/main/extension/external_extension_provider.hpp"

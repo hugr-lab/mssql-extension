@@ -71,7 +71,10 @@ if [ "$known" != 0 ]; then
 fi
 
 want="$(tr -d '\r' < CMakeLists.txt | sed -n 's/^set(MSSQL_EXTENSION_VERSION "\(.*\)")$/\1/p')"
-got="$(run "LOAD '$extension'; SELECT mssql_version()")"
+got="$(run "LOAD '$extension'; SELECT mssql_version()")" || {
+    echo "ERROR: LOAD or mssql_version() failed (DuckDB's error is above)" >&2
+    exit 1
+}
 if [ -z "$want" ] || [ "$got" != "$want" ]; then
     echo "ERROR: mssql_version() is '$got', CMakeLists.txt says '$want'" >&2
     exit 1

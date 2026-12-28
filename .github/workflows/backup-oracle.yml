@@ -44,7 +44,6 @@ on:
       - 'src/codec/code_page/**'
       - 'src/include/codec/code_page/**'
       - 'extension_config.cmake'
-      - 'Makefile'
       - 'scripts/ci/checkout_duckdb.sh'
       - 'scripts/ci/merged_vcpkg_manifest.sh'
       - 'test/backup/**'
@@ -53,6 +52,7 @@ on:
       - 'vcpkg.json'
       - 'duckdb'
       - '.github/workflows/backup-oracle.yml'
+      - '!test/backup/bench/**'  # run by hand, not by this lane
   pull_request:
     paths:
       - 'src/backup/**'
@@ -62,7 +62,6 @@ on:
       - 'src/codec/code_page/**'
       - 'src/include/codec/code_page/**'
       - 'extension_config.cmake'
-      - 'Makefile'
       - 'scripts/ci/checkout_duckdb.sh'
       - 'scripts/ci/merged_vcpkg_manifest.sh'
       - 'test/backup/**'
@@ -71,6 +70,10 @@ on:
       - 'vcpkg.json'
       - 'duckdb'
       - '.github/workflows/backup-oracle.yml'
+      - '!test/backup/bench/**'
+      # The comparison reads no .md. Main still runs for one: under test/backup/gen/ it is part of the key,
+      # and only main stores the backups of main's key.
+      - '!**/*.md'
   workflow_dispatch:
     inputs:
       pr:

@@ -894,6 +894,10 @@ test-cpp-run:
 		echo "ERROR: build/release/extension/mssql/libmssql_extension.a missing; run 'make' first." >&2; \
 		exit 1; \
 	fi
+	@if [ ! -f build/release/extension/mssql/mssql.duckdb_extension ]; then \
+		echo "ERROR: build/release/extension/mssql/mssql.duckdb_extension missing (test_loadable_allocator loads it); run 'make' first." >&2; \
+		exit 1; \
+	fi
 	@libs="build/release/extension/mssql/libmssql_extension.a build/release/src/libduckdb_static.a \
 	      $$(find build/release/third_party -name '*.a' 2>/dev/null | tr '\n' ' ') \
 	      build/release/src/libduckdb_static.a \

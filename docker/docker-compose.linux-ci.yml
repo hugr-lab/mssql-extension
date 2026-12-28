@@ -77,7 +77,8 @@ services:
         echo 'Loadable:   build/linux-ci/extension/mssql/mssql.duckdb_extension (with TLS)'
         echo '============================================'
 
-  # Smoke test (load extension only)
+  # Smoke test (load extension only). Needs the network: the script asks github.com for the DuckDB pin's release tag
+  # (git ls-remote) and downloads that release's CLI (curl).
   smoke:
     build:
       context: .
