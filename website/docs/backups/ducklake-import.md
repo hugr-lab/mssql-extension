@@ -355,6 +355,62 @@ FROM mssql_backup_import_status('lake');
   lake that lost it is refused rather than loaded again.
 - **Old snapshots** are removed with DuckLake's own functions. `mssql_backup_apply` expires none.
 
+### How long an import takes
+
+A new lake loaded from a full of 77 MB and log backups that each change about 6,500 rows, on 8 threads with a
+`memory_limit` of 4 GB, local files:
+
+| Log backups after the full | 1 | 4 | 16 | 64 | 64, a differential after every 16 |
+|---|---|---|---|---|---|
+| Every version, a snapshot each | 1.4 s | 3.4 s | 14 s | 84 s | 55 s |
+| The newest version alone (`step := 'latest'`) | 1.0 s | 1.0 s | 1.3 s | 2.3 s | 1.3 s |
+
+A call that finds nothing new takes 0.3 s. So apply the backups as they arrive, and where the versions between do not matter,
+or a long chain has piled up, take the newest alone.
+
+### Small files and old snapshots
+
+Every version writes new files for the rows it changed, and DuckLake deletes none of the old ones by itself. After 64 log
+backups the lake above held 326 files. Merge them from time to time. Once a full backup has been applied is a good moment, as it
+comes round regularly and starts a new chain:
+
+```sql
+CALL ducklake_flush_inlined_data('lake');
+CALL ducklake_expire_snapshots('lake', older_than => now() - INTERVAL 30 DAY);
+CALL ducklake_rewrite_data_files('lake', delete_threshold => 0.05);
+CALL ducklake_merge_adjacent_files('lake');
+CALL ducklake_cleanup_old_files('lake', older_than => now() - INTERVAL 1 DAY);
+```
+
+:::warning
+An expired snapshot is gone: the lake can no longer be read as of that backup. A [history](#every-change-of-a-table) kept with
+`keep_history` stays, and so do rows kept by [`accumulate` and `retain`](#keeping-deleted-rows).
+:::
+
+The files merged are deleted only once the snapshots that read them have expired, so merging without expiring frees nothing.
+Run after every 16 log backups, with all older snapshots expired, it left 128 files of 85 MB in all, and took about a second
+each time.
+
+**Leave DuckLake's inlining as it is.** By default a change of up to 10 rows is kept in the lake's catalog and not in a file of
+its own. Compared over the 64 log backups:
+
+| `DATA_INLINING_ROW_LIMIT` | Import | Files on disk | Catalog |
+|---|---|---|---|
+| 10, the default | 80 s | 326 | 7.6 MB |
+| 0, off | 80 s | 4,506 | 6.0 MB |
+| 10,000 | 84 s | 4 | 33 MB, and a scan of the changed table took twice as long until the rows were flushed |
+
+Large changes go to files by default already, and the default spares a file for each handful of deleted rows. Turn it off where
+the lake has thousands of tables or keeps its catalog in PostgreSQL: DuckLake makes a table in the catalog for the inlined
+rows of every table, an empty one too. Do it before the first load: a table loaded before keeps the one it has:
+
+```sql
+ATTACH 'ducklake:sales.ducklake' AS lake (DATA_PATH 'lake_files/', DATA_INLINING_ROW_LIMIT 0);
+```
+
+`CALL lake.set_option('data_inlining_row_limit', 10, schema => 'dbo', table_name => 'settings')` sets it for one table, and
+without `table_name` for a schema. The narrower setting wins.
+
 ### Comparing the lake with the backup
 
 `mssql_backup_compare` tells whether the lake's tables are what the backup has, and changes nothing:

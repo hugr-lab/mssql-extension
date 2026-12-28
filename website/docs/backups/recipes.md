@@ -155,6 +155,21 @@ The last query fails, naming the tables, when some are behind, so the script end
 report.
 `step := 'latest'` applies the newest version alone, one snapshot a night however many backups there were.
 
+Once a week, after the full backup was applied, merge the lake's small files and remove what is older than you need. What each
+line does, and what it takes away, is in [Small files and old snapshots](ducklake-import.md#small-files-and-old-snapshots):
+
+```sql
+-- tidy_lake.sql, run as: duckdb -bail < tidy_lake.sql
+LOAD ducklake;
+ATTACH 'ducklake:sales.ducklake' AS lake (DATA_PATH 'lake_files/');
+
+CALL ducklake_flush_inlined_data('lake');
+CALL ducklake_expire_snapshots('lake', older_than => now() - INTERVAL 30 DAY);
+CALL ducklake_rewrite_data_files('lake', delete_threshold => 0.05);
+CALL ducklake_merge_adjacent_files('lake');
+CALL ducklake_cleanup_old_files('lake', older_than => now() - INTERVAL 1 DAY);
+```
+
 ## Keep several databases in one lake
 
 ```sql
