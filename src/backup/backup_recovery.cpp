@@ -11,6 +11,7 @@
 #include "backup/backup_system_tables.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <cstring>
 #include <set>
 #include <stdexcept>
@@ -204,13 +205,54 @@ uint8_t RecordType(const std::string &record, bool cd) {
 	return static_cast<uint8_t>(cd ? (b >> 2) & 7 : (b >> 1) & 7);
 }
 
+// Spec 090 (row counts), accelerated database recovery: the rows a record of the version cleaner adds to its rowset's
+// count or takes off it (measured on 2019, 2022 and 2025, fixture adr_counts: the server's counts after it). A
+// STRIP_VERSIONS the ghosts it makes rows again, less the rows it removes: its second and third bitmaps of slots; of
+// those removed, the ones no count holds (put on new pages by an INSERT ... SELECT rolled back, whose LOP_HOBT_DELTA
+// the rollback took back) are its fifth element, a u64, empty when none. A REVERT_ROW (from 2022 on; 2019 logs plain
+// row records) what its second element says, an i32, none when empty.
+int RowsCleaned(const LogRecord &r) {
+	if (r.op == log_op::REVERT_ROW && r.context != CONTEXT_HEAP && r.context != CONTEXT_CLUSTERED) {
+		return 0;
+	}
+	std::vector<LogElement> els;
+	try {
+		els = RowLogElements(r, "a record of the version cleaner");
+	} catch (FormatError &) {
+		return 0;  // its redo says so, of its unit
+	}
+	if (r.op == log_op::REVERT_ROW) {
+		return els.size() > 1 && els[1].length == 4 ? static_cast<int32_t>(U32(els[1].data)) : 0;
+	}
+	int again = 0, removed = 0;
+	for (size_t e = 1; e < 3 && e < els.size(); e++) {
+		for (size_t i = 0; i < els[e].length; i++) {
+			(e == 1 ? again : removed) += static_cast<int>(std::bitset<8>(els[e].data[i]).count());
+		}
+	}
+	if (els.size() > 4 && els[4].length == 8 && !U32(els[4].data + 4) &&
+		U32(els[4].data) <= static_cast<uint32_t>(removed)) {
+		removed -= static_cast<int>(U32(els[4].data));
+	}
+	return again - removed;
+}
+
+// Whether RowsChanged may be other than 0 for a record of this operation.
+bool MayChangeRows(uint8_t op) {
+	return op == log_op::INSERT_ROWS || op == log_op::DELETE_ROWS || op == log_op::STRIP_VERSIONS ||
+		   op == log_op::REVERT_ROW;
+}
+
 // Spec 090 (row counts): the rows a row record of an in-row unit inserts (+1) or deletes (-1; a row made a ghost,
 // MARK_AS_GHOST, too) as SQL Server counts a rowset's rows. The record says when it changes no count: bit 0x80 of its
 // byte 60 (measured on 2017, 2019, 2022 and 2025, the same records on each) -- a row an INSERT ... SELECT puts on a new
 // page, counted in the LOP_HOBT_DELTA the statement logs at its end (NoteLoggedRows); a forwarded record inserted, its
 // row's stub staying; a stub deleted, its forwarded record's own delete the row's --, and the bit is on the
-// compensation that undoes each. 0 for any other record.
+// compensation that undoes each. The version cleaner's records as RowsCleaned says. 0 for any other record.
 int RowsChanged(const LogRecord &r) {
+	if (r.op == log_op::STRIP_VERSIONS || r.op == log_op::REVERT_ROW) {
+		return RowsCleaned(r);
+	}
 	if (r.op != log_op::INSERT_ROWS && r.op != log_op::DELETE_ROWS) {
 		return 0;
 	}
@@ -2344,7 +2386,7 @@ private:
 	// The rows' pass: the rows a record of an in-row unit inserts or deletes after its rowset's base, a page's
 	// rows moved to another passed over (IsRowMoveBegin).
 	void CountRows(const LogRecord &r) {
-		if ((r.op != log_op::INSERT_ROWS && r.op != log_op::DELETE_ROWS) || !r.has_allocation_unit) {
+		if (!MayChangeRows(r.op) || !r.has_allocation_unit) {
 			return;
 		}
 		auto u = units_.find(r.allocation_unit);
@@ -2366,7 +2408,7 @@ private:
 	// A record undone: its rows taken back, whether counted after the base or in the count the log set before it (an
 	// open transaction's rows are in the count a checkpoint wrote while it ran).
 	void UncountRows(const HeldRecord &h) {
-		if (allocation_ || (h.op != log_op::INSERT_ROWS && h.op != log_op::DELETE_ROWS)) {
+		if (allocation_ || !MayChangeRows(h.op)) {
 			return;
 		}
 		auto u = units_.find(h.unit);

@@ -1,0 +1,39 @@
+# name: test/sql/backup/mssql_backup_adr_counts.test
+# description: row_count in a log version whose log backup was taken right after the version cleaner of accelerated database recovery: the cleaner's records change the count, no checkpoint having written it
+# group: [mssql]
+#
+# test/backup/gen/adr_counts.sql (the committed sample, SQL Server 2025): 1500 rows a table in every version; compared
+# with RESTORE version by version on 2019, 2022 and 2025 in the oracle lane. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '16GB';
+
+statement ok
+ATTACH 'test/data/backup/adr_counts/an_*.[bt][ar][kn]' AS h (TYPE mssql_backup, history true, recovery true, fuzzy 'error');
+
+# Between the rollback and the cleaner (2) rows of the aborted transaction are on the pages: a columnstore's are counted,
+# another table's count is not known. After the cleaner (3) every table's is right
+query III
+SELECT version, string_agg(table_name || ' ' || coalesce(row_count::VARCHAR, 'NULL'), ', ' ORDER BY table_name), count(*)
+FROM (SELECT 1 AS version, * FROM mssql_backup_tables('h', version := 1)
+      UNION ALL SELECT 2, * FROM mssql_backup_tables('h', version := 2)
+      UNION ALL SELECT 3, * FROM mssql_backup_tables('h', version := 3))
+WHERE type = 'U' GROUP BY version ORDER BY version;
+----
+1	cs 1500, cs_load 1500, del 1500, h 1500, ins 1500, ix 1500, k 1500, k_page 1500, src 1500	9
+2	cs 1500, cs_load 1500, del NULL, h NULL, ins NULL, ix NULL, k NULL, k_page NULL, src 1500	9
+3	cs 1500, cs_load 1500, del 1500, h 1500, ins 1500, ix 1500, k 1500, k_page 1500, src 1500	9
+
+foreach table ins del k k_page ix h cs cs_load
+
+query III
+SELECT count(*), sum(v), count(*) FILTER (s LIKE '%a') FROM h.dbo.{table} AT (VERSION => 3);
+----
+1500	1500	1500
+
+endloop
+
+statement ok
+DETACH h;
