@@ -369,15 +369,18 @@ cases need a word:
 
 Three things about the newer TLS options on Azure:
 
-- **`Encrypt=Strict`** (TDS 8.0) is not yet tested against Azure SQL Database,
-  Managed Instance or Fabric with this extension; it is tested against SQL
-  Server 2025. See [Strict encryption](./index.md#strict-encryption-tds-80).
+- **`Encrypt=Strict`** (TDS 8.0) works with Azure SQL Database: TLS 1.3, on the
+  gateway and on the server it redirects to (tested with Azure AD
+  authentication, December 2026). Managed Instance and Fabric are not yet
+  tested. See [Strict encryption](./index.md#strict-encryption-tds-80).
 - **`ServerCertificate`** pins one certificate for every hop, so it fails
   across the login-time redirect (the redirected host presents another
   certificate). It is for servers connected to directly.
 - **`TlsKeyExchange=pq`** covers the SQL session only. The token request is a
   separate HTTPS connection to Microsoft's endpoint, which agreed on a
-  classical group when measured (December 2026). See
+  classical group when measured (December 2026). Azure SQL Database itself
+  refused a connection with `pq` then: its gateway offered no post-quantum
+  group. See
   [Post-quantum key exchange](./index.md#post-quantum-key-exchange).
 
 ### Token Lifetime and Long-Running Sessions

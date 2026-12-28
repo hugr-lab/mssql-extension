@@ -576,9 +576,9 @@ handshake details on stderr.
 
 Under `Encrypt=Strict` (TDS 8.0) the Kerberos exchange runs inside the TLS
 session, and a login-time redirect is followed with a certificate and a ticket
-for each host. Tested against a server and a test gateway up to the server's
-answer; a Kerberos login the server **accepted** under strict has not been run
-(the test server is not joined to a domain). See
+for each host. Tested against SQL Server 2022 in a domain, from Linux (a `kinit`
+ticket) and, on the server's own machine, from Windows (SSPI); the redirect
+against a test gateway, up to the server's answer. See
 [Strict encryption](./index.md#strict-encryption-tds-80).
 
 ### RC4 deprecation (CVE-2026-20833)

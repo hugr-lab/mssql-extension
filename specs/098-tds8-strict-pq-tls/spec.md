@@ -2,7 +2,8 @@
 
 Status: **built through PR 4, not closed** (2026-12-05). `Encrypt=Strict`, the strict CI lane, the
 `mssql_pool_stats` TLS columns, `TlsKeyExchange` and `ServerCertificate` are built (#726 - #734, § Plan);
-what is left is under § Plan, "Remaining". The choices marked (proposed) were built as proposed; the
+what is left is under § Plan, "Remaining"; FEDAUTH, Kerberos and 2022 on Windows were run on 2026-12-28
+(`measured/E4-live-logins.md`). The choices marked (proposed) were built as proposed; the
 owner's answers are still to be recorded (§ Open questions). Drafted 2026-12-03, revised the same day on roborev's design review (job 2806, posted on #726)
 and its review of the commit (job 2805); § Review record lists what each finding changed. Written on the maintainer's request of the same day ("do we support the
 correct pq algorithms", then "create a spec as plan 98"). Line references were taken at main `c2eb4fc0`.
@@ -86,9 +87,10 @@ and stays TDS 7.4. What a version can reach beyond it:
 |---|---|---|---|
 | 2017 | TLS 1.2 [measured] | never: the server has no TDS 8.0 and answers a ClientHello with silence [measured] | never |
 | 2019 | TLS 1.2 [measured] | never, the same [measured] | never |
-| 2022 | TLS 1.2 [measured] | yes [doc]; on Linux **not reached**: refused with 17821 in five certificate and configuration variants [measured: E2]. Windows [measure] | where TLS 1.3 and a library with ML-KEM meet: Windows Server 2025 [measure: E3]. On Linux unknown: no strict handshake completed there in E2, so its TLS version under strict is not measured. (`mssql-conf` on 2022 rejects `network.tlsprotocols 1.3` [measured], but 2025 reached TLS 1.3 TLS-first with that setting unset, so the setting is not shown to decide it.) |
+| 2022 | TLS 1.2 [measured] | yes [doc]; on Linux **not reached**: refused with 17821 in five certificate and configuration variants [measured: E2]. On Windows yes, a whole login on TLS 1.3 [measured: E4] | where TLS 1.3 and a library with ML-KEM meet: Windows Server 2025 [measure: E3]. On Linux unknown: no strict handshake completed there in E2, so its TLS version under strict is not measured. (`mssql-conf` on 2022 rejects `network.tlsprotocols 1.3` [measured], but 2025 reached TLS 1.3 TLS-first with that setting unset, so the setting is not shown to decide it.) |
 | 2025 | TLS 1.2 [measured] | yes: a whole login measured (E2) and run by the suite (the strict lane). TLS 1.3 when the client offers it, TLS 1.2 when it allows no more [measured] | yes, as soon as the server's TLS library has ML-KEM [measured with OpenSSL 3.5] |
-| Azure SQL Database, Managed Instance, Fabric | [measure: E4] | [doc] yes; [measure: E4] | [measure: E4] |
+| Azure SQL Database | TLS 1.2 [measured: E4] | yes, TLS 1.3, across the redirect too [measured: E4] | no: the gateway closed a handshake that offered only ML-KEM groups [measured: E4] |
+| Managed Instance, Fabric | [measure] | [doc] yes; [measure] | [measure] |
 
 For 2017 and 2019 no client can do more. Traffic to them is protected against a later decryption only
 from outside TDS: a tunnel whose own key exchange is post-quantum (OpenSSH 9.9+, a VPN, a TLS 1.3 proxy),
@@ -125,11 +127,11 @@ Two rules follow for the client:
 
 In scope:
 - **R1:** `Encrypt=Strict`: TDS 8.0, TLS before any TDS byte, for every authentication the extension has
-  (SQL, FEDAUTH, Kerberos / SSPI) and across a routing hop. **Verified so far for SQL authentication
-  against a directly connected server only** (PR 1 as built; the strict lane). FEDAUTH, Kerberos / SSPI and
-  a routing hop go through the same `EstablishSession` and have been run against no server under strict:
-  they are § Plan's "Remaining" items R1-a to R1-c, and the spec is not closed, nor R1 claimed for them,
-  until each is run or R1 is narrowed to exclude it.
+  (SQL, FEDAUTH, Kerberos / SSPI) and across a routing hop. **Each authentication has been run against a
+  server that accepted the login:** SQL authentication (the strict lane), and since 2026-12-28
+  (`measured/E4-live-logins.md`) FEDAUTH on Azure SQL Database, Kerberos from Linux and SSPI from Windows on
+  SQL Server 2022. The login accepted across a hop is FEDAUTH's; Kerberos across one is run up to the
+  server's answer. See § Plan's "Remaining", R1-a to R1-c.
 - **R2:** what a connection negotiated is visible without `MSSQL_DEBUG`: version, cipher suite and key
   exchange group.
 - **R3:** a policy option that refuses a connection whose key exchange is not post-quantum.
@@ -205,9 +207,9 @@ E1 shows that strict alone buys no post-quantum key exchange on today's servers.
    when offered, completes the handshake when no ALPN is offered and refuses another protocol
    [measured]. The extension always offers it. A server that selects another protocol is refused, by
    name, unconditionally. A server that completes the handshake and selects none: [measure: E4] and
-   [spec: the MS-TDS section to be cited in PR 1]. ALPN is measured on 2025 only (E1, E2: selected when
-   offered); 2022 on Linux completed no strict handshake and Azure's gateways are E4, so the rule is not
-   fixed here. If MS-TDS requires the server to
+   [spec: the MS-TDS section to be cited in PR 1]. When this was written ALPN was measured on 2025 only
+   (E1, E2: selected when offered); 2022 on Linux completed no strict handshake and Azure's gateways were
+   E4, so the rule is not fixed here. If MS-TDS requires the server to
    select it, a missing selection is refused; if not, it is accepted and logged. PR 1 ships whichever the
    text gives, and E4 is run before PR 1 merges if the Azure lane's credentials allow.
    **As built (PR 1):** a missing selection is accepted and logged, another protocol is refused
@@ -215,6 +217,8 @@ E1 shows that strict alone buys no post-quantum key exchange on today's servers.
    rests on the 2025 measurement alone, the basis review 2806-11 called insufficient. It stays open with
    E4 (§ Plan, Remaining); accepting is the side that does not lock out a server, and it weakens nothing
    the certificate check does not already settle (ALPN names the protocol, not the server).
+   **E4 since run (2026-12-28):** Azure SQL Database and 2022 on Windows select `tds/8.0`; no server that
+   selects none has been met, and the rule stays as built.
    Strict is not TLS 1.3: 2025 takes a strict connection on TLS 1.2 when the client allows no more
    [measured: E2]. The extension's minimum stays 1.2 under strict; only `TlsKeyExchange=pq` raises it (§ D6).
    A server before 2022 answers nothing [measured]; § What each server version can have.
@@ -301,7 +305,7 @@ Two things follow:
 ### D4. Routing, named instances, FEDAUTH
 
 - **Routing** (spec 068): the routed connection is strict too, verified against the routed host unless
-  `HostNameInCertificate` is set. Azure SQL Database's redirect is the case [measure: E4].
+  `HostNameInCertificate` is set. Azure SQL Database's redirect is the case [measured: E4].
 - **Named instance:** the Browser lookup is UDP and unchanged. The port it returns is dialled strict.
 - **FEDAUTH:** `FEDAUTHREQUIRED` travels in the PRELOGIN as today, now inside TLS.
 - **Kerberos / SSPI:** unchanged; the SSPI tokens ride in LOGIN7 and the 0xED continuation.
@@ -357,7 +361,7 @@ Refused when the connection string is parsed, nothing sent:
 - `pq` without `Encrypt=Strict` **(proposed; built in PR 3)**: every measured server answers TDS 7.4 with TLS 1.2 and
   drops a client that insists on 1.3 (E1), so it could only fail at the handshake, later and less clearly.
   The message says `pq` needs `Encrypt=Strict`. If E4 finds a server that gives TDS 7.4 TLS 1.3, this
-  becomes a handshake failure there.
+  becomes a handshake failure there. (Azure SQL Database gives TLS 1.2: E4, 2026-12-28.)
 
 `TlsMinVersion` (`go-mssqldb`'s `tlsmin`) is not added as a key: the minimum is 1.2, and `pq` is the only
 reason to ask for more.
@@ -406,9 +410,9 @@ login. Microsoft's edge is not uniform; this is a measurement, not a property.
 | Id | Question | State |
 |---|---|---|
 | E1 | What do SQL Server 2022 and 2025 negotiate with the extension today, under TDS 7.4? | [measured] |
-| E2 | Strict against 2022 / 2025: the PRELOGIN ENCRYPTION byte, the LOGINACK's version, ALPN, Force Strict Encryption, and what certificate 2022 on Linux accepts | [measured] on 2025, `measured/E2-strict.md`: PRELOGIN answers `ENCRYPT_NOT_SUP` always; LOGINACK echoes `0x08000000`; ALPN optional; strict also on TLS 1.2; `network.forcestrict` closes TDS 7.4 clients; ODBC 18 strict as control. 2022 on Linux: refused (17821) in five variants, unresolved. 2022 on Windows [measure] |
+| E2 | Strict against 2022 / 2025: the PRELOGIN ENCRYPTION byte, the LOGINACK's version, ALPN, Force Strict Encryption, and what certificate 2022 on Linux accepts | [measured] on 2025, `measured/E2-strict.md`: PRELOGIN answers `ENCRYPT_NOT_SUP` always; LOGINACK echoes `0x08000000`; ALPN optional; strict also on TLS 1.2; `network.forcestrict` closes TDS 7.4 clients; ODBC 18 strict as control. 2022 on Linux: refused (17821) in five variants, unresolved. 2022 on Windows [measured] with a whole login: E4 |
 | E3 | Does a SQL Server agree on `X25519MLKEM768` when its TLS library has it? | Linux with OpenSSL 3.5 [measured]: yes. Windows Server 2025 with the Schannel groups enabled [measure] |
-| E4 | Azure SQL Database and Fabric: TLS version and group under TDS 7.4 and under strict; strict across the redirect | [measure], needs the Azure lane's credentials |
+| E4 | Azure SQL Database and Fabric: TLS version and group under TDS 7.4 and under strict; strict across the redirect | Azure SQL Database [measured], `measured/E4-live-logins.md`: TLS 1.2 under TDS 7.4, TLS 1.3 with `tds/8.0` under strict on the gateway and the redirected server, `secp384r1`, no ML-KEM group. Fabric and Managed Instance [measure] |
 | E5 | `login.microsoftonline.com`: the group agreed with OpenSSL's defaults | [measured] `measured/E5-token-endpoint.md`, with the `openssl` tool 3.5.10, not through the extension's cpp-httplib: TLS 1.3, `secp384r1`; no handshake when only `X25519MLKEM768` is offered |
 | E6 | The cost of a strict login against a TDS 7.4 one (one round trip fewer is expected: no cleartext PRELOGIN exchange before TLS) and of the hybrid group (larger hello, ML-KEM encapsulation) | [measure], before PR 1's default is argued |
 
@@ -424,18 +428,18 @@ login. Microsoft's edge is not uniform; this is a measurement, not a property.
 | 3 | **Done** (§ PR 3 as built). D6: `TlsKeyExchange`, alone, because it is the security-sensitive part. Its in-process rows: a TLS 1.3 server without the groups; a TLS 1.2 server offering only RSA key transport or DHE suites. D7's section on it. |
 | 4 | **Done** (§ PR 4 as built). `ServerCertificate`. |
 | 5 | **Done.** An unrecognised `Encrypt` word is refused (§ D1; open question 7). Breaking. |
-| 6 | E4 and whatever Azure's gateway needs. Not started. |
+| 6 | E4 and whatever Azure's gateway needs. **Azure SQL Database measured (2026-12-28); its gateway needed no change.** |
 
-**Remaining** (nothing below is built or measured; "blocks" = the spec is not closed without it):
+**Remaining** (as of PR 4; an item run since says when; "blocks" = the spec is not closed without it):
 
 | Item | What | Blocks closing |
 |---|---|---|
 | R1-a | A strict login through a routing hop | **Run, 2026-12-07.** In-process (`test_login_routing_hops.cpp`, three scenarios): TLS first on both servers (first byte `0x16` on each), the routed certificate checked against the ROUTED host, a certificate for another name refused before any TDS byte, no fallback to TDS 7.x on the hop. Against servers: the Kerberos stack's gateway and SQL Server 2025, both strict (`test/kerberos/docker-compose.strict.yml`, step 9) |
-| R1-b | One strict FEDAUTH login (Azure lane) | yes, or R1 narrowed; needs the Azure lane's credentials, with E4 |
-| R1-c | One strict Kerberos login on `test/kerberos` | **Run as far as that stack goes, 2026-12-07** (`docker-compose.strict.yml`: SQL Server 2025 with a CA-signed certificate; steps 7-9 of `run-tests.sh`; CI runs it on pushes to `main` and in the release workflow, not on pull requests: `kerberos.yml`, `kerberos-strict-stack`): the session TLS 1.3 first with ALPN `tds/8.0` and the certificate verified, the Kerberos LOGIN7 (fragmented into 512-byte packets) sent inside it and answered by SQL Server's login code, the ticket for the SPN issued; without the CA the handshake refuses and no LOGIN7 is sent. **Not shown: a Kerberos login ACCEPTED under strict.** The stack's server is not domain-joined and answers every Kerberos login with 18452, under TDS 7.4 as well (its steps 4 and 6 have the same limit). That needs a domain-joined server; blocks R1 for "accepted", not for "the same path" |
-| E4 | Azure SQL Database and Fabric under TDS 7.4 and strict, across the redirect; settles the ALPN rule (§ D2) | yes for R1-b; PR 6 |
+| R1-b | One strict FEDAUTH login (Azure lane) | **Run, 2026-12-28** (`measured/E4-live-logins.md`): accepted by Azure SQL Database, TLS 1.3 first on both the gateway and the server it redirects to |
+| R1-c | One strict Kerberos login on `test/kerberos` | **Run as far as that stack goes, 2026-12-07** (`docker-compose.strict.yml`: SQL Server 2025 with a CA-signed certificate; steps 7-9 of `run-tests.sh`; CI runs it on pushes to `main` and in the release workflow, not on pull requests: `kerberos.yml`, `kerberos-strict-stack`): the session TLS 1.3 first with ALPN `tds/8.0` and the certificate verified, the Kerberos LOGIN7 (fragmented into 512-byte packets) sent inside it and answered by SQL Server's login code, the ticket for the SPN issued; without the CA the handshake refuses and no LOGIN7 is sent. The stack's server is not domain-joined and answers every Kerberos login with 18452, under TDS 7.4 as well (its steps 4 and 6 have the same limit). **A login ACCEPTED under strict: run by hand, 2026-12-28** (`measured/E4-live-logins.md`), on a domain's SQL Server 2022, from Linux (GSSAPI) and Windows (SSPI) |
+| E4 | Azure SQL Database and Fabric under TDS 7.4 and strict, across the redirect; settles the ALPN rule (§ D2) | Azure SQL Database **run, 2026-12-28**; it selects `tds/8.0`, so the rule stays as built. Fabric: no |
 | E3, Windows half | Windows Server 2025 with Schannel's ML-KEM groups | no: the Linux half shows the mechanism |
-| Acceptance 1's 2022-on-Windows run | one manual strict ATTACH, recorded under `measured/` | yes (acceptance 1 names it) |
+| Acceptance 1's 2022-on-Windows run | one manual strict ATTACH, recorded under `measured/` | **Run, 2026-12-28:** 16.0.4255.1, `measured/E4-live-logins.md` |
 | E6 | The cost of a strict login and of the hybrid group | no: it informs open question 1 only |
 | R5 | The Azure AD token requests measured and documented: E5 is measured (§ D8); the website's post-quantum section says what `pq` does not cover | done with this revision |
 
@@ -468,7 +472,7 @@ login. Microsoft's edge is not uniform; this is a measurement, not a property.
 - **Not in this PR: the strict lane in CI** (acceptance 6) and acceptance 1's CI half; they are PR 1b,
   below. Not measured: Azure SQL Database, Fabric, Windows,
   Kerberos / SSPI and FEDAUTH logins under strict (the paths call the same `EstablishSession`; only SQL
-  authentication was run against a server).
+  authentication was run against a server). *Measured since but for Fabric: `measured/E4-live-logins.md`.*
 
 ### PR 3 as built: `TlsKeyExchange`
 
@@ -656,6 +660,8 @@ are answered, each below.
    `TdsConnection::TakeLoginWarning`, logged by `ConnectionProvider` once per catalog,
    `MSSQLCatalog::ClaimLoginWarning`). A connection used only by the catalog's own loads (which take pool
    connections directly) and then closed does not report it: the next statement's connection does.
+   *E4, 2026-12-28:* Azure SQL Database and 2022 on Windows acknowledge 8.0; Managed Instance is not
+   measured, so the warning stays.
 10. D4: SNI is always the host dialled. Through a tunnel or to an IP literal an SNI-routing proxy may
     refuse `localhost` or an IP; go-mssqldb sends `HostNameInCertificate`. Send that when it is set
     (review of #728)? This predates the spec and changes TDS 7.4 connections too.
