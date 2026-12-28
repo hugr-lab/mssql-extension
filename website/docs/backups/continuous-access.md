@@ -166,7 +166,8 @@ CALL quack_serve('quack:0.0.0.0:9494', token := '<a long random token>',
 ```sql
 -- a client
 LOAD quack;
-ATTACH 'quack:backups.corp.example:9494' AS remote (TYPE quack, TOKEN '<the token>');
+ATTACH 'quack:backups.corp.example:9494' AS remote
+    (TYPE quack, TOKEN '<the token>', SSL_FINGERPRINT '<SHA-256 of cert.pem>');
 CONNECT remote;
 SELECT count(*) FROM sales.dbo.orders AT (TIMESTAMP => TIMESTAMP '2026-12-28 09:12');
 DISCONNECT;
@@ -174,9 +175,13 @@ DISCONNECT;
 
 Between `CONNECT` and `DISCONNECT` a statement runs on the server as you wrote it, `AT` included. A table named through the
 attached server (`remote.…`) cannot be read `AT` a time. New backups reach every client, since it is the server that looks
-into the folder. The certificate has to be one the
-clients trust, or they name it by `SSL_FINGERPRINT` in their `ATTACH`. The token opens the whole server process, its secrets and its files included: give it to those you would
-give that access. Do not open the port to the internet: inside a network you trust, or behind a reverse proxy, as
+into the folder.
+
+`SSL_FINGERPRINT` lets a client accept a self-signed certificate, that one and no other; without it such a certificate is
+refused. `openssl x509 -in cert.pem -noout -fingerprint -sha256` prints it.
+
+The token opens the whole server process, its secrets and its files included: give it to those you would give that access. Do
+not open the port to the internet: inside a network you trust, or behind a reverse proxy, as
 [quack's documentation](https://duckdb.org/docs/current/core_extensions/quack) advises.
 
 ### duckdb-acl: who sees which rows
