@@ -24,10 +24,11 @@ The kind of table matters as much. On 16 threads, rows of numbers and dates are 
 values stored off row at 4.2, and a clustered columnstore, whose pages are compressed already, at 1.7 GB/s, 30 million rows in
 0.4 s. Runs differ by 15 to 20%.
 
-From object storage the network sets the pace. A compressed backup is about half the size, so it is read faster over a link of
-the same width. A small query costs several requests one after another: with 20 ms each way to the bucket, attaching a full
-takes under a second, and the first query of a table of a million rows about one second. Asked again in the same session, it
-takes 0.1 s, from DuckDB's file cache.
+From object storage the network sets the pace. A compressed backup is about half the size, so most tables are read faster from
+it over the same link; a clustered columnstore, compressed already, is not. A small query costs several requests one after
+another: with 20 ms each way to the bucket, attaching a full takes under a second, and the first query of a table of a million
+rows 0.9 to 1.4 seconds, 1.8 with large values stored off row, 2.9 for a clustered columnstore. Asked again in the same
+session, it takes 0.1 s, a columnstore 0.3, from DuckDB's file cache.
 
 ### Along a chain of log backups
 
