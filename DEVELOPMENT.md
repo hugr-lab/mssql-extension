@@ -479,8 +479,8 @@ touches nothing else.
   touching `web/` or the metrics script, and `workflow_dispatch`. Installs the
   DuckDB CLI, renders the chart with `--svg-only`, and deploys `web/` plus that
   image to GitHub Pages: the interactive DuckDB-Wasm chart at
-  <https://hugr-lab.github.io/mssql-extension/> and the static one at
-  `/download-metrics.svg`, which the README embeds. The CLI download is **pinned
+  <https://hugr-lab.github.io/mssql-extension/metrics/> and the static one at
+  `/download-metrics.svg` (the README embeds the hugr-lab.com copy). The CLI download is **pinned
   by version and sha256** — when bumping, update `DUCKDB_VERSION` and
   `DUCKDB_SHA256` together in the same `env:` block. The workflow holds
   `contents: read`; nothing here can write to the repository.

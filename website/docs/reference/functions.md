@@ -251,7 +251,7 @@ The function loads metadata per-schema to avoid SQL Server tempdb sort spills on
 
 Describe the backup set in a SQL Server backup file, read from the file alone — no SQL Server, no
 ATTACH. Reports what `RESTORE HEADERONLY` / `LABELONLY` / `FILELISTONLY` report. The path is one
-file, a glob or a list: every file (stripe) of one media set. See [Backup Files](../reading/backups.md)
+file, a glob or a list: every file (stripe) of one media set. See [Backup Files](../backups/index.md)
 for what it reads, what it refuses and every column.
 
 **Signature:** `mssql_backup_info(path VARCHAR | VARCHAR[], position := 1, reread := false) -> TABLE(...)`
@@ -265,7 +265,7 @@ SELECT * FROM mssql_backup_info(['/backups/s1.bak', '/backups/s2.bak']);
 ```
 
 `position` is the backup set on the media, RESTORE's `FILE = n`: a file written with `NOINIT` holds several (see
-[Files of several backup sets](../reading/backups.md#files-of-several-backup-sets)); every backup function takes it,
+[Files of several backup sets](../backups/reading.md#files-of-several-backup-sets)); every backup function takes it,
 and `diff_position` beside `diff`. `backup_sets` says how many the files hold (NULL when not known: the file's last block lists none and a set may follow those read); with no `position` given, a file of
 several gives a WARNING. `reread := true` makes a prepared statement read the file again on every
 `EXECUTE`.
@@ -273,7 +273,7 @@ several gives a WARNING. `reread := true` makes a prepared statement read the fi
 ### mssql_backup_tables() / mssql_backup_views()
 
 List every table (`type`: `U` user, `S` system base, `IT` internal), and the views with their definitions,
-of the database in a SQL Server full backup, read from the file alone. See [Backup Files](../reading/backups.md#tables-and-views) for
+of the database in a SQL Server full backup, read from the file alone. See [Backup Files](../backups/reading.md#tables-and-views) for
 every column.
 
 **Signature:** `mssql_backup_tables(path VARCHAR | VARCHAR[]) -> TABLE(...)`,
@@ -287,7 +287,7 @@ SELECT view_name, definition FROM mssql_backup_views('/backups/sales_full.bak');
 ### mssql_backup_schemas()
 
 The schemas of the database in a SQL Server full backup, as `sys.schemas` lists them, with the user
-tables and views in each. See [Backup Files](../reading/backups.md#tables-and-views).
+tables and views in each. See [Backup Files](../backups/reading.md#tables-and-views).
 
 **Signature:** `mssql_backup_schemas(path VARCHAR | VARCHAR[]) -> TABLE(schema_id INTEGER, schema_name VARCHAR, table_count INTEGER, view_count INTEGER)`
 
@@ -299,7 +299,7 @@ SELECT schema_name, table_count FROM mssql_backup_schemas('/backups/sales_full.b
 
 Every column of every table in a SQL Server full backup (those of schema `sys` included), one row each, with its state at a
 glance (`converted`, `stored_bytes`, `not_stored`) and why;
-optionally one schema's or one table's. See [Backup Files](../reading/backups.md#tables-and-views).
+optionally one schema's or one table's. See [Backup Files](../backups/reading.md#tables-and-views).
 
 **Signature:** `mssql_backup_columns(path VARCHAR | VARCHAR[] [, schema VARCHAR [, table VARCHAR]]) -> TABLE(schema_name VARCHAR, table_name VARCHAR, column_id INTEGER, column_name VARCHAR, sql_type VARCHAR, system_type VARCHAR, duckdb_type VARCHAR, state VARCHAR, reason VARCHAR)`
 
@@ -315,7 +315,7 @@ the table's rows by (spec 089 D4) and `row_key_reason` says why a unique index c
 schema's or one table's; `version :=` / `as_of :=` over a history, `recovery := true` for the final catalog's
 (the reliable form: without it the copy's system tables, which a backup taken while indexes were being changed can
 hold stale).
-Attached, the same listing is `bk.indexes()`. See [Backup Files](../reading/backups.md#tables-and-views).
+Attached, the same listing is `bk.indexes()`. See [Backup Files](../backups/reading.md#tables-and-views).
 
 **Signature:** `mssql_backup_indexes(path VARCHAR | VARCHAR[] [, schema VARCHAR [, table VARCHAR]]) -> TABLE(schema_name VARCHAR, table_name VARCHAR, object_id INTEGER, index_id INTEGER, index_name VARCHAR, type VARCHAR, is_unique BOOLEAN, is_primary_key BOOLEAN, is_unique_constraint BOOLEAN, has_filter BOOLEAN, is_disabled BOOLEAN, is_hypothetical BOOLEAN, key_columns STRUCT(column_id INTEGER, name VARCHAR, duckdb_name VARCHAR, is_descending BOOLEAN)[], included_columns STRUCT(column_id INTEGER, name VARCHAR, duckdb_name VARCHAR)[], is_row_key BOOLEAN, row_key_reason VARCHAR)`
 
@@ -329,7 +329,7 @@ A table of schema `sys` of the database in a SQL Server full backup -- a system 
 one -- read as `mssql_backup_scan(path, 'sys', base_table)` reads it, with the same parameters and virtual
 columns. A table of another schema, MS-shipped or not (`cdc.*`), is read with `mssql_backup_scan(path,
 schema, table)`. Attached, the same table is `bk.sys.<table>`. See
-[Backup Files](../reading/backups.md#system-and-internal-tables).
+[Backup Files](../backups/reading.md#system-and-internal-tables).
 
 **Signature:** `mssql_backup_catalog(path VARCHAR | VARCHAR[], base_table VARCHAR) -> TABLE(...)`
 
@@ -343,7 +343,7 @@ SELECT query_sql_text FROM mssql_backup_catalog('/backups/sales_full.bak', 'plan
 A table's rows from a SQL Server full backup (a user table, or one of schema `sys`), with no SQL Server, typed as `TYPE mssql` reads
 them, values stored off row included; virtual columns `_mssql_page`, `_mssql_rid`, `_mssql_page_lsn`
 and `_mssql_lob`. See
-[Backup Files](../reading/backups.md#rows).
+[Backup Files](../backups/reading.md#rows).
 
 **Signature:** `mssql_backup_scan(path VARCHAR | VARCHAR[], schema VARCHAR, table VARCHAR [, max_threads := BIGINT, max_memory := VARCHAR, diff := VARCHAR | VARCHAR[], fuzzy := VARCHAR, geometry_as := VARCHAR, datetime2_7_as := VARCHAR, json_as := VARCHAR]) -> TABLE(...)`
 
@@ -355,7 +355,7 @@ SELECT _mssql_page, _mssql_rid, order_id FROM mssql_backup_scan('/backups/sales_
 ### mssql_backup_apply()
 
 Apply a history of backups to an attached DuckLake, a lake snapshot per backup; one row per version applied. See
-[Backups into DuckLake](../reading/ducklake-import.md).
+[Backups into DuckLake](../backups/ducklake-import.md).
 
 **Signature:** `mssql_backup_apply(source VARCHAR, target VARCHAR [, parent_schema := VARCHAR, step := VARCHAR | INTERVAL, until := VARCHAR | TIMESTAMP, tables := VARCHAR | VARCHAR[], schemas := VARCHAR | VARCHAR[], initial_load := VARCHAR, schema_only := BOOLEAN, unrecoverable := VARCHAR, json_type := VARCHAR, sorting := MAP, partitioning := MAP, modes := MAP, retain := MAP, keep_history := VARCHAR | VARCHAR[], repair := VARCHAR | VARCHAR[], refresh := BOOLEAN, conflict_retries := BIGINT, foreign_writes := VARCHAR, dry_run := BOOLEAN]) -> TABLE(version BIGINT, backup_set_guid UUID, backup_type VARCHAR, backup_finish_date TIMESTAMP, transition VARCHAR, applied_from UUID, versions_skipped BIGINT, snapshot_id BIGINT, tables_changed BIGINT, rows_inserted BIGINT, rows_updated BIGINT, rows_deleted BIGINT, tables_skipped STRUCT(table_name VARCHAR, reason VARCHAR)[], tables_as_read STRUCT(table_name VARCHAR, reason VARCHAR)[], tables_healed VARCHAR[], tables_repaired STRUCT(table_name VARCHAR, rows_added BIGINT, rows_updated BIGINT, rows_deleted BIGINT)[], foreign_snapshots BIGINT[], retries INTEGER, duration INTERVAL)`
 
@@ -367,12 +367,12 @@ FROM mssql_backup_apply('bk', 'lake');
 
 `rows_*` count the changes read from the backups; the rows of a first load, and of a table compared as a whole, are not
 in them. `schema_only := true` makes the lake's tables and loads none: one row, its `transition` `schema_only`, or no row
-when the lake has them all ([more](../reading/ducklake-import.md#setting-up-the-tables-before-the-first-load)).
+when the lake has them all ([more](../backups/ducklake-import.md#setting-up-the-tables-before-the-first-load)).
 `repair := ['dbo.orders']` applies no version and puts tables another writer changed back to the version they hold: one
 row, its `transition` `repair`, or none when nothing differs
-([more](../reading/ducklake-import.md#a-table-another-writer-changed)).
+([more](../backups/ducklake-import.md#a-table-another-writer-changed)).
 `parent_schema := 'crm'` imports into schemas under `lake.crm`
-([more](../reading/ducklake-import.md#several-databases-in-one-lake)).
+([more](../backups/ducklake-import.md#several-databases-in-one-lake)).
 `refresh := false` applies the versions the source has listed already, without a refresh (the source's own check, its
 `cache_ttl`, still takes new backups in when it is due).
 
@@ -417,7 +417,7 @@ An import made under a `parent_schema` is asked for with the same `parent_schema
 ### mssql_backup_compare()
 
 How the tables of a DuckLake import differ from the backup, each at the version it holds. Nothing is written.
-[What each status means](../reading/ducklake-import.md#comparing-the-lake-with-the-backup).
+[What each status means](../backups/ducklake-import.md#comparing-the-lake-with-the-backup).
 
 **Signature:** `mssql_backup_compare(source VARCHAR, lake VARCHAR [, tables := VARCHAR | VARCHAR[], parent_schema := VARCHAR]) -> TABLE`
 
@@ -434,7 +434,7 @@ FROM mssql_backup_compare('bk', 'lake', tables := ['dbo.orders', 'sales.*']);
 
 Delete the backup files `mssql_backup_apply` is done with: those no import of the lake needs to go on. One row per file:
 `path` and `backup_finish_date`, the newest backup's in it.
-[Which files are needed](../reading/ducklake-import.md#deleting-backup-files-the-lake-no-longer-needs).
+[Which files are needed](../backups/ducklake-import.md#deleting-backup-files-the-lake-no-longer-needs).
 
 **Signature:** `mssql_backup_cleanup_old_files(lake VARCHAR, older_than := TIMESTAMPTZ | cleanup_all := BOOLEAN [, dry_run := BOOLEAN, parent_schema := VARCHAR]) -> TABLE(path VARCHAR, backup_finish_date TIMESTAMP)`
 

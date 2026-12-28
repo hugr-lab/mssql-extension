@@ -13,7 +13,24 @@ const sidebars: SidebarsConfig = {
     {
       type: 'category',
       label: 'Reading Data',
-      items: ['reading/catalog', 'reading/queries', 'reading/types', 'reading/backups', 'reading/ducklake-import'],
+      items: ['reading/catalog', 'reading/queries', 'reading/types'],
+    },
+    {
+      type: 'category',
+      label: 'SQL Server Backups',
+      link: {type: 'doc', id: 'backups/index'},
+      items: [
+        'backups/continuous-access',
+        'backups/reading',
+        'backups/history',
+        'backups/consistency',
+        'backups/changes',
+        'backups/ducklake-import',
+        'backups/encryption',
+        'backups/recipes',
+        'backups/performance',
+        'backups/limits',
+      ],
     },
     {
       type: 'category',

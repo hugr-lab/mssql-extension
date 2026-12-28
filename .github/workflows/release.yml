@@ -897,3 +897,18 @@ jobs:
             INSTALL 'path/to/mssql-${{ steps.version.outputs.ext_version }}-<PLATFORM>.duckdb_extension';
             LOAD mssql;
             ```
+
+  # The released version's docs go live: pages.yml makes them from this tag (scripts/ci/docs_versions.sh). Started
+  # here, on main: a release made with GITHUB_TOKEN raises no `release` event, a workflow_dispatch it may raise.
+  docs:
+    name: Publish the released docs
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Start pages.yml on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
