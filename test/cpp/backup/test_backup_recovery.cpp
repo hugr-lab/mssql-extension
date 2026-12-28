@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -766,9 +767,11 @@ static std::string GhostRow(uint32_t v) {
 	return r;
 }
 
-//! The tail recovered over `copies` (page 100 of file 1 and others, by PageKey) with `plan`.
+//! The tail recovered over `copies` (page 100 of file 1 and others, by PageKey) with `plan`. `missing` is told of each
+//! page asked for that has no copy, and may throw.
 static RecoveredState RecoverBuilt(BuiltTail &tail, const std::map<uint64_t, Page> &copies, const RecoveryPlan &plan,
-								   const std::function<void(uint64_t)> &grow = nullptr) {
+								   const std::function<void(uint64_t)> &grow = nullptr,
+								   const std::function<void(uint32_t)> &missing = nullptr) {
 	size_t i = 0;
 	const LogRecordSource next = [&](LogRecord &r) {
 		if (i == tail.records.size()) {
@@ -783,6 +786,9 @@ static RecoveredState RecoverBuilt(BuiltTail &tail, const std::map<uint64_t, Pag
 	const PageFetch fetch = [&](uint16_t file, uint32_t page, Page &out, bool) {
 		auto it = copies.find(RecoveredState::PageKey(file, page));
 		if (it == copies.end()) {
+			if (missing) {
+				missing(page);
+			}
 			return PageState::NotLive;
 		}
 		out = it->second;
@@ -1319,6 +1325,19 @@ static void RecoveryChecks() {
 		const RecoveredState c = RecoverBuilt(changed, copies, clustered_plan);
 		Check(c.unrecoverable.count(UNIT) && c.unrecoverable.at(UNIT).find("no copy") != std::string::npos,
 			  "a page changed by the tail with no copy, still the unit's row page: unrecoverable");
+		// The page is asked for again to word that: a file that fails then (no FormatError) does not take its place
+		// (in either of RecoverBuilt's two runs).
+		size_t asked = 0, thrown = 0;
+		BuiltTail failing = tail_of(false);
+		const RecoveredState f = RecoverBuilt(failing, copies, clustered_plan, nullptr, [&](uint32_t page) {
+			if (page == 101 && ++asked % 2 == 0) {
+				thrown++;
+				throw std::runtime_error("the connection was lost");
+			}
+		});
+		Check(thrown == 2 && f.unrecoverable == c.unrecoverable,
+			  "the same with the file failing as the reason is asked for: the same verdict (" + std::to_string(thrown) +
+				  " thrown)");
 		BuiltTail laid_out = tail_of(true);
 		const RecoveredState l = RecoverBuilt(laid_out, copies, clustered_plan);
 		Check(l.unrecoverable.empty(),
