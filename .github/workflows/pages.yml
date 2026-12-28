@@ -3,16 +3,17 @@ name: Deploy docs + metrics page
 # Publishes to GitHub Pages (https://hugr-lab.github.io/mssql-extension/):
 #   /                       Docusaurus documentation site (website/)
 #   /metrics/               the DuckDB-Wasm interactive download-metrics chart (web/)
-#   /download-metrics.svg   static chart the README embeds — PATH IS STABLE, the
-#                           README hotlinks it; move it and the README image dies
+#   /download-metrics.svg   static chart — PATH IS STABLE: released READMEs
+#                           hotlink it, main's the hugr-lab.com copy of it
 #
 # The docs build from MAIN, and Docusaurus VERSIONING keeps released content
-# authoritative: at each release `docs:version <X.Y.Z>` snapshots the docs
-# into versioned_docs/, which serves at the ROOT as the default; the live
-# docs/ tree publishes as "Next" under /next/ with an unreleased banner. So a
-# main push only ever changes /next/ until the next release snapshot — docs
-# for the coming release stay reachable but never become the default
-# (maintainer decision, 2026-08-06; supersedes the build-from-tag scheme).
+# authoritative: scripts/ci/docs_versions.sh makes each released version from
+# its tag, the newest served at the ROOT as the default; the live docs/ tree
+# publishes as "Next" under /next/ with an unreleased banner. So a main push
+# only ever changes /next/, and a release changes the root: release.yml starts
+# this workflow on main once the release is published (one made with
+# GITHUB_TOKEN raises no `release` event, and the github-pages environment
+# takes a deploy from main alone, not from a tag).
 # The SVG is rendered fresh on every run (weekly schedule) — that part keeps
 # the pre-docs behavior: no commit, no PR, `contents: read` only.
 #
@@ -30,8 +31,6 @@ name: Deploy docs + metrics page
 # as an artifact.
 
 on:
-  release:
-    types: [published]
   schedule:
     - cron: "17 6 * * 1" # Mondays 06:17 UTC (the weekly archive refreshes daily ~04:00Z)
   push:
@@ -40,6 +39,7 @@ on:
       - "web/**"
       - "website/**"
       - "scripts/update_download_metrics.py"
+      - "scripts/ci/docs_versions.sh"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -96,7 +96,7 @@ jobs:
           # --svg-only renders the chart and touches nothing else. Rendered
           # into website/static/ BEFORE the builds, so both copies of the docs
           # carry it: at the build's root (the stable path the README hotlinks,
-          # https://hugr-lab.github.io/mssql-extension/download-metrics.svg)
+          # https://hugr-lab.com/docs/mssql-extension/download-metrics.svg)
           # and on the Overview page. The committed file is only the fallback
           # local and PR builds use; nothing commits the fresh one back.
           python3 scripts/update_download_metrics.py --svg-only website/static/download-metrics.svg
@@ -108,6 +108,13 @@ jobs:
           name: download-metrics-svg
           path: website/static/download-metrics.svg
           retention-days: 1
+
+      # The released versions of the docs, from the release tags (scripts/ci/docs_versions.sh). Files alone, so
+      # one commit a tag is enough.
+      - name: Released docs from the tags
+        run: |
+          git fetch --quiet --depth=1 origin '+refs/tags/v*:refs/tags/v*'
+          scripts/ci/docs_versions.sh
 
       - name: Build the docs site
         env:
@@ -176,6 +183,13 @@ jobs:
         with:
           name: download-metrics-svg
           path: website/static
+
+      # The released versions of the docs, from the release tags (scripts/ci/docs_versions.sh). Files alone, so
+      # one commit a tag is enough.
+      - name: Released docs from the tags
+        run: |
+          git fetch --quiet --depth=1 origin '+refs/tags/v*:refs/tags/v*'
+          scripts/ci/docs_versions.sh
 
       - name: Build for hugr-lab.com
         working-directory: website

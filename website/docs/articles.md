@@ -23,4 +23,4 @@ Deep dives on the extension's design and performance, published on Medium:
 Related resources:
 
 - [DuckDB Community Extensions: mssql](https://duckdb.org/community_extensions/extensions/mssql.html)
-- [Hugr Lab](https://hugr-lab.github.io/) — the data-mesh platform this extension grew out of.
+- [Hugr Lab](https://hugr-lab.com/) — the data-mesh platform this extension grew out of.

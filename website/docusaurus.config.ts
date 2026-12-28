@@ -82,15 +82,17 @@ const config: Config = {
           sidebarPath: './sidebars.ts',
           // Docs ARE the site: /mssql-extension/<page>/
           routeBasePath: '/',
-          // VERSIONING CONTRACT: at each release, run
-          //   npm run docusaurus docs:version <X.Y.Z>
-          // in website/ and commit the snapshot. Docusaurus then serves the
-          // latest RELEASED version at the root (the default) and the live
-          // docs/ tree as "Next" under /next/ with an "unreleased" banner —
-          // so in-progress docs for the coming release are reachable but
-          // never the landing default. Until the first snapshot exists,
-          // current docs serve at the root with no dropdown entry to switch.
-          editUrl: 'https://github.com/hugr-lab/mssql-extension/tree/main/website/',
+          // VERSIONS are made from the release tags by scripts/ci/docs_versions.sh,
+          // which pages.yml and docs-build.yml run before the build; nothing is
+          // committed at a release. The latest RELEASED version serves at the root
+          // (the default) and the live docs/ tree as "Next" under /next/ with an
+          // "unreleased" banner. Without the script a local build serves the
+          // current docs at the root, with no dropdown entry to switch.
+          // The versions made from tags are not in main, so their pages have no edit link.
+          editUrl: ({version, versionDocsDirPath, docPath}) =>
+            ['current', '0.2.4', '0.2.3'].includes(version)
+              ? `https://github.com/hugr-lab/mssql-extension/tree/main/website/${versionDocsDirPath}/${docPath}`
+              : undefined,
           showLastUpdateTime: true,
           versions: noIndexVersions,
         },

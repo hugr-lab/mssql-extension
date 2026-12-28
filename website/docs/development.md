@@ -99,16 +99,13 @@ Run `make help` to see all available targets:
 
 ## Releasing Documentation
 
-The docs site is versioned with Docusaurus. At each extension release, before
-tagging:
+The docs site is versioned with Docusaurus, and a release needs no step of its own: the
+versions are made from the release tags when the site is built, and `release.yml` starts that
+build once the release is published. So a released version's pages are what its tag holds; to
+see the site locally as it is published, make the versions first (`git fetch --tags`, then
+`scripts/ci/docs_versions.sh`).
 
-```bash
-cd website
-npm run docusaurus docs:version <X.Y.Z>   # e.g. 0.2.3
-```
-
-and commit the generated `versioned_docs/` + `versioned_sidebars/` snapshot.
-The released version then serves at the site root (the default), while the
+The released version serves at the site root (the default), while the
 live `website/docs/` tree publishes as **Next** under `/next/` with an
 "unreleased" banner — documentation for the coming release is always
 reachable from the version dropdown, but never the landing default.

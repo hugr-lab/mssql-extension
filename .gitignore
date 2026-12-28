@@ -177,6 +177,14 @@ website/node_modules/
 website/build/
 # The hugr-lab.com (IONOS) copy of the docs: DOCS_TARGET=ionos, pages.yml
 website/build-ionos/
+# The released docs, made from the release tags by scripts/ci/docs_versions.sh; 0.2.3 and 0.2.4 are committed
+website/versions.json
+website/versioned_docs/*
+!website/versioned_docs/version-0.2.3/
+!website/versioned_docs/version-0.2.4/
+website/versioned_sidebars/*
+!website/versioned_sidebars/version-0.2.3-sidebars.json
+!website/versioned_sidebars/version-0.2.4-sidebars.json
 website/.docusaurus/
 
 # Python bytecode (e.g. test/kerberos/gateway helpers imported locally)

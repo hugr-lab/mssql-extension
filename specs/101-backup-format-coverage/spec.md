@@ -8,7 +8,7 @@ refused"; marked there) and spec 090 D12's history. Markers as in 085.
 
 ## Problem
 
-`website/docs/reading/backups.md` ("What is refused") lists the forms of a correct backup that the reader refuses
+`website/docs/backups/limits.md` lists the forms of a correct backup that the reader refuses
 by name. These are not damaged or partial backups. They are forms SQL Server writes in ordinary use:
 
 1. **A file holding several backup sets.** `BACKUP … WITH NOINIT`, the default for a file that exists, appends a
@@ -1813,7 +1813,7 @@ carry (E11, as proposed).
 
 ## References
 
-- website/docs/reading/backups.md, "What is refused".
+- website/docs/backups/limits.md.
 - Spec 085 (MTF, the SSET / SFMB / ESET blocks; `mssql_backup_info`'s `position`).
 - Spec 097 (DQ-41's chain, the resync, `LocateFilemarks`).
 - Spec 090 D11 (*Storage forms*: the striped tail), D12 (the history's log versions).
