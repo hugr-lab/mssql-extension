@@ -17,6 +17,10 @@ thread with DuckDB's log on, not timed: the reads that reached the file system, 
 not change from run to run and tell a regression where times are noise. (Read-ahead that needs more than one thread, the
 log tail's, does not run there: what it fetches too much shows in the times alone.)
 
+--suite scale (not in `all`) reads 7 GB of tables, `speed.sh OUT scale`'s, and says GB/s: the bytes a table has on its
+pages in SQL Server, by --sizes (default ROOT/scale/sizes.csv), over the cold time. Small tables' times are mostly the
+open; these say what a large one takes.
+
 --against FILE compares with an earlier --out: a case that reads 5% (and 1 MB) more, or takes 1.3 times (and 30 ms) longer
 is marked. Exit code 1 for a statement that failed, a timeout or a different answer; a slower case is not an error.
 
@@ -34,7 +38,8 @@ import sys
 parser = argparse.ArgumentParser()
 parser.add_argument("--duckdb", action="append", required=True, help="a DuckDB CLI; twice: the first against the second")
 parser.add_argument("--root", required=True)
-parser.add_argument("--suite", choices=("all", "tables", "chain", "depth"), default="all")
+parser.add_argument("--suite", choices=("all", "tables", "chain", "depth", "scale"), default="all")
+parser.add_argument("--sizes", help="scale: a table's name, rows and bytes a line (speed.sh's sizes.csv)")
 parser.add_argument("--only", default="", help="a regular expression: the cases whose name it finds")
 parser.add_argument("--repeats", type=int, default=3)
 parser.add_argument("--threads", type=int, default=0, help="DuckDB's threads (default: its own)")
@@ -147,7 +152,22 @@ for directory, last in (("logs01", 2), ("logs04", 5), ("logs16", 17), ("logs64",
     case("depth", f"every step in turn t_hot {directory}",
          ";\n".join(changed(v, v + 1) + ";\n" + changes("t_hot", v, v + 1) for v in range(1, last)), h, once=True)
 
-cases = [c for c in cases if args.suite in ("all", c[0]) and re.search(args.only, c[1])]
+# (name of a case: its rows, its bytes on SQL Server's pages)
+sizes = {}
+if args.suite == "scale":
+    lines = [line.strip().split(",") for line in open(args.sizes or f"{root}/scale/sizes.csv") if line.strip()]
+    tables = {name: (int(rows), int(size)) for name, rows, size in lines}
+    for form in ("xpress", "zstd", "none"):
+        path = q(f"{root}/scale/{form}.bak")
+        case("scale", f"attach, {form}", f"ATTACH {path} AS bk (TYPE mssql_backup)")
+        for table in tables:
+            case("scale", f"{table}, {form}", every_column(scan(path, table)))
+            sizes[f"{table}, {form}"] = tables[table]
+        case("scale", f"every table, {form}", ";\n".join(every_column(scan(path, t)) for t in tables))
+        sizes[f"every table, {form}"] = tuple(sum(t[i] for t in tables.values()) for i in (0, 1))
+
+cases = [c for c in cases if args.suite == c[0] or (args.suite == "all" and c[0] != "scale")]
+cases = [c for c in cases if re.search(args.only, c[1])]
 if not cases:
     sys.exit("no such case")
 
@@ -256,6 +276,8 @@ for number, (suite, name, setup, statement, once) in enumerate(cases):
         e = {"cold": statistics.median(cold) if cold else None, "warm": statistics.median(warm) if warm else None,
              "cold_min": min(cold, default=None), "cold_max": max(cold, default=None),
              "warm_min": min(warm, default=None), "warm_max": max(warm, default=None)}
+        if name in sizes:
+            e["rows"], e["data"] = sizes[name]
         if not args.no_reads and cold:
             counted, err = reads(b, setup, statement)
             if err:
@@ -276,6 +298,9 @@ for number, (suite, name, setup, statement, once) in enumerate(cases):
     if not args.no_reads:
         line += "".join(f"{cell(e.get('http'), '{}'):>7}{cell(e.get('reads'), '{}'):>7}"
                         f"{cell(e['bytes'] / 1e6 if 'bytes' in e else None, '{:.1f}'):>9}" for e in entry)
+    if name in sizes:
+        line += "".join(f"{e['data'] / 1e9 / e['cold']:>8.2f} GB/s{e['rows'] / 1e6 / e['cold']:>8.1f} M rows/s"
+                        for e in entry if e["cold"])
     print(line + ("   ! " + "; ".join(notes) if notes else ""), flush=True)
     if args.out:  # after every case: a run cut short keeps what it measured
         with open(args.out, "w") as f:

@@ -11,7 +11,8 @@ make bench-backup                                     # local files; the backups
 make backup-oracle-build                              # a build with httpfs, which the next needs
 make bench-backup-remote BENCH_DELAYS="20"            # the same over S3, 20 ms each way (0, 20 or 100, or several)
 
-make bench-backup BENCH_ARGS="--suite depth"          # tables | chain | depth
+make bench-backup BENCH_ARGS="--suite depth"          # tables | chain | depth | scale
+make bench-backup BENCH_ARGS="--suite scale --threads 8"          # GB/s: 7 GB of tables, 15.5 GB of backups made the first time
 make bench-backup BENCH_ARGS="--only 'attach' --repeats 5"
 make bench-backup BENCH_ARGS="--duckdb /tmp/duckdb-main"          # that build against this one, run in turn
 make bench-backup BENCH_ARGS="--against ~/.cache/mssql-backup-speed/local_20261226_160000.json"   # against an earlier run
@@ -25,6 +26,7 @@ In `BENCH_ARGS` a `$` is written `$$` (make).
 | `tables` | `mssql_backup_info`, ATTACH, the listing (nine tables; 3,000 tables; In-Memory); a million rows in a heap, a clustered table, ROW, PAGE, partitioned, columnstore, columnstore archive: every column and one; values off row; memory-optimized; no compression and ZSTD beside MS_XPRESS |
 | `chain` | a full, two busy steps, a one-row step, a differential between: a table under recovery, with the differential, at a version; the changed tables and a table's changes of a step |
 | `depth` | a full with 1, 4, 16 and 64 log backups, and the 64 with a differential after every 16th: ATTACH, the last version of a table changed never / once / at every step / a columnstore, the last step's changes, all steps' at once, and each step in turn, as an applier goes |
+| `scale` | GB/s and rows a second: 7 GB in five tables (numbers, strings, a heap, a columnstore, values off row), each and all, with no compression, MS_XPRESS and ZSTD. Not in a run of all suites |
 
 `speed.sh` makes the backups (`speed.sql`, `speed_depth.sql`), `speed_bench.py` measures, `speed_remote.sh` puts
 `latency_lab.sh` around it. What a run says:
@@ -35,6 +37,10 @@ In `BENCH_ARGS` a `$` is written `$$` (make).
   another machine or a busy one, compare these, not the times. A time marked slower wants a second run; more bytes do not.
 - A history's ATTACH is not in the time of what reads it: add `attach ...`.
 - The lab delays, and does not limit how much a link carries: over a slow one add the MB divided by its speed.
+  Its S3 server carried some 0.3 GB/s itself (2026-12-28): `scale` without
+  compression says that at 0 and 20 ms, not the reader's speed.
+- **`GB/s`** (`scale`) is a table's pages in SQL Server over the cold time. From the system's memory, it is the reader's own
+  speed: a slower disk or link sets the pace instead.
 - Every answer is compared, the warm one with the cold one and the two builds' with each other; one that differs fails the
   run. The first `--duckdb` is the older build, and what is marked is the second's.
 - Read-ahead that needs more than one thread (the log tail's) does not run while reads are counted.
@@ -42,7 +48,7 @@ In `BENCH_ARGS` a `$` is written `$$` (make).
   tables no statement of the step changed, and the reader takes those for touched.
 
 The full local run takes about 6 minutes, most of it `depth`'s steps in turn; `--suite tables` about one.
-The last results: [2026-12-26](../../../specs/097-backup-targeted-reads/measured/2026-12-26-speed.md).
+The last results: [2026-12-28](../../../specs/097-backup-targeted-reads/measured/2026-12-28-speed.md).
 
 ## The others
 
