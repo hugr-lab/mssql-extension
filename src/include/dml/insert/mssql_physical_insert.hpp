@@ -160,6 +160,8 @@ public:
 	//! Spec 099 D7: the bulk load's writers held within memory_limit (AccountBulkLoadMemory, on the client thread).
 	BufferManager *buffers = nullptr;
 	idx_t write_budget = 0;
+	//! mssql_query_timeout, in seconds: the writers' wait for the server.
+	int query_timeout_seconds = 0;
 
 	// Has data been returned (for source)
 	bool returned;

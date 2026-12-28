@@ -239,6 +239,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A bulk load waits for the server as long as `mssql_query_timeout` says.** COPY, CTAS, a large INSERT and the staging of an
+  UPDATE / DELETE / MERGE gave up 30 s after a batch was sent, whatever the setting, with no reason given ("MSSQL: Failed to
+  receive BCP response: "). They now wait for `mssql_query_timeout` (0: no limit), stop on Ctrl-C, and the error names the
+  setting and says whether the server confirmed that it cancelled the batch. A COPY held up by another session's lock can be
+  given more time.
 - **A query timeout is called one over an encrypted connection too.** A scan that waited past `mssql_query_timeout` under TLS
   (the default) failed with "Connection closed while waiting for COLMETADATA", or "Connection closed unexpectedly" once it had
   its columns; it now says "MSSQL query timed out after N seconds", as it did with `Encrypt=false`.

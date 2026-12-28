@@ -9,7 +9,8 @@
 // Its callers:
 // - every INSERT, UPDATE and DELETE batch of the row-by-row paths;
 // - an INSERT ... OUTPUT batch;
-// - a pushed DML (`mssql_dml`).
+// - a pushed DML (`mssql_dml`);
+// - a bulk load's INSERT BULK (BulkLoadSession::OpenStream).
 // The staged path's #stage / JOIN statements, IDENTITY_INSERT, and a
 // transaction's BEGIN / COMMIT still go through MSSQLSimpleQuery.
 //
@@ -84,6 +85,11 @@ struct DmlBatchOptions {
 	//! wait goes in 1 s slices that ask ClientContext::IsInterrupted, and a
 	//! dead peer ends it through the socket's TCP keepalive.
 	bool no_deadline = false;
+	//! A deadline of its own in seconds, in place of mssql_query_timeout; 0 = the setting's.
+	int timeout_seconds = 0;
+	//! mssql_test_fail_parse_after_tokens applies. Not to a bulk load's INSERT BULK: the lever tells the statement path
+	//! from the bulk one (insert_bcp_paths.test).
+	bool test_lever = true;
 	//! INSERT ... OUTPUT: called for each COLMETADATA token, i.e. at the start
 	//! of each result set (a trigger can send its own before the OUTPUT rows),
 	//! and then for each ROW token with the columns of the COLMETADATA before

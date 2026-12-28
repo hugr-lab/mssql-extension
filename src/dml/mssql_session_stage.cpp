@@ -72,6 +72,10 @@ void MSSQLSessionStage::Write(ClientContext &context, DataChunk &fill) {
 		session_.Write(fill);
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
+		if (error.Type() == ExceptionType::INTERRUPT) {
+			Fail(context);
+			throw;
+		}
 		FailAndThrow(context, StringUtil::Format("%s: filling the stage failed after %llu rows: %s", label_,
 												 (unsigned long long)rows_staged_, error.RawMessage()));
 	}
@@ -83,6 +87,10 @@ void MSSQLSessionStage::CloseFill(ClientContext &context) {
 		session_.CloseStream();
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
+		if (error.Type() == ExceptionType::INTERRUPT) {
+			Fail(context);
+			throw;
+		}
 		FailAndThrow(context, label_ + ": filling the stage failed: " + error.RawMessage());
 	}
 	session_.Release();

@@ -7,13 +7,14 @@
 
 #include "codec/staging/column_staging.hpp"
 #include "connection/mssql_connection_provider.hpp"
+#include "connection/mssql_settings.hpp"
 #include "copy/bcp_config.hpp"
+#include "dml/mssql_dml_execute.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "mssql_reserved_bytes.hpp"
-#include "query/mssql_simple_query.hpp"
 
 // House debug pattern: a static level read from MSSQL_DEBUG.
 static int GetBulkLoadDebugLevel() {
@@ -116,6 +117,9 @@ BulkLoadSession::~BulkLoadSession() noexcept {
 	ReleaseBcpConnectionOnError(connection_, pool_handle_, transaction_pinned_, reset_on_release_);
 }
 
+//! The longest an extra writer waits for its INSERT BULK.
+static constexpr int CLAIM_WAIT_SECONDS = 30;
+
 BulkLoadSession::Claim BulkLoadSession::TryStart(const BulkLoadSessionParams &params, std::atomic<idx_t> &slots_used,
 												 idx_t max_writers, const std::atomic<idx_t> &rows_sunk) {
 	if (max_writers <= 1) {
@@ -162,6 +166,28 @@ BulkLoadSession::Claim BulkLoadSession::TryStart(const BulkLoadSessionParams &pa
 	}
 
 	std::shared_ptr<tds::TdsConnection> conn;
+	auto give_back = [&]() {
+		// Adopted already (the throw came from OpenStream): the session owns the
+		// connection, and an own transaction may be open on it -- Abandon rolls
+		// that back and clears the descriptor before the connection goes back,
+		// so the pool never holds a connection mid-transaction that a later
+		// destructor would then send ROLLBACK to (spec 062 self-review). Not yet
+		// adopted (Acquire failed or returned a non-Idle connection): the local
+		// handle is all there is.
+		if (connection_) {
+			Abandon();
+		} else if (conn) {
+			try {
+				params.pool->Release(conn);
+			} catch (...) {
+				// Nothing left to do — the handle is dropped either way.
+			}
+		}
+		writer_.reset();
+		stream_open_ = false;
+		connection_.reset();
+		slots_used.fetch_sub(1);
+	};
 	try {
 		// Never wait (review of #382): an extra writer is optional, so it takes
 		// an idle connection, or a new one while the pool is below its limit,
@@ -189,42 +215,32 @@ BulkLoadSession::Claim BulkLoadSession::TryStart(const BulkLoadSessionParams &pa
 		Adopt(conn, params, /*transaction_pinned=*/false);
 		// A parallel writer opens its stream at once: it exists to carry rows and
 		// has a chunk in hand, and a failure to open is what makes the claim fall
-		// back rather than surface later as a write error.
-		OpenStream();
+		// back rather than surface later as a write error. It is optional, so it does
+		// not wait as long as the setting may say (0: for ever): the lock it waits
+		// for can be the shared writer's, whose open batch ends only once this
+		// thread is done.
+		OpenStream(params.query_timeout_seconds > 0 ? MinValue(params.query_timeout_seconds, CLAIM_WAIT_SECONDS)
+													: CLAIM_WAIT_SECONDS);
 		return Claim::Started;
+	} catch (InterruptException &) {
+		// The query is over: there is nothing to fall back to.
+		give_back();
+		throw;
 	} catch (std::exception &) {
 		// Falling back is the whole contract: put the connection back and let the
 		// thread share the global writer. This is TERMINAL for the load — the
 		// server refused a bulk load, or handed a connection that was not Idle,
 		// and neither clears on a later chunk — so the caller stops asking. A pool
 		// with nothing free is not this case: that returns Busy above.
-		//
-		// Adopted already (the throw came from OpenStream): the session owns the
-		// connection, and an own transaction may be open on it -- Abandon rolls
-		// that back and clears the descriptor before the connection goes back,
-		// so the pool never holds a connection mid-transaction that a later
-		// destructor would then send ROLLBACK to (spec 062 self-review). Not yet
-		// adopted (Acquire failed or returned a non-Idle connection): the local
-		// handle is all there is.
-		if (connection_) {
-			Abandon();
-		} else if (conn) {
-			try {
-				params.pool->Release(conn);
-			} catch (...) {
-				// Nothing left to do — the handle is dropped either way.
-			}
-		}
-		writer_.reset();
-		stream_open_ = false;
-		connection_.reset();
-		slots_used.fetch_sub(1);
+		give_back();
 		return Claim::Unavailable;
 	}
 }
 
 void AccountBulkLoadMemory(BulkLoadSessionParams &params, ClientContext &context, bool say) {
 	params.buffers = &BufferManager::GetBufferManager(context);
+	params.context = &context;
+	params.query_timeout_seconds = LoadQueryTimeout(context);
 	params.write_budget = InFlightShare(OperatorBudget(context), context.db->NumberOfThreads(),
 										codec::staging::STAGING_CHUNK_PAYLOAD_BUDGET_BYTES, 256 * 1024);
 	if (say) {
@@ -235,6 +251,7 @@ void AccountBulkLoadMemory(BulkLoadSessionParams &params, ClientContext &context
 void BulkLoadSession::Adopt(std::shared_ptr<tds::TdsConnection> connection, const BulkLoadSessionParams &params,
 							bool transaction_pinned) {
 	pool_handle_ = params.pool_handle;
+	context_ = params.context;
 	insert_bulk_sql_ = *params.insert_bulk_sql;
 	flush_rows_ = params.flush_rows;
 	collect_timings_ = params.collect_timings;
@@ -250,15 +267,26 @@ void BulkLoadSession::Adopt(std::shared_ptr<tds::TdsConnection> connection, cons
 	}
 	writer_ = make_uniq<BCPWriter>(*connection_, *params.target, *params.columns,
 								   params.column_mapping ? *params.column_mapping : vector<int32_t>(), *params.buffers,
-								   params.write_budget);
+								   params.write_budget, *params.context, params.query_timeout_seconds);
 	stream_open_ = false;
 	rows_in_batch_ = 0;
 	batches_flushed_ = 0;
 }
 
-void BulkLoadSession::OpenStream() {
-	auto result = MSSQLSimpleQuery::Execute(*connection_, insert_bulk_sql_);
-	if (!result.success) {
+void BulkLoadSession::OpenStream(int timeout_seconds) {
+	if (connection_->GetState() != tds::ConnectionState::Idle) {
+		// ExecuteDmlBatch would drop what another reader of the connection has not read yet.
+		throw IOException("INSERT BULK failed: the connection is busy");
+	}
+	DmlBatchOptions options;
+	options.label = "INSERT BULK";
+	options.timeout_seconds = timeout_seconds;
+	options.test_lever = false;
+	auto result = ExecuteDmlBatch(*context_, *connection_, insert_bulk_sql_, options);
+	if (result.status == DmlBatchResponse::Status::INTERRUPTED) {
+		throw InterruptException();
+	}
+	if (!result.Succeeded()) {
 		throw IOException("INSERT BULK failed: %s", result.error_message);
 	}
 	if (!connection_->TransitionState(tds::ConnectionState::Idle, tds::ConnectionState::Executing,
