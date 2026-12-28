@@ -397,11 +397,15 @@ jobs:
     # past 90 on 2026-12-27, on main too. One DuckDB for a whole compare_rows.py (#961) took it to 40; the longest are the
     # logs now, 42-50 minutes.
     timeout-minutes: 90
+    # Ten of the twenty at a time: all of them took nearly every runner the organization has, and other pull requests' jobs
+    # waited (2026-12-28). `part` comes first, the longest parts first, as the matrix starts in its order: by the times of
+    # three runs that day some 58 minutes against 50 with a runner for each, and 76 with reads first, version by version.
     strategy:
       fail-fast: false
+      max-parallel: 10
       matrix:
+        part: [log, chain, reads, lake, rows]
         version: ${{ fromJSON(needs.key.outputs.versions) }}
-        part: [reads, rows, log, chain, lake]
     steps:
       - uses: actions/checkout@v7
         with:

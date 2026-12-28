@@ -603,6 +603,8 @@ for fixture in ${FIXTURES}; do
 		docker exec -u 0 "${CONTAINER}" sh -c 'chmod 644 /tmp/gen/sample_*'
 	fi
 	echo ">> running ${fixture}.sql"
+	# The fixture's own script, run here for every fixture: its branch below runs what comes after it, and this script again
+	# only as a retry.
 	case "${fixture}" in
 	adr_forget | adr_counts) run_sql_before_cleaner "${fixture}.sql" ;;
 	*) run_sql "${fixture}.sql" ;;
@@ -768,7 +770,6 @@ for fixture in ${FIXTURES}; do
 			docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/chain_'"$1"'.log 2>&1' sh \
 				"${SQLCMD[@]}" -S localhost -U sa -b -i "/tmp/gen/chain_$1.sql"
 		}
-		run_sql chain.sql || chain_failed "its tables"
 		chain_background t0
 		for point in c00 c01; do
 			run_sql "chain_${point}.sql" || chain_failed "${point}"
@@ -815,7 +816,6 @@ for fixture in ${FIXTURES}; do
 		chains+=("versioned_chain|vc_full,vc_log1,vc_log2,vc_log3,vc_log4,vc_log5,vc_log6")
 		;;
 	iam_moves)
-		run_sql iam_moves.sql
 		sets+=("im_full|im_full.bak")
 		for i in 1 2 3 4; do sets+=("im_log${i}|im_log${i}.trn"); done
 		chains+=("iam_moves|im_full,im_log1,im_log2,im_log3,im_log4")
@@ -829,7 +829,6 @@ for fixture in ${FIXTURES}; do
 			docker exec "${CONTAINER}" cat /tmp/chain_open_ddl_t.log >&2 || true
 			exit 1
 		}
-		run_sql chain_open_ddl.sql || cod_failed "its tables and full"
 		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/chain_open_ddl_t.log 2>&1' sh \
 			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/chain_open_ddl_t.sql
 		run_sql chain_open_ddl_l1.sql || cod_failed "cod_log1"
@@ -840,7 +839,6 @@ for fixture in ${FIXTURES}; do
 	chain_tombstones)
 		# Spec 090 (row counts): a columnstore's merged rowgroups, their tombstones and what the delete bitmap keeps of them
 		# (chain_tombstones.sql; committed under test/data/backup/chain_tombstones; run by default).
-		run_sql chain_tombstones.sql
 		sets+=("ct_full|ct_full.bak" "ct_log1|ct_log1.trn" "ct_log2|ct_log2.trn" "ct_diff|ct_diff.bak")
 		chains+=("chain_tombstones|ct_full,ct_log1,ct_log2,ct_diff")
 		;;
@@ -853,7 +851,6 @@ for fixture in ${FIXTURES}; do
 			docker exec "${CONTAINER}" cat /tmp/chain_savepoint_t.log >&2 || true
 			exit 1
 		}
-		run_sql chain_savepoint.sql || csp_failed "its tables and full"
 		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/chain_savepoint_t.log 2>&1' sh \
 			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/chain_savepoint_t.sql
 		run_sql chain_savepoint_l1.sql || csp_failed "csp_log1"
@@ -869,7 +866,6 @@ for fixture in ${FIXTURES}; do
 			docker exec "${CONTAINER}" cat /tmp/bulk_rows_t.log >&2 || true
 			exit 1
 		}
-		run_sql bulk_rows.sql || br_failed "its tables and full"
 		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/bulk_rows_t.log 2>&1' sh \
 			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/bulk_rows_t.sql
 		run_sql bulk_rows_l1.sql || br_failed "br_log1"
@@ -2075,7 +2071,6 @@ for fixture in ${FIXTURES}; do
 			docker exec "${CONTAINER}" cat /tmp/chain_fulls_t.log >&2 || true
 			exit 1
 		}
-		run_sql chain_fulls.sql || cf_failed "its tables, cf_full1 to cf_log2"
 		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/chain_fulls_t.log 2>&1' sh \
 			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/chain_fulls_t.sql
 		run_sql chain_fulls_f2.sql || cf_failed "cf_full2 to cf_log4"
@@ -2191,7 +2186,6 @@ for fixture in ${FIXTURES}; do
 	init_over)
 		# Backups WITH INIT over files that are there: the BackupSize recorded leaves the media's header out
 		# (init_over.sql; committed under test/data/backup/init_over; run by default).
-		run_sql init_over.sql
 		sets+=("init_over_full|init_over_full.bak" "init_over_diff|init_over_diff.bak"
 			"init_over_log|init_over_log_1.trn,init_over_log_2.trn")
 		overlays+=("init_over_over|init_over_full|init_over_diff")
@@ -2199,14 +2193,12 @@ for fixture in ${FIXTURES}; do
 	diff_base)
 		# A differential over the files' own backup, not the last full (diff_base.sql; committed under
 		# test/data/backup/diff_base; run by default). No overlay: RESTORE refuses it over that full.
-		run_sql diff_base.sql
 		sets+=("diff_base_full|diff_base_full.bak" "diff_base_files|diff_base_files.bak"
 			"diff_base_diff|diff_base_diff.bak" "diff_base_log|diff_base_log.trn")
 		;;
 	stripe_trunc)
 		# Review of #823 (roborev job 3047): a TRUNCATE whose reload took back its page, read from a log backup striped
 		# over two files (stripe_trunc.sql; committed under test/data/backup/stripe_trunc; run by default).
-		run_sql stripe_trunc.sql
 		sets+=("stripe_trunc_full|stripe_trunc_full.bak" "stripe_trunc_log|stripe_trunc_log_1.trn,stripe_trunc_log_2.trn"
 			"stripe_trunc_diff|stripe_trunc_diff.bak")
 		;;
