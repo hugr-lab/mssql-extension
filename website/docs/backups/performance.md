@@ -8,6 +8,42 @@ sidebar_position: 10
 
 What is read from the file and when, and the settings that change it.
 
+## How fast a table is read
+
+A table of 100 GB in an `MS_XPRESS` backup takes about 35 seconds to scan on 16 threads, when the disk or the network can
+deliver the file that fast. Measured on an Apple M4 Max with files in the operating system's memory, five tables of
+7.3 GB together, every column read. GB are the table's pages in SQL Server, not the size of the backup file:
+
+| GB/s, by threads | 1 | 4 | 8 | 16 |
+|---|---|---|---|---|
+| No compression | 0.9 | 3.4 | 6.4 | 8.4 |
+| `MS_XPRESS` | 0.3 | 1.1 | 2.0 | 2.9 |
+| `ZSTD` | 0.6 | 2.1 | 3.9 | 5.3 |
+
+The kind of table matters as much. On 16 threads, rows of numbers and dates are read at 2.7 GB/s from `MS_XPRESS`, large
+values stored off row at 4.2, and a clustered columnstore, whose pages are compressed already, at 1.7 GB/s, 30 million rows in
+0.4 s. Runs differ by 15 to 20%.
+
+From object storage the network sets the pace. A compressed backup is about half the size, so it is read faster over a link of
+the same width. A small query costs several requests one after another: with 20 ms each way to the bucket, attaching a full
+takes under a second, and the first query of a table of a million rows about one second. Asked again in the same session, it
+takes 0.1 s, from DuckDB's file cache.
+
+### Along a chain of log backups
+
+A full of 77 MB, then log backups that each change 1% of two tables. Seconds, local files, the attach not counted:
+
+| Log backups after the full | 1 | 4 | 16 | 64 | 64, a differential after every 16 |
+|---|---|---|---|---|---|
+| Attach | 0.03 | 0.06 | 0.18 | 0.65 | 0.15 |
+| The last version of a table that never changed | 0.02 | 0.02 | 0.02 | 0.02 | 0.02 |
+| The last version of a table changed at every step | 0.07 | 0.08 | 0.14 | 0.22 | 0.15 |
+| The last step's row changes | 0.09 | 0.17 | 0.33 | 0.65 | 0.32 |
+| Every step's changes, one step after another | 0.2 | 0.8 | 5 | 39 | 21 |
+
+Reading one state stays cheap however long the chain is. Going through every step grows faster than the chain does, and
+differentials in between shorten it. [How long an import takes](ducklake-import.md#how-long-an-import-takes) follows from it.
+
 ## Finding blocks in a compressed backup
 
 A compressed or encrypted backup (`WITH COMPRESSION`, `WITH ENCRYPTION`, a TDE database's compressed backup) is a
