@@ -10,7 +10,11 @@
 SET NOCOUNT ON;
 SET QUOTED_IDENTIFIER ON;
 GO
-IF DB_ID('bak_adr_forget') IS NOT NULL DROP DATABASE bak_adr_forget;
+IF DB_ID('bak_adr_forget') IS NOT NULL
+BEGIN
+	ALTER DATABASE bak_adr_forget SET SINGLE_USER WITH ROLLBACK IMMEDIATE; -- a missed attempt ended inside it
+	DROP DATABASE bak_adr_forget;
+END
 GO
 CREATE DATABASE bak_adr_forget;
 GO

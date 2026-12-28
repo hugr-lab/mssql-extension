@@ -14,7 +14,11 @@
 SET NOCOUNT ON;
 SET QUOTED_IDENTIFIER ON;
 GO
-IF DB_ID('bak_adr_counts') IS NOT NULL DROP DATABASE bak_adr_counts;
+IF DB_ID('bak_adr_counts') IS NOT NULL
+BEGIN
+	ALTER DATABASE bak_adr_counts SET SINGLE_USER WITH ROLLBACK IMMEDIATE; -- a missed attempt ended inside it
+	DROP DATABASE bak_adr_counts;
+END
 GO
 CREATE DATABASE bak_adr_counts;
 GO

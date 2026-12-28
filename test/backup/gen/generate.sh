@@ -428,6 +428,26 @@ run_sql() {	# $1 = a script of /tmp/gen
 		CS_WINDOW_RECOVERY="${COLUMNSTORE_WINDOW_RECOVERY:-FULL}" WINDOW=row_window WINDOW_COMPRESSION=ROW \
 		-s '|' -W -i "/tmp/gen/$1"
 }
+# A script whose backups the background version cleaner must not come before (accelerated database recovery): it wakes on its
+# own, now and then in the second between the transactions and the last backup that needs them, and the script says so by one
+# of two errors. The script makes its database again, so it is run again; any other error, and a third miss, fail the fixture.
+run_sql_before_cleaner() {	# $1 = a script of /tmp/gen
+	local attempt out status
+	for attempt in 1 2 3; do
+		status=0
+		out="$(run_sql "$1" 2>&1)" || status=$?
+		printf '%s\n' "${out}"
+		[ "${status}" -ne 0 ] || return 0
+		case "${out}" in
+		*"the version cleaner came before"* | *"no aborted transaction is kept"*) ;;
+		*) return "${status}" ;;
+		esac
+		echo ">> $1: the version cleaner came first (attempt ${attempt} of 3)"
+		[ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning::$1: the version cleaner came first on attempt ${attempt}"
+	done
+	echo "ERROR: $1: the version cleaner came first in every one of 3 attempts; generate it again" >&2
+	return 1
+}
 # The server's own catalog of database $1 as set $2's backup holds it (run right after that backup,
 # nothing changed since): $2.tables.txt / .columns.txt / .views.txt / .modules.txt / .indexes.txt, through catalog_golden.sql's
 # :OUT. The path goes in whole, as ONE -v variable: in an :OUT path sqlcmd substitutes no variable
@@ -583,7 +603,10 @@ for fixture in ${FIXTURES}; do
 		docker exec -u 0 "${CONTAINER}" sh -c 'chmod 644 /tmp/gen/sample_*'
 	fi
 	echo ">> running ${fixture}.sql"
-	run_sql "${fixture}.sql"
+	case "${fixture}" in
+	adr_forget | adr_counts) run_sql_before_cleaner "${fixture}.sql" ;;
+	*) run_sql "${fixture}.sql" ;;
+	esac
 	case "${fixture}" in
 	samples)
 		# The sets samples.sql made on this version, in its order. test/backup/compare_info.py's
@@ -1112,13 +1135,11 @@ for fixture in ${FIXTURES}; do
 		;;
 	adr_forget)
 		# Spec 090: a transaction the log after a full names by its LOP_FORGET_XACT alone.
-		run_sql adr_forget.sql
 		sets+=("ff_full|ff_full.bak" "ff_log1|ff_log1.trn" "ff_full2|ff_full2.bak" "ff_log2|ff_log2.trn" "ff_diff|ff_diff.bak")
 		chains+=("adr_forget|ff_full,ff_log1,ff_full2,ff_log2,ff_diff")
 		;;
 	adr_counts)
 		# Spec 090: a table's count as the version cleaner's records change it.
-		run_sql adr_counts.sql
 		sets+=("an_full|an_full.bak" "an_log1|an_log1.trn" "an_log2|an_log2.trn")
 		chains+=("adr_counts|an_full,an_log1,an_log2")
 		;;
