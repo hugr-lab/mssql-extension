@@ -379,8 +379,8 @@ Three things about the newer TLS options on Azure:
 - **`TlsKeyExchange=pq`** covers the SQL session only. The token request is a
   separate HTTPS connection to Microsoft's endpoint, which agreed on a
   classical group when measured (December 2026). Azure SQL Database itself
-  refused a connection with `pq` then: its gateway offered no post-quantum
-  group. See
+  refused a connection with `pq` then: its gateway accepted none of the
+  post-quantum groups. See
   [Post-quantum key exchange](./index.md#post-quantum-key-exchange).
 
 ### Token Lifetime and Long-Running Sessions
