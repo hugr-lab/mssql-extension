@@ -1,0 +1,93 @@
+# name: test/sql/backup/mssql_backup_blocksize_512.test
+# description: Backups in 512-byte blocks, which a server writes by itself on a disk of 512-byte sectors (spec 101 E17):
+#              the media label takes two blocks, and the head's filemark stands two, three (TDE) or four (encrypted, stored)
+#              blocks in. test/data/backup/blocksize_512 (blocksize_512.sql, SQL Server 2025, no BLOCKSIZE given): a
+#              compressed full, a plain and an encrypted differential over it, two plain log backups in one file, a TDE
+#              database's compressed full. BackupSize is HEADERONLY's (make test-backup-golden compares every field). No
+#              SQL Server.
+# group: [sql]
+
+require mssql
+
+query IIIII
+SELECT backup_type, compressed, encrypted, backup_size, position FROM mssql_backup_info('test/data/backup/blocksize_512/s512_full_x.bak');
+----
+full	true	false	4340736	1
+
+query IIIII
+SELECT backup_type, compressed, encrypted, backup_size, position FROM mssql_backup_info('test/data/backup/blocksize_512/s512_diff_plain.bak');
+----
+differential	false	false	1522688	1
+
+query IIIII
+SELECT backup_type, compressed, encrypted, backup_size, position FROM mssql_backup_info('test/data/backup/blocksize_512/s512_log.trn', position := 1)
+UNION ALL SELECT backup_type, compressed, encrypted, backup_size, position FROM mssql_backup_info('test/data/backup/blocksize_512/s512_log.trn', position := 2);
+----
+log	false	false	207872	1
+log	false	false	75776	2
+
+query II
+SELECT (SELECT count(*) || '/' || sum(id) FROM mssql_backup_scan('test/data/backup/blocksize_512/s512_full_x.bak', 'dbo', 'heap')),
+	(SELECT count(*) || '/' || sum(id) || '/' || count(*) FILTER (WHERE v = 'k ' || id) FROM mssql_backup_scan('test/data/backup/blocksize_512/s512_full_x.bak', 'dbo', 'keyed'));
+----
+3000/4501500	3000/4501500/3000
+
+# The differential, plain: 200 rows added, every 100th deleted (30 and 2), every 10th changed.
+query II
+SELECT (SELECT count(*) || '/' || sum(id) FROM mssql_backup_scan('test/data/backup/blocksize_512/s512_full_x.bak', 'dbo', 'heap', diff := 'test/data/backup/blocksize_512/s512_diff_plain.bak')),
+	(SELECT count(*) || '/' || count(*) FILTER (WHERE v = 'k ' || id || ' changed') FROM mssql_backup_scan('test/data/backup/blocksize_512/s512_full_x.bak', 'dbo', 'keyed', diff := 'test/data/backup/blocksize_512/s512_diff_plain.bak'));
+----
+3168/24274800	3000/300
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_transactions('test/data/backup/blocksize_512/s512_log.trn', position := 2);
+----
+true
+
+# As a history: the full, the log backups and the plain differential (the pattern leaves out the encrypted one and the
+# TDE database's), recovered.
+statement ok
+ATTACH 'test/data/backup/blocksize_512/s512_[fld]*[xgn].[bt][ar][kn]' AS s512 (TYPE mssql_backup, history true, recovery true);
+
+query I
+SELECT count(*) || '/' || sum(id) FROM s512.dbo.heap;
+----
+3168/24274800
+
+query II
+SELECT (SELECT count(*) FROM s512.dbo.heap AT (VERSION => 1)), (SELECT count(*) FROM s512.dbo.heap AT (VERSION => 2));
+----
+3000	3200
+
+statement ok
+DETACH s512;
+
+# No key: a position past the file's sets is refused by the file's filemarks, in blocks its label, encrypted, cannot name.
+foreach file s512_diff_enc s512_tde_x
+
+statement error
+SELECT position FROM mssql_backup_info('test/data/backup/blocksize_512/{file}.bak', position := 2);
+----
+holds 1 backup set: position 2 is not one of them
+
+endloop
+
+statement ok
+CREATE SECRET s512_enc (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/blocksize_512/sample_enc_cert.cer',
+    PRIVATE_KEY 'test/data/backup/blocksize_512/sample_enc_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/blocksize_512/');
+
+statement ok
+CREATE SECRET s512_tde (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/blocksize_512/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/blocksize_512/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/blocksize_512/');
+
+query I
+SELECT count(*) || '/' || sum(id) FROM mssql_backup_scan('test/data/backup/blocksize_512/s512_full_x.bak', 'dbo', 'heap', diff := 'test/data/backup/blocksize_512/s512_diff_enc.bak');
+----
+3168/24274800
+
+query II
+SELECT count(*) || '/' || sum(id), count(*) FILTER (WHERE v = 'k ' || id) FROM mssql_backup_scan('test/data/backup/blocksize_512/s512_tde_x.bak', 'dbo', 'keyed');
+----
+3000/4501500	3000

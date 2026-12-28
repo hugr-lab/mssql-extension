@@ -5,11 +5,11 @@
 //
 // Spec 085 task 4: the MSSQLBAK container SQL Server writes for a compressed (or encrypted)
 // backup, laid out in the backup's blocks (BLOCKSIZE, ContainerBlockSize: 4 KB on a disk of 4 KB sectors, 64 KB
-// for BACKUP TO URL). A header ("MSSQLBAK", version, flags) in the first block, a plain SFMB in the second, then
-// from the third a chain of blocks back to back -- a 28-byte header (kind, output size in 512-byte units, payload
-// length) and its payload -- whose outputs, concatenated, are the MTF data set (SSET .. MSLS) of
-// an uncompressed backup. After the chain a seek index names the blocks that start a few MTF
-// positions (the end of each data pass, the trailer): spec 085 § Rules (MSSQLBAK), task 4.
+// for BACKUP TO URL). A header ("MSSQLBAK", version, flags) with the media label, a plain SFMB at the first
+// block past them (the second at 4 KB; spec 101 E17 for less), then from the next a chain of blocks back to back -- a
+// 28-byte header (kind, output size in 512-byte units, payload length) and its payload -- whose outputs, concatenated,
+// are the MTF data set (SSET .. MSLS) of an uncompressed backup. After the chain a seek index names the blocks that
+// start a few MTF positions (the end of each data pass, the trailer): spec 085 § Rules (MSSQLBAK), task 4.
 //
 // The chain index keeps a checkpoint every 64 blocks and at most one per 1 MiB of file (D4a); a
 // stream walks the span after a checkpoint as far as it is read, keeping a mark every 256 KiB of
@@ -74,8 +74,8 @@ ContainerHeader ReadContainerHeader(const RandomAccess &file);
 
 //! One block of the chain, as its header describes it (28 bytes; a pad's 24).
 struct ChainBlock {
-	uint8_t kind = 0;		 // 0x21 compressed, 0x23 stored; encrypted (spec 087): 0x31, 0x33; TDE (E4c): 0x61, 0x71;
-							 // 0x20 a pad of no output (spec 101 part 2, E4)
+	uint8_t kind = 0;		 // 0x21 compressed, 0x23 stored; encrypted (spec 087): 0x31, 0x33; TDE (E4c): 0x61, 0x71,
+							 // 0x63, 0x73; 0x20 a pad of no output (spec 101 part 2, E4)
 	uint64_t physical = 0;	 // its header's file offset
 	uint32_t payload = 0;	 // payload bytes after the header, on disk
 	uint32_t plain = 0;		 // the payload's plaintext length (an encrypted block's ciphertext is longer)
@@ -113,7 +113,7 @@ struct BlockChain {
 	uint64_t block_count = 0;
 	uint64_t logical_size = 0;
 	//! Where the chain's first block is: one block after the head's SFMB (ContainerFilemarks; two blocks in, three
-	//! for an encrypted, stored container).
+	//! for an encrypted, stored container, more in blocks under 4 KB: spec 101 E17).
 	uint64_t start = 0;
 	uint64_t end = 0;
 	//! Spec 101 E14: the parts of a chain a filemark's block interrupts (ContainerFilemarks::pieces), in order, the
@@ -132,21 +132,20 @@ struct BlockChain {
 };
 
 //! The backup's block size, the container's layout unit (BLOCKSIZE: 4 KB on a disk of 4 KB sectors, 64 KB for
-//! BACKUP TO URL): the soft filemark block size of its TAPE (ReadContainerTape), × 512. Refused unless a power of 2
-//! from 512 to 65536, as BACKUP takes it.
+//! BACKUP TO URL, 512 bytes on a disk of 512-byte sectors): the soft filemark block size of its TAPE
+//! (ReadContainerTape), × 512. Refused unless a power of 2 from 512 to 65536, as BACKUP takes it.
 uint32_t ContainerBlockSize(const std::vector<uint8_t> &tape);
 
 //! Where a container's plain SFMBs are (MTF's soft filemarks, each a block long): the head's, the chain starting one
 //! block after it, and the tail's, the tail record just before it. Read from the file: its last block is the last
 //! SFMB, whose entries are the byte offsets of the two (measured on every kind -- compressed, encrypted, TDE -- at
-//! 4 to 64 KB; the head one block in, or two for an encrypted, stored container, whose media label is a block
-//! long). `tail` is 0 when the file has no last SFMB naming them (cut short); then the head is the first SFMB at a
-//! block boundary after the header.
-//! Spec 101 D2 (E1): a container of several sets (NOINIT) holds each as a container body of its own -- its chain, seek
-//! index, tail record and tail SFMB, its ESET's block, an SFMB -- and its last SFMB lists every filemark
-//! (LocateMtfSets): set `position`'s `head` is the filemark before it (the previous set's closing SFMB, past the
-//! first), its `tail` the one after its data. `sets` is the file's count of sets, 1 with no list; a position past them,
-//! or past the first with no list, is a FormatError naming the file.
+//! 512 bytes to 64 KB; the head one block in, or two for an encrypted, stored container, whose media label is a block
+//! long; within 3 KB in smaller blocks). `tail` is 0 when the file has no last SFMB naming them (cut short); then the
+//! head is the first SFMB at a block boundary after the header. Spec 101 D2 (E1): a container of several sets (NOINIT)
+//! holds each as a container body of its own -- its chain, seek index, tail record and tail SFMB, its ESET's block, an
+//! SFMB -- and its last SFMB lists every filemark (LocateMtfSets): set `position`'s `head` is the filemark before it
+//! (the previous set's closing SFMB, past the first), its `tail` the one after its data. `sets` is the file's count of
+//! sets, 1 with no list; a position past them, or past the first with no list, is a FormatError naming the file.
 struct ContainerFilemarks {
 	uint32_t block_size = 0;
 	uint64_t head = 0;
@@ -160,12 +159,11 @@ struct ContainerFilemarks {
 	bool unlisted_pieces = false;
 };
 ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size, uint32_t position = 1);
-//! The sets of a container's file (LocateMtfSets, its head filemark one or two blocks in): empty when its last block
-//! lists none.
-//! Spec 101 E14: a TDE database's compressed backup of SQL Server 2016 or 2017 (flag bit 0x10) writes the end of its
-//! file's first set in pieces, a block each, each after a filemark of the kind that ends a set's data everywhere else
-//! (attribute bit 0x40000); the filemark after the last piece, the data's end, and the closing one are without the
-//! bit. The first set is told by those kinds; the sets appended to it are written as any container's.
+//! The sets of a container's file (LocateMtfSets, its head filemark where LocateFilemarks says): empty when its last
+//! block lists none. Spec 101 E14: a TDE database's compressed backup of SQL Server 2016 or 2017 (flag bit 0x10) writes
+//! the end of its file's first set in pieces, a block each, each after a filemark of the kind that ends a set's data
+//! everywhere else (attribute bit 0x40000); the filemark after the last piece, the data's end, and the closing one are
+//! without the bit. The first set is told by those kinds; the sets appended to it are written as any container's.
 std::vector<MtfSetBounds> LocateContainerSets(const RandomAccess &file, uint32_t block_size);
 //! LocateFilemarks from `sets`, the file's LocateContainerSets, located once for every set read of it (oluies's review
 //! of #815, (4)).
@@ -219,8 +217,8 @@ using BlockDecoder =
 std::vector<uint8_t> ReadContainerTape(const RandomAccess &file, const BlockDecoder &decoder,
 									   const ContainerKeys &keys = ContainerKeys(), bool tde = false);
 //! That the file has a backup set `position`, asked with no key: its block size from the clear header of the media
-//! label's block, its sets from the filemarks. LocateFilemarks' FormatError when it has not, or lists none past the
-//! first.
+//! label's block (1 KB of it is of 512-byte or 1 KB blocks: the one the last block fits), its sets from the filemarks.
+//! LocateFilemarks' FormatError when it has not, or lists none past the first.
 void CheckPositionInClear(const RandomAccess &file, bool tde, uint32_t position);
 //! The output of the first block of the chain `marks` place (one block after their head), decrypted with `keys` and
 //! decoded: where the set's data set starts, its SSET first. What a refresh asks of a container's set read before

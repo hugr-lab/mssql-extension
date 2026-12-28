@@ -187,6 +187,13 @@ struct MtfLayout {
 	std::vector<const MtfBlock *> FindAll(const char *type) const;
 };
 
+//! The bytes a media label (the TAPE block) takes in a backup of `block_size` blocks: a block, and two at 512 bytes --
+//! never less than 1 KB (measured 2026-12-27 on 2022: plain and in a container, every form; spec 101). What the media
+//! add to the first set's BackupSize, whichever way the file is laid out.
+constexpr uint32_t MediaLabelBytes(uint32_t block_size) {
+	return block_size < 1024 ? 1024 : block_size;
+}
+
 //! The blocks of `file`, from offset 0 to its end exactly. Every header's checksum is checked;
 //! the first block must be TAPE; any length that leaves the file, a block that does not advance,
 //! or a header that does not validate is a FormatError naming the file and the offset.

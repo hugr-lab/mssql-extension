@@ -20,6 +20,8 @@ static constexpr uint8_t KIND_ENCRYPTED_STORED = 0x33;
 // E4c: a TDE database's compressed backup (the DEK's ciphertext; and the backup's key's too).
 static constexpr uint8_t KIND_TDE_COMPRESSED = 0x61;
 static constexpr uint8_t KIND_TDE_ENCRYPTED_COMPRESSED = 0x71;
+static constexpr uint8_t KIND_TDE_STORED = 0x63;
+static constexpr uint8_t KIND_TDE_ENCRYPTED_STORED = 0x73;
 // A resync takes the fourth of four chained plausible headers: a false start meets the true chain
 // within a header or two, and the fourth was a true block in 3.6 M probes (E13).
 static constexpr int RESYNC_HEADERS = 4;
@@ -155,7 +157,8 @@ bool ContainerPassMedium::Plausible(const uint8_t *bytes, uint64_t base, uint64_
 	const uint8_t kind = h[0];
 	const uint32_t units = h[1];
 	if ((kind != KIND_COMPRESSED && kind != KIND_STORED && kind != KIND_ENCRYPTED_COMPRESSED &&
-		 kind != KIND_ENCRYPTED_STORED && kind != KIND_TDE_COMPRESSED && kind != KIND_TDE_ENCRYPTED_COMPRESSED) ||
+		 kind != KIND_ENCRYPTED_STORED && kind != KIND_TDE_COMPRESSED && kind != KIND_TDE_ENCRYPTED_COMPRESSED &&
+		 kind != KIND_TDE_STORED && kind != KIND_TDE_ENCRYPTED_STORED) ||
 		units == 0 || units > BLOCK_OUTPUT / 512) {
 		return false;
 	}

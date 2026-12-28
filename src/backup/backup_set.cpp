@@ -521,21 +521,21 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 	}
 
 	const auto &msls = Require(file, layout, "MSLS");
-	set.head_filemark = set.position == 1 ? layout.soft_filemark_bytes : 0;
+	set.head_filemark = set.position == 1 ? MediaLabelBytes(layout.soft_filemark_bytes) : 0;
 	if (!layout.has_tape) {
 		// A compressed container's soft filemark is its block size (its media label's, which the caller puts in the
-		// data set's layout: its plain SFMB one block in, the chain at two): BackupSize is the MSLS offset in the
-		// data set plus it, the same rule as a family file's (MSLS - SSET + filemark, SSET at two filemarks). Not the
+		// data set's layout): BackupSize is the MSLS offset in the data set plus the label's bytes, the same rule as a
+		// family file's (MSLS - SSET + the label, the SSET after it and the head filemark). Not the
 		// data set's length: a busy backup's MSLS block is longer than 4 KB (E3 r1: 6 KB).
 		if (layout.soft_filemark_bytes == 0) {
 			throw FormatError("backup file \"" + file.Name() + "\": a container's data set with no block size");
 		}
-		// Spec 101 (E1): the media's head filemark is the first set's alone -- a later set's BackupSize is its MSLS
-		// offset in its own data set, with no filemark added.
+		// Spec 101 (E1): the media's label is the first set's alone -- a later set's BackupSize is its MSLS offset in
+		// its own data set, with nothing added.
 		set.backup_size = msls.offset + set.head_filemark;
 	} else {
-		// MSLS - SSET, and the media's head filemark for the first set (MSLS - SSET + filemark, SSET at two
-		// filemarks: MSLS less the head's). Spec 101 (E1): a later set's from its own SSET, equal to HEADERONLY's.
+		// MSLS - SSET, and the media's label for the first set (the TAPE block, two blocks at BLOCKSIZE = 512: MSLS
+		// less the head filemark). Spec 101 (E1): a later set's from its own SSET, equal to HEADERONLY's.
 		if (msls.offset < sset.offset) {
 			throw FormatError("backup file \"" + file.Name() + "\": its MSLS block lies before its SSET");
 		}

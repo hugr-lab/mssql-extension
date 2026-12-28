@@ -318,8 +318,9 @@ static void FillHeaders(OpenedHeaders *opened, const StatementFiles &files, uint
 	}
 	// The BackupSize the trailer records (the set's, alike in every family) against the one the files'
 	// layout gives (the families' MSLS offsets, task 3): two readings of one number. A backup made WITH INIT over
-	// files that were there records it less every family's head filemark: the media's header stayed as it was, and
-	// the server counts what it wrote. All of them or none: it refuses INIT over a media set of another count.
+	// files that were there records it less every family's media label (`head_filemark`): the media's header stayed as
+	// it was, and the server counts what it wrote. All of them or none: it refuses INIT over a media set of another
+	// count.
 	uint64_t computed = 0;
 	uint64_t head_filemarks = 0;
 	for (const auto &f : ordered) {

@@ -21,9 +21,12 @@ static constexpr uint8_t KIND_STORED = 0x23;
 static constexpr uint8_t KIND_ENCRYPTED_COMPRESSED = 0x31;
 static constexpr uint8_t KIND_ENCRYPTED_STORED = 0x33;
 // E4c: a TDE database's compressed backup -- its payload the DEK's ciphertext (0x61), and under the backup's key
-// too when the backup is encrypted (0x71). Only compressed ones were seen.
+// too when the backup is encrypted (0x71). Stored ones (0x63, 0x73) were seen holding a media label that did not
+// compress (spec 101 E17).
 static constexpr uint8_t KIND_TDE_COMPRESSED = 0x61;
 static constexpr uint8_t KIND_TDE_ENCRYPTED_COMPRESSED = 0x71;
+static constexpr uint8_t KIND_TDE_STORED = 0x63;
+static constexpr uint8_t KIND_TDE_ENCRYPTED_STORED = 0x73;
 // Spec 101 part 2 (E4): a block of no output, its zeros taking the file to a boundary of the backup's blocks
 // (BLOCKSIZE; measured at 512 to 65536) -- seen in a compressed backup of a database with a memory-optimized
 // filegroup, before its container's tree (u16 2820 @2, the next block 24 + 2820 bytes on, at 4 KB). Its unit byte is
@@ -203,7 +206,8 @@ static bool ParseBlockHeader(const RandomAccess &file, const uint8_t *bytes, uin
 		return true;
 	}
 	if (kind != KIND_COMPRESSED && kind != KIND_STORED && kind != KIND_ENCRYPTED_COMPRESSED &&
-		kind != KIND_ENCRYPTED_STORED && kind != KIND_TDE_COMPRESSED && kind != KIND_TDE_ENCRYPTED_COMPRESSED) {
+		kind != KIND_ENCRYPTED_STORED && kind != KIND_TDE_COMPRESSED && kind != KIND_TDE_ENCRYPTED_COMPRESSED &&
+		kind != KIND_TDE_STORED && kind != KIND_TDE_ENCRYPTED_STORED) {
 		return false;
 	}
 	block.kind = kind;
@@ -279,15 +283,15 @@ private:
 uint32_t ContainerBlockSize(const std::vector<uint8_t> &tape) {
 	ByteReader r(tape.data(), tape.size(), "the media label (TAPE)");
 	const uint32_t size = static_cast<uint32_t>(r.U16(64)) * 512;
-	// What BACKUP takes (3253: a power of 2; 512 to 65536; measured 4 KB to 64 KB: a Linux server refuses less than
-	// its 4 KB sector, 3272).
+	// What BACKUP takes (3253: a power of 2; 512 to 65536; measured at each end: a server refuses less than its
+	// disk's sector, 3272, and takes 512 by itself on a disk of 512-byte ones).
 	if (size < 512 || size > MAX_BLOCK || (size & (size - 1)) != 0) {
 		r.Fail(64, "a block size of " + std::to_string(size) +
 					   " bytes (the soft filemark block size), not a power of 2 from 512 to 65536");
 	}
-	// The label's own block outputs one of the backup's blocks (0x08 / 0x20 / 0x80 units at 4 / 16 / 64 KB): two
-	// fields of the file that must agree (review).
-	if (tape.size() != size) {
+	// The label's own block outputs one of the backup's blocks (0x08 / 0x20 / 0x80 units at 4 / 16 / 64 KB; two of
+	// them, 0x02, at 512 bytes): two fields of the file that must agree (review).
+	if (tape.size() != MediaLabelBytes(size)) {
 		r.Fail(64, "a block size of " + std::to_string(size) + " bytes, but the media label's block holds " +
 					   std::to_string(tape.size()));
 	}
@@ -333,10 +337,24 @@ static bool EndsInPieces(const RandomAccess &file) {
 	return (flags[0] & 0x18) == 0x18;
 }
 
+//! Where a container's head SFMB may stand: at the first block past its header and media label -- one block in, or two
+//! (an encrypted, stored container's label is a block long; a TDE database's at 1 KB). In 512-byte blocks these take up
+//! to 2 KB, and to 3 KB under a TDE database's label of long media names (1 KB, stored, from 0x438): measured
+//! (2026-12-27) at 1024, 1536 (a TDE database's), 2048 (encrypted, stored) and 2560; in 1 KB blocks at 1024, 2048 and
+//! 3072.
+static std::vector<uint64_t> HeadFilemarks(uint32_t block_size) {
+	std::vector<uint64_t> heads;
+	const uint64_t last = std::max<uint64_t>(2 * static_cast<uint64_t>(block_size), 3072);
+	for (uint64_t at = block_size; at <= last; at += block_size) {
+		heads.push_back(at);
+	}
+	return heads;
+}
+
 std::vector<MtfSetBounds> LocateContainerSets(const RandomAccess &file, uint32_t block_size) {
 	// The last block is the last SFMB, whose entries are every filemark before it: the head's, then two a set (spec
-	// 101 D2) -- the head one block in, or two (an encrypted, stored container's media label is a block long).
-	const auto marks = LocateFilemarkList(file, block_size, {block_size, 2 * static_cast<uint64_t>(block_size)});
+	// 101 D2).
+	const auto marks = LocateFilemarkList(file, block_size, HeadFilemarks(block_size));
 	std::vector<MtfSetBounds> sets;
 	if (marks.empty()) {
 		return sets;
@@ -407,15 +425,15 @@ ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size
 						  std::to_string(position));
 	}
 	// No last SFMB naming them (a file cut short): the head's SFMB is the first SFMB at a block boundary after the
-	// header -- one block in for a compressed container, two for an encrypted, stored one.
-	for (uint64_t at = block_size; at <= 2 * static_cast<uint64_t>(block_size); at += block_size) {
+	// header.
+	for (const uint64_t at : HeadFilemarks(block_size)) {
 		if (IsSfmb(file, at)) {
 			marks.head = at;
 			marks.unlisted_pieces = EndsInPieces(file);
 			return marks;
 		}
 	}
-	throw FormatError(Where(file, block_size) + ": a container with no SFMB one or two blocks in (its block size " +
+	throw FormatError(Where(file, block_size) + ": a container with no SFMB where its head's stands (its block size " +
 					  std::to_string(block_size) + ")");
 }
 
@@ -718,7 +736,15 @@ void CheckPositionInClear(const RandomAccess &file, bool tde, uint32_t position)
 		throw FormatError(Where(file, label_at) +
 						  ": no block holding the media label where every compressed backup keeps it");
 	}
-	LocateFilemarks(file, block.output, position);
+	uint32_t block_size = block.output;
+	std::vector<MtfSetBounds> sets = LocateContainerSets(file, block_size);
+	if (sets.empty() && block_size == MediaLabelBytes(512)) {
+		// 1 KB of label is a backup in 1 KB blocks, or in 512-byte ones, which its own fields, encrypted, would say:
+		// the last block tells -- and in a file cut short 512 finds the head of either.
+		block_size = 512;
+		sets = LocateContainerSets(file, block_size);
+	}
+	LocateFilemarks(file, block_size, sets, position);
 }
 
 std::vector<uint8_t> ReadChainHead(const RandomAccess &file, const ContainerFilemarks &marks,
