@@ -1,6 +1,7 @@
 #include "copy/bcp_writer.hpp"
 #include "codec/variant/variant_write.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -9,6 +10,7 @@
 
 #include "codec/type_family.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "mssql_counters.hpp"
 #include "tds/encoding/bcp_row_encoder.hpp"
@@ -16,6 +18,7 @@
 #include "tds/tds_connection.hpp"
 #include "tds/tds_packet.hpp"
 #include "tds/tds_protocol.hpp"
+#include "tds/tds_socket.hpp"
 #include "tds/tds_types.hpp"
 
 namespace duckdb {
@@ -89,7 +92,8 @@ static double ElapsedMs(TimePoint start) {
 //===----------------------------------------------------------------------===//
 
 BCPWriter::BCPWriter(tds::TdsConnection &conn, const BCPCopyTarget &target, vector<BCPColumnMetadata> columns,
-					 vector<int32_t> column_mapping, BufferManager &buffers, idx_t write_budget)
+					 vector<int32_t> column_mapping, BufferManager &buffers, idx_t write_budget, ClientContext &context,
+					 int timeout_seconds)
 	: memory_(buffers.GetBufferAllocator()),
 	  frame_buffer_(&memory_),
 	  conn_(conn),
@@ -98,6 +102,8 @@ BCPWriter::BCPWriter(tds::TdsConnection &conn, const BCPCopyTarget &target, vect
 	  column_mapping_(std::move(column_mapping)),
 	  accumulator_buffer_(&memory_),
 	  write_budget_(write_budget),
+	  context_(context),
+	  timeout_seconds_(timeout_seconds),
 	  counters_enabled_(mssql::CountersEnabled() || GetBCPDebugLevel() >= 2) {	// spec 099: MSSQL_COUNTERS too
 	frame_buffer_.resize(conn_.GetNegotiatedPacketSize());
 	// Pre-allocate enough to hold what the buffer ACTUALLY holds, which since the
@@ -257,6 +263,90 @@ void BCPWriter::WriteDone(idx_t row_count) {
 	WriteFrames(accumulator_buffer_.data(), accumulator_buffer_.size(), true);
 }
 
+//! How long the server has to acknowledge an ATTENTION, as elsewhere (mssql::ExecuteDmlBatch).
+static constexpr int ATTENTION_WAIT_MS = 5000;
+
+//! Does a whole response end with a DONE whose status says that the batch failed (DONE_ERROR)?
+static bool EndsInFailedDone(const std::vector<uint8_t> &response) {
+	constexpr size_t DONE_SIZE = 13;  // the token, status (2), command (2), row count (8)
+	if (response.size() < DONE_SIZE || response[response.size() - DONE_SIZE] != TOKEN_DONE) {
+		return true;  // no DONE: nothing says that the rows are in
+	}
+	return (response[response.size() - DONE_SIZE + 1] & 0x02) != 0;
+}
+
+void BCPWriter::ReceiveResponse(std::vector<uint8_t> &response) {
+	auto *socket = conn_.GetSocket();
+	if (!socket) {
+		// T009: Close connection to ensure clean pool state
+		conn_.Close();
+		throw IOException("MSSQL: Connection socket is null");
+	}
+	const bool has_deadline = timeout_seconds_ > 0;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(has_deadline ? timeout_seconds_ : 0);
+	while (true) {
+		// In slices of at most 1 s, as mssql::ExecuteDmlBatch waits; a packet half-read when one ends stays in the
+		// socket's assembly buffer.
+		int slice_ms = 1000;
+		bool timed_out = false;
+		if (has_deadline) {
+			const auto left =
+				std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now())
+					.count();
+			timed_out = left <= 0;
+			slice_ms = static_cast<int>(std::min<long long>(left, slice_ms));
+		}
+		const bool interrupted = !timed_out && context_.IsInterrupted();
+		if (timed_out || interrupted) {
+			// The rows and their DONE are sent, so the server can finish the batch meanwhile: only the ATTENTION's
+			// acknowledgement says that it stopped. It does not come while the server waits before it reads the rows
+			// (for a sort's memory, say).
+			bool stopped = false;
+			std::vector<uint8_t> answer;
+			if (conn_.SendAttention() && socket->ReceiveMessage(answer, ATTENTION_WAIT_MS)) {
+				response.insert(response.end(), answer.begin(), answer.end());
+				stopped = tds::TdsProtocol::ParseDoneForAttentionAck(response);
+				if (!stopped && conn_.WaitForAttentionAck(ATTENTION_WAIT_MS)) {
+					// Two messages: the batch's own answer, then the acknowledgement. A batch the ATTENTION stopped
+					// answers with a DONE of an error (measured on 2022); a DONE of success crossed it, and the rows
+					// are in.
+					stopped = EndsInFailedDone(response);
+					if (!stopped && !interrupted) {
+						return;
+					}
+				}
+			}
+			// T009: Close connection before throwing to prevent corrupted pool state. The socket by itself too: a
+			// connection already marked Disconnected (no acknowledgement) does not close it, and the server's session
+			// would keep its locks until the transaction ends.
+			conn_.Close();
+			socket->Close();
+			if (interrupted) {
+				throw InterruptException();
+			}
+			throw IOException("MSSQL: BCP failed: no response within mssql_query_timeout (%d s); %s", timeout_seconds_,
+							  stopped ? "the batch was cancelled"
+									  : "the server did not confirm the cancellation and may still load the batch");
+		}
+
+		tds::TdsPacket packet;
+		if (!socket->ReceivePacket(packet, slice_ms)) {
+			if (socket->IsConnected()) {
+				continue;  // the slice ended
+			}
+			// Closing changes the socket's error: the cause is read first.
+			const string cause = socket->GetLastError();
+			conn_.Close();
+			throw IOException("MSSQL: Failed to receive BCP response: " + cause);
+		}
+		const auto &payload = packet.GetPayload();
+		response.insert(response.end(), payload.begin(), payload.end());
+		if (packet.IsEndOfMessage()) {
+			return;
+		}
+	}
+}
+
 idx_t BCPWriter::Finalize() {
 	// Blocking on SQL Server's confirmation — the other half of `flush`, and the
 	// one no amount of client work can shrink.
@@ -266,21 +356,11 @@ idx_t BCPWriter::Finalize() {
 	auto start_total = Clock::now();
 
 	std::vector<uint8_t> response;
-	auto socket = conn_.GetSocket();
-	if (!socket) {
-		// T009: Close connection to ensure clean pool state
-		conn_.Close();
-		throw IOException("MSSQL: Connection socket is null");
-	}
 
 	// Receive the complete response message
 	auto start_recv = Clock::now();
-	BCPDebugLog(1, "Finalize: waiting for server response (timeout: 30s)...");
-	if (!socket->ReceiveMessage(response, 30000)) {
-		// T009: Close connection before throwing to prevent corrupted pool state
-		conn_.Close();
-		throw IOException("MSSQL: Failed to receive BCP response: " + socket->GetLastError());
-	}
+	BCPDebugLog(1, "Finalize: waiting for server response (timeout: %d s)...", timeout_seconds_);
+	ReceiveResponse(response);
 	double recv_ms = ElapsedMs(start_recv);
 	BCPDebugLog(1, "Finalize: received %zu bytes in %.2f ms", response.size(), recv_ms);
 

@@ -1265,6 +1265,9 @@ void BCPCopyFinalize(ClientContext &context, FunctionData &bind_data, GlobalFunc
 		string error_msg = ErrorData(e).RawMessage();
 		// Finish already released the connection; this only records the counters.
 		SnapshotWriterCounters(gdata);
+		if (ErrorData(e).Type() == ExceptionType::INTERRUPT) {
+			throw;
+		}
 
 		if (in_transaction) {
 			throw IOException(

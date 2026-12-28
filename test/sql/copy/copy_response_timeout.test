@@ -1,0 +1,110 @@
+# name: test/sql/copy/copy_response_timeout.test
+# description: a bulk load waits for the server's answer as long as mssql_query_timeout says, and names it when it gives up
+# group: [copy]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN - Connection string to test database
+#
+# The wait for a batch's response was a fixed 30 s, whatever the setting said, and its error gave no cause:
+# "MSSQL: Failed to receive BCP response: ". Two ways to make the server slow to answer: a lock another session
+# holds (COPY), and a trigger that waits (an INSERT through BCP fires it, a COPY does not).
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS crt (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('crt', 'DROP TABLE IF EXISTS dbo.crt_held, dbo.crt_slow; CREATE TABLE dbo.crt_held (id INT NOT NULL PRIMARY KEY); INSERT dbo.crt_held VALUES (1); CREATE TABLE dbo.crt_slow (id INT NOT NULL PRIMARY KEY)');
+
+statement ok
+SELECT mssql_exec('crt', 'CREATE TRIGGER dbo.crt_slow_wait ON dbo.crt_slow AFTER INSERT AS WAITFOR DELAY ''00:00:03''');
+
+# Both tables' metadata is read before a lock is held.
+query II
+SELECT (SELECT count(*) FROM crt.dbo.crt_held), (SELECT count(*) FROM crt.dbo.crt_slow);
+----
+1	0
+
+# =============================================================================
+# COPY, behind a table lock another session holds
+# =============================================================================
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+SELECT mssql_exec('crt', 'UPDATE dbo.crt_held WITH (TABLOCKX) SET id = id');
+
+statement ok
+SET mssql_query_timeout = 1;
+
+statement error
+COPY (SELECT 100 + i::INT AS id FROM range(10) t(i)) TO 'crt.dbo.crt_held' (FORMAT 'bcp', CREATE_TABLE false);
+----
+no response within mssql_query_timeout (1 s); the batch was cancelled
+
+statement ok con1
+ROLLBACK;
+
+statement ok
+RESET mssql_query_timeout;
+
+# The cancelled batch left no row, no lock and no connection checked out.
+query I
+SELECT active_connections FROM mssql_pool_stats('crt');
+----
+0
+
+statement ok
+COPY (SELECT 100 + i::INT AS id FROM range(10) t(i)) TO 'crt.dbo.crt_held' (FORMAT 'bcp', CREATE_TABLE false);
+
+query I
+SELECT count(*) FROM crt.dbo.crt_held;
+----
+11
+
+# =============================================================================
+# INSERT through BCP, its trigger waiting 3 s: over the timeout, then with none
+# =============================================================================
+
+statement ok
+SET mssql_insert_bcp_threshold = 1;
+
+statement ok
+SET mssql_query_timeout = 1;
+
+statement error
+INSERT INTO crt.dbo.crt_slow SELECT i::INT FROM range(10) t(i);
+----
+no response within mssql_query_timeout (1 s); the batch was cancelled
+
+query I
+SELECT count(*) FROM crt.dbo.crt_slow;
+----
+0
+
+statement ok
+SET mssql_query_timeout = 0;
+
+statement ok
+INSERT INTO crt.dbo.crt_slow SELECT i::INT FROM range(10) t(i);
+
+statement ok
+RESET mssql_query_timeout;
+
+query I
+SELECT count(*) FROM crt.dbo.crt_slow;
+----
+10
+
+statement ok
+RESET mssql_insert_bcp_threshold;
+
+statement ok
+SELECT mssql_exec('crt', 'DROP TABLE dbo.crt_held, dbo.crt_slow');
+
+statement ok
+DETACH crt;

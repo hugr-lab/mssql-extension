@@ -110,12 +110,17 @@ struct BulkLoadSessionParams {
 	//! set on the client thread by AccountBulkLoadMemory, as every site that builds the parameters does.
 	BufferManager *buffers = nullptr;
 	idx_t write_budget = 0;
+	//! The query, asked for an interrupt while the session waits for the server, and mssql_query_timeout in seconds
+	//! (0 = none), that wait's deadline. Set by AccountBulkLoadMemory too. Not for a destructor (issue #178).
+	ClientContext *context = nullptr;
+	int query_timeout_seconds = 0;
 };
 
 //! Spec 099 D7: `params`' writer held within `context`'s memory_limit: its buffer manager, and the writer's share of
 //! the statement's operator budget (mssql::InFlightShare, as a result stream's; D9), never past the 32 MB a chunk's
 //! staging is cut at. `say`: the share logged at debug level (LogInFlightBudget) -- not by a thread that tries again
-//! for a writer of its own at every chunk.
+//! for a writer of its own at every chunk. And what bounds the session's waits: `context` itself and its
+//! mssql_query_timeout.
 void AccountBulkLoadMemory(BulkLoadSessionParams &params, ClientContext &context, bool say = true);
 
 //! Build the `INSERT BULK` statement that opens a bulk load.
@@ -338,7 +343,8 @@ public:
 private:
 	//! INSERT BULK, Idle -> Executing, COLMETADATA: the three steps that open a
 	//! stream, run for the first chunk and again after every FlushBatch.
-	void OpenStream();
+	//! `timeout_seconds`: INSERT BULK's own limit; 0 = mssql_query_timeout.
+	void OpenStream(int timeout_seconds = 0);
 	//! Re-open the batch after FlushBatch closed it.
 	void ReopenBatch();
 	//! Read the writer's counters before it goes.
@@ -359,6 +365,8 @@ private:
 	//! Own copy: re-executed at every batch boundary, and the operator's string
 	//! may not outlive a session moved out of its local state (spec 062 W2).
 	string insert_bulk_sql_;
+	//! The params' context: read in OpenStream only, which no destructor reaches.
+	ClientContext *context_ = nullptr;
 	idx_t flush_rows_ = 0;
 	bool collect_timings_ = false;
 	bool reset_on_release_ = tds::DEFAULT_RESET_CONNECTION;

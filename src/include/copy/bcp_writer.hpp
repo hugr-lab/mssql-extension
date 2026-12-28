@@ -49,8 +49,11 @@ public:
 	//! Spec 099 D7: `buffers` and `write_budget` hold the encoded rows within DuckDB's memory_limit -- the accumulator
 	//! reserved before it grows, a chunk encoded a slice of rows at a time within the budget, the accumulator drained
 	//! before a slice it could not hold beside what it holds.
+	//! `context` and `timeout_seconds` (mssql_query_timeout, 0 = none) bound the wait for a batch's response; the
+	//! context is asked for an interrupt there and nowhere else, never by the destructor (issue #178).
 	BCPWriter(tds::TdsConnection &conn, const BCPCopyTarget &target, vector<BCPColumnMetadata> columns,
-			  vector<int32_t> column_mapping, BufferManager &buffers, idx_t write_budget);
+			  vector<int32_t> column_mapping, BufferManager &buffers, idx_t write_budget, ClientContext &context,
+			  int timeout_seconds);
 
 	// D4 (spec 054): prints the per-writer counter summary at MSSQL_DEBUG>=2.
 	~BCPWriter();
@@ -87,7 +90,8 @@ public:
 
 	// Finalize the bulk load and read server response
 	// @return Actual row count from server
-	// @throws IOException on network error
+	// @throws IOException on network error, or no response within the timeout
+	// @throws InterruptException when the query is interrupted
 	// @throws InvalidInputException on server error
 	idx_t Finalize();
 
@@ -196,6 +200,9 @@ private:
 	//! Chunks encoded since the last drain. Guarded by write_mutex_.
 	idx_t chunks_since_drain_ = 0;
 
+	//! The batch's whole response into `response`; throws, the connection closed, when there is none.
+	void ReceiveResponse(std::vector<uint8_t> &response);
+
 	// Write little-endian integers
 	static void WriteUInt8(HookedBuffer &buffer, uint8_t value);
 	static void WriteUInt16LE(HookedBuffer &buffer, uint16_t value);
@@ -255,6 +262,9 @@ private:
 	HookedBuffer accumulator_buffer_;
 	//! Spec 099 D7 (the constructor's): the bytes a slice of rows and the accumulator keep to.
 	idx_t write_budget_ = 0;
+	//! The constructor's: read in ReceiveResponse only.
+	ClientContext &context_;
+	int timeout_seconds_ = 0;
 	//! `chunk` encoded a slice of rows at a time, each within write_budget_ by its estimate, the accumulator drained
 	//! once it reaches the budget.
 	void EncodeWithin(DataChunk &chunk, const vector<int32_t> *mapping);

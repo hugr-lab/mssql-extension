@@ -1512,7 +1512,7 @@ B's `Combine`. The server sees no deadlock and nothing times out.
 compatible BU locks only when the table has **no indexes at all**. A heap with
 a nonclustered index on it (a `PRIMARY KEY NONCLUSTERED`, any `CREATE INDEX`)
 takes a Sch-M lock under the same hint and stalls each extra writer for the
-30 s its `INSERT BULK` waits; a clustered columnstore carrying one is worse —
+30 s (or `mssql_query_timeout`, if shorter) its `INSERT BULK` waits; a clustered columnstore carrying one is worse —
 the extra writer gets past `INSERT BULK` and times out mid-stream, which fails
 the whole INSERT. The
 base structure alone cannot answer this — `MSSQLIndexKind` comes from queries
@@ -1698,7 +1698,7 @@ Two lifetime rules that are easy to get wrong:
 
 One function, `mssql::ExecuteDmlBatch` (`src/dml/mssql_dml_execute.cpp`), reads the
 response to every statement a write sends row by row: an INSERT, UPDATE or DELETE
-batch, and an INSERT … OUTPUT. The pushed DML (`mssql_dml`) goes through it too.
+batch, and an INSERT … OUTPUT. The pushed DML (`mssql_dml`) and a bulk load's `INSERT BULK` go through it too.
 Before it, the token loop was copied into each of those paths, and a fix reached
 one copy at a time. Its invariants:
 

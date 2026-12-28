@@ -58,10 +58,13 @@ DmlBatchResponse Execute(ClientContext &context, tds::TdsConnection &connection,
 		return response;
 	}
 
-	const int timeout_s = options.no_deadline ? 0 : LoadQueryTimeout(context);
+	int timeout_s = 0;
+	if (!options.no_deadline) {
+		timeout_s = options.timeout_seconds > 0 ? options.timeout_seconds : LoadQueryTimeout(context);
+	}
 	const bool has_deadline = timeout_s > 0;
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(has_deadline ? timeout_s : 0);
-	const int64_t fail_after_tokens = LoadTestFailParseAfterTokens(context);
+	const int64_t fail_after_tokens = options.test_lever ? LoadTestFailParseAfterTokens(context) : 0;
 	int64_t tokens_seen = 0;
 
 	tds::TokenParser parser;
@@ -81,8 +84,9 @@ DmlBatchResponse Execute(ClientContext &context, tds::TdsConnection &connection,
 				DML_EXECUTE_DEBUG(1, "%s: no response within %d s, cancelling", options.label, timeout_s);
 				Cancel(connection);
 				response.status = Status::TIMEOUT;
-				response.error_message = "no response within mssql_query_timeout (" + std::to_string(timeout_s) +
-										 " s); the statement was cancelled";
+				response.error_message = string("no response within ") +
+										 (options.timeout_seconds > 0 ? "its limit" : "mssql_query_timeout") + " (" +
+										 std::to_string(timeout_s) + " s); the statement was cancelled";
 				return response;
 			}
 			recv_timeout = static_cast<int>(std::min<long long>(remaining, recv_timeout));

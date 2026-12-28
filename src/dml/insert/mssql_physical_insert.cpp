@@ -45,6 +45,7 @@ MSSQLInsertGlobalSinkState::MSSQLInsertGlobalSinkState(ClientContext &context, c
 		mssql::AccountBulkLoadMemory(accounted, context);  // spec 099 D7
 		buffers = accounted.buffers;
 		write_budget = accounted.write_budget;
+		query_timeout_seconds = accounted.query_timeout_seconds;
 	}
 
 	// Build returning column indices from target
@@ -108,6 +109,13 @@ void RecordBulkError(MSSQLInsertGlobalSinkState &gstate, const string &message) 
 	gstate.has_error.store(true, std::memory_order_release);
 }
 
+// Ctrl-C stays an interrupt, not an IO error that says so. After the catch's own cleanup.
+void RethrowInterrupt(const std::exception &e) {
+	if (ErrorData(e).Type() == ExceptionType::INTERRUPT) {
+		throw InterruptException();
+	}
+}
+
 // What the text path names, said for a bulk load (spec 062 W5): which batch of
 // which writer, the server's own text, and what happened to the rows before
 // it -- rolled back with the load's transaction in autocommit, or in the open
@@ -134,7 +142,8 @@ void AccountWrite(MSSQLInsertGlobalSinkState &gstate, const mssql::BulkLoadWrite
 	}
 }
 
-mssql::BulkLoadSessionParams SessionParams(const MSSQLInsertGlobalSinkState &gstate, const MSSQLInsertBulkPlan &bulk) {
+mssql::BulkLoadSessionParams SessionParams(ClientContext &context, const MSSQLInsertGlobalSinkState &gstate,
+										   const MSSQLInsertBulkPlan &bulk) {
 	mssql::BulkLoadSessionParams params;
 	params.pool = gstate.pool;
 	params.pool_handle = gstate.pool_handle;
@@ -154,6 +163,8 @@ mssql::BulkLoadSessionParams SessionParams(const MSSQLInsertGlobalSinkState &gst
 	params.warmup_gate = bulk.shape == MSSQLIndexKind::CLUSTERED_COLUMNSTORE;
 	params.buffers = gstate.buffers;  // spec 099 D7
 	params.write_budget = gstate.write_budget;
+	params.context = &context;
+	params.query_timeout_seconds = gstate.query_timeout_seconds;
 	return params;
 }
 
@@ -214,7 +225,7 @@ void OpenSharedStream(ClientContext &context, MSSQLInsertGlobalSinkState &gstate
 		throw;
 	}
 
-	gstate.shared.Adopt(std::move(connection), SessionParams(gstate, bulk), gstate.transaction_pinned);
+	gstate.shared.Adopt(std::move(connection), SessionParams(context, gstate, bulk), gstate.transaction_pinned);
 
 	// COPY's policy, and COPY's answer: JoinsTransaction. Inside a transaction
 	// the pinned connection is the one writer; outside, up to
@@ -251,7 +262,7 @@ void OpenSharedStream(ClientContext &context, MSSQLInsertGlobalSinkState &gstate
 	// lock into Sch-M and the load stalls 30 s per extra writer. The
 	// columnstore half was left open by that review and is WORSE -- 400k rows
 	// into a clustered columnstore carrying one nonclustered index, four
-	// writers: a writer times out reading its BCP response after 30 s, which
+	// writers: a writer timed out reading its BCP response after 30 s, which
 	// is an error rather than a failed claim, so the whole INSERT rolls back
 	// and lands nothing. Both arms therefore want a target with no
 	// nonclustered index on it.
@@ -363,6 +374,7 @@ SinkResultType MSSQLPhysicalInsert::Sink(ExecutionContext &context, DataChunk &c
 				const string msg = BulkFailureMessage(gstate, gstate.shared, MSSQLRawMessage(e));
 				gstate.shared.Abandon();
 				RecordBulkError(gstate, msg);
+				RethrowInterrupt(e);
 				throw IOException("%s", msg);
 			}
 			return SinkResultType::NEED_MORE_INPUT;
@@ -378,7 +390,7 @@ SinkResultType MSSQLPhysicalInsert::Sink(ExecutionContext &context, DataChunk &c
 	}
 	if (lstate.may_claim && !lstate.session) {
 		auto session = make_uniq<mssql::BulkLoadSession>();
-		switch (session->TryStart(SessionParams(gstate, bulk_), gstate.parallel_writers_used,
+		switch (session->TryStart(SessionParams(context.client, gstate, bulk_), gstate.parallel_writers_used,
 								  gstate.parallel_writer_limit, gstate.rows_sent)) {
 		case mssql::BulkLoadSession::Claim::Started:
 			lstate.session = std::move(session);
@@ -402,6 +414,7 @@ SinkResultType MSSQLPhysicalInsert::Sink(ExecutionContext &context, DataChunk &c
 			const string msg = BulkFailureMessage(gstate, *lstate.session, MSSQLRawMessage(e));
 			lstate.session->Abandon();
 			RecordBulkError(gstate, msg);
+			RethrowInterrupt(e);
 			throw IOException("%s", msg);
 		}
 		return SinkResultType::NEED_MORE_INPUT;
@@ -418,6 +431,7 @@ SinkResultType MSSQLPhysicalInsert::Sink(ExecutionContext &context, DataChunk &c
 		const string msg = BulkFailureMessage(gstate, gstate.shared, MSSQLRawMessage(e));
 		gstate.shared.Abandon();
 		RecordBulkError(gstate, msg);
+		RethrowInterrupt(e);
 		throw IOException("%s", msg);
 	}
 	return SinkResultType::NEED_MORE_INPUT;
@@ -449,6 +463,7 @@ SinkCombineResultType MSSQLPhysicalInsert::Combine(ExecutionContext &context, Op
 		// CloseStream abandoned the session before rethrowing.
 		const string msg = BulkFailureMessage(gstate, batch_no, rows_in_batch, MSSQLRawMessage(e));
 		RecordBulkError(gstate, msg);
+		RethrowInterrupt(e);
 		throw IOException("%s", msg);
 	}
 	std::lock_guard<std::mutex> lock(gstate.finished_mutex);
@@ -528,6 +543,7 @@ SinkFinalizeType MSSQLPhysicalInsert::Finalize(Pipeline &pipeline, Event &event,
 		} catch (std::exception &e) {
 			const string msg = BulkFailureMessage(gstate, batch_no, rows_in_batch, MSSQLRawMessage(e));
 			AbandonAll(gstate);
+			RethrowInterrupt(e);
 			throw IOException("%s", msg);
 		}
 	}
