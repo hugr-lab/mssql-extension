@@ -177,6 +177,14 @@ bool ContainerPassMedium::Plausible(const uint8_t *bytes, uint64_t base, uint64_
 	if (block.Stored() && block.plain != units * 512) {
 		return false;
 	}
+	// A compressed block is shorter than its output, or it is stored (260 000 of 260 000 measured). Without this a run
+	// of stored blocks could read as a chain of false ones: each is 65564 bytes on from the last, so bytes alike in
+	// their pages -- a LOB value's id, in every page of it -- repeat at the step of a 64 KB block, and `21 0b 00 00`
+	// there was four chained headers. A stored header there (`23 80 00 00`) still would be: the pass is then mapped by
+	// its headers, which is slow and right.
+	if (!block.Stored() && block.plain >= units * 512) {
+		return false;
+	}
 	return block.payload <= chain_end_ - at - BLOCK_HEADER;
 }
 

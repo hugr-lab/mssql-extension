@@ -1078,13 +1078,15 @@ BENCH_BACKUP_DIR ?= $(HOME)/.cache/mssql-backup-speed
 BENCH_DUCKDB ?= build/release/duckdb
 BENCH_DELAYS ?= 20
 BENCH_ARGS ?=
+# --suite scale reads backups of its own (15.5 GB), made when it is first asked for.
+BENCH_SET = $(if $(findstring --suite scale,$(subst =, ,$(BENCH_ARGS))),scale,full)
 bench-backup:
-	@[ -e "$(BENCH_BACKUP_DIR)/full" ] || test/backup/bench/speed.sh "$(BENCH_BACKUP_DIR)"
+	@[ -e "$(BENCH_BACKUP_DIR)/$(BENCH_SET)" ] || test/backup/bench/speed.sh "$(BENCH_BACKUP_DIR)" $(filter scale,$(BENCH_SET))
 	python3 -I test/backup/bench/speed_bench.py --root "$(BENCH_BACKUP_DIR)" $(BENCH_ARGS) --duckdb "$(BENCH_DUCKDB)" \
 	    --out "$(BENCH_BACKUP_DIR)/local_$$(date +%Y%m%d_%H%M%S).json"
 
 bench-backup-remote:
-	@[ -e "$(BENCH_BACKUP_DIR)/full" ] || test/backup/bench/speed.sh "$(BENCH_BACKUP_DIR)"
+	@[ -e "$(BENCH_BACKUP_DIR)/$(BENCH_SET)" ] || test/backup/bench/speed.sh "$(BENCH_BACKUP_DIR)" $(filter scale,$(BENCH_SET))
 	DUCKDB="$(BENCH_DUCKDB)" DELAYS="$(BENCH_DELAYS)" test/backup/bench/speed_remote.sh "$(BENCH_BACKUP_DIR)" $(BENCH_ARGS)
 
 # Spec 085 PR 2e: the MS_XPRESS decoder over every compressed block of the given containers --

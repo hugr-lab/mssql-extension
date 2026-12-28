@@ -21,7 +21,13 @@ if [ -e "${LAB}/container.id" ]; then
 	exit 1
 fi
 trap '"${HERE}/latency_lab.sh" down' EXIT
-"${HERE}/latency_lab.sh" up "${DIR}"/{full,chain,logs01,logs04,logs16,logs64,diffs64}
+case " $* " in
+*" --suite scale "* | *" --suite=scale "*)
+	"${HERE}/latency_lab.sh" up "${DIR}/scale"
+	set -- "$@" --sizes "${DIR}/scale/sizes.csv"
+	;;
+*) "${HERE}/latency_lab.sh" up "${DIR}"/{full,chain,logs01,logs04,logs16,logs64,diffs64} ;;
+esac
 status=0
 when="$(date +%Y%m%d_%H%M%S)"
 for delay in ${DELAYS}; do
