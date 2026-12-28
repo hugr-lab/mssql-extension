@@ -110,6 +110,20 @@ public:
 	// Call this after re-executing INSERT BULK
 	void ResetForNextBatch();
 
+	//! What the server answered to a batch.
+	struct BatchResponse {
+		idx_t row_count = 0;
+		//! A DONE of the batch's own; an ATTENTION's acknowledgement is none.
+		bool found_done = false;
+		//! An ERROR, or a DONE whose status says so.
+		bool failed = false;
+		//! The last ERROR's text; empty when the server sent none.
+		string error_message;
+		//! A DONE with DONE_ATTN is among the tokens.
+		bool attention_acknowledged = false;
+	};
+	static BatchResponse ParseBatchResponse(const std::vector<uint8_t> &response);
+
 	//===----------------------------------------------------------------------===//
 	// State Accessors
 	//===----------------------------------------------------------------------===//

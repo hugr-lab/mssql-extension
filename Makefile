@@ -783,6 +783,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_connection_string.cpp \
     test/cpp/test_spn_host_resolution.cpp \
     test/cpp/test_insert_bulk_sql.cpp \
+    test/cpp/test_bcp_response.cpp \
     test/cpp/test_bcp_column_metadata.cpp \
     test/cpp/test_vector_encodings.cpp \
     test/cpp/test_write_column_ops.cpp \

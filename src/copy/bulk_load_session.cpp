@@ -166,6 +166,28 @@ BulkLoadSession::Claim BulkLoadSession::TryStart(const BulkLoadSessionParams &pa
 	}
 
 	std::shared_ptr<tds::TdsConnection> conn;
+	auto give_back = [&]() {
+		// Adopted already (the throw came from OpenStream): the session owns the
+		// connection, and an own transaction may be open on it -- Abandon rolls
+		// that back and clears the descriptor before the connection goes back,
+		// so the pool never holds a connection mid-transaction that a later
+		// destructor would then send ROLLBACK to (spec 062 self-review). Not yet
+		// adopted (Acquire failed or returned a non-Idle connection): the local
+		// handle is all there is.
+		if (connection_) {
+			Abandon();
+		} else if (conn) {
+			try {
+				params.pool->Release(conn);
+			} catch (...) {
+				// Nothing left to do — the handle is dropped either way.
+			}
+		}
+		writer_.reset();
+		stream_open_ = false;
+		connection_.reset();
+		slots_used.fetch_sub(1);
+	};
 	try {
 		// Never wait (review of #382): an extra writer is optional, so it takes
 		// an idle connection, or a new one while the pool is below its limit,
@@ -200,33 +222,17 @@ BulkLoadSession::Claim BulkLoadSession::TryStart(const BulkLoadSessionParams &pa
 		OpenStream(params.query_timeout_seconds > 0 ? MinValue(params.query_timeout_seconds, CLAIM_WAIT_SECONDS)
 													: CLAIM_WAIT_SECONDS);
 		return Claim::Started;
+	} catch (InterruptException &) {
+		// The query is over: there is nothing to fall back to.
+		give_back();
+		throw;
 	} catch (std::exception &) {
 		// Falling back is the whole contract: put the connection back and let the
 		// thread share the global writer. This is TERMINAL for the load — the
 		// server refused a bulk load, or handed a connection that was not Idle,
 		// and neither clears on a later chunk — so the caller stops asking. A pool
 		// with nothing free is not this case: that returns Busy above.
-		//
-		// Adopted already (the throw came from OpenStream): the session owns the
-		// connection, and an own transaction may be open on it -- Abandon rolls
-		// that back and clears the descriptor before the connection goes back,
-		// so the pool never holds a connection mid-transaction that a later
-		// destructor would then send ROLLBACK to (spec 062 self-review). Not yet
-		// adopted (Acquire failed or returned a non-Idle connection): the local
-		// handle is all there is.
-		if (connection_) {
-			Abandon();
-		} else if (conn) {
-			try {
-				params.pool->Release(conn);
-			} catch (...) {
-				// Nothing left to do — the handle is dropped either way.
-			}
-		}
-		writer_.reset();
-		stream_open_ = false;
-		connection_.reset();
-		slots_used.fetch_sub(1);
+		give_back();
 		return Claim::Unavailable;
 	}
 }

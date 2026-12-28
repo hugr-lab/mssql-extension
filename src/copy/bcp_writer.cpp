@@ -266,13 +266,96 @@ void BCPWriter::WriteDone(idx_t row_count) {
 //! How long the server has to acknowledge an ATTENTION, as elsewhere (mssql::ExecuteDmlBatch).
 static constexpr int ATTENTION_WAIT_MS = 5000;
 
-//! Does a whole response end with a DONE whose status says that the batch failed (DONE_ERROR)?
-static bool EndsInFailedDone(const std::vector<uint8_t> &response) {
-	constexpr size_t DONE_SIZE = 13;  // the token, status (2), command (2), row count (8)
-	if (response.size() < DONE_SIZE || response[response.size() - DONE_SIZE] != TOKEN_DONE) {
-		return true;  // no DONE: nothing says that the rows are in
+BCPWriter::BatchResponse BCPWriter::ParseBatchResponse(const std::vector<uint8_t> &response) {
+	BatchResponse result;
+	size_t pos = 0;
+	while (pos < response.size()) {
+		uint8_t token = response[pos++];
+
+		if (token == 0xAA) {  // ERROR token
+			result.failed = true;
+			if (pos + 2 > response.size())
+				break;
+			// Length (2 bytes)
+			pos += 2;
+			if (pos + 4 > response.size())
+				break;
+			// Error number (4 bytes)
+			pos += 4;
+			if (pos + 1 > response.size())
+				break;
+			// State (1 byte)
+			pos += 1;
+			if (pos + 1 > response.size())
+				break;
+			// Class (1 byte)
+			pos += 1;
+			// Message length (USHORT) and message
+			if (pos + 2 > response.size())
+				break;
+			uint16_t msg_len = response[pos] | (response[pos + 1] << 8);
+			pos += 2;
+			if (pos + msg_len * 2 > response.size())
+				break;
+			result.error_message = tds::encoding::Utf16LEDecode(&response[pos], msg_len * 2);
+			pos += msg_len * 2;
+			// Skip server name and proc name
+			if (pos + 1 > response.size())
+				break;
+			uint8_t server_len = response[pos++];
+			pos += server_len * 2;
+			if (pos + 1 > response.size())
+				break;
+			uint8_t proc_len = response[pos++];
+			pos += proc_len * 2;
+			// Line number (4 bytes for TDS 7.2+)
+			pos += 4;
+		} else if (token == TOKEN_DONE || token == 0xFE || token == 0xFF) {
+			// DONE, DONEPROC, or DONEINPROC token
+			if (pos + 12 > response.size())
+				break;
+			uint16_t status = response[pos] | (response[pos + 1] << 8);
+			pos += 2;
+			if (status & 0x0020) {	// DONE_ATTN
+				// An ATTENTION's acknowledgement, not the batch's answer; its row count is none.
+				result.attention_acknowledged = true;
+				pos += 10;
+				continue;
+			}
+			// CurCmd (2 bytes) - skip
+			pos += 2;
+			// RowCount (8 bytes for TDS 7.2+)
+			result.row_count = 0;
+			for (int i = 0; i < 8; i++) {
+				result.row_count |= static_cast<uint64_t>(response[pos + i]) << (i * 8);
+			}
+			pos += 8;
+			result.found_done = true;
+
+			// Check for error in DONE status
+			if (status & 0x0002) {	// DONE_ERROR
+				result.failed = true;
+			}
+		} else if (token == 0xAB) {	 // INFO token - skip
+			if (pos + 2 > response.size())
+				break;
+			uint16_t length = response[pos] | (response[pos + 1] << 8);
+			pos += 2 + length;
+		} else if (token == 0xE3) {	 // ENVCHANGE token - skip
+			if (pos + 2 > response.size())
+				break;
+			uint16_t length = response[pos] | (response[pos + 1] << 8);
+			pos += 2 + length;
+		} else {
+			// Unknown token - try to skip based on typical format
+			// Most tokens have USHORT length
+			if (pos + 2 > response.size())
+				break;
+			uint16_t length = response[pos] | (response[pos + 1] << 8);
+			pos += 2 + length;
+		}
 	}
-	return (response[response.size() - DONE_SIZE + 1] & 0x02) != 0;
+	return result;
 }
 
 void BCPWriter::ReceiveResponse(std::vector<uint8_t> &response) {
@@ -305,13 +388,18 @@ void BCPWriter::ReceiveResponse(std::vector<uint8_t> &response) {
 			std::vector<uint8_t> answer;
 			if (conn_.SendAttention() && socket->ReceiveMessage(answer, ATTENTION_WAIT_MS)) {
 				response.insert(response.end(), answer.begin(), answer.end());
-				stopped = tds::TdsProtocol::ParseDoneForAttentionAck(response);
-				if (!stopped && conn_.WaitForAttentionAck(ATTENTION_WAIT_MS)) {
-					// Two messages: the batch's own answer, then the acknowledgement. A batch the ATTENTION stopped
-					// answers with a DONE of an error (measured on 2022); a DONE of success crossed it, and the rows
-					// are in.
-					stopped = EndsInFailedDone(response);
-					if (!stopped && !interrupted) {
+				const BatchResponse batch = ParseBatchResponse(response);
+				// The acknowledgement comes with the batch's own answer or in a message after it.
+				const bool acknowledged =
+					batch.attention_acknowledged
+						? conn_.TransitionState(tds::ConnectionState::Cancelling, tds::ConnectionState::Idle)
+						: conn_.WaitForAttentionAck(ATTENTION_WAIT_MS);
+				if (acknowledged) {
+					// A batch the ATTENTION stopped answers with a DONE of an error and no ERROR (measured on 2022). A
+					// DONE of success crossed it: the rows are in, for good where the load has no transaction (COPY and
+					// CTAS in autocommit). An ERROR is the server's own, which Finalize words.
+					stopped = !batch.found_done || batch.failed;
+					if (!interrupted && (!stopped || !batch.error_message.empty())) {
 						return;
 					}
 				}
@@ -364,105 +452,19 @@ idx_t BCPWriter::Finalize() {
 	double recv_ms = ElapsedMs(start_recv);
 	BCPDebugLog(1, "Finalize: received %zu bytes in %.2f ms", response.size(), recv_ms);
 
-	// Parse the response to find DONE token and extract row count
-	idx_t server_row_count = 0;
-	bool found_done = false;
-	bool has_error = false;
-	string error_message;
+	const BatchResponse batch = ParseBatchResponse(response);
+	const idx_t server_row_count = batch.row_count;
 
-	size_t pos = 0;
-	while (pos < response.size()) {
-		uint8_t token = response[pos++];
-
-		if (token == 0xAA) {  // ERROR token
-			has_error = true;
-			if (pos + 2 > response.size())
-				break;
-			uint16_t length = response[pos] | (response[pos + 1] << 8);
-			pos += 2;
-			if (pos + 4 > response.size())
-				break;
-			// Error number (4 bytes)
-			pos += 4;
-			if (pos + 1 > response.size())
-				break;
-			// State (1 byte)
-			pos += 1;
-			if (pos + 1 > response.size())
-				break;
-			// Class (1 byte)
-			pos += 1;
-			// Message length (USHORT) and message
-			if (pos + 2 > response.size())
-				break;
-			uint16_t msg_len = response[pos] | (response[pos + 1] << 8);
-			pos += 2;
-			if (pos + msg_len * 2 > response.size())
-				break;
-			error_message = tds::encoding::Utf16LEDecode(&response[pos], msg_len * 2);
-			pos += msg_len * 2;
-			// Skip server name and proc name
-			if (pos + 1 > response.size())
-				break;
-			uint8_t server_len = response[pos++];
-			pos += server_len * 2;
-			if (pos + 1 > response.size())
-				break;
-			uint8_t proc_len = response[pos++];
-			pos += proc_len * 2;
-			// Line number (4 bytes for TDS 7.2+)
-			pos += 4;
-		} else if (token == TOKEN_DONE || token == 0xFE || token == 0xFF) {
-			// DONE, DONEPROC, or DONEINPROC token
-			if (pos + 8 > response.size())
-				break;
-			uint16_t status = response[pos] | (response[pos + 1] << 8);
-			pos += 2;
-			// CurCmd (2 bytes) - skip
-			pos += 2;
-			// RowCount (8 bytes for TDS 7.2+)
-			server_row_count = 0;
-			for (int i = 0; i < 8; i++) {
-				server_row_count |= static_cast<uint64_t>(response[pos + i]) << (i * 8);
-			}
-			pos += 8;
-			found_done = true;
-
-			// Check for error in DONE status
-			if (status & 0x0002) {	// DONE_ERROR
-				has_error = true;
-			}
-		} else if (token == 0xAB) {	 // INFO token - skip
-			if (pos + 2 > response.size())
-				break;
-			uint16_t length = response[pos] | (response[pos + 1] << 8);
-			pos += 2 + length;
-		} else if (token == 0xE3) {	 // ENVCHANGE token - skip
-			if (pos + 2 > response.size())
-				break;
-			uint16_t length = response[pos] | (response[pos + 1] << 8);
-			pos += 2 + length;
-		} else {
-			// Unknown token - try to skip based on typical format
-			// Most tokens have USHORT length
-			if (pos + 2 > response.size())
-				break;
-			uint16_t length = response[pos] | (response[pos + 1] << 8);
-			pos += 2 + length;
-		}
-	}
-
-	if (has_error) {
-		if (error_message.empty()) {
-			error_message = "Unknown SQL Server error during bulk load";
-		}
+	if (batch.failed) {
+		const string error_message =
+			batch.error_message.empty() ? "Unknown SQL Server error during bulk load" : batch.error_message;
 		// T009 (FR-001): Close connection before throwing to prevent corrupted state in pool
 		// Without this, connection remains in Executing state and corrupts pool on Release()
 		conn_.Close();
 		throw InvalidInputException("MSSQL: BCP failed: %s", error_message);
 	}
 
-	if (!found_done) {
+	if (!batch.found_done) {
 		// T009: Close connection before throwing to prevent corrupted pool state
 		conn_.Close();
 		throw IOException("MSSQL: Did not receive DONE token in BCP response");
