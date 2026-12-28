@@ -8,7 +8,7 @@ takes it at once). The fifteenth revision, of 2026-12-09, answers the design rev
 The sixteenth, of the same day, records the owner's answers to it and to Q22's narrowing; no question
 is open. The seventeenth, of 2026-12-22, answers the design review of the sixteenth (roborev job 3147)
 with no design change; the eighteenth, of 2026-12-27, the design review of the seventeenth (job 3360),
-with none either. Tracked in
+and the nineteenth, of 2026-12-28, the review of the eighteenth on #886, with none either. Tracked in
 #515 (§ Azure AD authentication,
 next release); the report behind it is #656. Line references into the code were taken at main `adee0c29`
 (the files cited are unchanged at `b8694d7f`); § D7's references into the documents at `c2eb4fc0`. The
@@ -1020,7 +1020,13 @@ relies on each.
     the token's expiry. The secret is the azure extension's (`require azure`), which only the
     `azure-test` job installs, and the MSSQL-side `ACCESS_TOKEN` cannot stand in: its expiry is
     refused at ATTACH under `lazy_validation` too. So the file runs in that lane, not on a pull
-    request. On every pull request the order it shows is the `CatalogToken` case above (a first login
+    request, and that lane is manual: `ci.yml`'s `azure-test` runs only on a `workflow_dispatch` with
+    `run_build` and `run_azure_tests` checked, never on a pull request or a push to main, so this ATTACH
+    has no SQL test that runs unasked. The file is `# group: [azure]`, which the lane selects
+    (`unittest "[azure],[fabric]"`), and it has no `require-env`: the expiry is told from the token's
+    own `exp` before anything is dialled, so it ATTACHes to a placeholder host and runs in the lane
+    whether or not the lane's environment names an Azure SQL endpoint. On every pull request the order
+    it shows is the `CatalogToken` case above (a first login
     whose acquisition fails reports its reason and the next one tries again); the ATTACH swallowing
     the collation login's failure is today's `Initialize`, unchanged. The callable is a constructor
     argument no SQL reaches, so the source count and the budget of a source that sleeps are not
@@ -1270,7 +1276,15 @@ None.
 
 ## Revisions
 
-**Eighteenth (this one).** From the design review of the seventeenth revision (roborev job 3360: one
+**Nineteenth (this one).** From the review of the eighteenth revision on #886 (one medium, one low).
+No design change.
+- **The `azure-test` lane is manual,** run by a `workflow_dispatch` alone: § Tests says so, and that
+  Q23's ATTACH therefore has no SQL test that runs unasked, only the `CatalogToken` case on pull
+  requests;
+- Q23's file is `# group: [azure]`, the group the lane selects, with no `require-env`: it attaches to a
+  placeholder host, the expiry being told before dialling (§ Tests).
+
+**Eighteenth.** From the design review of the seventeenth revision (roborev job 3360: one
 medium, two low). No design change.
 - **Q23's SQL test runs in the `azure-test` lane:** its secret needs the azure extension, which no
   pull-request lane installs; on pull requests the same order is the `CatalogToken` case (§ Tests);
