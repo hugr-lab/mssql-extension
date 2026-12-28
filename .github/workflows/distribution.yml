@@ -1,0 +1,110 @@
+name: Distribution build
+
+# The binaries hugr-lab's extension repository publishes (github.com/hugr-lab/extensions): main's as nightly, a
+# tag's as a release or a release candidate. It takes them from this workflow's last successful push run, by the
+# artifacts' names (mssql-<DuckDB version>-extension-<platform>).
+#
+# Built by the reusable workflow community-extensions calls, for the platforms it publishes mssql on. Its Linux
+# image is manylinux_2_28, so the binaries load on older distributions than ci.yml's and release.yml's, which are
+# built on ubuntu-22.04. No tests here: ci.yml runs them.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+    # As in ci.yml; GitHub does not apply path filters to tags.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.gitignore'
+  # What this build is made from beside the sources; ci.yml builds those on every pull request.
+  pull_request:
+    paths:
+      - '.github/workflows/distribution.yml'
+      - 'duckdb'
+      - 'vcpkg.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  # The event too: a manual run, which is not published, must not take the place of a waiting push run.
+  group: distribution-${{ github.event_name }}-${{ github.ref }}
+  # On main a running build finishes and only the newest waiting one is kept: merges in a row cost one build more,
+  # not one each.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pins:
+    name: DuckDB and vcpkg are the repository's pins
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      duckdb_version: ${{ steps.pins.outputs.duckdb_version }}
+      vcpkg_commit: ${{ steps.pins.outputs.vcpkg_commit }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: pins
+        env:
+          # Move it with the duckdb submodule.
+          DUCKDB_VERSION: v2.0.1
+        run: |
+          pin=$(git rev-parse HEAD:duckdb)
+          # An annotated tag is listed twice, its commit last.
+          tag=$(git ls-remote https://github.com/duckdb/duckdb.git \
+            "refs/tags/$DUCKDB_VERSION" "refs/tags/$DUCKDB_VERSION^{}" | tail -n 1 | cut -f 1)
+          if [ "$pin" != "$tag" ]; then
+            echo "::error::the duckdb submodule is at $pin, $DUCKDB_VERSION is ${tag:-no tag}: move DUCKDB_VERSION in distribution.yml with the pin"
+            exit 1
+          fi
+          baseline=$(jq -er '."builtin-baseline"' vcpkg.json)
+          {
+            echo "duckdb_version=$DUCKDB_VERSION"
+            echo "vcpkg_commit=$baseline"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build
+    needs: pins
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
+    with:
+      extension_name: mssql
+      duckdb_version: ${{ needs.pins.outputs.duckdb_version }}
+      ci_tools_version: v2.0-cyanoptera
+      # vcpkg.json's builtin-baseline: an older vcpkg cannot resolve it.
+      vcpkg_commit: ${{ needs.pins.outputs.vcpkg_commit }}
+      exclude_archs: 'wasm_mvp;wasm_eh;wasm_threads'
+      # Every platform on every run: the reduced mode builds some of them only.
+      reduced_ci_mode: disabled
+      skip_tests: true
+      # Up to 5 GB of ccache a platform would push ci.yml's caches out of the repository's 10 GB.
+      save_cache: false
+
+  # CMake only warns where it finds no krb5 headers (issue #502). A failure here fails the run, and a failed run is
+  # not published.
+  kerberos:
+    name: Linux builds carry Kerberos
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: 'mssql-*-extension-linux_*'
+          path: linux
+      - run: |
+          for platform in linux_amd64 linux_arm64; do
+            ext=$(find linux -path "*-extension-$platform/*" -name mssql.duckdb_extension)
+            if [ -z "$ext" ]; then
+              echo "::error::no build for $platform"
+              exit 1
+            fi
+            if ! grep -aq 'libgssapi_krb5.so.2' "$ext"; then
+              echo "::error::$ext was built without Kerberos: the GSSAPI shim is missing"
+              exit 1
+            fi
+            echo "OK: $ext"
+          done
