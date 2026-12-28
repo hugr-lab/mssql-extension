@@ -32,7 +32,8 @@ session, it takes 0.1 s, a columnstore 0.3, from DuckDB's file cache.
 
 ### Along a chain of log backups
 
-A full of 77 MB, then log backups that each change 1% of two tables. Seconds, local files, the attach not counted:
+A full of 77 MB, then log backups that each change 1% of two tables. Seconds, local files; the other rows do not
+count the attach:
 
 | Log backups after the full | 1 | 4 | 16 | 64 | 64, a differential after every 16 |
 |---|---|---|---|---|---|
@@ -40,10 +41,13 @@ A full of 77 MB, then log backups that each change 1% of two tables. Seconds, lo
 | The last version of a table that never changed | 0.02 | 0.02 | 0.02 | 0.02 | 0.02 |
 | The last version of a table changed at every step | 0.07 | 0.08 | 0.14 | 0.22 | 0.15 |
 | The last step's row changes | 0.09 | 0.17 | 0.33 | 0.65 | 0.32 |
-| Every step's changes, one step after another | 0.2 | 0.8 | 5 | 39 | 21 |
+| The row changes from the first version to the last, one call | 0.09 | 0.11 | 0.22 | 0.47 | 0.43 |
+| Every step's changes, one call for each | 0.2 | 0.8 | 5 | 39 | 21 |
 
-Reading one state stays cheap however long the chain is. Going through every step grows faster than the chain does, and
-differentials in between shorten it. [How long an import takes](ducklake-import.md#how-long-an-import-takes) follows from it.
+Reading one state stays cheap however long the chain is, and so does one call over the whole range: ask for that when you want
+to know what differs between two versions. It gives each row's difference once, not the values it had on the way. For those,
+make a call for each step; their total time grows faster than the chain does, and differentials in between shorten it.
+[How long an import takes](ducklake-import.md#how-long-an-import-takes) follows from it.
 
 ## Finding blocks in a compressed backup
 
