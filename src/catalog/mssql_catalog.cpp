@@ -229,7 +229,9 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 		factory = [new_connection, db, host, port, database, app_name, tds_packet_size, utf8_support, vector_support,
 				   security, secret_name, tenant, connect_timeout]() -> std::shared_ptr<tds::TdsConnection> {
 			// Spec 096 § D1: the token's budget is the login's timeout, normalised
-			// and floored at 10 s; the login after it keeps its whole timeout.
+			// and floored at 10 s. The dial and the login after it keep their
+			// whole timeout; only the time in which a refused login is tried
+			// again (RetryTransientLogin, around this factory) counts the token's.
 			auto token_result = mssql::azure::AcquireToken(*db, secret_name, tenant, /*allow_interactive=*/false,
 														   mssql::azure::TokenBudget(connect_timeout->load()));
 			if (!token_result.success) {

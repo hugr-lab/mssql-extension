@@ -501,6 +501,9 @@ static std::vector<uint8_t> BuildFedAuthToken(ClientContext &context, const MSSQ
 				mssql::azure::AcquireToken(context, connection_info.azure_secret_name, connection_info.azure_tenant_id,
 										   mssql::azure::TokenBudget(attach_validation_timeout));
 			if (!token_result.success) {
+				if (context.IsInterrupted()) {
+					throw InterruptException();	 // Ctrl-C at the sign-in: not an authentication failure
+				}
 				throw InvalidInputException("MSSQL Azure AD authentication failed: %s", token_result.error_message);
 			}
 		}

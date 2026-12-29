@@ -37,6 +37,9 @@ FedAuthData BuildFedAuthExtension(ClientContext &context, const std::string &azu
 	auto token_result = AcquireToken(context, azure_secret_name, tenant_id_override, budget);
 
 	if (!token_result.success) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
 		throw ConnectionException("Azure AD authentication failed: %s", token_result.error_message);
 	}
 

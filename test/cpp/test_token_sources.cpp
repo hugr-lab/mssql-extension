@@ -627,6 +627,28 @@ static void test_http_post_deadline_passed() {
 	std::cout << "  http: a passed deadline sends nothing" << std::endl;
 }
 
+//! The sources that ask Azure AD hand the loop's deadline to the request.
+static void test_sources_pass_the_deadline() {
+	auto none = StubRunner(std::make_shared<StubRun>());
+	SourceCall call;
+	call.deadline = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+	call.allow_interactive = false;
+
+	AzureSecretInfo principal = Secret("service_principal");
+	principal.tenant_id = "t";
+	principal.client_id = "c";
+	principal.client_secret = "s";
+	auto environment =
+		MapEnvironment({{"AZURE_TENANT_ID", "t"}, {"AZURE_CLIENT_ID", "c"}, {"AZURE_CLIENT_SECRET", "s"}});
+	for (const auto &secret : {principal, Secret("credential_chain", "env")}) {
+		auto sources = MakeTokenSources(secret, environment, none);
+		auto outcome = sources[0]->Acquire(call);
+		ASSERT_TRUE(outcome.kind == TokenOutcomeKind::Failed);
+		ASSERT_TRUE(Contains(outcome.reason, "the deadline passed before the request was sent"));
+	}
+	std::cout << "  service_principal, env: the request gets the call's deadline" << std::endl;
+}
+
 static void test_device_code_poll_interrupted() {
 	int asked = 0;
 	// the interrupt is asked before the poll's request, so nothing is sent (no network)
@@ -656,6 +678,7 @@ int main() {
 	test_outside_budget();
 	test_interrupt_between_steps();
 	test_http_post_deadline_passed();
+	test_sources_pass_the_deadline();
 	test_device_code_poll_interrupted();
 	std::cout << "ALL TOKEN SOURCE TESTS PASSED" << std::endl;
 	return 0;
