@@ -304,8 +304,9 @@ ALTER ROLE db_datareader ADD MEMBER [my-vm-name];
 Arc, Azure Machine Learning, Cloud Shell or Service Fabric is told at once that the platform is not supported yet. So
 is a pod with a workload identity: the identity that would answer there is the node's. An app with **no** identity
 assigned mostly cannot be told from a virtual machine: the metadata service is asked, and where none answers the
-ATTACH fails once its time is up. On Service Fabric the node's service may answer, with the node's identity. A
-`managed_identity` step of a `credential_chain` is not supported yet: use the provider.
+ATTACH fails once its time is up. A Service Fabric application with no identity is refused at once, as the pod is. To
+sign in as the node on purpose, set `AZURE_POD_IDENTITY_AUTHORITY_HOST=http://169.254.169.254`. A `managed_identity`
+step of a `credential_chain` is not supported yet: use the provider.
 
 **At boot.** The service may not answer for a moment after the machine starts, and it pauses while it is updated. A
 request is repeated for as long as the token may take: `mssql_connection_timeout` (30 s by default; at ATTACH
@@ -313,7 +314,8 @@ request is repeated for as long as the token may take: `mssql_connection_timeout
 attach through one, or attach with `lazy_validation true`.
 
 **After an identity is replaced** the service can go on handing out the old one's token for a while (seen after four
-minutes; how long at most is not known). A catalog attached then keeps to that identity and refuses the next token by name: DETACH and ATTACH.
+minutes; how long at most is not known). A catalog attached then keeps to that identity and refuses the next token by
+name: DETACH and ATTACH.
 
 ---
 

@@ -289,6 +289,11 @@ static void TestRules() {
 		 P::AzureML,
 		 "Azure Machine Learning compute is not supported yet"},
 		{{{"MSI_ENDPOINT", "http://localhost:50342/oauth2/token"}}, P::CloudShell, "Cloud Shell is not supported yet"},
+		// a Service Fabric application with no identity (M10), and its exception
+		{{{"Fabric_ApplicationName", "fabric:/a"}}, P::ServiceFabric, "has no identity of its own"},
+		{{{"Fabric_ApplicationName", "fabric:/a"}, {"AZURE_POD_IDENTITY_AUTHORITY_HOST", "http://127.0.0.1:9"}},
+		 P::VirtualMachine,
+		 ""},
 		// rule 6, and its exception
 		{{{"AZURE_FEDERATED_TOKEN_FILE", "/f"}}, P::WorkloadIdentity, "the node's, not the pod's"},
 		{{{"AZURE_FEDERATED_TOKEN_FILE", "/f"}, {"AZURE_POD_IDENTITY_AUTHORITY_HOST", "http://127.0.0.1:9"}},

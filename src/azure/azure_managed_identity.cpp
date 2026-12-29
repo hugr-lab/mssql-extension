@@ -138,6 +138,12 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 		endpoint.refusal =
 			"this pod has a workload identity (AZURE_FEDERATED_TOKEN_FILE is set), which is not supported yet; the "
 			"managed identity that would answer here is the node's, not the pod's";
+	} else if (IsSet(environment, "Fabric_ApplicationName") && !has_override) {
+		// The same on Service Fabric: an application without an identity reaches its node's service (M10).
+		endpoint.platform = ManagedIdentityPlatform::ServiceFabric;
+		endpoint.refusal =
+			"this Service Fabric application has no identity of its own (Fabric_ApplicationName is set, "
+			"IDENTITY_SERVER_THUMBPRINT is not); the managed identity that would answer here is the node's";
 	} else {
 		endpoint.host = VM_METADATA_HOST;
 		if (has_override && !ParseOverride(override_url, endpoint.host, endpoint.port)) {
