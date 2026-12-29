@@ -8,8 +8,10 @@
 #include <cassert>
 #include <chrono>
 #include <ctime>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -84,6 +86,7 @@ struct World {
 	std::atomic<int> calls{0};
 	int sleep_ms = 0;
 	std::vector<std::string> warnings;
+	std::function<void()> on_acquire;  // run inside the acquisition
 
 	int64_t In(int s) const {
 		return static_cast<int64_t>(system_clock::to_time_t(now)) + s;
@@ -102,6 +105,9 @@ public:
 	TokenOutcome Acquire(const SourceCall &call) override {
 		ASSERT_TRUE(!call.allow_interactive);  // only Get calls in these tests but the ATTACH ones say so
 		world_->calls++;
+		if (world_->on_acquire) {
+			world_->on_acquire();
+		}
 		if (world_->sleep_ms > 0) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(world_->sleep_ms));
 		}
@@ -125,6 +131,15 @@ static std::shared_ptr<CatalogToken> Make(World &world) {
 
 static const std::chrono::milliseconds BUDGET = std::chrono::seconds(10);
 
+//! Waits until `ready`; a test that would wait for good fails after 20 s.
+static void WaitFor(const std::function<bool()> &ready) {
+	const auto end = std::chrono::steady_clock::now() + seconds(20);
+	while (!ready()) {
+		ASSERT_TRUE(std::chrono::steady_clock::now() < end);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+}
+
 //==============================================================================
 // Get's table
 //==============================================================================
@@ -142,7 +157,7 @@ static void test_outside_margin_returns_held() {
 	ASSERT_EQ(second.access_token, first.access_token);
 	ASSERT_EQ(w.calls.load(), 1);
 	ASSERT_TRUE(token->IsBound());
-	ASSERT_EQ(token->BoundStep(), std::string("service_principal"));
+	ASSERT_EQ(token->GetBoundStep(), std::string("service_principal"));
 	std::cout << "  get: outside the margin, the held token, no acquisition" << std::endl;
 }
 
@@ -185,11 +200,14 @@ static void test_absorbed_failure_and_pause() {
 	ASSERT_EQ(w.warnings.size(), static_cast<size_t>(2));
 
 	// in the last minute the pause does not hold Get back, and a failure is the login's
-	w.now += seconds(110);	// 55 s left, 10 s after the last attempt
+	w.now += seconds(100);	// 65 s left
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	ASSERT_EQ(w.calls.load(), 4);
+	w.now += seconds(10);  // 55 s left, 10 s into the pause
 	auto last = token->Get(BUDGET);
 	ASSERT_TRUE(!last.success);
 	ASSERT_TRUE(Contains(last.error_message, "throttled"));
-	ASSERT_EQ(w.calls.load(), 4);
+	ASSERT_EQ(w.calls.load(), 5);
 	std::cout << "  get: a failed refresh absorbed, 30 s pause, not in the last minute" << std::endl;
 }
 
@@ -242,18 +260,181 @@ static void test_login_beside_working_token_never_waits() {
 	auto held = token->Get(BUDGET);
 	w.now += seconds(400);	// 200 s left: the next Get leads a refill
 	w.Answer(Jwt(w.In(3600), "o1", "t1", 2));
-	w.sleep_ms = 300;
+	std::atomic<bool> release{false};
+	w.on_acquire = [&]() { WaitFor([&]() { return release.load(); }); };
 	std::thread leader([&]() { token->Get(BUDGET); });
-	std::this_thread::sleep_for(std::chrono::milliseconds(50));
-	auto start = std::chrono::steady_clock::now();
-	auto beside = token->Get(BUDGET);
-	auto waited = std::chrono::steady_clock::now() - start;
+	WaitFor([&]() { return w.calls.load() == 2; });
+	auto beside = token->Get(BUDGET);  // returns while the leader is held: it did not wait
+	release = true;
 	leader.join();
 	ASSERT_TRUE(beside.success);
 	ASSERT_EQ(beside.access_token, held.access_token);
-	ASSERT_TRUE(waited < std::chrono::milliseconds(200));
 	ASSERT_EQ(w.calls.load(), 2);
 	std::cout << "  refill: a login beside a working token takes it at once" << std::endl;
+}
+
+//! A refill's token with less than a minute left is every waiter's, not its leader's alone.
+static void test_waiters_get_a_last_minute_token() {
+	World w;
+	auto token = Make(w);
+	w.Answer(Jwt(w.In(30), "o1", "t1"));
+	w.sleep_ms = 200;
+	std::vector<std::thread> logins;
+	std::atomic<int> ok{0};
+	for (int i = 0; i < 8; i++) {
+		logins.emplace_back([&]() {
+			auto result = token->Get(BUDGET);
+			if (result.success && !result.access_token.empty()) {
+				ok++;
+			}
+		});
+	}
+	for (auto &t : logins) {
+		t.join();
+	}
+	ASSERT_EQ(ok.load(), 8);
+	std::cout << "  refill: a token with 30 s left is handed to all eight logins" << std::endl;
+}
+
+//! Refills one after another, with no pause between them: a login woken by one meets the next already running. What it
+//! gets is the refill's it waited for.
+static void test_waiters_of_back_to_back_refills() {
+	for (bool succeeds : {true, false}) {
+		World w;
+		auto token = Make(w);
+		if (succeeds) {
+			w.Answer(Jwt(w.In(30), "o1", "t1"));  // always in its last minute: every Get refills or waits
+		} else {
+			w.next = TokenOutcome::Failed("invalid client secret");
+		}
+		w.sleep_ms = 1;
+		std::atomic<int> wrong{0};
+		std::vector<std::thread> logins;
+		for (int i = 0; i < 16; i++) {
+			logins.emplace_back([&]() {
+				for (int k = 0; k < 100; k++) {
+					auto result = token->Get(BUDGET);
+					const bool right = succeeds ? result.success && !result.access_token.empty()
+												: !result.success && result.error_message == "invalid client secret";
+					if (!right) {
+						wrong++;
+					}
+				}
+			});
+		}
+		for (auto &t : logins) {
+			t.join();
+		}
+		ASSERT_EQ(wrong.load(), 0);
+	}
+	std::cout << "  refill: one after another, each waiter gets its own refill's answer" << std::endl;
+}
+
+//! 90 s left when the refill starts, 50 s when it fails: no longer a token to go on with, for a waiter either.
+static void test_failure_judged_when_the_refill_ends() {
+	World w;
+	auto token = Make(w);
+	w.Answer(Jwt(w.In(600), "o1", "t1"));
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	w.now += seconds(510);
+	w.next = TokenOutcome::Failed("throttled");
+	std::atomic<bool> moved{false};
+	std::atomic<bool> release{false};
+	w.on_acquire = [&]() {
+		if (!moved) {
+			w.now += seconds(40);
+			moved = true;
+			WaitFor([&]() { return release.load(); });
+		}
+	};
+	TokenResult led = TokenResult::Success("", system_clock::time_point());
+	TokenResult waited = led;
+	std::thread leader([&]() { led = token->Get(BUDGET); });
+	WaitFor([&]() { return moved.load(); });
+	std::thread waiter([&]() { waited = token->Get(BUDGET); });
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));	 // late, it leads a refill that fails alike
+	release = true;
+	leader.join();
+	waiter.join();
+	ASSERT_TRUE(!led.success);
+	ASSERT_TRUE(!waited.success);
+	ASSERT_TRUE(Contains(waited.error_message, "throttled"));
+	ASSERT_TRUE(w.warnings.empty());
+	std::cout << "  refill: a failure is judged by what is left when the refill ends" << std::endl;
+}
+
+//! What leaves a refill as an exception ends it: its waiters wake with a failure, the next login asks again.
+static void test_exception_ends_the_refill() {
+	World w;
+	auto token = Make(w);
+	w.Answer(Jwt(w.In(600), "o1", "t1"));
+	ASSERT_TRUE(token->Get(BUDGET).success);  // the refill before it succeeded
+	w.now += seconds(3600);					  // and its token has expired
+	std::atomic<bool> release{false};
+	w.on_acquire = [&]() {
+		WaitFor([&]() { return release.load(); });
+		throw 42;  // no std::exception: Run does not catch it
+	};
+	std::atomic<int> refused{0};
+	auto login = [&]() {
+		try {
+			if (!token->Get(BUDGET).success) {
+				refused++;
+			}
+		} catch (int) {
+			refused++;
+		}
+	};
+	std::thread leader(login);
+	WaitFor([&]() { return w.calls.load() == 2; });
+	std::thread waiter(login);
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	release = true;
+	leader.join();
+	waiter.join();
+	ASSERT_EQ(refused.load(), 2);  // the expired token is nobody's
+	w.on_acquire = nullptr;
+	w.Answer(Jwt(w.In(3600), "o1", "t1", 1));
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	std::cout << "  refill: an exception ends it; the waiter fails, the next login asks again" << std::endl;
+}
+
+static void test_message_like_json() {
+	World w;
+	auto token = Make(w);
+	w.on_acquire = []() { throw std::runtime_error("{\"error\":\"invalid_client\",\"error_desc"); };
+	auto result = token->Get(BUDGET);
+	ASSERT_TRUE(!result.success);
+	ASSERT_TRUE(Contains(result.error_message, "invalid_client"));
+	std::cout << "  refill: an exception's message that looks like JSON is said as it is" << std::endl;
+}
+
+static void test_warning_that_throws() {
+	World w;
+	auto token = std::make_shared<CatalogToken>(
+		"s",
+		[&w]() {
+			TokenSourceList list;
+			list.emplace_back(new StubSource(&w));
+			return list;
+		},
+		[](const std::string &) { throw std::runtime_error("the log is full"); }, [&w]() { return w.now; });
+	w.Answer(Jwt(w.In(600), "o1", "t1"));
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	w.now += seconds(400);
+	w.next = TokenOutcome::Failed("throttled");
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	std::cout << "  get: a warning that cannot be logged does not fail the login" << std::endl;
+}
+
+static void test_expiry_past_the_clock() {
+	World w;
+	auto token = Make(w);
+	w.Answer(Jwt(9999999999, "o1", "t1"));	// 2286: past the nanoseconds of libstdc++'s clock
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	ASSERT_EQ(w.calls.load(), 1);
+	std::cout << "  get: an expiry past 2262 is not read as expired" << std::endl;
 }
 
 //==============================================================================
@@ -345,7 +526,7 @@ static void test_attach_acquire_binds_and_prompts() {
 	request.allow_interactive = true;
 	ASSERT_TRUE(token->Acquire(request).success);
 	ASSERT_EQ(prompts, 1);
-	ASSERT_EQ(token->BoundStep(), std::string("interactive"));
+	ASSERT_EQ(token->GetBoundStep(), std::string("interactive"));
 	// a pool login past the margin may not prompt
 	w.now += seconds(3400);
 	token->Get(BUDGET);
@@ -359,10 +540,31 @@ static void test_two_catalogs_never_share() {
 	auto tb = Make(b);
 	a.Answer(Jwt(a.In(3600), "o1", "t1"));
 	b.Answer(Jwt(b.In(3600), "o2", "t2"));
-	ASSERT_TRUE(ta->Get(BUDGET).access_token != tb->Get(BUDGET).access_token);
+	auto ra = ta->Get(BUDGET);
+	auto rb = tb->Get(BUDGET);
+	ASSERT_TRUE(ra.success);
+	ASSERT_TRUE(rb.success);
+	ASSERT_TRUE(ra.access_token != rb.access_token);
 	ASSERT_EQ(a.calls.load(), 1);
 	ASSERT_EQ(b.calls.load(), 1);
 	std::cout << "  two catalogs on one secret: each acquires its own" << std::endl;
+}
+
+//! One secret, two catalogs: the principal changes between their ATTACHes. Each is held to its own first token.
+static void test_two_catalogs_one_secret_bind_apart() {
+	World w;
+	auto ta = Make(w);
+	auto tb = Make(w);
+	w.Answer(Jwt(w.In(600), "o1", "t1"));
+	ASSERT_TRUE(ta->Get(BUDGET).success);
+	w.Answer(Jwt(w.In(600), "o2", "t2"));
+	ASSERT_TRUE(tb->Get(BUDGET).success);
+	w.now += seconds(400);
+	w.Answer(Jwt(w.In(3600), "o2", "t2", 1));
+	ASSERT_TRUE(Contains(ta->Get(BUDGET).error_message, "another principal"));
+	ta.reset();
+	ASSERT_TRUE(tb->Get(BUDGET).success);
+	std::cout << "  two catalogs on one secret: each bound to its own first token" << std::endl;
 }
 
 static void test_secret_can_prompt() {
@@ -392,11 +594,19 @@ int main() {
 	test_none_held_failure_is_the_login_s();
 	test_first_logins_share_one_acquisition();
 	test_login_beside_working_token_never_waits();
+	test_waiters_get_a_last_minute_token();
+	test_waiters_of_back_to_back_refills();
+	test_failure_judged_when_the_refill_ends();
+	test_exception_ends_the_refill();
+	test_message_like_json();
+	test_warning_that_throws();
+	test_expiry_past_the_clock();
 	test_principal_change_refused();
 	test_first_token_not_a_jwt_has_no_principal();
 	test_step_change_refused_without_calling();
 	test_attach_acquire_binds_and_prompts();
 	test_two_catalogs_never_share();
+	test_two_catalogs_one_secret_bind_apart();
 	test_secret_can_prompt();
 	std::cout << "ALL CATALOG TOKEN TESTS PASSED" << std::endl;
 	return 0;

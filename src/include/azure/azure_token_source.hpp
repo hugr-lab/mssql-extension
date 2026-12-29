@@ -7,8 +7,8 @@
 // factory builds the list for a secret, one loop runs it. PR 0 moves today's
 // five sources here with their behaviour kept, but for how `cli` reads az's
 // answer: the chain's fixed priority (its list holds the one step today's
-// dispatch picks) and the shared cache, which AcquireToken still reads and
-// writes around the loop.
+// dispatch picks). A catalog runs them through its CatalogToken (PR 1b), which
+// holds the token; AcquireToken holds none.
 //===----------------------------------------------------------------------===//
 
 #pragma once

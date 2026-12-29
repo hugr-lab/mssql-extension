@@ -2490,7 +2490,7 @@ flowchart LR
 |---|---|
 | 042 | `AuthenticationStrategy` / `IAuthenticator` (Kerberos/SSPI) in layer 1 |
 | 045 | Family-dispatch codec layer 5 |
-| 047 | Per-catalog `unique_ptr<ConnectionPool>` (was process-wide); per-catalog `active_streams_`; `TokenCache` keyed by `(DatabaseInstance*, key)` |
+| 047 | Per-catalog `unique_ptr<ConnectionPool>` (was process-wide); per-catalog `active_streams_`; `TokenCache` keyed by `(DatabaseInstance*, key)` (removed by spec 096) |
 | 051 | `src/include/mssql_compat.hpp` — DuckDB API shims (retired by spec 069: main is 2.0-only, 1.5.x lives on branch `duckdb-v1.5.5`) |
 | 052 | `shared_ptr` ownership for schema/table entries + `enable_shared_from_this`; `MSSQLBindAnchors` per-ClientContext anchor holder; `MSSQLTableSet` singleflight loader; `MSSQLTableEntry::pk_load_mutex_` double-checked PK load |
 | #178 | Single cache-wide mutex in `MSSQLMetadataCache` (was split across two, Refresh raced readers → UAF); atomic TTL/timeout config fields; `known_table_names_` consistently under `names_mutex_` (Scan was mutating it under `entry_mutex_`); thread-safe magic-static debug-level init everywhere |
@@ -2500,6 +2500,7 @@ flowchart LR
 | 089 | The change feed's functions over the backup reader (PR 1a-1d), and the applier above (PR 2): a side connection a step, the registry in the lake (`__mssql_backup`), read in the step's transaction, its head row updated by every commit; the tables in `mirror` (PR 2b), each moving from its own version, loaded a commit each |
 | 090 | Restore mode above (PR 1): `backup_recovery` -- `RecoveredPage` (D8's page model), `RecoverTail` (redo, then undo of the transactions open at LastLSN), `PlanRecovery` (units, guards, the catalog rows a DDL changes) -- and the `RecoveredPages` overlay a second `PageStore` reads first; `OpenedBackup::Recovered`, a cached stage beside the fuzzy summary |
 | 057 | The write path above. `codec::ResolveWriteColumnOps` resolves a `ScatterArm` per column so the encode loop carries no type test, and one `RowFallback` takes the whole chunk row-major. Both sinks become `ParallelSink`, with writers claimed per thread against a `parallel_writer_limit` (spec 070 W2 makes that claim a per-chunk retry behind a columnstore warm-up gate). CTAS stops using the transaction's pinned connection entirely — its DDL and its rows both go to pool connections, so `ROLLBACK` undoes neither and the compensation is `mssql_ctas_drop_on_failure`'s DROP, wired to `~CTASExecutionState` as well as to the sink's catch blocks. `LogicalTypeId::UTINYINT` becomes the resolved type of a SQL Server `tinyint` column (one unsigned byte), leaving `TINYINT` to mean a signed source that travels as a smallint |
+| 096 | `CatalogToken` (layer 2): each catalog's own Azure AD token and its binding to a step and a principal, shared-owned by the catalog, its pool factory and any acquisition in flight; `TokenSource` / `MakeTokenSources` / `RunTokenSources`, the ways to get one |
 
 ## Where to read the code
 

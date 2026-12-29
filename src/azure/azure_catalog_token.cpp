@@ -14,6 +14,8 @@
 
 #include <openssl/crypto.h>
 
+#include <algorithm>
+
 namespace duckdb {
 namespace mssql {
 namespace azure {
@@ -32,7 +34,7 @@ std::chrono::system_clock::time_point CatalogToken::Now() const {
 	return now_ ? now_() : std::chrono::system_clock::now();
 }
 
-bool CatalogToken::HeldLocked(std::chrono::system_clock::time_point now, int more_than_seconds) const {
+bool CatalogToken::HasTokenLocked(std::chrono::system_clock::time_point now, int more_than_seconds) const {
 	return !token_.empty() && expires_at_ - now > std::chrono::seconds(more_than_seconds);
 }
 
@@ -48,10 +50,13 @@ bool CatalogToken::IsBound() const {
 	return binding_.bound;
 }
 
-std::string CatalogToken::BoundStep() const {
+std::string CatalogToken::GetBoundStep() const {
 	std::lock_guard<std::mutex> lock(mutex_);
 	return binding_.step;
 }
+
+//! 2255-03-14, in seconds since 1970.
+static constexpr int64_t MAX_EXP = 9000000000;
 
 CatalogToken::Attempt CatalogToken::Run(const AcquireRequest &request, const Binding &binding) {
 	Attempt attempt;
@@ -80,7 +85,10 @@ CatalogToken::Attempt CatalogToken::Run(const AcquireRequest &request, const Bin
 		JwtClaims claims = ParseJwtClaims(run.outcome.access_token);
 		if (claims.valid && claims.exp > 0) {
 			// The token's own exp, not a guess (spec 073's review).
-			expires_at = std::chrono::system_clock::from_time_t(static_cast<time_t>(claims.exp));
+			// A far one is cut: libstdc++'s clock counts nanoseconds, which end in 2262, and
+			// past that a token would look expired.
+			expires_at =
+				std::chrono::system_clock::from_time_t(static_cast<time_t>(std::min<int64_t>(claims.exp, MAX_EXP)));
 		}
 		if (binding.bound && binding.has_principal) {
 			// § D6: a claim the first token carried must be there and equal.
@@ -101,7 +109,12 @@ CatalogToken::Attempt CatalogToken::Run(const AcquireRequest &request, const Bin
 		}
 		attempt.result = TokenResult::Success(run.outcome.access_token, expires_at);
 	} catch (const std::exception &e) {
-		attempt.result = TokenResult::Failure(ErrorData(e).RawMessage());
+		std::string message = e.what();
+		try {
+			message = ErrorData(e).RawMessage();
+		} catch (const std::exception &) {	// a message that looks like DuckDB's JSON and is not: as it is
+		}
+		attempt.result = TokenResult::Failure(message);
 	}
 	return attempt;
 }
@@ -111,14 +124,16 @@ void CatalogToken::StoreLocked(const Attempt &attempt) {
 	token_ = attempt.result.access_token;
 	expires_at_ = attempt.result.expires_at;
 	if (!binding_.bound) {
-		binding_.bound = true;
-		binding_.step = attempt.step;
+		Binding binding;
+		binding.bound = true;
+		binding.step = attempt.step;
 		JwtClaims claims = ParseJwtClaims(token_);
-		binding_.has_principal = claims.valid;
+		binding.has_principal = claims.valid;
 		if (claims.valid) {
-			binding_.oid = claims.oid;
-			binding_.tid = claims.tid;
+			binding.oid = claims.oid;
+			binding.tid = claims.tid;
 		}
+		binding_ = std::move(binding);
 	}
 }
 
@@ -137,68 +152,99 @@ TokenResult CatalogToken::Acquire(const AcquireRequest &request) {
 	return attempt.result;
 }
 
+CatalogToken::RefillEnd::RefillEnd(CatalogToken &token, std::unique_lock<std::mutex> &lock,
+								   std::shared_ptr<Refill> refill)
+	: token_(token), lock_(lock), refill_(std::move(refill)) {
+	token_.refill_ = refill_;
+}
+
+CatalogToken::RefillEnd::~RefillEnd() {
+	End();
+}
+
+void CatalogToken::RefillEnd::End() {
+	if (ended_) {
+		return;
+	}
+	ended_ = true;
+	if (!lock_.owns_lock()) {
+		lock_.lock();
+	}
+	refill_->done = true;
+	token_.refill_.reset();
+	token_.refill_done_.notify_all();
+}
+
 TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 	std::unique_lock<std::mutex> lock(mutex_);
 	auto now = Now();
 
 	// First row: outside its margin.
-	if (HeldLocked(now, REFRESH_MARGIN_SECONDS)) {
+	if (HasTokenLocked(now, REFRESH_MARGIN_SECONDS)) {
 		return TokenResult::Success(token_, expires_at_);
 	}
-	const bool beside_working = HeldLocked(now, LAST_MINUTE_SECONDS);
+	const bool beside_working = HasTokenLocked(now, LAST_MINUTE_SECONDS);
 	if (beside_working) {
 		// Second row: a login beside a token with more than a minute left never
 		// waits -- not for a refill running, not through the pause.
-		if (refill_running_ || now < paused_until_) {
+		if (refill_ || now < paused_until_) {
 			return TokenResult::Success(token_, expires_at_);
 		}
-	} else if (refill_running_) {
+	} else if (refill_) {
 		// Third row with a refill running: wait for it, no second one starts.
-		const uint64_t generation = refill_generation_;
-		refill_done_.wait(lock, [this, generation]() { return refill_generation_ != generation; });
+		// Its own outcome is kept: another may have started by the time this login wakes.
+		const std::shared_ptr<Refill> refill = refill_;
+		refill_done_.wait(lock, [&refill]() { return refill->done; });
 		// Look at the held token now: the refill, or a renewal meanwhile, may have stored one.
-		if (HeldLocked(Now(), LAST_MINUTE_SECONDS)) {
+		if (HasTokenLocked(Now(), LAST_MINUTE_SECONDS)) {
 			return TokenResult::Success(token_, expires_at_);
 		}
-		return refill_result_.success ? TokenResult::Failure("the refreshed token is already in its last minute")
-									  : refill_result_;
+		if (refill->success) {
+			// The refill's token, whatever is left of it, as its leader gets it: a fixed token has no other.
+			return TokenResult::Success(token_, expires_at_);
+		}
+		return TokenResult::Failure(refill->error.empty() ? "the token refresh this login waited for did not finish"
+														  : refill->error);
 	}
 
 	// Lead a refill.
-	refill_running_ = true;
-	last_attempt_ = now;
-	Binding binding = binding_;
-	lock.unlock();
-
+	const Binding binding = binding_;
 	AcquireRequest request;
 	request.budget = budget;
 	request.allow_interactive = false;
+	auto outcome = std::make_shared<Refill>();
+	RefillEnd refill(*this, lock, outcome);	 // ends it on every way out, an exception too
+	lock.unlock();
+
 	Attempt attempt = Run(request, binding);
 
 	lock.lock();
-	refill_running_ = false;
-	refill_result_ = attempt.result;
-	refill_generation_++;
 	if (attempt.result.success) {
 		StoreLocked(attempt);
+		outcome->success = true;
+	} else {
+		outcome->error = attempt.result.error_message;
 	}
-	refill_done_.notify_all();
+	refill.End();
 
 	if (attempt.result.success) {
 		return TokenResult::Success(token_, expires_at_);
 	}
 	// Judged by the table again at the moment the refill ends (§ D0b).
 	now = Now();
-	if (attempt.absorbable && HeldLocked(now, LAST_MINUTE_SECONDS)) {
+	if (attempt.absorbable && HasTokenLocked(now, LAST_MINUTE_SECONDS)) {
 		paused_until_ = now + std::chrono::seconds(PAUSE_SECONDS);
 		const std::string token = token_;
 		const auto expires_at = expires_at_;
 		const auto left = std::chrono::duration_cast<std::chrono::seconds>(expires_at - now).count();
 		lock.unlock();
-		if (warn_) {
-			warn_("Azure AD token refresh for secret '" + secret_name_ + "' failed; the held token, valid for " +
-				  std::to_string(left) + " s more, is used, and the source is asked again in " +
-				  std::to_string(PAUSE_SECONDS) + " s: " + attempt.result.error_message);
+		try {
+			if (warn_) {
+				warn_("Azure AD token refresh for secret '" + secret_name_ + "' failed; the held token, valid for " +
+					  std::to_string(left) + " s more, is used, and the source is asked again in " +
+					  std::to_string(PAUSE_SECONDS) + " s: " + attempt.result.error_message);
+			}
+		} catch (...) {	 // NOLINT: a log that cannot be written does not fail a login that has its token
 		}
 		return TokenResult::Success(token, expires_at);
 	}

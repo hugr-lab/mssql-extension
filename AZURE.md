@@ -360,13 +360,14 @@ SELECT mssql_azure_auth_test('my_azure_secret');
 SELECT mssql_azure_auth_test('azure_interactive', 'your-tenant-id');
 ```
 
-### Token Caching
+### Which Token Is Used
 
-Tokens are cached automatically:
-- Cache is per secret name (and per DuckDB instance), thread-safe
-- Tokens refresh automatically 5 minutes before expiration
-- First call: ~200ms (acquires from Azure AD)
-- Subsequent calls: ~0ms (uses cache)
+Each attached catalog holds a token of its own:
+- ATTACH acquires it, and the catalog's connections share it
+- It is refreshed from 5 minutes before it expires, when a new connection is opened
+- Nothing is shared between catalogs: a second ATTACH of the same secret acquires its own
+- `mssql_azure_auth_test` acquires a token on every call and keeps none, so with
+  `interactive` each call asks for a sign-in, and so does the ATTACH after it
 
 ### Token Lifetime and Long-Running Sessions
 
@@ -396,9 +397,10 @@ extension handles both (issue #302):
   Under `lazy_validation true` a secret that cannot prompt (`service_principal`,
   `access_token`, `credential_chain` without `interactive`) acquires no token at
   ATTACH: the catalog's first login does. With the catalog enabled that is
-  usually the ATTACH's own collation query, whose failure is silent, so a wrong
-  client secret is then reported by the first query. A chain that holds
-  `interactive` still signs in at ATTACH.
+  usually the ATTACH's own collation query, which waits for the token request (up
+  to `mssql_connection_timeout`) and whose failure is silent, so a wrong client
+  secret is then reported by the first query. A chain that holds `interactive`
+  still acquires at ATTACH, since a pooled connection cannot prompt.
 
 How long a token request may take is `mssql_connection_timeout` (at ATTACH
 `mssql_attach_validation_timeout`, when set), and at least 10 seconds, so a

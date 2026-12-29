@@ -128,8 +128,8 @@ public:
 	// Constructor (spec 047: catalog owns its connection pool; sole strong ref —
 	// see connection_pool_ member comment).
 	// @param pool_config Pool sizing/timeout configuration translated from DuckDB settings.
-	// @param fedauth_token_utf16le Pre-acquired FEDAUTH token (UTF-16LE) for Azure/manual-token
-	//        auth paths; empty for SQL auth and integrated auth. Captured by the pool factory.
+	// @param fedauth_token_utf16le The manual access token (UTF-16LE); empty for every other way to
+	//        authenticate (an Azure secret's token is the CatalogToken's). Captured by the pool factory.
 	// @param catalog_enabled When false, catalog integration is disabled (raw query mode only via
 	// mssql_scan/mssql_exec)
 	MSSQLCatalog(AttachedDatabase &db, const string &context_name, shared_ptr<MSSQLConnectionInfo> connection_info,

@@ -39,7 +39,7 @@ using TokenWarning = std::function<void(const std::string &message)>;
 class CatalogToken {
 public:
 	//! Before its expiry a held token is refreshed this early (today's margin).
-	static constexpr int REFRESH_MARGIN_SECONDS = 300;
+	static constexpr int REFRESH_MARGIN_SECONDS = 300;	// 5 minutes
 	//! A token with this little left is not handed to a login beside a failure.
 	static constexpr int LAST_MINUTE_SECONDS = 60;
 	//! After a refresh failure absorbed beside a working token, the source is
@@ -61,7 +61,7 @@ public:
 
 	bool IsBound() const;
 	//! The bound step's name ("service_principal", "env", "cli", ...), or "".
-	std::string BoundStep() const;
+	std::string GetBoundStep() const;
 
 private:
 	struct Binding {
@@ -79,6 +79,33 @@ private:
 		bool absorbable = true;
 	};
 
+	//! One refill, held by its leader and its waiters. Not its token: that is
+	//! token_ alone, the one copy that is wiped. Until the leader says
+	//! otherwise it failed, so an exception leaves its waiters a failure.
+	struct Refill {
+		bool done = false;
+		bool success = false;
+		std::string error;
+	};
+
+	//! A refill in the lane: made with the mutex held, it says one is running;
+	//! End, or the destructor on the way out of an exception, says it is over
+	//! and wakes the waiters. The mutex is held again after it.
+	class RefillEnd {
+	public:
+		RefillEnd(CatalogToken &token, std::unique_lock<std::mutex> &lock, std::shared_ptr<Refill> refill);
+		~RefillEnd();
+		RefillEnd(const RefillEnd &) = delete;
+		RefillEnd &operator=(const RefillEnd &) = delete;
+		void End();
+
+	private:
+		CatalogToken &token_;
+		std::unique_lock<std::mutex> &lock_;
+		std::shared_ptr<Refill> refill_;
+		bool ended_ = false;
+	};
+
 	//! One acquisition, the mutex released: the secret read, its list built,
 	//! the bound step alone run, the principal checked.
 	Attempt Run(const AcquireRequest &request, const Binding &binding);
@@ -86,7 +113,7 @@ private:
 	//! binds the catalog if it is not yet.
 	void StoreLocked(const Attempt &attempt);
 	std::chrono::system_clock::time_point Now() const;
-	bool HeldLocked(std::chrono::system_clock::time_point now, int more_than_seconds) const;
+	bool HasTokenLocked(std::chrono::system_clock::time_point now, int more_than_seconds) const;
 	void WipeLocked();
 
 	const std::string secret_name_;
@@ -99,13 +126,10 @@ private:
 	std::string token_;
 	std::chrono::system_clock::time_point expires_at_;
 	Binding binding_;
-	//! The refill lane's: when a refill was last started, and until when the
-	//! source is not asked after an absorbed failure. A renewal moves neither.
-	std::chrono::system_clock::time_point last_attempt_;
+	//! The refill lane's: until when the source is not asked after an absorbed
+	//! failure. A renewal does not move it.
 	std::chrono::system_clock::time_point paused_until_;
-	bool refill_running_ = false;
-	uint64_t refill_generation_ = 0;
-	TokenResult refill_result_ = TokenResult::Failure("");
+	std::shared_ptr<Refill> refill_;  //! the one running, or none
 };
 
 //! The production list for a secret: read it from `db` as it is now, apply the

@@ -1159,7 +1159,7 @@ DROP SECRET azure_sp;
 1. **Service principal auth** - Validate client credentials flow
 2. **Azure CLI auth** - Validate `az account get-access-token` integration
 3. **Interactive auth** - Validate device code flow (manual testing only)
-4. **Token caching** - Verify tokens are cached and reused
+4. **Token per catalog** - Verify a catalog's connections share its token, and that two catalogs share none
 5. **Error handling** - Invalid credentials, expired tokens, missing secrets
 
 See [AZURE.md](../AZURE.md) for complete Azure AD authentication documentation.

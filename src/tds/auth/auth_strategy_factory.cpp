@@ -320,7 +320,7 @@ AuthStrategyPtr AuthStrategyFactory::Create(const MSSQLConnectionInfo &conn_info
 		return CreateManualToken(conn_info.access_token, conn_info.database, app_name);
 	} else if (conn_info.use_azure_auth) {
 		// An Azure secret's token is acquired by the catalog's pool factory
-		// (azure::AcquireToken), never through a strategy built here. Spec 096
+		// (azure::CatalogToken::Get), never through a strategy built here. Spec 096
 		// PR 0 removed the strategy this branch used to build: its one caller
 		// (the integrated-auth routing hop in mssql_catalog.cpp) passes no
 		// ClientContext, so it was never reached.

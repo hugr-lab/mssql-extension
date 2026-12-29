@@ -185,4 +185,5 @@ DROP SECRET IF EXISTS my_azure_sql;
 - No browser opening or localhost server required
 - User can complete authentication on any device (mobile, another computer)
 - The 15-minute timeout is an Azure AD default and cannot be changed
-- Tokens are cached and reused until they expire (approximately 1 hour)
+- `mssql_azure_auth_test` keeps no token: every call, and the ATTACH after it, asks for a sign-in of its own
+- An attached catalog's connections share its token until it expires (approximately 1 hour)

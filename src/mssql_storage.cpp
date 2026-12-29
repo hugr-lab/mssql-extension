@@ -500,19 +500,20 @@ static std::vector<uint8_t> BuildFedAuthToken(ClientContext &context, const MSSQ
 		// here: its first pool login does, so an identity endpoint not ready at
 		// boot does not fail the ATTACH (Q11, Q13). A chain that holds
 		// `interactive` still acquires now, since a pool login cannot prompt.
-		bool can_prompt = false;
-		try {
-			can_prompt = mssql::azure::SecretCanPrompt(
-				mssql::azure::ReadAzureSecret(context, connection_info.azure_secret_name));
-		} catch (const std::exception &e) {
-			throw InvalidInputException("MSSQL Azure AD authentication failed: %s", ErrorData(e).RawMessage());
+		bool acquire_now = true;
+		if (lazy_validation) {
+			try {
+				acquire_now = mssql::azure::SecretCanPrompt(
+					mssql::azure::ReadAzureSecret(context, connection_info.azure_secret_name));
+			} catch (const std::exception &e) {
+				throw InvalidInputException("MSSQL Azure AD authentication failed: %s", ErrorData(e).RawMessage());
+			}
 		}
 		DatabaseInstance &db = *context.db;
 		catalog_token = std::make_shared<mssql::azure::CatalogToken>(
 			connection_info.azure_secret_name,
 			mssql::azure::SecretSources(db, connection_info.azure_secret_name, connection_info.azure_tenant_id),
 			[&db](const std::string &message) { DUCKDB_LOG_WARNING(db, "%s", message); });
-		const bool acquire_now = !lazy_validation || can_prompt;
 		MSSQL_STORAGE_DEBUG_LOG(
 			1, "Azure auth: %s at ATTACH time",
 			acquire_now ? "acquiring the token" : "token deferred to the first login (lazy_validation)");
@@ -634,9 +635,10 @@ unique_ptr<Catalog> MSSQLAttach(optional_ptr<StorageExtensionInfo> storage_info,
 	// Spec 047 (US2): the eager validation is governed by the
 	// `lazy_validation` ATTACH option. When the user opts out (typically
 	// container/orchestration startup where ATTACH must succeed even if the
-	// SQL Server isn't ready yet), the FEDAUTH and ManualToken paths still
-	// pre-build their tokens — those are local-only operations that don't
-	// hit the server — and only the actual TCP+LOGIN7 round trip is skipped.
+	// SQL Server isn't ready yet), the TCP+LOGIN7 round trip is skipped. A
+	// manual token is still checked and encoded, which is local; an Azure
+	// secret's token is acquired here only if the secret can prompt, otherwise
+	// by the catalog's first login (spec 096 § D0b).
 	// Errors will then surface on the first real query (today's pre-US2
 	// behaviour).
 	//
