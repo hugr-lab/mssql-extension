@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.4.0-rc1] - 2026-12-28
+## [0.4.0-rc1] - 2026-12-29
 
 A release candidate of 0.4.0, for DuckDB 2.0.1. `INSTALL mssql FROM community`
 goes on installing the last release. The candidate is a file of the GitHub
@@ -22,6 +22,9 @@ CREATE EXTENSION REPOSITORY hugr WITH PREFIX 'https://extensions.hugr-lab.com/st
 INSTALL mssql FROM hugr VERSION 'v0.4.0-rc1';
 LOAD mssql FROM hugr;
 ```
+
+Not in this candidate: signing in to Azure SQL and Fabric with a managed
+identity or a workload identity (spec 096). It is planned for 0.4.0.
 
 ### Highlights
 
@@ -52,7 +55,9 @@ LOAD mssql FROM hugr;
   a year compared with a constant as a range an index can seek.
 - **`Encrypt=Strict`: TDS 8.0 and TLS 1.3** (spec 098), with a pinned server
   certificate (`ServerCertificate`) and a policy for the key exchange
-  (`TlsKeyExchange`), a post-quantum one included.
+  (`TlsKeyExchange`), a post-quantum one included. Tested with SQL Server 2022
+  on Windows, 2025 on Linux, Azure SQL Database and a Microsoft Fabric
+  warehouse; not with Azure SQL Managed Instance.
 - **Memory counts within DuckDB's `memory_limit`** (specs 099, 102): what
   scans, bulk loads and the catalog's metadata hold; wide rows held for a
   statement spill to disk.

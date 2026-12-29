@@ -38,6 +38,26 @@ row of `sys.dm_exec_connections`. The TLS columns are `mssql_pool_stats`'.
   not reached, so its groups are not known.
 - The catalog listed its tables under both.
 
+## Microsoft Fabric warehouse, Azure AD (FEDAUTH)
+
+Run 2026-12-29 from macOS with a build of `main`'s 0.4.0-rc1, against an empty warehouse made for this on an F0
+capacity (Sweden Central) and deleted afterwards. The token is a service principal's, given as `ACCESS_TOKEN`.
+
+| `Encrypt` | `edition` | `auth` | `tds` | TLS | Cipher | Group | ALPN |
+|---|---|---|---|---|---|---|---|
+| `true` | 11 | SQL | `0x74000004` | 1.2 | ECDHE-RSA-AES256-GCM-SHA384 | secp384r1 | - |
+| `strict` | 11 | SQL | `0x08000000` | 1.3 | TLS_AES_256_GCM_SHA384 | secp384r1 | offered, **none selected** |
+| `strict` + `TlsKeyExchange=pq` | refused | | | | | | |
+
+- **Across the redirect:** strict holds on both servers, TLS 1.3 first on each, and the login succeeded after one
+  hop.
+- **Fabric selects no ALPN protocol**, on either server, though `tds/8.0` is offered. It is the first server met
+  that does so; the rule as built accepts it (§ D2), and refusing would have locked Fabric out.
+- `auth_scheme` is `SQL` in Fabric's `sys.dm_exec_connections` though the login was by token.
+- **No post-quantum group:** the handshake was refused ("tlsv1 alert protocol version"), so no LOGIN7 was sent.
+- Under `true` and `strict` alike: a CTAS of 20,000 rows with non-ASCII text, read back, and a filtered scan.
+- No warning about the acknowledged version was logged under strict.
+
 ## SQL Server 2022 on Windows, Kerberos
 
 | Client | `Encrypt` | Login | `auth` | `tds` | TLS | Cipher | Group |
@@ -61,8 +81,8 @@ which prints that warning, showed none.
 
 ## Not measured
 
-- Fabric and Managed Instance.
-- A server that selects no ALPN protocol: both selected `tds/8.0`, and the extension always offers it.
+- Managed Instance.
+- A Fabric SQL analytics endpoint and a SQL database in Fabric: only a warehouse was tried.
 - SSPI from another machine than the server's, and as a domain user.
 - Kerberos under strict across a redirect with the login accepted; the test stack shows it up to the server's
   answer (R1-a, R1-c).

@@ -369,10 +369,10 @@ cases need a word:
 
 Three things about the newer TLS options on Azure:
 
-- **`Encrypt=Strict`** (TDS 8.0) works with Azure SQL Database: TLS 1.3, on the
-  gateway and on the server it redirects to (tested with Azure AD
-  authentication, December 2026). Managed Instance and Fabric are not yet
-  tested. See [Strict encryption](./index.md#strict-encryption-tds-80).
+- **`Encrypt=Strict`** (TDS 8.0) works with Azure SQL Database and a Microsoft
+  Fabric warehouse: TLS 1.3, on the gateway and on the server it redirects to
+  (tested with Azure AD authentication, December 2026). Managed Instance is
+  not yet tested. See [Strict encryption](./index.md#strict-encryption-tds-80).
 - **`ServerCertificate`** pins one certificate for every hop, so it fails
   across the login-time redirect (the redirected host presents another
   certificate). It is for servers connected to directly.
