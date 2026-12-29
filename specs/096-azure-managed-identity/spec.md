@@ -8,7 +8,10 @@ takes it at once). The fifteenth revision, of 2026-12-09, answers the design rev
 The sixteenth, of the same day, records the owner's answers to it and to Q22's narrowing; no question
 is open. The seventeenth, of 2026-12-22, answers the design review of the sixteenth (roborev job 3147)
 with no design change; the eighteenth, of 2026-12-27, the design review of the seventeenth (job 3360),
-and the nineteenth, of 2026-12-28, the review of the eighteenth on #886, with none either. Tracked in
+and the nineteenth, of 2026-12-28, the review of the eighteenth on #886, with none either. The
+twentieth, of 2026-12-29, takes in the design changes agreed on #890 and #891 (a bounded wait for a
+running refill, a renewal's outcomes kept with the statement, a refill's token kept only if it expires
+later) and records a limit on the `az` call as an open follow-up (§ D1). Tracked in
 #515 (§ Azure AD authentication,
 next release); the report behind it is #656. Line references into the code were taken at main `adee0c29`
 (the files cited are unchanged at `b8694d7f`); § D7's references into the documents at `c2eb4fc0`. The
@@ -389,15 +392,25 @@ sharing goes.
     failure with its reason. It looks at the held token again at that moment: a renewal (§ D0c) may
     have stored a fresh one meanwhile. A refill that was started beside a token with more than a
     minute left and is still running when that token enters its last minute is the one such a login
-    waits for; no second one starts.
+    waits for; none starts beside it until that wait is over (below).
   - This is sound here, where it was not across catalogs, because the logins are all the same
     request: the same catalog's pool refills, with the same budget, no interrupt, and
     `allow_interactive = false`. ATTACH's own acquisition has no waiters; the pool does not exist
     yet. So eight bulk writers past the margin make one metadata request, not eight, and the 429
     that § D1 retries is not self-inflicted.
-  - A waiter is later by no more than the acquisition it waited for, which the budget bounds for
-    every source but `cli`. A stuck `az` holds its own login today; here it also holds the logins
-    that have no usable token, and no others (§ D1).
+  - **The wait is bounded** (agreed in #890, 2026-12-29). A waiter waits for the running refill for the
+    budget the two share (§ D1) and one second more; then it makes one acquisition of its own, outside
+    the lane, and the running refill stays the lane's. So an `az` that hangs once no longer holds every
+    login that has no usable token. The second is there because the refill's own budget starts once the
+    secret is read: without it the waiters gave up just before a source that never answers, and each
+    asked it again.
+    - That token is checked against the binding like any other. An acquisition that began before the
+      catalog's first token, and ends after it, is checked against the binding set meanwhile.
+    - Any token stored wakes the waiters it serves; they do not wait for the refill to end.
+    - A failure beside a usable token stored meanwhile is logged as a WARNING, and that token is used. A
+      changed secret or principal still fails the login. Neither starts a pause: the pause is the lane's.
+  - **A pool login's token is stored only if it expires later than the held one.** Two acquisitions may
+    now be under way, and the one that ends last is not the newer one.
 - **The process-wide `TokenCache` is removed** with its three other users (§ D7). It was the last state
   shared between catalogs.
 - **What it costs,** all of it, accepted by the owner (Q9):
@@ -448,20 +461,24 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
   - **One statement renews a catalog once.** The function is VOLATILE, so `SELECT
     mssql_azure_renew_token('db') FROM range(10)` calls it ten times, one after another on one thread or
     spread over several. Waiting for a call in flight would not be enough: on one thread the first call
-    has returned before the second starts. So `CatalogToken::Renew(request, statement)` takes the
-    statement's identity -- DuckDB's active query id, so each EXECUTE of a prepared statement is a new
-    one -- and keeps the last renewal's statement and outcome:
-    - a call with the same statement returns that outcome, waiting for it if it is still running, or
-      throws its error;
-    - a call with another statement while one is running is refused by name;
-    - a call with another statement afterwards renews, and its outcome replaces the kept one.
+    has returned before the second starts.
+    So the outcomes are kept with the statement, not with the catalog: a `ClientContextState` of the
+    connection holds one outcome per `CatalogToken` and is cleared when the query ends, so each EXECUTE
+    of a prepared statement renews again.
+    - The statement's first call renews. Its other calls, on any thread, wait for that outcome and return
+      it, or throw its error; the wait looks at the interrupt.
+    - `CatalogToken` keeps only that a renewal is running: a call of another statement meanwhile is
+      refused by name, and one afterwards renews.
+
+    With the last statement's identity kept in `CatalogToken`, two statements that interleaved took each
+    other's outcome or signed in twice (#891's review).
 
     So one statement is one sign-in, never ten prompts and never a refusal of itself.
-  - **A renewal's token always replaces the held one; a refill's does unless it expires earlier.** A
+  - **A renewal's token always replaces the held one; a refill's does only if it expires later.** A
     token from either lane has passed the binding's check. The user asked for the renewal, perhaps
     because the held token was revoked, and Azure AD's lifetimes vary, so a token acquired later can
     expire earlier: a rule that kept the later expiry would discard it and report success. A refill's
-    token that expires before the held one is dropped. That happens when a refill was in flight while
+    token that does not expire later than the held one is dropped. That happens when a refill was in flight while
     a renewal stored its token: the two were acquired at about the same time, neither is known to be
     the newer, and the renewal's is the one the user asked for. (The tenth revision kept the later expiry whenever a token
     was stored, in either order; that made a renewal a possible no-op.)
@@ -474,7 +491,7 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
 - **What it returns,** as a scalar: `STRUCT(step VARCHAR, oid VARCHAR, tenant VARCHAR, expires_at
   TIMESTAMP WITH TIME ZONE)`, never the token or any part of it. `expires_at` is the expiry of the token
   the catalog holds when the call returns, which is what its next logins use: the renewal's own, or a
-  refill's that was stored after it and expires no earlier. `step`
+  refill's that was stored after it and expires later. `step`
   is the bound step's name (§ D6). For a token that is not a JWT, `oid` and `tenant`
   are NULL. It is not `mssql_azure_auth_test`'s form, which
   returns a string with the token's first ten characters and stays as it is.
@@ -523,7 +540,9 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
     Not taken: the request with verification off, which is what some SDKs are believed to do (M10).
     The owner took the pin, with the chain and host-name checks off (Q17): verification off would
     send the header to whatever answers at that address.
-- **The caller gives a budget; the loop keeps the clock.** `AcquireRequest::budget` is a duration. The
+- **The caller gives a budget; the loop keeps the clock.** The deadline does not bound the whole
+  request; what it leaves out is listed at `HttpPost`'s declaration (`azure_http.hpp`).
+  `AcquireRequest::budget` is a duration. The
   loop sets a deadline of now plus the budget when it starts, hands every source that same deadline in
   its `SourceCall`, and each source gives every HTTP call what is left of it. A source that finds none
   left answers `Failed`, naming itself and the timeout. So a chain of N steps takes one budget, not N.
@@ -561,6 +580,11 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
     take seconds (M9). A token it returns late is a good token: discarding it would fail a `CHAIN 'cli'`
     ATTACH that works today under a lowered timeout, and would end `CHAIN 'cli;interactive'` before the
     sign-in. So `cli` behaves as it does today. Killing a running `az` is out of scope.
+
+    **Open: a limit on the `az` call itself.** With an `az` that hangs for good, each login past its wait
+    (§ D0b) starts another and hangs on it: one stuck process for each connection the pool opens. Killing
+    the process after a generous limit, and failing the step with a message that says so, would end both
+    the hang and the pile-up. A follow-up, not part of PR 1b (#890).
 - **Plain HTTP goes to one fixed place per endpoint (derived).** Not to any loopback or link-local host:
   off Azure a link-local address can be a neighbour on the same segment, and the request carries
   `X-IDENTITY-HEADER` or the Arc key.
@@ -1052,7 +1076,7 @@ relies on each.
     without waiting, and with none leads its own acquisition and is not held up; eight refills beside a
     renewal that fails reach the source once between them; a renewal beside a refill in flight does not
     take the refill's result; both returning a token, the renewal's is held unless the refill's came
-    after it and expires no earlier; a second renewal while one runs is refused by name;
+    after it and expires later; a second renewal while one runs is refused by name;
   - (SQL, no server) a `context` that is not attached, and one that is not a TYPE mssql catalog, each
     throw by name; under `enable_external_access = false` the function is refused;
   - (SQL, the integration lane's server) a catalog on SQL authentication throws by name;
@@ -1062,8 +1086,8 @@ relies on each.
   - (`CatalogToken` alone) ten calls of one statement reach the source once and all return its result,
     one after another on one thread and spread over several; a call of another statement meanwhile is
     refused by name; a call of another statement afterwards renews;
-  - (`CatalogToken` alone) a refill's token that expires before the held one is dropped, and one that
-    expires at the same moment or later replaces it;
+  - (`CatalogToken` alone) a refill's token that does not expire later than the held one is dropped,
+    and one that expires later replaces it;
   - (`CatalogToken` alone) a `PROVIDER access_token` secret replaced with a new token of the same
     principal is picked up by a renewal; one of another principal is refused;
   - a token's bytes are zeroed when it is let go: the token is held in a small owned buffer type whose
@@ -1276,7 +1300,19 @@ None.
 
 ## Revisions
 
-**Nineteenth (this one).** From the review of the eighteenth revision on #886 (one medium, one low).
+**Twentieth (this one).** VGSML's texts for #890 and #891 (#886, 2026-12-29), describing the code as
+pushed there (f99adc0b, a14f14bc).
+- **A login's wait for a running refill is bounded:** the shared budget and one second, then one
+  acquisition of its own outside the lane; a pool login's token is stored only if it expires later
+  (§ D0b);
+- **one statement's renewal outcomes are kept with the statement,** in a `ClientContextState` cleared
+  when the query ends, not as the last statement's identity in `CatalogToken` (§ D0c, § Tests);
+- **a refill's token replaces the held one only if it expires later;** an equal expiry keeps the held
+  one (§ D0c, § Tests);
+- § D1 points at what the deadline leaves out (`azure_http.hpp`) and records a limit on the `az` call as
+  an open follow-up.
+
+**Nineteenth.** From the review of the eighteenth revision on #886 (one medium, one low).
 No design change.
 - **The `azure-test` lane is manual,** run by a `workflow_dispatch` alone: § Tests says so, and that
   Q23's ATTACH therefore has no SQL test that runs unasked, only the `CatalogToken` case on pull
