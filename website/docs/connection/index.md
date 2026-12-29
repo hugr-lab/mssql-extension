@@ -246,12 +246,12 @@ What you see when it cannot work:
 | `the server closed the connection before a TLS handshake` | Either an older server, or a 2022+ server with no certificate configured for strict connections. |
 | `Connection closed by server. If the server accepts only strict connections (TDS 8.0), use Encrypt=Strict` | You used `Encrypt=true` or `false` against a server with Force Strict Encryption on. |
 
-Which servers: SQL Server 2025 on Linux, SQL Server 2022 on Windows and Azure SQL Database are tested. SQL
-Server 2022 on Linux did not accept a strict connection in any configuration we tried; Managed Instance and
-Fabric are not yet tested with this extension. SQL Server 2017 and 2019 have no TDS 8.0.
+Which servers: SQL Server 2025 on Linux, SQL Server 2022 on Windows, Azure SQL Database and a Microsoft Fabric
+warehouse are tested. SQL Server 2022 on Linux did not accept a strict connection in any configuration we
+tried; Managed Instance is not yet tested with this extension. SQL Server 2017 and 2019 have no TDS 8.0.
 
 Which logins: SQL authentication is tested against a server, a login-time redirect too (against a test
-gateway). Azure AD authentication is tested against Azure SQL Database, across its redirect. Kerberos is
+gateway). Azure AD authentication is tested against Azure SQL Database and Fabric, across their redirects. Kerberos is
 tested against SQL Server 2022 in a domain, from Linux and, on the server's own machine, from Windows
 (SSPI); a redirect is followed with a certificate and a ticket for each host (tested against a test gateway,
 up to the server's answer). All of them go through the same code as SQL authentication.
