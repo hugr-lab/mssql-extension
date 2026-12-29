@@ -395,10 +395,18 @@ void BCPWriter::ReceiveResponse(std::vector<uint8_t> &response) {
 					batch.attention_acknowledged
 						? conn_.TransitionState(tds::ConnectionState::Cancelling, tds::ConnectionState::Idle)
 						: conn_.WaitForAttentionAck(ATTENTION_WAIT_MS);
-				// A batch the ATTENTION stopped answers with a DONE of an error and no ERROR (measured on 2022). A DONE
-				// of success crossed it: the rows are in, for good where the load has no transaction (COPY and CTAS in
-				// autocommit). An ERROR is the server's own, which Finalize words. A batch that answered with a failure
-				// loads nothing more, acknowledged or not.
+				// What the batch answered decides, here and in the message below:
+				//
+				//   the batch's answer         ATTENTION acknowledged     not acknowledged (the connection is closed)
+				//   ERROR, a failed DONE       its text, by Finalize      its text, by Finalize
+				//   a failed DONE alone        "was cancelled"            "was cancelled"
+				//   a DONE of success          loaded, by Finalize        "had loaded the batch"
+				//   no DONE                    "was cancelled"            "may still load the batch"
+				//
+				// A failed DONE and no ERROR is how a batch the ATTENTION stopped answers (measured on 2022); it loads
+				// nothing more, acknowledged or not. A DONE of success crossed the ATTENTION: the rows are in, for good
+				// where the load has no transaction (COPY and CTAS in autocommit). An ERROR with no DONE, acknowledged,
+				// is worded by Finalize too. An interrupt outranks all of it.
 				const bool ended_in_failure = batch.found_done && batch.failed;
 				stopped = ended_in_failure || (acknowledged && !batch.found_done);
 				loaded = batch.found_done && !batch.failed;
