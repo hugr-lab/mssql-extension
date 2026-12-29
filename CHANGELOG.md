@@ -7,6 +7,113 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0-rc1] - 2026-12-28
+
+A release candidate of 0.4.0, for DuckDB 2.0.1. `INSTALL mssql FROM community`
+goes on installing the last release. The candidate is a file of the GitHub
+release, unsigned, and a signed build in
+[hugr-lab's extension repository](https://github.com/hugr-lab/extensions):
+
+```sql
+-- once on each machine
+SET allow_extension_repositories = 'allowed';
+CREATE EXTENSION REPOSITORY hugr WITH PREFIX 'https://extensions.hugr-lab.com/stable';
+
+INSTALL mssql FROM hugr VERSION 'v0.4.0-rc1';
+LOAD mssql FROM hugr;
+```
+
+### Highlights
+
+- **SQL Server backups are read with no SQL Server** (specs 085-090, 097,
+  101). `ATTACH '/backups/sales_full.bak' AS bk (TYPE mssql_backup)` lists a
+  backup's tables and reads their rows, from a local path, `s3://` or
+  `https://`: full, differential, log and partial backups, striped,
+  compressed, encrypted or of a TDE database, with rowstore, columnstore and
+  memory-optimized tables. Checked against backups SQL Server 2017 to 2025
+  made.
+- **A folder of backups is a history to travel through** (spec 090).
+  `history true` makes each backup a version, `AT (VERSION => …)` and
+  `AT (TIMESTAMP => …)` read any of them, and `recovery true` gives the rows a
+  `RESTORE` would, at a moment between two backups too. New backups in the
+  folder are taken in by themselves.
+- **What changed between two backups** (specs 085, 089): a table's row
+  changes in the shape of DuckLake's `table_changes`, the schema's changes,
+  and which tables changed at all.
+- **A database mirrored into a DuckLake from its backups** (spec 089):
+  `mssql_backup_apply` applies a history to an attached DuckLake, a snapshot
+  a version; `mssql_backup_compare` tells how the lake differs from the backup.
+- **More types** (spec 093): SQL Server 2025's `vector` as `FLOAT[n]` and
+  `json` as `JSON`, `sql_variant` as `VARIANT`, `geometry` / `geography` read
+  and written with Z and M, `hierarchyid` decoded on the client.
+- **More of a query runs on SQL Server** (spec 094, #515): vector distances
+  and kNN on SQL Server 2025, spatial predicates, the filters of a join with a
+  table from elsewhere, `ORDER BY`, arithmetic over numbers of different types,
+  a year compared with a constant as a range an index can seek.
+- **`Encrypt=Strict`: TDS 8.0 and TLS 1.3** (spec 098), with a pinned server
+  certificate (`ServerCertificate`) and a policy for the key exchange
+  (`TlsKeyExchange`), a post-quantum one included.
+- **Memory counts within DuckDB's `memory_limit`** (specs 099, 102): what
+  scans, bulk loads and the catalog's metadata hold; wide rows held for a
+  statement spill to disk.
+- **Code-page text is converted on the client** (specs 091, 092): half the
+  bytes on the wire and less CPU on the server.
+- **Correctness**: a CTAS from a code-page column stored mangled text, and some
+  filters and joins returned wrong rows (#514, #623, #639, #653, #758); the full
+  list is below.
+
+### Upgrade notes
+
+- **DuckDB 2.0.1.** The binaries of this release load into a stock DuckDB
+  2.0.1 and into no other version. The macOS file of the GitHub release needs
+  macOS 15 or later.
+- **Tables made from a code-page column may hold wrong text.** With v0.3.0, a
+  `CREATE TABLE … AS SELECT`, or a `COPY` that creates its table, from a
+  `char` / `varchar` column under a code-page collation (Cyrillic, for one)
+  stored the UTF-8 bytes of its non-ASCII letters in that code page: `ж` reads
+  back as `Р¶`. Make such tables again; this release does not repair them.
+- **`Encrypt` takes `true` / `yes` / `1` / `mandatory`, `false` / `no` / `0` or
+  `strict`** (spec 098), in any case. Everything else -- `on`, `off`,
+  `optional`, an empty value, a typo -- was read as `true` and is now refused.
+  `Encrypt=Strict` is TDS 8.0 now: it needs SQL Server 2022 or later with a
+  certificate, and refuses `TrustServerCertificate=true`.
+- **`TrustServerCertificate` takes `yes` / `true` / `1` or `no` / `false` /
+  `0`.** Everything else turned the certificate's verification off and is now
+  refused.
+- **A port with trailing characters is refused** (`Server=host,1433x`); it
+  connected to port 1433.
+- **`mssql_exec` runs once per row of the query that calls it**; with constant
+  arguments it ran once per chunk. To run a statement once, call it over no
+  table: `SELECT mssql_exec(…)`.
+- **Columns whose DuckDB type changed**: `sql_variant` is a `VARIANT` (it was
+  `VARCHAR`; `v::VARCHAR` gives the text), `json` a `JSON`, `geography` a
+  `GEOMETRY('OGC:CRS84')`.
+- **A curve or a `FullGlobe` reads as NULL**, with a WARNING; the ATTACH option
+  `geometry_as 'wkb'` gives its bytes. Take care with a statement that writes a
+  spatial column from what it read (`UPDATE … SET g = <expression over g>`, an
+  `INSERT … SELECT` between databases): it can write that NULL over a curve.
+- **A written `geometry` takes the SRID of its source's CRS**, not always 0, and
+  a CRS that names no SRID is refused, as is one other than WGS 84's for a
+  `geography`. A CTAS / COPY from `GEOMETRY` creates `geometry`, not
+  `varbinary(max)`. A `geography` polygon is always the smaller of the two its
+  ring can mean.
+- **A raw `mssql_scan` of code-page text gives UTF-8**, typed
+  `MSSQL_VARCHAR(n, collation)`. A query that took the stored bytes from it
+  (`::BLOB`, `encode()`) needs `client_transcode false`; a CTAS from it into
+  DuckLake needs `native_types false` or a cast to `VARCHAR`.
+- **`SET mssql_remote_pushdown` changes the session, for every statement**; it
+  was read once, at ATTACH. `SET GLOBAL` or the ATTACH option
+  `remote_pushdown` sets it for more than one session. On a database attached
+  with it off, the schema name `main` now means the default schema (`dbo`), for
+  writes and `DROP TABLE` too.
+- **Some writes that could touch the wrong rows are refused by name**: a
+  keyless UPDATE / DELETE filtered by a range of a `uniqueidentifier`, and a
+  row-by-row one whose key is a `datetime2(7)` outside 1677-2262.
+- **A tight `memory_limit` can refuse what it let through before**: the
+  extension's memory now counts. The error names what to change.
+- **A table with a `datetimeoffset` column needs the `icu` extension**, which
+  DuckDB's release builds have.
+
 ### Added
 
 - **A folder of backups attached once takes new backups in by itself** (spec 090 chain mode, C6). `ATTACH … (TYPE mssql_backup, history true)` lists its files again at the first query of a transaction once `cache_ttl` seconds (the setting `mssql_backup_cache_ttl`, 300) have passed since it last did: new full, differential and log backups become versions, files gone take theirs away, and the state read without `AT` moves to the newest. A local file is taken only when nothing has modified it for 60 seconds, so a backup being written or copied is not; a file written over in place is noticed even with its size and time unchanged; a folder that cannot be listed keeps the versions it had. Where the latest version does not read (a damaged file), the newest one that does is read without `AT`, at the `ATTACH` too, which used to fall back to the last full or differential. Each problem is a WARNING once. In an object store a check that finds nothing changed is one listing, and the catalog of a version nobody read for `cache_ttl` seconds, other than the default, is let go. `CALL b.refresh()` still reads the folder at once. **A change of meaning:** such an ATTACH used to stay as it was until a refresh; `cache_ttl 0` keeps that. So a version's number, its place among the files there now, can change between two statements when an old backup is deleted or arrives late: a WARNING says how the numbers moved, `AT (TIMESTAMP => …)` does not depend on them, and `snapshots()` lists each version's `backup_set_guid`. And a transaction now keeps the versions its first query saw, where another connection's refresh used to reach its next statement; its own refresh still does.
@@ -179,7 +286,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking for `ATTACH … (TYPE mssql_backup, recovery true)`: its row change listing is recovered too** (spec 089 PR 1a). `bk.table_changes()` / `_insertions()` / `_deletions()` and `mssql_backup_table_changes('bk', …)` followed the copies whatever the ATTACH said; they now take its `recovery` option, as the scans, the listings and `schema_changes` do (`bk.schema_changes()` now passes a call's `recovery :=` through too). So under such an ATTACH they list what changed between the restored states, refuse a table recovery does not cover (an internal table, one it cannot make exact), and fail where recovery does (a TDE backup's log tail, a tail not read whole). `recovery := false` gives the old comparison of the copies.
 - **Without recovery, the change listing compares more pages** (spec 089 PR 1a). The pages compared are those written since the older backup's log begins, min(FirstLSN, CheckpointLSN), where it was its CheckpointLSN; the rows listed are the same unless a page between the two differed.
 - **`mssql_remote_pushdown` is decided for every statement, and a session can switch it.** This session's `SET mssql_remote_pushdown = …` wins (a plain `SET` now changes the current session only; `SET GLOBAL` changes the instance), then the database's ATTACH option `remote_pushdown`, then `SET GLOBAL`. Until now it was read once, when the database was attached. Whether a statement runs faster on the server depends on its indexes and on the size of what it sends back, which the extension cannot know -- when a statement sent whole is slower, `SET mssql_remote_pushdown = false` runs the session's statements in DuckDB. Changed: `SET mssql_remote_pushdown = false; ATTACH a; SET mssql_remote_pushdown = true; ATTACH b;` no longer leaves `a` off -- give each database the ATTACH option `remote_pushdown` instead; a session that sets it `true` turns it on for a database attached with `remote_pushdown false` too; and DuckDB's remote-pushdown rewriter now runs, and skips its catalog-or-schema ambiguity check, for every attached SQL Server database, also one attached with it off. On a database attached with it off, the schema name `main` now answers as its default schema too (`default_schema`, else `dbo`; a real schema `main` on the server still wins), for reads and writes: `db.main.t` reads `dbo.t`, and `DROP TABLE db.main.x` drops `dbo.x` -- before, `main` was not found there.
-- **Built on DuckDB v2.0.1.** The extension is pinned to the v2.0.1 release tag (it followed the 2.0 branch head, 288 commits short of the tag): its binaries are labelled v2.0.1 and load into a stock DuckDB 2.0.1, whose own extensions (`INSTALL azure`, `httpfs`, `spatial`) install from the published repository. The spatial extension the tests link follows v2.0.1's pin. v2.0.1 gives a join on `IS NOT DISTINCT FROM` (and a one-column `INTERSECT`) a runtime filter that lets NULL keys through; its integer range is not sent to SQL Server, whose range would have dropped the NULL-key rows the join matches.
+- **Built on DuckDB v2.0.1.** The extension is pinned to the v2.0.1 release tag (v0.3.0 was built on a commit of the 2.0 branch): its binaries are labelled v2.0.1 and load into a stock DuckDB 2.0.1, whose own extensions (`INSTALL azure`, `httpfs`, `spatial`) install from the published repository. The spatial extension the tests link follows v2.0.1's pin. v2.0.1 gives a join on `IS NOT DISTINCT FROM` (and a one-column `INTERSECT`) a runtime filter that lets NULL keys through; its integer range is not sent to SQL Server, whose range would have dropped the NULL-key rows the join matches.
 - **The TLS server name (SNI) is a DNS host name or is not sent** (spec 098). An address that was dialled (`Server=10.1.2.3`, `::1`) used to go out as the SNI, which RFC 6066 does not allow; now no SNI is sent for it. The same rule applies to `HostNameInCertificate`, and to both: no wildcard pattern, no trailing dot (it is dropped), ASCII only. Under `Encrypt=true` as well as `Encrypt=Strict`. SQL Server ignores the SNI, so a direct connection behaves as before; a proxy that routes by server name sees no name where it saw an address, which it could not route by either: set `HostNameInCertificate` to the server's name.
 - **`HostNameInCertificate`, when set, is also the TLS server name (SNI) sent to the server** (spec 098, open question 10), as go-mssqldb does. The SNI was always the host dialled: through an SSH tunnel or to an IP address that is `localhost` or an address, which a proxy routing by server name cannot use and which is not a valid server name. This applies under `Encrypt=true` as well as `Encrypt=Strict`, also beside `TrustServerCertificate=yes` and `ServerCertificate`, and on every routing hop; an IP address or a wildcard pattern (`*.database.windows.net`) in `HostNameInCertificate` is not sent as a name: the host dialled is, as before. SQL Server itself ignores the SNI, so a direct connection behaves as before. With `MSSQL_DEBUG=1` the name sent is on the `WrapSocket: SNI` line.
 - **A `TlsKeyExchange` group list is checked, not only offered** (spec 098). The connection is made only on one of the listed groups. Unchecked, a list the server shared nothing of did not fail under TLS 1.2: the handshake fell to DHE or RSA key transport, weaker than the default, and connected (for example `Encrypt=true;TlsKeyExchange=X25519MLKEM768`). Such a connection is now refused under the option's name.
@@ -220,10 +327,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A backup's `sql_variant` columns are read as `VARIANT`, as `TYPE mssql` reads them** (spec 093 T8b). They were their stored bytes (`BLOB`); now every base type keeps its own type in the `VARIANT` -- by T1's code, from the form a record stores a value in (measured on 2022 and 2025, `specs/093-type-kernels/measured/S1d.md`: bit's base type, a decimal mantissa of the fewest bytes that hold it, money's, datetime's and smalldatetime's parts in another order than over TDS, a string's collation as its CollationId) -- in every storage form (ROW / PAGE, a heap, a value pushed off row, a `sql_variant` clustered key), through an attached backup, the change listing and `mssql_backup_transaction_records`' `contents`. The system tables' `sql_variant` columns (`sysobjvalues.value` …) read the same. A char / varchar value under a collation this build has no code page for, or a UTF-8 one whose bytes are not UTF-8, is its bytes inside the `VARIANT` with one WARNING per column, as over a connection; a value whose stored bytes are no `sql_variant` (a damaged page) is NULL with one WARNING, its row read. Checked against a RESTORE on 2022 and 2025 (fixture `variant`, a full and a differential, which the oracle lane runs on every version).
 - **A backup's `geometry`, `geography` and `hierarchyid` columns are read as `TYPE mssql` reads them** (spec 093 T8a). They were their stored bytes (`BLOB`); now `geometry` is `GEOMETRY`, `geography` `GEOMETRY('OGC:CRS84')`, `hierarchyid` its `ToString()` text, decoded by the same code as over a connection, in every storage form (ROW / PAGE, a heap, a value stored off row). A curve or FullGlobe is NULL with one WARNING per column, and so is a value whose stored bytes cannot be read as its type (a damaged page): its row is read (`mssql_backup_transaction_records` keeps such a row image as its bytes). `geometry_as` is an option of `ATTACH … (TYPE mssql_backup)` and a parameter of `mssql_backup_scan`, `mssql_backup_catalog` and the change listing: `'wkb'` or `'native'` reads the curves, as `TYPE mssql`'s option. A user CLR type stays its bytes. `mssql_backup_transaction_records`' `contents` holds a geometry / geography value as its ISO WKB (a `BLOB`, the curves included) and a hierarchyid as its text. Checked against a RESTORE on 2019, 2022 and 2025 (fixture `clr_types`, which the oracle lane runs on 2017 too).
 
-- **Breaking: `geometry` / `geography` are decoded on the client, Z and M kept, and a `geography` column is `GEOMETRY('OGC:CRS84')`** (spec 093 T5, D6). The column is read as the bytes SQL Server stores and turned into ISO WKB by the extension, through an attached catalog and a raw `mssql_scan` alike; the server's `.STAsBinary()`, its CPU and its 2D-only output are gone. Breaking, for anyone who reads such columns: a value with Z or M now has them (`POINT ZM (1 2 3 4)` where it was `POINT (1 2)`); a `geography` column describes as `GEOMETRY('OGC:CRS84')` (WGS 84, built into DuckDB, written by Parquet as it is) where it was `GEOMETRY`; a `POINT EMPTY` is DuckDB's `POINT EMPTY` (also as a `MULTIPOINT`'s or a collection's member) where the server's WKB said `MULTIPOINT EMPTY` or left the member out; and a curve or `FullGlobe` (`CIRCULARSTRING`, `COMPOUNDCURVE`, `CURVEPOLYGON`, `FULLGLOBE`), which no DuckDB `GEOMETRY` holds, reads as NULL with one `WARNING` per column in `duckdb_logs`, where it read as bytes DuckDB's own functions then refused. The new ATTACH option **`geometry_as`** reads the catalog's spatial columns as a `BLOB` instead: `'wkb'` the ISO WKB, the curves included, `'native'` the stored bytes (`CAST(g AS varbinary(max))`), which an `INSERT` / `UPDATE` written row by row through the catalog refuses by name (the write path sends WKB; a DML pushed to the server whole copies them); `'geometry'` is the default. `IS NULL` / `IS NOT NULL` and `count(g)` of a spatial column go to the server, which answers by the real values: a `DELETE … WHERE g IS NULL` leaves a curve alone, and `count(g)` counts it. What DuckDB computes over such a column sees a curve as NULL, so an `UPDATE … SET g = <expression over g>` or an `INSERT … SELECT` between catalogs can write NULL over one; `geometry_as 'wkb'` keeps them. A raw `mssql_scan` / `mssql_scan_params`, which refused a bare spatial column, reads it as the catalog does. A comparison of a spatial column runs in DuckDB, never on the server. A stored value whose bytes cannot be read is NULL as well, with its own `WARNING` (the column and the first value's fault), in every mode that decodes: one value never fails the scan of its table. An `INSERT … RETURNING` that returns such a value says both `WARNING`s too, as does one that returns a `sql_variant` read as its bytes. Writes send what they sent (spec 093 T6), with one new refusal: a `geography` column being `GEOMETRY('OGC:CRS84')`, a value written into it is cast to that, and DuckDB refuses at bind a source labelled with another CRS (`GEOMETRY('OGC:CRS83')`, say: `Cannot cast GEOMETRY with CRS … to GEOMETRY with different CRS 'OGC:CRS84'`) where the plain `GEOMETRY` column took it relabelled. A source with no CRS or with `OGC:CRS84` is written as before; cast another to a plain `GEOMETRY` (`g::GEOMETRY`) to write its coordinates as they are. A `POINT EMPTY` read this way does not write back yet (the server refuses its NaN coordinates). A backup's are read the same way since spec 093 T8a (above).
+- **Breaking: `geometry` / `geography` are decoded on the client, Z and M kept, and a `geography` column is `GEOMETRY('OGC:CRS84')`** (spec 093 T5, D6). The column is read as the bytes SQL Server stores and turned into ISO WKB by the extension, through an attached catalog and a raw `mssql_scan` alike; the server's `.STAsBinary()`, its CPU and its 2D-only output are gone. Breaking, for anyone who reads such columns: a value with Z or M now has them (`POINT ZM (1 2 3 4)` where it was `POINT (1 2)`); a `geography` column describes as `GEOMETRY('OGC:CRS84')` (WGS 84, built into DuckDB, written by Parquet as it is) where it was `GEOMETRY`; a `POINT EMPTY` is DuckDB's `POINT EMPTY` (also as a `MULTIPOINT`'s or a collection's member) where the server's WKB said `MULTIPOINT EMPTY` or left the member out; and a curve or `FullGlobe` (`CIRCULARSTRING`, `COMPOUNDCURVE`, `CURVEPOLYGON`, `FULLGLOBE`), which no DuckDB `GEOMETRY` holds, reads as NULL with one `WARNING` per column in `duckdb_logs`, where it read as bytes DuckDB's own functions then refused. The new ATTACH option **`geometry_as`** reads the catalog's spatial columns as a `BLOB` instead: `'wkb'` the ISO WKB, the curves included, `'native'` the stored bytes (`CAST(g AS varbinary(max))`); `'geometry'` is the default. `IS NULL` / `IS NOT NULL` and `count(g)` of a spatial column go to the server, which answers by the real values: a `DELETE … WHERE g IS NULL` leaves a curve alone, and `count(g)` counts it. What DuckDB computes over such a column sees a curve as NULL, so an `UPDATE … SET g = <expression over g>` or an `INSERT … SELECT` between catalogs can write NULL over one; `geometry_as 'wkb'` keeps them. A raw `mssql_scan` / `mssql_scan_params`, which refused a bare spatial column, reads it as the catalog does. A comparison of a spatial column runs in DuckDB, never on the server. A stored value whose bytes cannot be read is NULL as well, with its own `WARNING` (the column and the first value's fault), in every mode that decodes: one value never fails the scan of its table. An `INSERT … RETURNING` that returns such a value says both `WARNING`s too, as does one that returns a `sql_variant` read as its bytes. Writes send what they sent (spec 093 T6), with one new refusal: a `geography` column being `GEOMETRY('OGC:CRS84')`, a value written into it is cast to that, and DuckDB refuses at bind a source labelled with another CRS (`GEOMETRY('OGC:CRS83')`, say: `Cannot cast GEOMETRY with CRS … to GEOMETRY with different CRS 'OGC:CRS84'`) where the plain `GEOMETRY` column took it relabelled. A source with no CRS or with `OGC:CRS84` is written as before; cast another to a plain `GEOMETRY` (`g::GEOMETRY`) to write its coordinates as they are. A `POINT EMPTY` read this way does not write back yet (the server refuses its NaN coordinates). A backup's are read the same way since spec 093 T8a (above).
 - **A SQL Server 2025 `json` column is DuckDB's `JSON`** (spec 093 D7), where it was `VARCHAR`: `DESCRIBE` and `duckdb_columns()` say `JSON`, and a table created from it in DuckDB keeps the type, so DuckDB's JSON functions take it as it is. The values are the same text; a raw `mssql_scan` still reads `VARCHAR`, the type the server describes. A pushed query over such a column binds with the json extension not loaded, as an unpushed one does.
 - **Breaking: `mssql_exec` runs once per row of the query that calls it.** A call with constant arguments ran once per chunk and reported its count for every row, so `SELECT mssql_exec('db', 'INSERT …') FROM t` inserted one row however many `t` has; it now inserts one per row of `t`, as `mssql_exec_params` always did. Check queries that call it over a table to run a statement once: call it over no table (`SELECT mssql_exec(…)`) instead. A context name given per row was read from the first row, and a NULL one ran against a catalog named `NULL`; now each row's is used, and NULL answers NULL. A call whose result nothing reads still does not run: DuckDB drops the column (documented).
-- **DuckDB pin: the head of the 2.0 branch** (`v2.0-cyanoptera`, 880 backported fixes past v2.0.0, among them the catalog filter pushdown above). The CLI now reports a failing statement and exits 1 (at v2.0.0 it printed nothing and exited 0): a script that runs the CLI and reads its exit code now sees the failure, as the TPC-H harness does, which reports such a session as failed.
+- **DuckDB's CLI reports a failing statement and exits 1** (at v2.0.0 it printed nothing and exited 0): a script that runs the CLI and reads its exit code now sees the failure, as the TPC-H harness does, which reports such a session as failed.
 - **A raw `mssql_scan` of code-page text returns UTF-8, not the stored bytes**, on every code page (#224). A query that recovered the bytes (`::BLOB`, `encode()`) gets other bytes: `client_transcode false`, or `CAST(col AS varbinary(n))` in the T-SQL, gives them.
 - **The types of a raw scan change:** a code-page `char` / `varchar` reports `MSSQL_VARCHAR(n, collation)`, as a catalog read does. So a CTAS from it into DuckLake is refused (`native_types false`, or a cast to `VARCHAR`), and one into SQL Server creates the column in that collation.
 - **A CTAS or a creating COPY into Fabric takes what the warehouse can hold:** an `nvarchar(n)` or a code page's `varchar(n)`, from a SQL Server source or a cast, becomes `varchar(3n)` in the warehouse's collation (`MAX` past 8000), where it was refused. `CREATE TABLE` still refuses them by name.
@@ -357,7 +464,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A signal during a wait is not a timeout.** A signal delivered to a thread waiting on a connection (`SIGINT` under a handler, `SIGCHLD`, a profiler's) ended the wait at once: a read gave up before its time, with TLS or without (a query failed with `Connection closed while waiting for COLMETADATA` or as timed out), a dial moved to the next address as `Connection timed out`, a TLS handshake failed, and a send cut short ended a healthy connection. The wait now goes on for what is left of its time. A wait that fails for a reason of its own (`poll` refusing) ends the connection, where it read as a timeout.
 - **A dial that fails locally after waiting keeps the reason.** When a connection attempt failed with no route or no address of that family through the wait (not at once), the error was `Socket error during poll`: neither that reason nor the one an earlier address of the name gave, which it is meant to keep (review of #610).
 - **Windows: a failed send or read names the Winsock error.** Outside the dial, socket errors were read from `errno`, which Winsock does not set: the message was whatever an earlier call left (`Send failed: No error`), and a stale `EINTR` / `EAGAIN` there would have retried a failed handshake read or send forever. They are read from `WSAGetLastError()` now, worded as the dial's are.
-- **`TrustServerCertificate` takes yes or no, and nothing else.** In a connection string or URI, every value but `no` / `false` / `0` was read as yes: `TrustServerCertificate=off`, an empty value or a typo turned certificate verification off, and the connection accepted any certificate without saying so. It now takes `yes` / `no`, `true` / `false`, `1` / `0` (any case) and refuses anything else at ATTACH (without quoting the value, which can hold what follows it when a `;` is missing). `Encrypt` is unchanged: an unknown word keeps the session encrypted.
+- **`TrustServerCertificate` takes yes or no, and nothing else.** In a connection string or URI, every value but `no` / `false` / `0` was read as yes: `TrustServerCertificate=off`, an empty value or a typo turned certificate verification off, and the connection accepted any certificate without saying so. It now takes `yes` / `no`, `true` / `false`, `1` / `0` (any case) and refuses anything else at ATTACH (without quoting the value, which can hold what follows it when a `;` is missing).
 - **A port with trailing characters is refused.** `Server=host,1433x` (or `mssql://host:1433x/db`) connected to port 1433; it is now `Invalid port in Server parameter`, as a port that is no number already was. Neither that refusal nor `Port must be between 1 and 65535` quotes what was read as the port any more: in a URI whose password holds an unencoded `?`, that text is the start of the password. So is a URI's bracketed IPv6 literal with no port (`mssql://[::1]/db`), which was split at its last colon and dialled host `[:` on port 1. (A bracketed IPv6 literal in a URI is not supported: with a port it parses, but the brackets stay in the host name.)
 - **A backup's bulk load or `TRUNCATE` after a page's copy is no longer read as consistent** (spec 085 D11, review of #591). Checked against a RESTORE on a backup whose changes are made at known points of its copy (`test/data/backup/tail_window`). An `INSERT … WITH (TABLOCK)` into a heap logs its pages as images, and a small table's `TRUNCATE` logs only its extents freed: such a table read `consistent` with its rows not the RESTORE's. Both count now: an open bulk load's table reads `dirty`, a committed one's or a truncated table's `stale`, and so does one whose bulk load or `TRUNCATE` was rolled back after the copy (the RESTORE undoes what the copy holds; review of #619); a table truncated by a transaction still open reads `dirty`. An index rebuilt after the copy reads `stale` too, though its rows are equal. Still read `consistent` where a RESTORE differs: a large table's `TRUNCATE` (deferred), a partition switched while the backup ran. A log whose blocks do not follow one another, or that begins a transaction id twice, is not read: the listings give the status NULL with a WARNING, the log functions an error.
 - **An unreachable server is told to check the network, not its name** (review of #610). An error naming no route to the host, a host that is down or an unreachable network (`No route to host`, `Host is down`, `Network is unreachable`) read as a name that does not resolve -- the DNS case matched the bare word `host` -- and now reads `Cannot reach host:port - check network connectivity and firewall settings`. On a name of several addresses, an address that fails locally (no route to the network, no address of that family: an IPv6 address on a host without IPv6) no longer replaces what an address actually tried reported, a refusal or a timeout. On Windows a dial's socket error is named as on POSIX (`Connection refused`, `Connection timed out`, `No route to host`, ...) instead of `Unknown error`, so those reach the same advice.
@@ -2761,7 +2868,9 @@ Notable recent specs:
 
 See `specs/` for the full feature design history.
 
-[Unreleased]: https://github.com/hugr-lab/mssql-extension/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/hugr-lab/mssql-extension/compare/v0.4.0-rc1...HEAD
+[0.4.0-rc1]: https://github.com/hugr-lab/mssql-extension/compare/v0.3.0...v0.4.0-rc1
+[0.3.0]: https://github.com/hugr-lab/mssql-extension/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/hugr-lab/mssql-extension/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/hugr-lab/mssql-extension/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/hugr-lab/mssql-extension/compare/v0.2.1...v0.2.2

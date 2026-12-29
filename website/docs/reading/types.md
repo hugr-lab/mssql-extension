@@ -276,10 +276,7 @@ catalog and a raw `mssql_scan()` alike, so they compose with the DuckDB `spatial
   as it meets one); the scan goes on. `'native'` reads
   such a value's bytes as they are.
 
-  Under `'native'` an `INSERT` or `UPDATE` of a spatial column that the extension writes row by row
-  is refused by name (the write path sends WKB, which these bytes are not); write through a catalog
-  attached with `'geometry'`, or with `mssql_exec()`. A statement pushed to the server whole (an
-  `INSERT … SELECT` between two tables of the catalog, say) copies the values there and is not refused.
+  Under `'native'` a value is written back as the bytes it was read as, its SRID and curves included.
 
 - A filter that tests a spatial column against a constant shape -- `g && c`, `ST_Intersects(g, c)`,
   `ST_Within`, `ST_Contains`, `ST_Covers`, `ST_CoveredBy`, `ST_Touches`, `ST_Overlaps`, `ST_Crosses`,
@@ -327,39 +324,23 @@ catalog and a raw `mssql_scan()` alike, so they compose with the DuckDB `spatial
 On the write side, a GEOMETRY source column lands in a `varbinary`/`binary`/`image` target as
 standard WKB.
 
-**Writing into a `geometry` or `geography` target works, with one assumption.**
-The value goes as `geometry::STGeomFromWKB(0x…, srid)`, the server-side reader
-for the OGC WKB a DuckDB `GEOMETRY` carries. It has to be wrapped: a bare
-binary value is read as SQL Server's own Spatial Type Binary Format, which is a
-different encoding — `0xe6100000 01 0c …` against WKB's `0x01 01000000 …` for
-the same point — and fails with
-`24210: Geometry type with an unexpected version of 0 received`.
+**Writing into a `geometry` or `geography` target** sends the bytes SQL Server stores, built on the client:
+the server converts nothing. `COPY`, CTAS and an `INSERT` past `mssql_insert_bcp_threshold` rows load them over
+the bulk protocol, like any other type. Z and M are kept, and a `POINT EMPTY` is written.
 
-The assumption is the **SRID**, which WKB does not carry, so a
-value that has been read from SQL Server has already lost it. A `geometry`
-target is given **0**, the planar "undefined" SRID. A `geography` target
-refuses 0 outright (error 24204) and is given **4326 / WGS 84**. If your data
-is in another spatial reference system, set it server-side after the load
-(`UPDATE t SET g = geometry::STGeomFromWKB(g.STAsBinary(), <srid>)`) or write
-the WKB into a `varbinary(max)` column and convert it yourself.
-
-An `INSERT` that names a spatial column always goes as statements, whatever
-`mssql_insert_bcp_threshold` says: the bulk wire would declare the column as
-nvarchar and send the WKB as text. So a spatial load of any size costs a
-statement round trip per batch. For bulk volumes, land the WKB in a
-`varbinary(max)` column with `COPY` and convert it in one server-side
-statement.
-
-A Z / M value writes back with its Z and M (`STGeomFromWKB` takes ISO WKB). A `POINT EMPTY` does
-not yet: DuckDB holds it as a point of NaN coordinates, which the server refuses.
+- **The SRID** is that of the source column's CRS: `OGC:CRS84` is 4326, `EPSG:n` is n. A `GEOMETRY` with no CRS
+  is written with **0** into a `geometry` column and **4326** into a `geography` one. A CRS that names no SRID is
+  refused. A `geometry` column read from SQL Server has no CRS, so a value that passes through DuckDB comes back
+  with SRID 0; `geometry_as 'native'` keeps it.
+- **A `geography` polygon** is always the smaller of the two its ring can mean, whichever way the ring runs; one
+  larger than a hemisphere cannot be written.
+- **An invalid shape** is stored as it is: a ring that is not closed is refused, but a polygon that crosses itself
+  is not noticed, and the server's methods answer wrongly for it. Run `ST_MakeValid` before the write, or set
+  `mssql_spatial_validate`, which asks the `spatial` extension about every value.
 
 `INSERT … RETURNING` works against such a table, including when the RETURNING
 list names the spatial column: the generated `OUTPUT` clause reads it bare,
 exactly as a scan does.
-
-**`COPY` into a table that has a spatial column drops that column**, silently
-if it is nullable and with a misleading NULL error if it is not. Use `INSERT`
-for spatial data until that is fixed.
 
 ### Other Server-Specific Types
 
