@@ -842,10 +842,34 @@ jobs:
           # A candidate is not in the community repository, whose build is the last release.
           case "$TAG" in
           *-*)
-            BUILT="A release candidate of ${TAG%%-*}. \`INSTALL mssql FROM community\` goes on installing the last release. Built against DuckDB ${DUCKDB_TAG:-(a development commit)} (\`$DUCKDB_SHORT\`); the binaries below load into that DuckDB alone and are not signed: start it with \`-unsigned\`. The signed build is in [hugr-lab's extension repository](https://github.com/hugr-lab/extensions), under the name it is added by, \`hugr\` here: \`INSTALL mssql FROM hugr VERSION '$TAG'\`, then \`LOAD mssql FROM hugr\`. What changed: [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md)."
+            BUILT="A release candidate of ${TAG%%-*}. \`INSTALL mssql FROM community\` goes on installing the last release. Built against DuckDB ${DUCKDB_TAG:-(a development commit)} (\`$DUCKDB_SHORT\`); the binaries below load into that DuckDB alone and are not signed: start it with \`-unsigned\`. The signed build is in [hugr-lab's extension repository](https://github.com/hugr-lab/extensions), installed as below. What changed: [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md)."
             ;;
           esac
           echo "built=$BUILT" >> $GITHUB_OUTPUT
+          # The install commands on the release page: from a repository. The attached files keep the version and
+          # the platform in their names, and DuckDB takes an extension's name from its file's, up to the first dot
+          # (`mssql-0`), so neither INSTALL nor LOAD takes one as it is.
+          case "$TAG" in
+          *-*)
+            INSTALL=$(printf '%s\n' \
+              "SET allow_extension_repositories = 'allowed';" \
+              "CREATE EXTENSION REPOSITORY IF NOT EXISTS hugr WITH PREFIX 'https://extensions.hugr-lab.com/stable';" \
+              "FORCE INSTALL mssql FROM hugr VERSION '$TAG';" \
+              "LOAD mssql FROM hugr;")
+            ;;
+          *)
+            # The pull request to the community repository follows this release.
+            INSTALL=$(printf '%s\n' \
+              "FORCE INSTALL mssql FROM community;  -- it gets a release some time after this page" \
+              "LOAD mssql;" \
+              "SELECT mssql_version();")
+            ;;
+          esac
+          {
+            echo "install<<INSTALL_END"
+            echo "$INSTALL"
+            echo "INSTALL_END"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Download all artifacts
         uses: actions/download-artifact@v8
@@ -881,7 +905,15 @@ jobs:
 
             ${{ steps.version.outputs.built }} DuckDB 1.5.x stays on v0.2.5.
 
+            ### Installation
+
+            ```sql
+            ${{ steps.version.outputs.install }}
+            ```
+
             ### Downloads
+
+            For a machine that cannot reach the repository. Check the file, rename it to `mssql.duckdb_extension` (DuckDB takes the extension's name from the file's), then in a DuckDB started with `-unsigned`: `LOAD '/path/to/mssql.duckdb_extension'`.
 
             | Platform | Download |
             |----------|----------|
@@ -894,14 +926,7 @@ jobs:
             ### Verification
 
             ```bash
-            sha256sum -c SHA256SUMS.txt
-            ```
-
-            ### Installation
-
-            ```sql
-            INSTALL 'path/to/mssql-${{ steps.version.outputs.ext_version }}-<PLATFORM>.duckdb_extension';
-            LOAD mssql;
+            sha256sum --ignore-missing -c SHA256SUMS.txt
             ```
 
   # The released version's docs go live: pages.yml makes them from this tag (scripts/ci/docs_versions.sh). Started
