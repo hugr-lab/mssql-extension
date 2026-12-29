@@ -170,9 +170,11 @@ static void test_factory_refusals_keep_today_s_messages() {
 	ASSERT_EQ(run.outcome.reason,
 			  std::string("Unsupported credential chain: managed_identity. Supported: env, cli, interactive"));
 
-	run = RunOne(Secret("managed_identity"), MapEnvironment({}), none);
+	// a platform not served yet: refused by name, nothing asked (test_managed_identity.cpp has the rest)
+	run = RunOne(Secret("managed_identity"), MapEnvironment({{"MSI_ENDPOINT", "http://localhost:50342/x"}}), none);
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
-	ASSERT_TRUE(Contains(run.outcome.reason, "Managed identity not yet implemented"));
+	ASSERT_EQ(run.step, std::string("managed_identity"));
+	ASSERT_TRUE(Contains(run.outcome.reason, "managed identity on Azure Cloud Shell is not supported yet"));
 
 	run = RunOne(Secret("something_else"), MapEnvironment({}), none);
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);

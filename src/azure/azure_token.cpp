@@ -13,6 +13,7 @@
 #include "azure/azure_token_source.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/logging/logger.hpp"
 
 #include "azure/jwt_parser.hpp"
 
@@ -43,7 +44,9 @@ TokenResult AcquireToken(ClientContext &context, const std::string &secret_name,
 		if (!tenant_id_override.empty()) {
 			info.tenant_id = tenant_id_override;
 		}
-		TokenRun run = RunTokenSources(MakeTokenSources(info), request);
+		TokenRun run = RunTokenSources(
+			MakeTokenSources(info, [&context](const std::string &message) { DUCKDB_LOG_INFO(context, "%s", message); }),
+			request);
 		if (run.outcome.kind != TokenOutcomeKind::Token) {
 			return TokenResult::Failure(run.outcome.reason);
 		}

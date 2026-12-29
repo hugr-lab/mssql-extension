@@ -11,6 +11,7 @@
 #include "azure/azure_secret_reader.hpp"
 #include "azure/jwt_parser.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/logging/logger.hpp"
 
 #include <openssl/crypto.h>
 
@@ -184,6 +185,13 @@ void CatalogToken::StoreLocked(const Attempt &attempt) {
 	refill_done_.notify_all();	// a login waiting for a refill goes on with this token
 }
 
+void CatalogToken::PauseIfInsideMarginLocked() {
+	const auto now = Now();
+	if (!HasTokenLocked(now, REFRESH_MARGIN_SECONDS)) {
+		paused_until_ = now + std::chrono::seconds(PAUSE_SECONDS);
+	}
+}
+
 TokenResult CatalogToken::Acquire(const AcquireRequest &request) {
 	Binding binding;
 	{
@@ -194,6 +202,7 @@ TokenResult CatalogToken::Acquire(const AcquireRequest &request) {
 	if (attempt.result.success) {
 		std::lock_guard<std::mutex> lock(mutex_);
 		StoreLocked(attempt);
+		PauseIfInsideMarginLocked();
 	}
 	return attempt.result;
 }
@@ -282,6 +291,7 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 	refill.End();
 
 	if (attempt.result.success) {
+		PauseIfInsideMarginLocked();
 		return TokenResult::Success(token_, expires_at_);
 	}
 	// Judged by the table again at the moment the refill ends (§ D0b).
@@ -444,7 +454,8 @@ SourcesFor SecretSources(DatabaseInstance &db, const std::string &secret_name, c
 		if (!tenant_override.empty()) {
 			info.tenant_id = tenant_override;
 		}
-		return MakeTokenSources(info);
+		return MakeTokenSources(info,
+								[instance](const std::string &message) { DUCKDB_LOG_INFO(*instance, "%s", message); });
 	};
 }
 

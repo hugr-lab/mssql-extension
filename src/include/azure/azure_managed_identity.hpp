@@ -1,0 +1,63 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB MSSQL Extension
+//
+// azure_managed_identity.hpp
+//
+// Spec 096 PR 2: a token from a managed identity. § D2 decides from the
+// environment which platform's endpoint would answer; the VM's metadata service
+// is the one served so far, the others are refused by name until their PRs.
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "azure/azure_token_source.hpp"
+
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace duckdb {
+namespace mssql {
+namespace azure {
+
+//! § D2's rules, in their order.
+enum class ManagedIdentityPlatform {
+	ServiceFabric,	   //! rule 1
+	AppService,		   //! rule 2: App Service, Functions, Container Apps
+	Arc,			   //! rule 3
+	Unknown,		   //! rule 4: IDENTITY_ENDPOINT with nothing that says whose
+	AzureML,		   //! rule 5a, and the legacy App Service form
+	CloudShell,		   //! rule 5b
+	WorkloadIdentity,  //! rule 6: an AKS pod, where rule 7 would answer as the node
+	VirtualMachine	   //! rule 7
+};
+
+struct ManagedIdentityEndpoint {
+	ManagedIdentityPlatform platform = ManagedIdentityPlatform::VirtualMachine;
+	//! Not empty: no request is made, and this is why.
+	std::string refusal;
+	//! The VM's metadata service: 169.254.169.254, or AZURE_POD_IDENTITY_AUTHORITY_HOST.
+	std::string host;
+	int port = 80;
+
+	std::string Origin() const;
+};
+
+//! § D2: the first rule the environment matches. An empty variable counts as
+//! not set. Asks nothing of the network.
+ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environment);
+
+//! § D3: which identity a secret names, of the ids it was given (key, value):
+//! none, or one of client_id, object_id, resource_id. False with `error` when
+//! two are given, or one is empty: a dropped id would log in as another identity.
+bool ChooseIdentityId(const std::vector<std::pair<std::string, std::string>> &given, std::string &key,
+					  std::string &value, std::string &error);
+
+//! PROVIDER managed_identity.
+std::unique_ptr<TokenSource> MakeManagedIdentitySource(const AzureSecretInfo &secret, const Environment &environment,
+													   const TokenLog &log);
+
+}  // namespace azure
+}  // namespace mssql
+}  // namespace duckdb
