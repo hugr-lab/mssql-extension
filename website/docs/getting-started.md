@@ -93,6 +93,7 @@ LOAD mssql FROM hugr;
   installed one stays, with no message.
 - **`UPDATE EXTENSIONS` replaces a candidate** with the latest release in the repository, without asking, even when that is
   the older version. To have the candidate back, use `FORCE INSTALL` as above.
-- **To go back to the release** use `FORCE INSTALL mssql FROM hugr`, with no version, and start a new session. A plain
-  `LOAD mssql` goes on loading the community release, if that is installed.
+- **To go back to the release** start a new session and use the community one: `INSTALL mssql FROM community`, if it is not
+  installed yet, and a plain `LOAD mssql`. The candidate may stay installed beside it. `FORCE INSTALL mssql FROM hugr`, with
+  no version, puts the latest release in the candidate's place; that copy still needs `LOAD mssql FROM hugr`.
 - A candidate is built for one DuckDB version, which its release notes name.
