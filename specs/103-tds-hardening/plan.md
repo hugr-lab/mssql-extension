@@ -21,9 +21,9 @@ through the `gssapi_runtime` shim, Windows SSPI / CryptoAPI, macOS Security.fram
 
 **Storage**: N/A.
 
-**Testing**: Catch2 unit tests (`test/cpp/`, `make test`), SQLLogicTest (`test/sql/`,
-`scripts/ci/test_db.sh`), libFuzzer / AFL++ harnesses (`fuzz/`, `make fuzz-backup-replay`), the Kerberos compose
-stack (`test/kerberos/`).
+**Testing**: standalone C++ test programs (`test/cpp/`, `STANDALONE_TEST_SOURCES`, `make test-cpp`; no Catch2),
+SQLLogicTest (`test/sql/`, `make test`, `scripts/ci/test_db.sh`), libFuzzer / AFL++ harnesses (`fuzz/`;
+`make fuzz-encode-replay` for the ones that link DuckDB), the Kerberos compose stack (`test/kerberos/`).
 
 **Target Platform**: Linux (GCC), macOS (Clang), Windows (MSVC, MinGW).
 
@@ -34,10 +34,11 @@ stack (`test/kerberos/`).
 runs each way (research R3).
 
 **Constraints**: every new check is O(1) per result set, per packet or per identifier; none is per value on the
-staged path (spec P1-P5). The per-value decoders keep `GetDataMutableUnsafe` (spec 069).
+staged path (spec P1-P5). The per-value decoders keep `GetDataMutableUnsafe` (spec 069); D3 adds a size compare per
+value on the per-value path only, measured. `mssql_identifier.hpp` stays header-only.
 
 **Scale/Scope**: about 25 source files across `src/tds`, `src/codec`, `src/query`, `src/dml`, `src/catalog`,
-`src/copy`, `src/azure`, `src/connection`; 2 new fuzz harnesses; about 20 new unit tests.
+`src/copy`, `src/azure`, `src/connection`; one new fuzz harness (`fuzz_returning_parser`); about 20 new test cases.
 
 No NEEDS CLARIFICATION remains for PR 1 to PR 3. Research R9 (which channel binding SQL Server checks) is open on
 purpose: it is a measurement that PR 7 starts with, and it blocks only PR 7.
@@ -96,10 +97,10 @@ src/
 │   ├── staging/column_ops.cpp      # PR 1: RequireWritableTarget (D1)
 │   ├── integer_codec.cpp, float_codec.cpp, money_codec.cpp,
 │   │   datetime_codec.cpp, boolean_codec.cpp, uuid_codec.cpp   # PR 1: width branch (D3), stride guard (D2)
+├── include/query/mssql_identifier.hpp  # PR 3: inline IsWellFormedUtf8, header-only (D8)
 ├── dml/insert/mssql_returning_parser.cpp   # PR 1: guard before decode (D1)
 ├── query/
-│   ├── mssql_result_stream.cpp     # PR 1: guard at COLMETADATA (D1); PR 2: destructor (D6)
-│   └── mssql_identifier.cpp        # PR 3: new, RequireUtf8Name (D8)
+│   ├── mssql_result_stream.cpp     # PR 1: guard in SetTargetVectors / before the first chunk (D1); PR 2: destructor (D6)
 ├── mssql_functions.cpp             # PR 2: ~MSSQLPreparedSession (D6)
 ├── catalog/mssql_column_info.cpp   # PR 1: MapDecimal (D9)
 ├── copy/target_resolver.cpp        # PR 1: FromServerColumn (D9)
@@ -112,20 +113,19 @@ fuzz/fuzz_utf16.cc                  # PR 3: extended
 Kerberos.md                         # PR 1: lines 826-828 corrected (D14's note)
 ```
 
-**Structure Decision**: the existing layout. Every change sits in the file that owns the input it checks. One new
-source file (`src/query/mssql_identifier.cpp`) keeps `mssql_identifier.hpp` free of other includes, and one new fuzz
-harness.
+**Structure Decision**: the existing layout. Every change sits in the file that owns the input it checks. No new
+extension source file; one new fuzz harness.
 
 ## Order and dependencies
 
 ```text
 PR 1 (D1 D2 D3 D9)  ─┐
-PR 2 (D4 D5 D6)      ├─ independent, first; each with before/after numbers
+PR 2 (D4 D5 D6)      ├─ before 0.4.0; PR 2 after #925; each with before/after numbers
 PR 3 (D7 D8)        ─┘
-PR 4 (D10 D11)      ── after DQ-3
+PR 4 (D10 D11)      ── after the 096 stack; D10 release-blocking
 PR 5 (D12)          ── after #888 merges
-PR 6 (D13)          ── after DQ-5
-PR 7 (D14)          ── after DQ-4, starts with R9's measurement
+PR 6 (D13)          ── after 0.4.0
+PR 7 (D14)          ── after 0.4.0, starts with R9's measurement
 ```
 
 Each PR updates `DATAMODEL.md` where it changes an invariant: PR 2 (the connection's bounded reads), PR 1 (the

@@ -1,240 +1,299 @@
 ---
-description: "Task list for spec 103: the TDS client hardened against a hostile server or path"
+description: "Task list for spec 103: the TDS client hardened against a hostile server or path (second revision)"
 ---
 
 # Tasks: the TDS client hardened against a hostile server or path
 
-**Input**: `specs/103-tds-hardening/` — spec.md (D1-D14, § Tests), plan.md, research.md (R1-R10), data-model.md,
-contracts/behaviour.md, quickstart.md
+**Input**: `specs/103-tds-hardening/`: spec.md (D1-D14, § Tests, second revision), plan.md, research.md (R1-R10),
+data-model.md, contracts/behaviour.md, quickstart.md
 
-**Tests**: requested by spec § Tests; each story writes its tests first and sees them fail on main before the fix.
+**Tests**: requested by spec § Tests. Each story writes its tests first and sees them fail on main before the fix,
+except where a task says the case already holds on main.
 
 **Organization**: one user story per PR of the spec. A story is one pull request, independently mergeable.
 
-| story | spec PR | decisions | findings | priority |
-|---|---|---|---|---|
-| US1 | PR 1 | D1, D2, D3, D9 | F1, F17, F14, F25, F15, F16 | P1 (MVP) |
-| US2 | PR 2 | D4, D5, D6 | F4, F5 | P1 |
-| US3 | PR 3 | D7, D8 | F3 | P1 |
-| US4 | PR 4 | D10, D11 | F2, F8, F23 | P2, after DQ-3 |
-| US5 | PR 5 | D12 | F10 | P2, after #888 merges |
-| US6 | PR 6 | D13 | F6, F7 | P3, after DQ-5 |
-| US7 | PR 7 | D14 | F12, F13 | P3, after DQ-4 and R9 |
+| story | spec PR | decisions | findings | who (proposed) | when |
+|---|---|---|---|---|---|
+| US1 | PR 1 | D1, D2, D3, D9 | F1, F17, F14, F25, F15, F16 | VGSML (started) | before 0.4.0, first |
+| US2 | PR 2 | D4, D5, D6 | F4, F5 | owner | before 0.4.0, after #925 |
+| US3 | PR 3 | D7, D8 | F3 | VGSML | before 0.4.0 |
+| US4 | PR 4 | D10, D11 | F2, F8, F23 | owner | before 0.4.0 (D10 release-blocking), after the 096 stack |
+| US5 | PR 5 | D12 | F10 | owner | after #888; before 0.4.0 if it fits |
+| US6 | PR 6 | D13 | F6, F7 | -- | after 0.4.0 |
+| US7 | PR 7 | D14 | F12, F13 | -- | after 0.4.0, after R9 |
+| docs | -- | D14's note | the `Kerberos.md` claim | owner | now |
 
 ## Conventions for every task
 
-- C++ in DuckDB's standard (C++11-compatible: no structured bindings, no `std::optional`); clang-format 14
-  (`/opt/homebrew/opt/llvm@14/bin/clang-format` locally).
-- A new C++ test file is added to `STANDALONE_TEST_SOURCES` in `Makefile` (the list beside
-  `test/cpp/test_tds_socket.cpp`); an existing one needs no registration. Tests use Catch2 `TEST_CASE("…",
-  "[tag]")` with the tag quickstart.md names.
-- A new extension source is added to the source list in `CMakeLists.txt` (beside `src/query/mssql_sql_params.cpp`).
-- Every refusal names the column / option it is about (spec D1-D14, contracts/behaviour.md); a test pins the wording.
-- Each story ends with its `CHANGELOG.md` entry under `[Unreleased]` and, where it changes an invariant, its
-  `DATAMODEL.md` section (CLAUDE.md § Documentation).
+- **Language:** C++ in DuckDB's standard, C++11-compatible (no structured bindings, no `std::optional`). Format with
+  clang-format 14 (`/opt/homebrew/opt/llvm@14/bin/clang-format` locally).
+- **C++ tests:** standalone programs with their own `main()`; there is no Catch2. A new test file is added to
+  `STANDALONE_TEST_SOURCES` in `Makefile` (the list beside `test/cpp/test_tds_socket.cpp`). `make test-cpp` builds and
+  runs them all and leaves each binary at `build/test/<name>`. An existing file needs no registration.
+- **Sources:** a new extension source is added to `CMakeLists.txt`'s source list. PR 3 adds none: D8 keeps
+  `mssql_identifier.hpp` header-only.
+- **Refusals:** every refusal names the column or option it is about (contracts/behaviour.md), and a test pins the
+  wording.
+- **Docs:** each story ends with its `CHANGELOG.md` entry under `[Unreleased]` and, where it changes an invariant, its
+  `DATAMODEL.md` section.
 
 ---
 
 ## Phase 1: Setup
 
-- [ ] T001 Build release on main (`make`) and record the baseline numbers of research R3 in `specs/103-tds-hardening/measured/baseline.md`: `make bench-materialize`; `test/bench/bench_live_server.sh` (fixed-width families, `nvarchar(200)`, BCP INSERT of 100,000 rows); `test/bench/bench_codec_e2e.sh` with `MSSQL_BENCH_ROW_COUNT=10000000`; three interleaved runs each, with the machine, commit and DuckDB pin
-- [ ] T002 [P] Write `specs/103-tds-hardening/measured/README.md` stating how the numbers are taken (`MSSQL_COUNTERS=1`, never `MSSQL_DEBUG`; three interleaved runs; what counts as noise) so every story's T0xx "after" run is comparable
-
----
+- [ ] T001 On main, before any fix, record the baseline of research R3 in `specs/103-tds-hardening/measured/baseline.md`, in ns/row with `MSSQL_COUNTERS=1`, interleaved runs in one session:
+  - `make bench-materialize`;
+  - `test/bench/bench_live_server.sh`'s staged steps (fixed-width families, `nvarchar(200)`, BCP INSERT of 100,000 rows);
+  - a composite-rowid scan (two `int` keys, 3 million rows) and an `INSERT … RETURNING` over INTN / FLOATN / MONEYN / DATETIMEN columns, added as new steps of `bench_live_server.sh`;
+  - a wide scan at the default and at the largest packet size;
+  - `test/bench/bench_codec_e2e.sh` with `MSSQL_BENCH_ROW_COUNT=10000000`.
+- [ ] T002 [P] Write `specs/103-tds-hardening/measured/README.md`: how the numbers are taken (`MSSQL_COUNTERS=1`, never `MSSQL_DEBUG`; interleaved runs; what counts as noise), so every story's after run compares with T001
 
 ## Phase 2: Foundational
 
-None. The stories touch disjoint code and can be merged in any order. US5 waits on #888 and US4, US6 and US7 on owner
-answers, not on another story.
+None. The stories touch disjoint code. The waits in the table are for other PRs and owner answers, not for another
+story.
 
-**Checkpoint**: baseline recorded — stories can start in parallel.
+## Phase 3: Docs now
+
+- [ ] T003 [P] Correct `Kerberos.md` lines 826-828 in a small docs PR: without channel bindings, `TrustServerCertificate=yes` lets an on-path attacker relay an integrated login; say what to use instead (a verified certificate, `ServerCertificate`, or `Encrypt=Strict`)
 
 ---
 
-## Phase 3: User Story 1 — a value is written at its vector's width (P1) 🎯 MVP
+## Phase 4: User Story 1, a value is written at its vector's width (P1) 🎯 MVP
 
-**Goal**: no server-declared type or width can make a decoder write outside, or at the wrong type into, a DuckDB
-vector; no catalog decimal can invalidate the instance (spec D1, D2, D3, D9).
+**Goal**: no server-declared type or width can make a decoder write outside a DuckDB vector, or at the wrong type into
+one; no catalog decimal can invalidate the instance (spec D1, D2, D3, D9).
 
-**Independent test**: `build/release/test/unittest "[tds_column_metadata],[returning_parser],[result_stream_targets],[codec_width],[catalog_decimal]"`
-passes; on main the same tests fail (corrupt or crash under ASan in the debug build).
+**Independent test**: `make test-cpp` passes with `test_column_metadata`, `test_returning_parser_types`,
+`test_result_stream_targets`, the four codec tests and `test_catalog_decimal_shape`. On main, the new cases fail
+(corrupt memory or crash under ASan in the debug build).
 
 ### Tests for User Story 1 (write first, see them fail)
 
-- [ ] T003 [P] [US1] In `test/cpp/test_column_metadata.cpp`, add `TEST_CASE("BYTE_LENGTH widths are checked", "[tds_column_metadata]")`: for INTN {1,2,4,8}, BITN {1}, FLOATN {4,8}, MONEYN {4,8}, DATETIMEN {4,8}, GUID {16} a COLMETADATA with that width parses; every other width 0..255 for each type is refused as `Malformed` naming the column and the width (data-model.md § 1)
-- [ ] T004 [P] [US1] Create `test/cpp/test_returning_parser_types.cpp` (`[returning_parser]`): build an `MSSQLInsertTarget` whose RETURNING columns are BOOLEAN and BLOB, feed `MSSQLReturningParser` through its `on_metadata` / `on_row` callbacks a COLMETADATA declaring DECIMAL(38,0) and UNIQUEIDENTIFIER with 2048 rows, and assert `TakeResult` throws `IOException` naming the table, column, wire type and catalog type before any row is decoded; a matching COLMETADATA (BIT, BIGVARBINARY) decodes as today. Register it in `Makefile`
-- [ ] T005 [P] [US1] Create `test/cpp/test_result_stream_targets.cpp` (`[result_stream_targets]`): an `MSSQLResultStream` with `SetTargetVectors` over INTEGER and VARCHAR children, fed a token stream whose COLMETADATA declares the INTEGER child as DECIMAL(38,0), fails at the COLMETADATA with the column named; a VARCHAR child against an INT wire type still takes issue #89's text fallback. Follow the stream fixture of `test/cpp/test_result_stream_drain.cpp`. Register it in `Makefile`
-- [ ] T006 [P] [US1] In `test/cpp/codec/test_integer_codec.cpp`, `test_float_codec.cpp`, `test_money_codec.cpp`, `test_datetime_codec.cpp`, `test_boolean_codec.cpp` and a new `test/cpp/codec/test_uuid_codec_width.cpp`, add `[codec_width]` cases: the per-value `DecodeFromTds` given a value whose size differs from the column's declared width (INTN(1) with 8 bytes, FLOATN(4) with 8, MONEYN(4) with 8, DATETIMEN(4) with 8, BITN with 2, GUID with 8) throws `InvalidInputException` naming the column, and the target vector is untouched; the matching size decodes as today. Register the new file in `Makefile`
-- [ ] T007 [P] [US1] Create `test/cpp/test_catalog_decimal_shape.cpp` (`[catalog_decimal]`): the column-type mapping of `src/catalog/mssql_column_info.cpp` given precision/scale (39,0), (10,11) and (300,0) as the metadata query's text throws `InvalidInputException` naming table and column; (38,38), (1,0), (18,2) map as today. In `test/cpp/test_bcp_column_metadata.cpp` add the same three cases for `BCPColumnMetadata::FromServerColumn`. Register the new file in `Makefile`
-- [ ] T008 [P] [US1] In `test/cpp/codec/test_column_staging.cpp`, add `[codec_width]`: `money::DecodeChunkFromStaging` and the DATETIMEN staged kernel refuse a stride other than 4 or 8 at chunk entry (spec D2's second line)
+- [ ] T004 [P] [US1] In `test/cpp/test_column_metadata.cpp`: for INTN {1,2,4,8}, BITN {1}, FLOATN {4,8}, MONEYN {4,8}, DATETIMEN {4,8}, GUID {16} a COLMETADATA with that width parses; every other width 0..255 per type is `Malformed`, naming the column and the width (data-model.md § 1)
+- [ ] T005 [P] [US1] Create `test/cpp/test_returning_parser_types.cpp` (add to `STANDALONE_TEST_SOURCES`). Build an `MSSQLInsertTarget` whose RETURNING columns are BOOLEAN and BLOB, and feed `MSSQLReturningParser` (through `on_metadata` / `on_row`) COLMETADATA declaring DECIMAL(38,0) and UNIQUEIDENTIFIER with 2048 rows. Assert that `TakeResult` throws `InvalidInputException` with the staged path's divergence wording (`row_stager.cpp:286-300`) and the RETURNING context before any row is decoded. Also assert that a matching COLMETADATA (BIT, BIGVARBINARY) decodes as today, and that an empty diverging result is refused
+- [ ] T006 [P] [US1] Create `test/cpp/test_result_stream_targets.cpp` (add to `STANDALONE_TEST_SOURCES`), on the fixture of `test/cpp/test_result_stream_drain.cpp`: call `SetTargetVectors` after `Initialize`, as `BindRowIdTargetVectors` does (`table_scan.cpp:767`). Then:
+  - INTEGER and VARCHAR STRUCT children against a COLMETADATA declaring the INTEGER one DECIMAL(38,0) are refused before the first chunk;
+  - in `pk_columns_added` mode, a diverging projected user column is refused the same way;
+  - a VARCHAR target against an INT wire type keeps issue #89's text fallback.
+- [ ] T007 [P] [US1] In `test/cpp/codec/test_integer_codec.cpp`, `test_float_codec.cpp`, `test_money_codec.cpp` and `test_datetime_codec.cpp`: the per-value `DecodeFromTds` given a size other than the declared width (INTN(1) with 8 bytes, FLOATN(4) with 8, MONEYN(4) with 8, DATETIMEN(4) with 8) throws `InvalidInputException` naming the column and leaves the vector untouched; the declared size decodes as today. BITN and GUID need no case (research R1: already safe on main)
+- [ ] T008 [P] [US1] Create `test/cpp/test_catalog_decimal_shape.cpp` (add to `STANDALONE_TEST_SOURCES`): the type mapping of `src/catalog/mssql_column_info.cpp` given `decimal` / `numeric` precision-scale text of (39,0), (10,11) and (300,0) throws `InvalidInputException` naming table and column; (38,38), (1,0), (18,2) map as today; a `float` row with precision 53 and a `datetime2` row with 27 map as today. In `test/cpp/test_bcp_column_metadata.cpp`, add the same cases for `BCPColumnMetadata::FromServerColumn`
+- [ ] T009 [P] [US1] In `test/cpp/codec/test_column_staging.cpp`: the staged MONEYN kernel (`money::DecodeChunkFromStaging`) refuses strides 1-3 at chunk entry, and a DATETIMEN column staged at stride 1-3 is refused by `RequireStagedTemporalWidth`
 
 ### Implementation for User Story 1
 
-- [ ] T009 [US1] In `src/tds/tds_column_metadata.cpp` `CheckDeclaration` (line ~409), add a `TypeInfoForm::BYTE_LENGTH` case implementing data-model.md § 1's table with `Malformed(column, …)` wording in the style of the DECIMAL case (T003 passes)
-- [ ] T010 [P] [US1] In `src/codec/money_codec.cpp` `DecodeChunkFromStaging` and the DATETIMEN arm of `src/codec/datetime_codec.cpp` (around line 936), refuse a staging stride other than 4 or 8 once at the top of the chunk, before the row loop (T008 passes; no per-row work added — spec P1)
-- [ ] T011 [US1] In `src/include/codec/staging/column_ops.hpp` declare and in `src/codec/staging/column_ops.cpp` define `RequireWritableTarget(const tds::ColumnMetadata &, const LogicalType &, const std::string &what)` implementing data-model.md § 2's four-step rule exactly in `ResolveAppend`'s order (vector into ARRAY; `WireTypeDiverges`; VARCHAR fallback; else throw `IOException` naming `what`, the column, `TypeConverter::GetTypeName(column.type_id)` and the target type) — research R2
-- [ ] T012 [US1] In `src/dml/insert/mssql_returning_parser.cpp` `TakeResult`, after the column-count check and before `chunk->Initialize`, call `RequireWritableTarget(columns_[i], result_types_[i], "INSERT ... RETURNING on '<schema>.<table>'")` for each column (T004 passes)
-- [ ] T013 [US1] In `src/query/mssql_result_stream.cpp`, where a result set's COLMETADATA is taken while `target_vectors_` is non-empty, call `RequireWritableTarget(column_metadata_[i], target_vectors_[i]->GetType(), …)` for each filled column, once per result set; `ProcessRow` (line ~655) is not changed (T005 passes)
-- [ ] T014 [P] [US1] In `src/codec/integer_codec.cpp` `DecodeFromTds` (line ~186), switch on the column's declared width (INTN `max_length`, else the fixed type's width) instead of `bytes.size()`, and throw `InvalidInputException` naming the column when `bytes.size()` differs — the existing switch, not an added test (research R1)
-- [ ] T015 [P] [US1] Same change as T014 in `src/codec/float_codec.cpp` (line ~101), `src/codec/money_codec.cpp` (line ~40), the per-value DATETIME / DATETIMEN decoder in `src/codec/datetime_codec.cpp`, `src/codec/boolean_codec.cpp` and `src/codec/uuid_codec.cpp` (T006 passes)
-- [ ] T016 [US1] In `src/tds/encoding/type_converter.cpp` `ConvertValue` (line ~382), add a `D_ASSERT` before `type.decode(…)` that the target vector's physical type is the one `GetDuckDBType(column)` gives or an `IsSupportedRetarget` exemption; keep `GetDataMutableUnsafe` in the decoders (spec P4)
-- [ ] T017 [P] [US1] In `src/catalog/mssql_column_info.cpp`, check precision 1..38 and scale ≤ precision on the parsed integers before the `uint8_t` truncation, where the metadata row is turned into the column's shape, and throw `InvalidInputException` naming table and column; `MapDecimal` (line ~363) then asserts the range (T007 passes)
-- [ ] T018 [P] [US1] In `src/copy/target_resolver.cpp`, apply T017's check in `GetExistingTableColumnMetadata` / `BCPColumnMetadata::FromServerColumn` (line ~1188) before `LogicalType::DECIMAL` is built (T007's BCP cases pass)
-- [ ] T019 [P] [US1] Create `fuzz/fuzz_returning_parser.cc`: random COLMETADATA plus rows driven through `MSSQLReturningParser::TakeResult` against a fixed list of catalog types (BOOLEAN, UTINYINT, INTEGER, BIGINT, DOUBLE, DECIMAL(18,2), DECIMAL(38,0), VARCHAR, BLOB, UUID, TIMESTAMP); add it to `fuzz/build.sh` (`TARGETS_EXTRA`, linked like `fuzz_row_stager`) and its seed corpus under `fuzz/corpus/returning_parser/`; add it to the replay list of `make fuzz-backup-replay` in `Makefile`
-- [ ] T020 [P] [US1] Extend `fuzz/fuzz_row_stager.cc`'s and `fuzz/fuzz_tds_tokens.cc`'s seed corpora (`fuzz/corpus/…`) with COLMETADATA of every D2 width and the refused neighbours
-- [ ] T021 [P] [US1] Correct `Kerberos.md` lines 826-828: without channel bindings (spec D14, PR 7), `TrustServerCertificate=yes` lets an on-path attacker relay an integrated login; say what to do instead (a verified certificate, `ServerCertificate`, or `Encrypt=Strict`)
-- [ ] T022 [US1] Run `scripts/ci/test_db.sh run build/release/test/unittest "test/sql/insert/insert_returning*"` and `"test/sql/rowid/composite_pk_rowid.test"` on the integration server; any newly refused column is a bug in T011 (research R2), fixed before merge
-- [ ] T023 [US1] Record the after numbers of T001's runs in `specs/103-tds-hardening/measured/pr1.md`, beside the baseline; explain any change above noise
-- [ ] T024 [P] [US1] Update `DATAMODEL.md` (the codec layer: the per-value path's type rule, `RequireWritableTarget`) and `CHANGELOG.md` `[Unreleased]` (US1's rows of contracts/behaviour.md)
+- [ ] T010 [US1] In `src/tds/tds_column_metadata.cpp` `CheckDeclaration` (~409), add a `TypeInfoForm::BYTE_LENGTH` case for data-model.md § 1's table, worded like the DECIMAL case (T004 passes)
+- [ ] T011 [P] [US1] Refuse a stride other than 4 or 8 once at the top of `money::DecodeChunkFromStaging` (`src/codec/money_codec.cpp`). Add DATETIMEN (4) to `FixedTemporalReadLen` in `src/codec/datetime_codec.cpp`, so that the existing `RequireStagedTemporalWidth` (~859) refuses a shorter stride; write no new guard for it (T009 passes)
+- [ ] T012 [US1] Declare `RequireWritableTarget(const tds::ColumnMetadata &, const LogicalType &, const std::string &what)` in `src/include/codec/staging/column_ops.hpp` and define it in `src/codec/staging/column_ops.cpp` with data-model.md § 2's four steps:
+  - a vector column into ARRAY of FLOAT as `StageVector` admits it;
+  - `WireTypeDiverges`' `false` return refused, `diverges == false` writable;
+  - VARCHAR fallback;
+  - otherwise throw.
 
-**Checkpoint**: US1 is a mergeable PR; F1/F17/F14/F25/F15/F16 closed.
+  Move the divergence text of `FinalizeFallbackColumn` (`src/codec/staging/row_stager.cpp` ~286-300) into a shared helper that both paths call, so the wording is one.
+- [ ] T013 [US1] In `src/dml/insert/mssql_returning_parser.cpp` `TakeResult`, after the column-count check and before `chunk->Initialize`, call `RequireWritableTarget` for each column with the context "INSERT ... RETURNING on '<schema>.<table>'" (T005 passes)
+- [ ] T014 [US1] In `src/query/mssql_result_stream.cpp`, check every target vector once, in `SetTargetVectors` or before the first chunk is filled, against `column_metadata_` (adopted in `Initialize`). This covers the STRUCT's children and, in `pk_columns_added` mode, every projected column. `ProcessRow` is not changed (T006 passes)
+- [ ] T015 [P] [US1] In `src/codec/integer_codec.cpp` `DecodeFromTds` (~186), switch on the declared width (INTN `max_length`, else the fixed type's width) instead of `bytes.size()`, and throw `InvalidInputException` naming the column when the size differs (research R1)
+- [ ] T016 [P] [US1] Same change as T015 in `src/codec/float_codec.cpp` (~101), `src/codec/money_codec.cpp` (~40) and the per-value DATETIME / DATETIMEN decoder in `src/codec/datetime_codec.cpp`. Leave `boolean_codec.cpp` and `uuid_codec.cpp` as they are (T007 passes)
+- [ ] T017 [US1] In `src/tds/encoding/type_converter.cpp` `ConvertValue` (~382), add a `D_ASSERT` before `type.decode(…)` that the target's type is writable by the rule of T012; keep `GetDataMutableUnsafe` in the decoders (spec P4)
+- [ ] T018 [P] [US1] In `src/catalog/mssql_column_info.cpp`, for `decimal` / `numeric` rows only, check precision 1..38 and scale ≤ precision on the parsed integers before the `uint8_t` truncation, and throw `InvalidInputException` naming table and column. `MapDecimal` (~363) then asserts the range (T008 passes)
+- [ ] T019 [P] [US1] In `src/copy/target_resolver.cpp`, apply T018's check for `decimal` / `numeric` in `GetExistingTableColumnMetadata` / `BCPColumnMetadata::FromServerColumn` (~1188), before `LogicalType::DECIMAL` is built (T008's BCP cases pass)
+- [ ] T020 [P] [US1] Create `fuzz/fuzz_returning_parser.cc`: random COLMETADATA plus rows through `MSSQLReturningParser::TakeResult`, against BOOLEAN, UTINYINT, INTEGER, BIGINT, DOUBLE, DECIMAL(18,2), DECIMAL(38,0), VARCHAR, BLOB, UUID and TIMESTAMP targets.
+  - Build it in `fuzz/build.sh` as `fuzz_bcp_encode` is built (it links DuckDB), with seeds under `fuzz/corpus/returning_parser/`.
+  - In `Makefile` `fuzz-encode-replay`, set `TARGETS="bcp_encode returning_parser"` and replay its corpus after `bcp_encode`'s.
+- [ ] T021 [P] [US1] Add seeds of every D2 width and its refused neighbours to `fuzz/corpus/` for `fuzz_row_stager` and `fuzz_tds_tokens`
+- [ ] T022 [US1] Create `test/sql/dml/composite_key_types.test` (integration server): a table with a composite key of two `int`s and geometry, sql_variant, `vector(3)`, hierarchyid and datetime2(7) columns, read through UPDATE / DELETE so that `pk_columns_added` takes the per-value path. Then run it, plus `test/sql/insert/insert_returning*.test` and `test/sql/rowid/*.test`, with `scripts/ci/test_db.sh`. A newly refused column is a bug in T012, fixed before merge
+- [ ] T023 [US1] Record the after numbers of T001's runs in `specs/103-tds-hardening/measured/pr1.md`. The staged cases must show no change above noise; report D3's per-value cost on the composite-rowid and RETURNING steps
+- [ ] T024 [P] [US1] Update `DATAMODEL.md` (the codec layer: the per-value path's type rule, `RequireWritableTarget`) and `CHANGELOG.md` (US1's rows of contracts/behaviour.md, the empty-result change included)
+
+**Checkpoint**: US1 is mergeable; F1, F17, F14, F25, F15 and F16 are closed.
 
 ---
 
-## Phase 4: User Story 2 — a frame the client cannot read ends the connection, not the process (P1)
+## Phase 5: User Story 2, a frame the client cannot read ends the connection, not the process (P1)
 
-**Goal**: no frame length or message size from the server can abort the process or grow memory without bound; a
+**Goal**: no frame length or message size from the server can abort the process or grow memory without bound, and a
 cancelled connection stays reusable (spec D4, D5, D6; constitution II, IV).
 
-**Independent test**: `build/release/test/unittest "[tds_socket],[attention],[result_stream_drain]"` passes, and
-`test/sql/query/cancellation.test` passes on the integration server.
+**Independent test**: `make test-cpp` passes with `test_tds_socket`, `test_attention_drain` and
+`test_result_stream_drain`.
 
 ### Tests for User Story 2
 
-- [ ] T025 [P] [US2] In `test/cpp/test_tds_socket.cpp` (`[tds_socket]`), feed a socket frames of length 0x8000 and 0xFFFF and assert, through each of `ReceivePacket`, `ReceivePayloadView` and `ReceiveMessage`, that the call returns false, `last_error_` names the length, the socket is disconnected, and nothing throws
-- [ ] T026 [P] [US2] In `test/cpp/test_tds_socket.cpp`, a message of packets totalling more than `max_bytes` without EOM makes `ReceiveMessage(…, max_bytes)` return false and disconnect; one deadline bounds a message that trickles one packet just inside each per-read timeout
-- [ ] T027 [P] [US2] Create `test/cpp/test_attention_drain.cpp` (`[attention]`): `TdsConnection::WaitForAttentionAck` over a 10 MB remainder in 4 KB packets ending in a DONE(ATTN) that straddles the last two packets returns true and leaves the connection Idle; peak held bytes ≤ two packets (count through the socket test double). Register it in `Makefile`
-- [ ] T028 [P] [US2] In `test/cpp/test_result_stream_drain.cpp` (`[result_stream_drain]`), a `MSSQLResultStream` destroyed over a connection whose `Close` throws does not terminate, and the connection is not returned to the pool
+- [ ] T025 [P] [US2] In `test/cpp/test_tds_socket.cpp`, frames of length 0, 7, 0x8000 and 0xFFFF make each of `ReceivePacket`, `ReceivePayloadView` and `ReceiveMessage` return false. In every case `last_error_` names the length, the socket is disconnected, and nothing throws
+- [ ] T026 [P] [US2] In `test/cpp/test_tds_socket.cpp`, a message whose packets pass `max_bytes` without EOM makes `ReceiveMessage(…, max_bytes)` return false and disconnect; one just under the cap is read whole; each read keeps the caller's timeout
+- [ ] T027 [P] [US2] Create `test/cpp/test_attention_drain.cpp` (add to `STANDALONE_TEST_SOURCES`). The drain over a 10 MB remainder returns true and leaves the connection Idle in three cases: the DONE(ATTN) inside the last packet, across the last two, and after packets shorter than 13 bytes. Peak held bytes are at most one packet plus 13, counted through the socket double. Drive it through `TdsConnection::Close` and through the simple-query cancel (`mssql_simple_query.cpp`), not through `cancellation.test`
+- [ ] T028 [P] [US2] In `test/cpp/test_result_stream_drain.cpp`, a `MSSQLResultStream` destroyed while its connection's `Close` throws, reached from the destructor's `Cancel()` and from the final close, does not terminate, and the connection is not pooled
 
 ### Implementation for User Story 2
 
-- [ ] T029 [US2] In `src/tds/tds_socket.cpp` `BufferedPacket` (line ~1127), refuse `expected_length > TDS_MAX_PACKET_SIZE` exactly as the short-frame case beside it (`last_error_`, `connected_ = false`, `invalid = true`) — one compare on the value already loaded (spec P2) (T025 passes)
-- [ ] T030 [US2] In `src/include/tds/tds_socket.hpp` / `src/tds/tds_socket.cpp`, replace `ReceiveMessage(message, timeout_ms)` with `ReceiveMessage(message, timeout_ms, max_bytes)` (contracts/behaviour.md): a running payload total checked per packet, one deadline across the message, and on breach `last_error_` naming the cap, disconnect, return false; define `TDS_CONTROL_MESSAGE_MAX = 1u << 20` (T026 passes)
-- [ ] T031 [US2] Update every caller to pass `TDS_CONTROL_MESSAGE_MAX`: `src/tds/tds_connection.cpp` (PRELOGIN ~369, LOGIN7 ~677, ~754, routing ~946, FEDAUTH ~1084, Ping ~1186), `src/connection/mssql_connection_provider.cpp` (~315), `src/copy/load_transaction.cpp` (~39)
-- [ ] T032 [US2] Rewrite `TdsConnection::WaitForAttentionAck` in `src/tds/tds_connection.cpp` (~1265) as research R4's drain: read packet by packet with `ReceivePacket`, keep only the last two payloads, run `ParseDoneForAttentionAck` over them at EOM, discard otherwise; switch `src/copy/bcp_writer.cpp` (~389, ATTENTION then `ReceiveMessage`) to call the same drain (T027 passes)
-- [ ] T033 [P] [US2] Wrap `connection_->Close()` in `MSSQLResultStream::~MSSQLResultStream` (`src/query/mssql_result_stream.cpp` ~130) and in `MSSQLPreparedSession::~MSSQLPreparedSession` (`src/mssql_functions.cpp` ~130) in `try { … } catch (...) {}` and drop the connection, as `~TdsConnection` does (T028 passes)
-- [ ] T034 [US2] Run `make integration-test` (or `scripts/ci/test_db.sh run build/release/test/unittest test/sql/query/cancellation.test`); a cancelled connection must still be reused
-- [ ] T035 [US2] Record after numbers (`bench_live_server.sh` read steps) in `specs/103-tds-hardening/measured/pr2.md`
-- [ ] T036 [P] [US2] Update `DATAMODEL.md` (the TDS layer: bounded reads, the two transitions into Disconnected of data-model.md § 4) and `CHANGELOG.md`
+- [ ] T029 [US2] Bound frames in `src/tds/tds_socket.cpp` (T025 passes):
+  - in `BufferedPacket` (~1127), replace the short-frame test with one unsigned compare, `uint16_t(len - TDS_HEADER_SIZE) > TDS_MAX_PACKET_SIZE - TDS_HEADER_SIZE`, keeping its failure handling;
+  - remove the now-dead length check in `ReceivePayloadView`.
+- [ ] T030 [US2] In `src/include/tds/tds_socket.hpp` / `src/tds/tds_socket.cpp`, replace `ReceiveMessage(message, timeout_ms)` with `ReceiveMessage(message, timeout_ms, max_bytes)` (contracts/behaviour.md):
+  - a running payload total checked per packet;
+  - on breach, `last_error_` naming the cap, disconnect, return false;
+  - per-read timeouts unchanged;
+  - define `TDS_CONTROL_MESSAGE_MAX = 1u << 20` (T026 passes).
+- [ ] T031 [US2] Pass `TDS_CONTROL_MESSAGE_MAX` in every caller:
+  - `src/tds/tds_connection.cpp`: PRELOGIN ~369, LOGIN7 ~677 and ~754, routing ~946, FEDAUTH ~1084, Ping ~1186;
+  - `src/connection/mssql_connection_provider.cpp` ~315;
+  - `src/copy/load_transaction.cpp` ~39.
+- [ ] T032 [US2] Rewrite `TdsConnection::WaitForAttentionAck` (`src/tds/tds_connection.cpp` ~1266) as research R4's drain (T027 passes):
+  - read with `ReceivePacket`, keeping a rolling 13-byte tail;
+  - at EOM, test the tail for a DONE / DONEPROC / DONEINPROC with DONE_ATTN;
+  - do not reuse `ParseDoneForAttentionAck` on it.
 
-**Checkpoint**: US2 mergeable; F4/F5 closed.
+  Switch `src/copy/bcp_writer.cpp` (~389, ATTENTION then `ReceiveMessage`) to the same drain.
+- [ ] T033 [P] [US2] Wrap the whole body of `MSSQLResultStream::~MSSQLResultStream` (`src/query/mssql_result_stream.cpp`, from its `Cancel()` at ~108) and of `MSSQLPreparedSession::~MSSQLPreparedSession` (`src/mssql_functions.cpp` ~130) in `try { … } catch (...) {}`. On a catch, drop the connection instead of pooling it (T028 passes)
+- [ ] T034 [US2] Run `make integration-test`; `test/sql/query/cancellation.test` must still reuse its connection
+- [ ] T035 [US2] Record the after numbers in `specs/103-tds-hardening/measured/pr2.md` (the wide scan at both packet sizes, ns/row)
+- [ ] T036 [P] [US2] Update `DATAMODEL.md` (the TDS layer: bounded reads, the drain, data-model.md § 4's two transitions into Disconnected) and `CHANGELOG.md`
+
+**Checkpoint**: US2 is mergeable; F4 and F5 are closed.
 
 ---
 
-## Phase 5: User Story 3 — SQL text that is not valid UTF-8 cannot change the statement (P1)
+## Phase 6: User Story 3, SQL text that is not valid UTF-8 cannot change the statement (P1)
 
-**Goal**: an ill-formed UTF-8 sequence becomes U+FFFD and consumes only itself; an identifier that is not valid UTF-8
-is refused before anything is sent (spec D7, D8).
+**Goal**: each ill-formed UTF-8 sequence becomes U+FFFD and consumes only itself, and an identifier that is not valid
+UTF-8 is refused before anything is sent (spec D7, D8).
 
-**Independent test**: `build/release/test/unittest "[utf16],[identifier]"` passes; `fuzz_utf16` replays clean.
+**Independent test**: `make test-cpp` passes with `test_utf16_ill_formed` and `test_identifier_utf8`; `make
+test-identity-insert` still builds with no linking; `fuzz_utf16` replays clean.
 
 ### Tests for User Story 3
 
-- [ ] T037 [P] [US3] Create `test/cpp/test_utf16_ill_formed.cpp` (`[utf16]`): for `E0 'x' ']'`, `C0 80`, `ED A0 80`, `F4 90 80 80`, `F0 9F 98` at end of input, and `C2` alone, `Utf16LEEncode` and `Utf16LEEncodeDirect` give U+FFFD per maximal subpart (research R6) with every following ASCII byte kept, and `LegacyUtf16LEByteLength` equals the encoded size; valid inputs give the same bytes as before. Register it in `Makefile` with `src/tds/encoding/utf16.cpp` and simdutf as `bench_utf16` links them
-- [ ] T038 [P] [US3] Create `test/cpp/test_identifier_utf8.cpp` (`[identifier]`): `QuoteIdentifier` of a valid name is unchanged; of a name with an ill-formed byte throws `InvalidInputException` saying the name is not valid UTF-8. Register it in `Makefile`
-- [ ] T039 [P] [US3] In `fuzz/fuzz_utf16.cc`, assert on every input that the legacy length equals the encoded size and that the output holds no fewer U+005D code units than the input has `]` bytes
+- [ ] T037 [P] [US3] Create `test/cpp/test_utf16_ill_formed.cpp` (add to `STANDALONE_TEST_SOURCES`). Check `Utf16LEEncode`, `Utf16LEEncodeDirect` and `LegacyUtf16LEByteLength` against these inputs: `E0 'x' ']'`, `E0 'x' '\''`, `C0 80`, `C0 A7`, `C1 9D`, `ED A0 80`, `F4 90 80 80`, `F0 9F 98` at the end of input, and `C2` alone. Assert:
+  - U+FFFD for each maximal subpart (research R6), with every following `]` and `'` kept;
+  - the length equals the encoded size;
+  - the output is at most 2 × the input;
+  - valid input into a misaligned `Utf16LEEncodeDirect` buffer is byte-identical to the aligned valid path.
+- [ ] T038 [P] [US3] Create `test/cpp/test_identifier_utf8.cpp` (add to `STANDALONE_TEST_SOURCES`): `QuoteIdentifier` of a valid name is unchanged; an ill-formed name throws `std::invalid_argument` saying the identifier is not valid UTF-8
+- [ ] T039 [P] [US3] In `fuzz/fuzz_utf16.cc`, assert on every input: length == encoded size, output ≤ 2 × input, and no fewer U+005D / U+0027 code units out than `]` / `'` bytes in
 
 ### Implementation for User Story 3
 
-- [ ] T040 [US3] In `src/tds/encoding/utf16.cpp`, add `NextScalar(const uint8_t *in, size_t len, size_t i, uint32_t &cp) -> size_t consumed` implementing Unicode Table 3-7 and maximal-subpart U+FFFD (data-model.md § 5); rewrite `Utf8ToUtf16LEGeneral` (~94), `LegacyUtf16LEByteLength` and `LegacyUtf16LEEncodeDirect` (~193) over it **in one commit**; leave the `simdutf` path of `Utf16LEEncode` / `Utf16LEEncodeDirect` untouched (spec P5) (T037, T039 pass)
-- [ ] T041 [US3] Create `src/query/mssql_identifier.cpp` defining `RequireUtf8Name(const std::string &)` over `simdutf::validate_utf8`; declare it in `src/include/query/mssql_identifier.hpp` without new includes and call it at the top of `QuoteIdentifier`; add the file to `CMakeLists.txt`'s source list and to the `Makefile` source lists of standalone tests that compile `mssql_identifier.hpp` users (T038 passes)
-- [ ] T042 [US3] Try to build a Parquet fixture whose column name is not valid UTF-8 (`test/data/invalid_utf8_name.parquet`); if DuckDB reads it, add `test/sql/ctas/ctas_invalid_utf8_name.test` asserting the CTAS fails at bind naming the column and nothing reaches the server; if no tool can write it or DuckDB refuses it, record that in `specs/103-tds-hardening/measured/pr3.md` and rely on T037/T038
-- [ ] T043 [US3] Record after numbers (`bench_codec_e2e.sh`, 10M rows) in `specs/103-tds-hardening/measured/pr3.md`; the valid path must be unchanged
+- [ ] T040 [US3] In `src/tds/encoding/utf16.cpp`, **in one commit** (T037, T039 pass):
+  - add `NextScalar(const uint8_t *in, size_t len, size_t i, uint32_t &cp) -> size_t consumed`, implementing Table 3-7 with maximal-subpart U+FFFD;
+  - rebuild `Utf8ToUtf16LEGeneral` (~94), `LegacyUtf16LEByteLength` and `LegacyUtf16LEEncodeDirect` (~193) on it;
+  - convert each valid run with `simdutf::validate_utf8_with_errors` and `convert_valid_utf8_to_utf16le`, using `NextScalar` only at the ill-formed position;
+  - leave the valid fast path of `Utf16LEEncode` / `Utf16LEEncodeDirect` untouched (spec P5).
+- [ ] T041 [US3] In `src/include/query/mssql_identifier.hpp`, add an inline `IsWellFormedUtf8(const std::string &)` (Table 3-7, no new includes beyond the standard library), and make `QuoteIdentifier` throw `std::invalid_argument` when it fails. The header stays header-only, so keep its "Self-contained" comment true (T038 passes; `make test-identity-insert` builds)
+- [ ] T042 [US3] Try to build a Parquet fixture whose column name is not valid UTF-8 (`test/data/invalid_utf8_name.parquet`):
+  - if DuckDB reads it, add `test/sql/ctas/ctas_invalid_utf8_name.test`, asserting that the CTAS fails naming the identifier and that nothing reaches the server;
+  - if no tool writes it or DuckDB refuses it, record that in `specs/103-tds-hardening/measured/pr3.md` and rely on T037 and T038.
+- [ ] T043 [US3] Record the after numbers in `specs/103-tds-hardening/measured/pr3.md`: `bench_codec_e2e.sh` with 10M rows, and one large statement with a single ill-formed byte against the same statement valid
 - [ ] T044 [P] [US3] Update `CHANGELOG.md`
 
-**Checkpoint**: US3 mergeable; F3 closed. US1-US3 together are the release-blocking set.
+**Checkpoint**: US3 is mergeable; F3 is closed.
 
 ---
 
-## Phase 6: User Story 4 — where the client connects (P2, after DQ-3)
+## Phase 7: User Story 4, where the client connects (P2; D10 release-blocking)
 
-**Goal**: a Browser reply cannot move the connection; a PTR answer cannot pick the Kerberos service (spec D10, D11).
+**Goal**: a Browser reply cannot move the connection, and a PTR answer cannot pick the Kerberos service (spec D10,
+D11).
 
-**Independent test**: `make test-instance-resolver` and
-`build/release/test/unittest "[spn]"` pass; `test/named-instance/` still connects by `host\instance`.
+**Independent test**: `make test-cpp` (`test_named_instance_host`, `test_spn_host_resolution`) and `make
+test-login-routing-hops` pass; `test/named-instance/` still connects by `host\instance`.
 
-- [ ] T045 [P] [US4] In `test/cpp/test_instance_resolver.cpp`, a Browser reply naming another `ServerName` leaves the host the user named, with the reply's TCP port
-- [ ] T046 [P] [US4] In `test/cpp/test_spn_host_resolution.cpp` (`[spn]`), with a stub resolver: a PTR name that resolves back to the IP gives `MSSQLSvc/<name>:<port>`; one that does not gives `MSSQLSvc/<ip>:<port>` and a WARNING naming `service_principal_name`; two catalogs do not share a cache entry
+- [ ] T045 [P] [US4] Create `test/cpp/test_named_instance_host.cpp` (built with DuckDB, add to `STANDALONE_TEST_SOURCES`): `ResolveNamedInstance` with a stubbed Browser reply naming another `ServerName` keeps the host the user named and takes the reply's TCP port. It needs a `ClientContext`, so it is not part of the DuckDB-free `test-instance-resolver`
+- [ ] T046 [P] [US4] In `test/cpp/test_spn_host_resolution.cpp`, with a stub resolver:
+  - a PTR name that resolves back to the IP gives `MSSQLSvc/<name>:<port>`;
+  - one that does not gives `MSSQLSvc/<ip>:<port>` and a WARNING naming `service_principal_name`;
+  - two catalogs share no cache entry.
 - [ ] T047 [P] [US4] In `test/cpp/test_login_routing_hops.cpp`, a routed IP-literal target under krb5 with no `service_principal_name` is refused by name before any authenticator is built
-- [ ] T048 [US4] In `src/mssql_connection_info.cpp` `ResolveNamedInstance` (~928), stop assigning `resolved.host`; keep `port = resolved.port`; if DQ-3 keeps an opt-in, gate the advertised host behind it and still set the expected certificate name and SPN host from the named host (T045 passes)
-- [ ] T049 [US4] In `src/tds/auth/auth_strategy_factory.cpp` `ResolveHostForSpn`, forward-confirm the PTR name with `getaddrinfo` (research R7), and move the cache from the function's static map into the per-catalog strategy factory built in `src/catalog/mssql_catalog.cpp`'s pool factories (T046 passes)
-- [ ] T050 [US4] In `src/tds/tds_connection.cpp` (`RunWithRoutingHops`, ~860), refuse an IP-literal routed host for integrated auth with no explicit SPN, naming `service_principal_name` (T047 passes)
-- [ ] T051 [P] [US4] Update `Kerberos.md` (the SPN of an IP) and `CHANGELOG.md`
+- [ ] T048 [US4] In `src/mssql_connection_info.cpp` `ResolveNamedInstance` (~928), stop assigning `resolved.host` and keep `port = resolved.port`, with no opt-in (DQ-3) (T045 passes)
+- [ ] T049 [US4] In `src/tds/auth/auth_strategy_factory.cpp` `ResolveHostForSpn`, forward-confirm the PTR name with `getaddrinfo` (research R7). Replace the function's static cache with one owned by the per-catalog factory built in `src/catalog/mssql_catalog.cpp`'s pool factories, and pass it through `AuthStrategyFactory::Create`, `DeriveDefaultSpn` and the two `mssql_kerberos_auth_test*` functions (T046 passes)
+- [ ] T050 [US4] In `src/tds/tds_connection.cpp` (`RunWithRoutingHops`, ~860), refuse an IP-literal routed host for integrated authentication with no explicit SPN, naming `service_principal_name` (T047 passes)
+- [ ] T051 [P] [US4] Update `Kerberos.md` (the SPN of an IP, and what forward confirmation does not stop) and `CHANGELOG.md` (D10's changed behaviour, one line)
 
 ---
 
-## Phase 7: User Story 5 — `az` on Windows (P2, after #888 merges)
+## Phase 8: User Story 5, `az` on Windows (P2, after #888)
 
 **Goal**: an `az.cmd` in the working directory is never run (spec D12).
 
 **Independent test**: the Windows CI job's marker test passes.
 
-- [ ] T052 [US5] Add a Windows-only test to `test/cpp/test_token_sources.cpp` (added by #888): with an `az.cmd` writing a marker file in the current directory, the `cli` source runs and the marker is never written
-- [ ] T053 [US5] In `src/azure/azure_token_source.cpp` (the `cli` source #888 introduces), on `_WIN32` replace `_popen` with `CreateProcessW` of `cmd.exe /d /c az …`, `lpCurrentDirectory` = `%SystemRoot%\System32`, stdout through an anonymous pipe (research R8); POSIX unchanged (T052 passes)
+- [ ] T052 [US5] In `test/cpp/test_token_sources.cpp` (added by #888), add a Windows-only case: with an `az.cmd` that writes a marker file in the current directory, the `cli` source runs and the marker is never written
+- [ ] T053 [US5] In `src/azure/azure_token_source.cpp` (the `cli` source of #888), on `_WIN32` replace `_popen` with `CreateProcessW` of `%SystemRoot%\System32\cmd.exe /d /c az …`, with `lpCurrentDirectory` = `%SystemRoot%\System32` and stdout through an anonymous pipe (research R8). POSIX is unchanged (T052 passes)
 - [ ] T054 [P] [US5] Update `AZURE.md` (the `cli` step on Windows) and `CHANGELOG.md`
 
 ---
 
-## Phase 8: User Story 6 — the platform's distrust is kept (P3, after DQ-5)
+## Phase 9: User Story 6, the platform's distrust is kept (P3, after 0.4.0)
 
-**Goal**: a CA that Windows or macOS distrusts for TLS is not an OpenSSL anchor (spec D13).
+**Goal**: a CA that Windows or macOS distrusts for TLS is not an OpenSSL anchor, and the anchor list is built once
+per process (spec D13).
 
-**Independent test**: the platform CI jobs' `[tls_trust_store]` tests pass.
+**Independent test**: the platform CI jobs' trust-store cases in `test_tls_verification` pass.
 
-- [ ] T055 [P] [US6] In `test/cpp/test_tls_verification.cpp` (`[tls_trust_store]`, Windows): a test CA added to `CurrentUser\Disallowed` (and, separately, one with `CERT_DISALLOWED_FILETIME_PROP_ID`) is absent from the store `LoadPlatformTrustStore` builds; cleanup removes it
+- [ ] T055 [P] [US6] In `test/cpp/test_tls_verification.cpp` (Windows), each of these test CAs is not an anchor in the list `LoadPlatformTrustStore` builds, with cleanup after:
+  - one in `CurrentUser\Disallowed`;
+  - one carrying `CERT_DISALLOWED_FILETIME_PROP_ID`;
+  - one whose `CERT_ENHKEY_USAGE_PROP_ID` lacks server authentication.
 - [ ] T056 [P] [US6] Same file (macOS): a test CA in a temporary keychain set to Deny for SSL is absent; one set to TrustRoot for SSL is present
-- [ ] T057 [US6] In `src/tds/tls/tds_tls_impl.cpp` `LoadPlatformTrustStore` (~500), Windows branch: skip certificates in `Disallowed` or carrying the two disallowed properties; add one whose `CERT_ENHKEY_USAGE_PROP_ID` lacks server auth without server-auth trust (spec D13) (T055 passes)
-- [ ] T058 [US6] Same function, macOS branch (~524): read `SecTrustSettingsCopyTrustSettings`, add only SSL-policy `TrustRoot` / `TrustAsRoot`, and drop any certificate the Admin or User domain denies even if System lists it (T056 passes)
-- [ ] T059 [P] [US6] Update `CHANGELOG.md`; file the matching gap upstream for httplib's import (not patched here)
+- [ ] T057 [P] [US6] Same file: two connections share one anchor list (it is built once per process, not per `SSL_CTX`)
+- [ ] T058 [US6] In `src/tds/tls/tds_tls_impl.cpp`, build the filtered list once per process and share it, as `BundleCertificates` is shared, instead of calling `LoadPlatformTrustStore` per `ApplyCertificatePolicy` (~610) (T057 passes). In the Windows branch:
+  - do not add a certificate in `Disallowed` or one carrying either disallowed property;
+  - add one whose EKU lacks server auth with `X509_add1_reject_object(NID_server_auth)` (T055 passes).
+- [ ] T059 [US6] In the macOS branch (~524), read `SecTrustSettingsCopyTrustSettings` and add only SSL-policy `TrustRoot` / `TrustAsRoot`. Drop any certificate the Admin or User domain denies, even if System lists it (T056 passes)
+- [ ] T060 [P] [US6] Update `CHANGELOG.md` (a changed platform store is seen after a restart); file the matching gap upstream for httplib's import
 
 ---
 
-## Phase 9: User Story 7 — channel bindings (P3, after DQ-4 and R9)
+## Phase 10: User Story 7, channel bindings (P3, after 0.4.0 and R9)
 
 **Goal**: an integrated login is bound to its TLS channel, so it cannot be relayed (spec D14).
 
-**Independent test**: the Kerberos compose stack's EPA tests pass.
+**Independent test**: the Kerberos compose stack's Extended Protection tests pass.
 
-- [ ] T060 [US7] Measure research R9 on `test/kerberos/` with SQL Server Extended Protection `Required`: which binding (`tls-server-end-point` or `tls-unique`) a login must carry; record it in `specs/103-tds-hardening/measured/channel_binding.md` and amend spec D14 if it is not `tls-server-end-point`
-- [ ] T061 [US7] Add to `test/kerberos/` a login under EPA `Required` and a TLS-terminating relay proxy; the login succeeds, the relayed one is refused (fails on main for the first)
-- [ ] T062 [US7] In `src/tds/tls/tds_tls_impl.cpp`, expose the peer certificate's binding hash (`SSL_get0_peer_certificate`, `X509_get_signature_info`; SHA-256 for MD5 / SHA-1) after the handshake
-- [ ] T063 [US7] In `src/include/tds/auth/iauthenticator.hpp` give `ChannelBindings` its data, and in `src/tds/tds_connection.cpp` call `SetChannelBinding` on every hop after TLS and before `InitialBytes`
-- [ ] T064 [P] [US7] In `src/tds/auth/krb5_authenticator.cpp` (~534) pass a `gss_channel_bindings_struct` (through the `gssapi_runtime` shim) instead of `GSS_C_NO_CHANNEL_BINDINGS`
-- [ ] T065 [P] [US7] In `src/tds/auth/winsspi_authenticator.cpp` (~221) pass a `SEC_CHANNEL_BINDINGS` in a `SECBUFFER_CHANNEL_BINDINGS` buffer on every `InitializeSecurityContextW` call, the first included
-- [ ] T066 [US7] Run T061 on the compose stack and on Windows CI (SSPI); update `Kerberos.md` (EPA supported) and `CHANGELOG.md`
+- [ ] T061 [US7] Measure research R9 on `test/kerberos/` and record it in `specs/103-tds-hardening/measured/channel_binding.md`. If the Linux server has no EPA, move PR 7's server test to a Windows SQL Server; amend spec D14 if the binding is not `tls-server-end-point`:
+  - does SQL Server on Linux support Extended Protection `Required`?
+  - if so, which binding does it check?
+- [ ] T062 [US7] Add to the stack a login under Extended Protection `Required` and a TLS-terminating relay proxy. The login must succeed and the relayed one be refused; on main the first fails
+- [ ] T063 [US7] In `src/tds/tls/tds_tls_impl.cpp`, expose the peer certificate's binding hash after the handshake (`SSL_get0_peer_certificate`, `X509_get_signature_info`; SHA-256 for MD5 / SHA-1)
+- [ ] T064 [US7] In `src/include/tds/auth/iauthenticator.hpp`, give `ChannelBindings` its data, and in `src/tds/tds_connection.cpp` call `SetChannelBinding` on every hop, after TLS and before `InitialBytes`
+- [ ] T065 [P] [US7] In `src/tds/auth/krb5_authenticator.cpp` (~534), pass a `gss_channel_bindings_struct` through the `gssapi_runtime` shim instead of `GSS_C_NO_CHANNEL_BINDINGS`
+- [ ] T066 [P] [US7] In `src/tds/auth/winsspi_authenticator.cpp` (~221), pass a `SEC_CHANNEL_BINDINGS` in a `SECBUFFER_CHANNEL_BINDINGS` buffer on every `InitializeSecurityContextW` call, the first included
+- [ ] T067 [US7] Run T062 on the stack and the SSPI case on Windows CI. In `Kerberos.md` and `CHANGELOG.md`, record that EPA is supported and that a login behind a TLS-terminating proxy may now be refused
 
 ---
 
-## Phase 10: Polish & cross-cutting
+## Phase 11: Polish & cross-cutting
 
-- [ ] T067 [P] Run `make fuzz-backup-replay` and `make test-debug` once all of US1-US3 are merged; record in `specs/103-tds-hardening/measured/README.md`
-- [ ] T068 [P] Add spec 103's summary to `CLAUDE_HISTORY.md` when the last story merges, and mark the spec's Status done
-- [ ] T069 Run a new Claude Security scan of `src/codec` (spec § Not in this spec) and of the 16 unfollowed leads, as a follow-up issue
+- [ ] T068 [P] Once US1 to US3 are merged, run `make fuzz-backup-replay`, `make fuzz-encode-replay` and `make test-debug`, and record the results in `specs/103-tds-hardening/measured/README.md`
+- [ ] T069 [P] Add spec 103's summary to `CLAUDE_HISTORY.md` when the last story merges, and mark the spec's Status done
+- [ ] T070 Open a follow-up issue: a security scan of `src/codec`, of the 16 unfollowed leads, and the move of the per-value path onto `RowStager` (spec D1, postponed past 0.4.0)
 
 ---
 
 ## Dependencies & execution order
 
-- **Setup (T001-T002)** before any story's after-numbers (T023, T035, T043).
-- **US1, US2, US3**: independent of each other; any order, in parallel.
-- **US4** after DQ-3; **US5** after #888 merges; **US6** after DQ-5; **US7** after DQ-4, and T060 before T061-T066.
-- **Within a story**: tests → implementation → integration / numbers → docs. In US1, T011 before T012-T013. In US3,
-  T040 is one commit.
+- **Setup:** T001 and T002 come before any story's after numbers (T023, T035, T043).
+- **Docs:** T003 is independent; do it now.
+- **US1 and US3:** independent, now (VGSML).
+- **US2:** after #925. **US4:** after the spec 096 stack. **US5:** after #888.
+- **US6 and US7:** after 0.4.0; in US7, T061 comes before T062 to T067.
+- **Within a story:** tests, then implementation, then integration and numbers, then docs. In US1, T012 comes before
+  T013 and T014. In US3, T040 is one commit.
 
 ## Parallel examples
 
 ```text
-US1 tests together:   T003, T004, T005, T006, T007, T008
-US1 decoders:         T014, T015 (different files)
-US1 side work:        T017, T018, T019, T020, T021 alongside T009-T013
+US1 tests together:   T004, T005, T006, T007, T008, T009
+US1 decoders:         T015, T016 (different files)
+US1 side work:        T018, T019, T020, T021 alongside T010-T014
 US2 tests:            T025, T026, T027, T028
 US3 tests:            T037, T038, T039
-Across stories:       US1, US2 and US3 by three people at once
+Across stories:       US1 + US3 (VGSML) beside US2 + US4 (owner)
 ```
 
 ## Implementation strategy
 
-1. **MVP = US1**: the heap overflow (high) and its relatives, with benchmarks that show the scan path did not move.
-2. **US2 and US3** next or in parallel: these are the process abort and the injection. US1 to US3 need no owner
-   decision and close every finding that needs only a hostile server.
-3. **US4 to US7** as their questions are answered. Each one is independent and small.
+1. **MVP = US1:** the heap overflow and its relatives, with numbers showing that the staged path did not move.
+2. **US2, US3 and D10 of US4:** the rest of the release-blocking set for 0.4.0.
+3. **US5** if it fits before 0.4.0; **US6 and US7** after it.
