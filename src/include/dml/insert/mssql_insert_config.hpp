@@ -28,9 +28,6 @@ constexpr idx_t MSSQL_DEFAULT_INSERT_MAX_ROWS_PER_STATEMENT = 1000;
 // Default maximum SQL statement size in bytes (8MB)
 constexpr idx_t MSSQL_DEFAULT_INSERT_MAX_SQL_BYTES = 8388608;
 
-// Default: use OUTPUT INSERTED for RETURNING clause
-constexpr bool MSSQL_DEFAULT_INSERT_USE_RETURNING_OUTPUT = true;
-
 // Minimum allowed max_sql_bytes (1KB)
 constexpr idx_t MSSQL_MIN_INSERT_SQL_BYTES = 1024;
 

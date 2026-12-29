@@ -842,7 +842,7 @@ jobs:
           # A candidate is not in the community repository, whose build is the last release.
           case "$TAG" in
           *-*)
-            BUILT="A release candidate of ${TAG%%-*}. \`INSTALL mssql FROM community\` goes on installing the last release. Built against DuckDB ${DUCKDB_TAG:-(a development commit)} (\`$DUCKDB_SHORT\`); the binaries below load into that DuckDB alone and are not signed: start it with \`-unsigned\`. The signed build is in [hugr-lab's extension repository](https://github.com/hugr-lab/extensions), under the name it is added by, \`hugr\` here: \`INSTALL mssql FROM hugr VERSION '$TAG'\`, then \`LOAD mssql FROM hugr\`. What changed: [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md)."
+            BUILT="A release candidate of ${TAG%%-*}. \`INSTALL mssql FROM community\` goes on installing the last release. Built against DuckDB ${DUCKDB_TAG:-(a development commit)} (\`$DUCKDB_SHORT\`); the binaries below load into that DuckDB alone and are not signed: start it with \`-unsigned\`. The signed build is in [hugr-lab's extension repository](https://github.com/hugr-lab/extensions), under the name it is added by, \`hugr\` here: \`INSTALL mssql FROM hugr VERSION '$TAG'\`, then \`LOAD mssql FROM hugr\`. \`UPDATE EXTENSIONS\` replaces an installed candidate with the last release. To return to it: \`FORCE INSTALL mssql FROM hugr VERSION '$TAG'\`. What changed: [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md)."
             ;;
           esac
           echo "built=$BUILT" >> $GITHUB_OUTPUT

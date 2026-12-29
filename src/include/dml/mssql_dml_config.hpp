@@ -22,9 +22,6 @@ constexpr idx_t MSSQL_DEFAULT_DML_MAX_PARAMETERS = 2000;
 // statements; past it, through #stage. The shape of mssql_insert_bcp_threshold.
 constexpr idx_t MSSQL_DEFAULT_DML_STAGE_THRESHOLD = 1000;
 
-// Default: use prepared statements for DML operations
-constexpr bool MSSQL_DEFAULT_DML_USE_PREPARED = true;
-
 //===----------------------------------------------------------------------===//
 // MSSQLDMLConfig - Configuration for UPDATE/DELETE operations
 //

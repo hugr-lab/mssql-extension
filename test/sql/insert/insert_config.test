@@ -6,7 +6,6 @@
 #   mssql_insert_batch_size - Maximum rows per INSERT statement (default: 2000)
 #   mssql_insert_max_rows_per_statement - Hard cap on rows per statement (default: 2000)
 #   mssql_insert_max_sql_bytes - Maximum SQL statement size (default: 8MB)
-#   mssql_insert_use_returning_output - deprecated, no effect (review of #471); still SET-able
 
 require mssql
 
@@ -19,9 +18,6 @@ SELECT current_setting('mssql_insert_max_rows_per_statement');
 
 statement ok
 SELECT current_setting('mssql_insert_max_sql_bytes');
-
-statement ok
-SELECT current_setting('mssql_insert_use_returning_output');
 
 # Test 2: Set batch size
 statement ok
@@ -41,17 +37,15 @@ SELECT current_setting('mssql_insert_max_sql_bytes')::INTEGER;
 ----
 4194304
 
-# Test 4: Set RETURNING output flag
-statement ok
-SET mssql_insert_use_returning_output = false;
+# Test 4: two settings that had no effect are gone (deprecated in 0.3.0)
+foreach name mssql_insert_use_returning_output mssql_dml_use_prepared
 
-query I
-SELECT current_setting('mssql_insert_use_returning_output')::BOOLEAN::INTEGER;
+statement error
+SET {name} = true;
 ----
-0
+unrecognized configuration parameter
 
-statement ok
-SET mssql_insert_use_returning_output = true;
+endloop
 
 # Test 5: Batch size validation - must be >= 1
 statement error
