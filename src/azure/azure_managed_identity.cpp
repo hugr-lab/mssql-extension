@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <ctime>
 #include <map>
 #include <thread>
 
@@ -148,8 +149,8 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 		endpoint.host = VM_METADATA_HOST;
 		if (has_override && !ParseOverride(override_url, endpoint.host, endpoint.port)) {
 			endpoint.refusal = std::string(VM_OVERRIDE_VARIABLE) +
-							   " is not usable: it must be http:// with a loopback address or " + VM_METADATA_HOST +
-							   ", and a port at most";
+							   " is not usable: it must be http:// (in lower case) with a loopback address or " +
+							   VM_METADATA_HOST + ", and a port at most";
 		}
 	}
 	return endpoint;
@@ -188,7 +189,7 @@ namespace {
 constexpr int ATTEMPT_SECONDS = 5;
 constexpr int FIRST_WAIT_MILLISECONDS = 500;
 constexpr int LONGEST_WAIT_MILLISECONDS = 5000;
-//! A wait that would pass the deadline is cut to leave the last attempt this long.
+//! A wait that would leave the last attempt less than this before the deadline is cut.
 constexpr int LAST_ATTEMPT_MILLISECONDS = 1000;
 //! A token with less left than this would race its expiry at the login (§ D4).
 constexpr int LAST_MINUTE_SECONDS = 60;
@@ -249,17 +250,28 @@ public:
 		const std::string path = Path();
 		const std::map<std::string, std::string> headers = {{"Metadata", "true"}};
 		std::string last;
+		bool no_answer = false;
 		int asked = 0;
 		int wait = FIRST_WAIT_MILLISECONDS;
 		while (true) {
 			if (call.Interrupted()) {
 				return TokenOutcome::Failed(whose + "interrupted");
 			}
+			if (std::chrono::steady_clock::now() >= call.deadline) {
+				if (asked == 0) {
+					last = "no time was left to ask";
+				}
+				break;
+			}
 			const auto attempt_ends =
 				std::min(call.deadline, std::chrono::steady_clock::now() + std::chrono::seconds(ATTEMPT_SECONDS));
 			const HttpResponse response = HttpGet(endpoint.host, endpoint.port, path, headers, attempt_ends);
 			asked++;
-			if (!response.error.empty()) {
+			no_answer = !response.error.empty();
+			if (response.too_large) {
+				return TokenOutcome::Failed(whose + response.error);
+			}
+			if (no_answer) {
 				last = "no answer: " + response.error;
 			} else if (IsRetried(response.status)) {
 				last = Refusal(response);
@@ -286,22 +298,21 @@ public:
 			int64_t next = wait;
 			wait = std::min(wait * 2, LONGEST_WAIT_MILLISECONDS);
 			const int64_t retry_after = RetryAfterMilliseconds(response);
-			if (retry_after > 0 && retry_after < left.count()) {
+			const int64_t longest = left.count() - LAST_ATTEMPT_MILLISECONDS;
+			if (longest <= 0) {
+				break;
+			}
+			if (retry_after > 0 && retry_after <= longest) {
 				next = retry_after;
 			}
-			if (next >= left.count()) {
-				if (left.count() <= LAST_ATTEMPT_MILLISECONDS) {
-					break;
-				}
-				next = left.count() - LAST_ATTEMPT_MILLISECONDS;
-			}
+			next = std::min(next, longest);
 			if (!Wait(call, std::chrono::milliseconds(next))) {
 				return TokenOutcome::Failed(whose + "interrupted");
 			}
 		}
 		std::string reason = whose + last + " (asked " + std::to_string(asked) + (asked == 1 ? " time" : " times") +
 							 " within the token's budget)";
-		if (last.compare(0, 9, "no answer") == 0) {
+		if (no_answer && endpoint.host == VM_METADATA_HOST) {
 			reason += "; only a virtual machine in Azure has this service";
 		}
 		return TokenOutcome::Failed(reason);

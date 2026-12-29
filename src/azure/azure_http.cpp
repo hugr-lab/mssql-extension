@@ -207,14 +207,28 @@ HttpResponse HttpGet(const std::string &host, int port, const std::string &path,
 	for (const auto &kv : headers) {
 		http_headers.emplace(kv.first, kv.second);
 	}
-	auto res = client.Get(path, http_headers);
+	// Counted here: httplib reports an answer past its own cap as a failed read, like a lost connection.
+	client.set_payload_max_length(2 * MAX_ANSWER_BYTES);
+	HttpResponse response;
+	response.status = 0;
+	auto res = client.Get(path, http_headers, [&response](const char *data, size_t length) {
+		if (length > MAX_ANSWER_BYTES - response.body.size()) {
+			response.too_large = true;
+			return false;
+		}
+		response.body.append(data, length);
+		return true;
+	});
+	if (response.too_large) {
+		response.body.clear();
+		response.error = "the answer is larger than 1 MiB";
+		return response;
+	}
 	if (!res) {
 		return NoAnswer(res.error(), deadline);
 	}
 
-	HttpResponse response;
 	response.status = res->status;
-	response.body = res->body;
 	response.retry_after = res->get_header_value("Retry-After");
 	return response;
 }

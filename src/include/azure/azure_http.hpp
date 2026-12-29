@@ -22,6 +22,7 @@ struct HttpResponse {
 	std::string body;
 	std::string error;		  //! Non-empty on network/connection failure
 	std::string retry_after;  //! HttpGet: the Retry-After header, or ""
+	bool too_large = false;	  //! HttpGet: the answer was past the cap and was not read; error says so
 
 	bool Success() const {
 		return error.empty() && status >= 200 && status < 300;

@@ -6,6 +6,8 @@
 
 #include "azure/azure_json.hpp"
 
+#include <cstring>
+
 namespace duckdb {
 namespace mssql {
 namespace azure {
@@ -44,15 +46,20 @@ int64_t JsonIntField(const std::string &json, const std::string &key) {
 	if (pos == std::string::npos) {
 		return 0;
 	}
-	if (json[pos] == '"') {
+	const bool quoted = json[pos] == '"';
+	if (quoted) {
 		pos++;
 	}
 	int64_t value = 0;
 	// 15 digits: past any time in seconds, and no overflow
-	for (int digits = 0; digits < 15 && pos < json.size() && json[pos] >= '0' && json[pos] <= '9'; digits++, pos++) {
-		value = value * 10 + (json[pos] - '0');
+	for (int digits = 0; pos < json.size() && json[pos] >= '0' && json[pos] <= '9'; digits++, pos++) {
+		if (digits < 15) {
+			value = value * 10 + (json[pos] - '0');
+		}
 	}
-	return value;
+	// "12abc" is no number, and neither is one cut short
+	const char *const ends = quoted ? "\"" : ",} \t\r\n";
+	return pos < json.size() && std::strchr(ends, json[pos]) && json[pos] != '\0' ? value : 0;
 }
 
 }  // namespace azure
