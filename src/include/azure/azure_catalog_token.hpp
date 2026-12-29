@@ -17,6 +17,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -32,6 +33,12 @@ using SourcesFor = std::function<TokenSourceList()>;
 using TokenClock = std::function<std::chrono::system_clock::time_point()>;
 //! Where a refresh failure absorbed beside a working token is reported.
 using TokenWarning = std::function<void(const std::string &message)>;
+
+//! How a renewal ended (§ D0c). Not its token, which CatalogToken alone keeps.
+struct RenewalOutcome {
+	bool success = false;
+	std::string error;
+};
 
 //! A catalog's token (§ D0b). Shared-owned by the catalog, its pool factory and
 //! every call in flight: an acquisition runs with the mutex released, and a
@@ -50,7 +57,10 @@ public:
 	//! that wait give up just before a source that ends at its budget, and each asks it again.
 	static constexpr int WAIT_GRACE_MILLISECONDS = 1000;
 
-	CatalogToken(std::string secret_name, SourcesFor sources, TokenWarning warn = nullptr, TokenClock now = nullptr);
+	//! `catalog_name` names the catalog in the refusal a pool login of an
+	//! `interactive` catalog meets (mssql_azure_renew_token('<catalog>')).
+	CatalogToken(std::string secret_name, SourcesFor sources, TokenWarning warn = nullptr, TokenClock now = nullptr,
+				 std::string catalog_name = "");
 	~CatalogToken();
 
 	CatalogToken(const CatalogToken &) = delete;
@@ -64,6 +74,24 @@ public:
 	//! With no usable token it waits for a refill that runs for `budget` and a
 	//! little more at most, then acquires for itself: a refill that hangs does not hold the catalog.
 	TokenResult Get(std::chrono::milliseconds budget);
+
+	//! mssql_azure_renew_token (§ D0c): an acquisition now, whatever the held
+	//! token's age, in a lane of its own that never waits for or takes a
+	//! refill's result. Bound like any later acquisition. Refused by name before
+	//! the catalog's first token, and while another renewal runs. Every call
+	//! renews; that a statement renews once is StatementRenewals'.
+	RenewalOutcome Renew(const AcquireRequest &request);
+
+	//! What the catalog holds now, for mssql_azure_renew_token's result: never the token.
+	struct Held {
+		bool held = false;
+		std::string step;
+		bool jwt = false;
+		std::string oid;
+		std::string tid;
+		std::chrono::system_clock::time_point expires_at;
+	};
+	Held HeldNow() const;
 
 	bool IsBound() const;
 	//! The bound step's name ("service_principal", "env", "cli", ...), or "".
@@ -124,6 +152,8 @@ private:
 	//! is over. Checked again if the catalog was bound meanwhile; its token is
 	//! kept only if it expires later than the held one.
 	void StoreRefilledLocked(Attempt &attempt, const Binding &checked);
+	//! § D0c: the refusal a pool login of an interactive catalog meets names the way back.
+	void NameRenewal(Attempt &attempt) const;
 	//! A login whose wait for the running refill is over: one acquisition of its own.
 	TokenResult GetOutsideLane(std::unique_lock<std::mutex> &lock, std::chrono::milliseconds budget);
 	std::chrono::system_clock::time_point Now() const;
@@ -136,6 +166,7 @@ private:
 	const SourcesFor sources_;
 	const TokenWarning warn_;
 	const TokenClock now_;
+	const std::string catalog_name_;
 
 	mutable std::mutex mutex_;
 	std::condition_variable refill_done_;
@@ -146,6 +177,28 @@ private:
 	//! failure. A renewal does not move it.
 	std::chrono::system_clock::time_point paused_until_;
 	std::shared_ptr<Refill> refill_;  //! the one running, or none
+	//! The renewal lane (§ D0c): at most one renewal runs.
+	bool renewal_running_ = false;
+};
+
+//! One statement renews a catalog once (§ D0c), however many rows, threads and
+//! call sites ask: the first call renews, the others wait for its outcome and
+//! return it. Held for one statement and cleared at its end, so two statements
+//! never meet in it.
+class StatementRenewals {
+public:
+	RenewalOutcome Renew(const std::shared_ptr<CatalogToken> &token, const AcquireRequest &request);
+	void Clear();
+
+private:
+	struct Call {
+		bool done = false;
+		RenewalOutcome outcome;
+	};
+	std::mutex mutex_;
+	std::condition_variable done_;
+	//! Owns the tokens: a catalog detached meanwhile leaves no address to be reused.
+	std::map<std::shared_ptr<CatalogToken>, std::shared_ptr<Call>> calls_;
 };
 
 //! The production list for a secret: read it from `db` as it is now, apply the

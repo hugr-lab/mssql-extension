@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`mssql_azure_renew_token(context)`: renew an attached catalog's Azure AD token on request** (spec 096 PR 1c). An `interactive` catalog whose token expired signs in again from the prompt and keeps its pool and metadata cache, where DETACH and ATTACH was the only way back; the refusal a pool login meets now names the function. It returns `STRUCT(step, oid, tenant, expires_at)`, never the token, throws when the renewal fails, keeps the catalog's principal, and one statement renews a catalog once.
+
 ### Changed
 
 - **Each attached Azure catalog holds its own token** (spec 096 PR 1b). The process-wide token cache is gone: two ATTACHes of one secret no longer share a token, and an ATTACH after `CREATE OR REPLACE SECRET` reads the secret as it is now. A refresh that fails while the held token has more than a minute left no longer fails the connection: the held token is used, the failure is logged as a WARNING, and the secret is asked again after 30 s. A catalog's tokens must come from the step and the principal (`oid`, `tid`) of its first one: a secret replaced with another identity, or an `az` logged in as another account, fails by name until DETACH and ATTACH. Under `lazy_validation true` a secret that cannot prompt acquires its token at the catalog's first login -- with the catalog enabled, a query the ATTACH runs itself, whose failure is silent and which can wait for the token request --; a chain holding `interactive` still acquires at ATTACH. Logins that have no usable token wait for one acquisition, where each made its own; the wait ends at the token budget (`mssql_connection_timeout`, at least 10 s), and the login then acquires for itself, so an `az` that hangs once does not hold the catalog. What it costs: a second ATTACH of a secret acquires for itself (a second sign-in for `interactive`), and `mssql_azure_auth_test` no longer leaves a token for a later ATTACH or renews an attached catalog's.

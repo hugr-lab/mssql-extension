@@ -20,11 +20,13 @@ namespace duckdb {
 namespace mssql {
 namespace azure {
 
-CatalogToken::CatalogToken(std::string secret_name, SourcesFor sources, TokenWarning warn, TokenClock now)
+CatalogToken::CatalogToken(std::string secret_name, SourcesFor sources, TokenWarning warn, TokenClock now,
+						   std::string catalog_name)
 	: secret_name_(std::move(secret_name)),
 	  sources_(std::move(sources)),
 	  warn_(std::move(warn)),
-	  now_(std::move(now)) {}
+	  now_(std::move(now)),
+	  catalog_name_(std::move(catalog_name)) {}
 
 CatalogToken::~CatalogToken() {
 	WipeLocked();
@@ -43,6 +45,18 @@ void CatalogToken::WipeLocked() {
 		OPENSSL_cleanse(&token_[0], token_.size());
 	}
 	token_.clear();
+}
+
+void CatalogToken::NameRenewal(Attempt &attempt) const {
+	if (attempt.step != "interactive" || catalog_name_.empty()) {
+		return;
+	}
+	auto &message = attempt.result.error_message;
+	const std::string tail = INTERACTIVE_POOL_REFUSAL_TAIL;
+	if (message.size() >= tail.size() && message.compare(message.size() - tail.size(), tail.size(), tail) == 0) {
+		message.resize(message.size() - tail.size());
+		message += "; run mssql_azure_renew_token('" + catalog_name_ + "') to sign in again, or DETACH and ATTACH";
+	}
 }
 
 void CatalogToken::Warn(const std::string &message) const {
@@ -262,6 +276,7 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 	if (attempt.result.success) {
 		outcome->success = true;
 	} else {
+		NameRenewal(attempt);
 		outcome->error = attempt.result.error_message;
 	}
 	refill.End();
@@ -277,9 +292,20 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 		const auto expires_at = expires_at_;
 		const auto left = std::chrono::duration_cast<std::chrono::seconds>(expires_at - now).count();
 		lock.unlock();
-		Warn("Azure AD token refresh for secret '" + secret_name_ + "' failed; the held token, valid for " +
-			 std::to_string(left) + " s more, is used, and the source is asked again in " +
-			 std::to_string(PAUSE_SECONDS) + " s: " + attempt.result.error_message);
+		if (attempt.step == "interactive" && left > REFRESH_MARGIN_SECONDS) {
+			// Signed in again (a renewal) while this login was being refused: nothing to say.
+		} else if (attempt.step == "interactive") {
+			// Nothing was asked: a pool login cannot sign in. The refusal itself speaks of an expired token.
+			const std::string renew =
+				catalog_name_.empty() ? "" : "run mssql_azure_renew_token('" + catalog_name_ + "'), or ";
+			Warn("Azure AD token for secret '" + secret_name_ + "' expires in " + std::to_string(left) +
+				 " s and needs an interactive sign-in, which cannot run from a pooled connection; " + renew +
+				 "DETACH and ATTACH, to sign in again");
+		} else {
+			Warn("Azure AD token refresh for secret '" + secret_name_ + "' failed; the held token, valid for " +
+				 std::to_string(left) + " s more, is used, and the source is asked again in " +
+				 std::to_string(PAUSE_SECONDS) + " s: " + attempt.result.error_message);
+		}
 		return TokenResult::Success(token, expires_at);
 	}
 	return attempt.result;
@@ -304,11 +330,111 @@ TokenResult CatalogToken::GetOutsideLane(std::unique_lock<std::mutex> &lock, std
 		// Stored meanwhile. The pause is the lane's and is left alone.
 		const TokenResult held = TokenResult::Success(token_, expires_at_);
 		lock.unlock();
+		NameRenewal(attempt);
 		Warn("Azure AD token refresh for secret '" + secret_name_ +
-			 "' failed; a token another login acquired meanwhile is used: " + attempt.result.error_message);
+			 "' failed; a token acquired meanwhile is used: " + attempt.result.error_message);
 		return held;
 	}
+	NameRenewal(attempt);
 	return attempt.result;
+}
+
+RenewalOutcome CatalogToken::Renew(const AcquireRequest &request) {
+	RenewalOutcome outcome;
+	std::unique_lock<std::mutex> lock(mutex_);
+	if (!binding_.bound) {
+		outcome.error = "the catalog has not logged in yet; its first query acquires its token";
+		return outcome;
+	}
+	if (renewal_running_) {
+		outcome.error = "a renewal of this catalog is already running";
+		return outcome;
+	}
+	const Binding binding = binding_;
+	// Said to be over on every way out, an exception too, with the mutex held.
+	struct RenewalEnd {
+		RenewalEnd(bool &running_p, std::unique_lock<std::mutex> &lock_p) : running(running_p), lock(lock_p) {
+			running = true;
+		}
+		~RenewalEnd() {
+			if (!lock.owns_lock()) {
+				lock.lock();
+			}
+			running = false;
+		}
+		bool &running;
+		std::unique_lock<std::mutex> &lock;
+	} end(renewal_running_, lock);
+	lock.unlock();
+
+	Attempt attempt = Run(request, binding);
+
+	lock.lock();
+	if (attempt.result.success) {
+		StoreLocked(attempt);
+		outcome.success = true;
+	} else {
+		outcome.error = attempt.result.error_message;
+	}
+	return outcome;
+}
+
+RenewalOutcome StatementRenewals::Renew(const std::shared_ptr<CatalogToken> &token, const AcquireRequest &request) {
+	std::shared_ptr<Call> call;
+	std::unique_lock<std::mutex> lock(mutex_);
+	auto found = calls_.find(token);
+	if (found != calls_.end()) {
+		call = found->second;
+		// Looks at the interrupt itself: the sign-in it waits for may take minutes.
+		while (!call->done) {
+			done_.wait_for(lock, std::chrono::milliseconds(100));
+			if (!call->done && request.interrupted && request.interrupted()) {
+				RenewalOutcome interrupted;
+				interrupted.error = "interrupted";
+				return interrupted;
+			}
+		}
+		return call->outcome;
+	}
+	call = std::make_shared<Call>();
+	calls_[token] = call;
+	lock.unlock();
+
+	RenewalOutcome outcome;
+	try {
+		outcome = token->Renew(request);
+	} catch (...) {	 // NOLINT: the statement's other calls are woken, with a failure, and it goes on
+		lock.lock();
+		call->outcome.error = "the renewal did not finish";
+		call->done = true;
+		done_.notify_all();
+		throw;
+	}
+	lock.lock();
+	call->outcome = outcome;
+	call->done = true;
+	done_.notify_all();
+	return outcome;
+}
+
+void StatementRenewals::Clear() {
+	std::lock_guard<std::mutex> lock(mutex_);
+	calls_.clear();
+}
+
+CatalogToken::Held CatalogToken::HeldNow() const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	Held held;
+	held.held = !token_.empty();
+	held.step = binding_.step;
+	held.expires_at = expires_at_;
+	if (held.held) {
+		JwtClaims claims = ParseJwtClaims(token_);
+		held.jwt = claims.valid;
+		held.oid = claims.oid;
+		held.tid = claims.tid;
+	}
+	return held;
 }
 
 SourcesFor SecretSources(DatabaseInstance &db, const std::string &secret_name, const std::string &tenant_override) {
