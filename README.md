@@ -113,6 +113,8 @@ INSTALL mssql FROM community;
 LOAD mssql;
 ```
 
+Release candidates come from Hugr Lab's own repository: [how to install one](https://hugr-lab.com/docs/mssql-extension/next/getting-started/#release-candidates).
+
 ### Step 2: Connect to SQL Server
 
 #### Option A: Using a Secret (Recommended)
