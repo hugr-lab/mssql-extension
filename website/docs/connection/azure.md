@@ -346,13 +346,14 @@ SELECT mssql_azure_auth_test('my_azure_secret');
 SELECT mssql_azure_auth_test('azure_interactive', 'your-tenant-id');
 ```
 
-### Token Caching
+### Which Token Is Used
 
-Tokens are cached automatically:
-- Cache is per secret name (and per DuckDB instance), thread-safe
-- Tokens refresh automatically 5 minutes before expiration
-- First call: ~200ms (acquires from Azure AD)
-- Subsequent calls: ~0ms (uses cache)
+Each attached catalog holds a token of its own:
+- ATTACH acquires it, and the catalog's connections share it
+- It is refreshed from 5 minutes before it expires, when a new connection is opened
+- Nothing is shared between catalogs: a second ATTACH of the same secret acquires its own
+- `mssql_azure_auth_test` acquires a token on every call and keeps none, so with
+  `interactive` each call asks for a sign-in, and so does the ATTACH after it
 
 ### Certificates
 
@@ -398,15 +399,33 @@ extension handles both (issue #302):
   one whenever a query needs more connections than it has, or after an idle
   connection was closed (`mssql_idle_timeout`). The pool resolves the token
   **when it creates the connection**, not when the catalog was attached: the
-  cached token is used while it is good, and past the refresh margin the
-  secret is read again and a new token minted. `service_principal`, `cli` and
-  `env` refresh silently.
+  catalog's own token is used while it is good, and past the refresh margin the
+  secret is read again and a new token minted, one acquisition at a time for the
+  catalog. `service_principal`, `cli` and `env` refresh silently. A refresh that
+  fails while the held token has more than a minute left does not fail the
+  connection: the held token is used, the failure is logged as a WARNING, and the
+  secret is asked again after 30 seconds. Every token of a catalog must come from
+  the same step and the same principal (`oid`, `tid`) as its first one; a secret
+  replaced with another identity, or an `az` logged in as another account, fails
+  by name until the catalog is detached and attached again. Each catalog keeps its
+  own token: a second ATTACH of the same secret acquires its own, and
+  `mssql_azure_auth_test` keeps nothing for a later ATTACH.
+
+  Under `lazy_validation true` a secret that cannot prompt (`service_principal`,
+  `access_token`, `credential_chain` without `interactive`) acquires no token at
+  ATTACH: the catalog's first login does. With the catalog enabled that is
+  usually the ATTACH's own collation query, which waits for the token request (up
+  to `mssql_connection_timeout`) and whose failure is silent, so a wrong client
+  secret is then reported by the first query. A chain that holds `interactive`
+  still acquires at ATTACH, since a pooled connection cannot prompt.
 
 How long a token request may take is `mssql_connection_timeout` (at ATTACH
 `mssql_attach_validation_timeout`, when set), and at least 10 seconds, so a
 timeout lowered for SQL Server does not starve Azure AD. Two are not bounded by
 it: `cli`, which waits for `az`, and `interactive`, which waits for the person
 signing in (Ctrl-C ends that wait at its next check, within seconds as a rule).
+A new connection that finds no usable token and another request for one already
+running waits for it for about that long, then makes a request of its own.
 
 Two kinds of secret cannot refresh, and they say so **by name** rather than
 timing out — Azure SQL does not answer an expired token with an error, it

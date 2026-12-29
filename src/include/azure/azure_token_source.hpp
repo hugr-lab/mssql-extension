@@ -7,8 +7,8 @@
 // factory builds the list for a secret, one loop runs it. PR 0 moves today's
 // five sources here with their behaviour kept, but for how `cli` reads az's
 // answer: the chain's fixed priority (its list holds the one step today's
-// dispatch picks) and the shared cache, which AcquireToken still reads and
-// writes around the loop.
+// dispatch picks). A catalog runs them through its CatalogToken (PR 1b), which
+// holds the token; AcquireToken holds none.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -102,6 +102,9 @@ static constexpr int EXIT_CODE_UNKNOWN = -1;
 //! started, and exits 127 on POSIX. The `cli` source's seam: production runs `popen`.
 using CommandRunner = std::function<bool(const std::string &command, std::string &output, int &exit_code)>;
 CommandRunner ProcessCommandRunner();
+
+//! A CHAIN string's items, trimmed; no CHAIN is today's default list.
+std::vector<std::string> ParseChain(const std::string &chain);
 
 //! The ordered list for a secret. A plain provider gives one entry; a
 //! `credential_chain` gives the one step today's fixed priority picks

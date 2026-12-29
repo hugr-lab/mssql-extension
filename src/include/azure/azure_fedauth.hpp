@@ -60,23 +60,9 @@ struct FedAuthData {
 //! @return UTF-16LE encoded token bytes
 std::vector<uint8_t> EncodeFedAuthToken(const std::string &token_utf8);
 
-//! Build complete FEDAUTH extension data for LOGIN7 packet
-//! Acquires token from Azure secret and encodes it for TDS
-//! @param context DuckDB client context for secret access
-//! @param azure_secret_name Name of the Azure secret to use for token acquisition
-//! @param tenant_id_override Tenant to authenticate against, overriding the secret's
-//!        tenant_id. Empty keeps the secret's value; for the interactive /
-//!        device-code chain an empty tenant means "common", which is wrong for a
-//!        single-tenant org.
-//! @return FedAuthData ready for LOGIN7 packet, or invalid if token acquisition failed
-//! @throws ConnectionException if token acquisition fails
 //! The FEDAUTH payload for a token already in hand. The pool factory holds a
 //! freshly acquired token and no context (issue #302).
 FedAuthData BuildFedAuthData(const std::string &access_token);
-
-//! `budget` is the token's (spec 096 § D1): TokenBudget(the ATTACH's validation timeout).
-FedAuthData BuildFedAuthExtension(ClientContext &context, const std::string &azure_secret_name,
-								  const std::string &tenant_id_override, std::chrono::milliseconds budget);
 
 }  // namespace azure
 }  // namespace mssql
