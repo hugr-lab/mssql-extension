@@ -851,8 +851,14 @@ jobs:
           # and DuckDB takes an extension's name from its file's, up to the first dot (`mssql-0`), so neither
           # INSTALL nor LOAD takes one as it is.
           case "$TAG" in
-          *-*) VERSION=" VERSION '$TAG'" ;;
-          *) VERSION="" ;;
+          *-*)
+            VERSION=" VERSION '$TAG'"
+            NOTE="\`UPDATE EXTENSIONS\` replaces an installed candidate with the last release; the commands above, in a new session, bring it back."
+            ;;
+          *)
+            VERSION=""
+            NOTE=""
+            ;;
           esac
           INSTALL=$(printf '%s\n' \
             "SET allow_extension_repositories = 'allowed';" \
@@ -863,6 +869,7 @@ jobs:
             echo "install<<INSTALL_END"
             echo "$INSTALL"
             echo "INSTALL_END"
+            echo "install_note=$NOTE"
           } >> "$GITHUB_OUTPUT"
 
       - name: Download all artifacts
@@ -905,6 +912,8 @@ jobs:
             ${{ steps.version.outputs.install }}
             ```
 
+            ${{ steps.version.outputs.install_note }}
+
             ### Downloads
 
             For a machine that cannot reach the repository. Check the file, rename it to `mssql.duckdb_extension` (DuckDB takes the extension's name from the file's), then in a DuckDB started with `-unsigned`: `LOAD '/path/to/mssql.duckdb_extension'`.
@@ -919,8 +928,16 @@ jobs:
 
             ### Verification
 
+            Linux:
+
             ```bash
             sha256sum --ignore-missing -c SHA256SUMS.txt
+            ```
+
+            macOS:
+
+            ```bash
+            shasum -a 256 --ignore-missing -c SHA256SUMS.txt
             ```
 
   # The released version's docs go live: pages.yml makes them from this tag (scripts/ci/docs_versions.sh). Started
