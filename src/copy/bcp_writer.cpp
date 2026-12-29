@@ -385,6 +385,7 @@ void BCPWriter::ReceiveResponse(std::vector<uint8_t> &response) {
 			// acknowledgement says that it stopped. It does not come while the server waits before it reads the rows
 			// (for a sort's memory, say).
 			bool stopped = false;
+			bool loaded = false;
 			std::vector<uint8_t> answer;
 			if (conn_.SendAttention() && socket->ReceiveMessage(answer, ATTENTION_WAIT_MS)) {
 				response.insert(response.end(), answer.begin(), answer.end());
@@ -394,14 +395,20 @@ void BCPWriter::ReceiveResponse(std::vector<uint8_t> &response) {
 					batch.attention_acknowledged
 						? conn_.TransitionState(tds::ConnectionState::Cancelling, tds::ConnectionState::Idle)
 						: conn_.WaitForAttentionAck(ATTENTION_WAIT_MS);
-				if (acknowledged) {
-					// A batch the ATTENTION stopped answers with a DONE of an error and no ERROR (measured on 2022). A
-					// DONE of success crossed it: the rows are in, for good where the load has no transaction (COPY and
-					// CTAS in autocommit). An ERROR is the server's own, which Finalize words.
-					stopped = !batch.found_done || batch.failed;
-					if (!interrupted && (!stopped || !batch.error_message.empty())) {
-						return;
+				// A batch the ATTENTION stopped answers with a DONE of an error and no ERROR (measured on 2022). A DONE
+				// of success crossed it: the rows are in, for good where the load has no transaction (COPY and CTAS in
+				// autocommit). An ERROR is the server's own, which Finalize words. A batch that answered with a failure
+				// loads nothing more, acknowledged or not.
+				const bool ended_in_failure = batch.found_done && batch.failed;
+				stopped = ended_in_failure || (acknowledged && !batch.found_done);
+				loaded = batch.found_done && !batch.failed;
+				if (!interrupted && ((acknowledged && loaded) || (stopped && !batch.error_message.empty()))) {
+					if (!acknowledged) {
+						// As below: Finalize's Close leaves a Disconnected connection's socket open.
+						conn_.Close();
+						socket->Close();
 					}
+					return;
 				}
 			}
 			// T009: Close connection before throwing to prevent corrupted pool state. The socket by itself too: a
@@ -414,7 +421,9 @@ void BCPWriter::ReceiveResponse(std::vector<uint8_t> &response) {
 			}
 			throw IOException("MSSQL: BCP failed: no response within mssql_query_timeout (%d s); %s", timeout_seconds_,
 							  stopped ? "the batch was cancelled"
-									  : "the server did not confirm the cancellation and may still load the batch");
+							  : loaded
+								  ? "the server had loaded the batch, whose rows stay unless a transaction undoes them"
+								  : "the server did not confirm the cancellation and may still load the batch");
 		}
 
 		tds::TdsPacket packet;

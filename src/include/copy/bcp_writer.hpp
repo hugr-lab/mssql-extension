@@ -215,6 +215,7 @@ private:
 	idx_t chunks_since_drain_ = 0;
 
 	//! The batch's whole response into `response`; throws, the connection closed, when there is none.
+	//! After a timeout the server did not acknowledge it returns a failed batch's answer with the connection closed.
 	void ReceiveResponse(std::vector<uint8_t> &response);
 
 	// Write little-endian integers
