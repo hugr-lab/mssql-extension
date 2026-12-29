@@ -69,7 +69,8 @@ A refused size throws `InvalidInputException` naming the column. The staged path
 
 `TDS_CONTROL_MESSAGE_MAX` = 1 MiB (DQ-2). Its callers are PRELOGIN, LOGIN7, FEDAUTH, the routing hops, Ping,
 BEGIN / COMMIT (`mssql_connection_provider.cpp:315`) and `load_transaction.cpp:39`. The drain's callers are
-`TdsConnection::Close`, `mssql_simple_query.cpp` (188, 229, 294), `mssql_dml_execute.cpp:36` and `bcp_writer.cpp:389`.
+`TdsConnection::Close`, `mssql_simple_query.cpp` (188, 229, 294), `mssql_dml_execute.cpp:36` and `bcp_writer.cpp`'s
+acknowledgement wait. `bcp_writer.cpp`'s read of the batch's answer (#982) stays a capped `ReceiveMessage`.
 
 ### Connection state (constitution IV)
 

@@ -126,8 +126,9 @@ reported, not hidden.
     value is `max_length` bytes.
 - **D9. Decimal precision and scale from the catalog queries are checked before they become a type**, for `decimal`
   and `numeric` only. `sys.columns` reports precision 53 for `float` and 27 for `datetime2`, which must pass as today.
-  - **Where:** `MapDecimal` (`mssql_column_info.cpp:363`), and `GetExistingTableColumnMetadata` /
-    `BCPColumnMetadata::FromServerColumn` (`target_resolver.cpp:1188`).
+  - **Where:** `MapDecimal` (`mssql_column_info.cpp:363`), `GetExistingTableColumnMetadata` /
+    `BCPColumnMetadata::FromServerColumn` (`target_resolver.cpp:1188`), and the describe behind `mssql_scan`
+    (`DescribeFirstResultSet`), which #984 found reads the same shape.
   - **The rule:** precision 1..38 and scale at most precision, checked on the parsed integer before its `uint8_t`
     truncation (where 300 would become 44).
   - **The failure:** an `InvalidInputException` naming the table and column, never DuckDB's `InternalException`,
@@ -156,8 +157,9 @@ reported, not hidden.
     - A rolling tail also survives packets shorter than 13 bytes.
     - Its memory is one packet plus 13 bytes, whatever the remainder.
   - **The drain's callers** are `TdsConnection::Close`, `mssql_simple_query.cpp` (188, 229, 294),
-    `mssql_dml_execute.cpp:36`, and `bcp_writer.cpp:389`, which sends an ATTENTION and then reads with
-    `ReceiveMessage` and now goes through the drain.
+    `mssql_dml_execute.cpp:36`, and `bcp_writer.cpp`'s `WaitForAttentionAck`. `bcp_writer.cpp` first reads the
+    batch's own answer with `ReceiveMessage` and words its error from it (#982). That read stays a message, with
+    the control cap, and only the wait for the acknowledgement after it is the drain.
   - The scan's own cancel goes through `MSSQLResultStream::DrainAfterCancel`, which this spec does not change.
 - **D6. No destructor lets anything throw.** The whole body of `~MSSQLResultStream` (`mssql_result_stream.cpp`, from
   its `Cancel()` at line 108, which reaches unguarded `Close()` calls at 1021, 1034 and 1080) and of

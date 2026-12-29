@@ -69,7 +69,8 @@ Read on main `5cbe38ab` (2026-12-29). Each entry gives a decision, why, and what
     a tail that starts mid-token.
   - A rolling tail also survives packets shorter than 13 bytes.
 - **Callers:** `TdsConnection::Close`, `mssql_simple_query.cpp` (188, 229, 294), `mssql_dml_execute.cpp:36`, and
-  `bcp_writer.cpp:389`. The scan's own cancel is `MSSQLResultStream::DrainAfterCancel`, which is not changed, so
+  `bcp_writer.cpp`'s acknowledgement wait. Its read of the batch's own answer, which #982 words the error from,
+  stays a capped `ReceiveMessage`. The scan's own cancel is `MSSQLResultStream::DrainAfterCancel`, which is not changed, so
   `cancellation.test` alone does not exercise this.
 - **Alternatives:** a full token parse of the remainder (rejected: rows need the COLMETADATA the cancelled stream
   held); a cap on the drain (rejected: a large legitimate remainder would close a reusable connection, against

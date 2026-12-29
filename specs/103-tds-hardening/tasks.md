@@ -145,7 +145,7 @@ cancelled connection stays reusable (spec D4, D5, D6; constitution II, IV).
   - at EOM, test the tail for a DONE / DONEPROC / DONEINPROC with DONE_ATTN;
   - do not reuse `ParseDoneForAttentionAck` on it.
 
-  Switch `src/copy/bcp_writer.cpp` (~389, ATTENTION then `ReceiveMessage`) to the same drain.
+  In `src/copy/bcp_writer.cpp` (~389), keep the read of the batch's own answer as a `ReceiveMessage` (#982 words its error from it) and give it `TDS_CONTROL_MESSAGE_MAX`; only its `WaitForAttentionAck` after it becomes the drain.
 - [ ] T033 [P] [US2] Wrap the whole body of `MSSQLResultStream::~MSSQLResultStream` (`src/query/mssql_result_stream.cpp`, from its `Cancel()` at ~108) and of `MSSQLPreparedSession::~MSSQLPreparedSession` (`src/mssql_functions.cpp` ~130) in `try { … } catch (...) {}`. On a catch, drop the connection instead of pooling it (T028 passes)
 - [ ] T034 [US2] Run `make integration-test`; `test/sql/query/cancellation.test` must still reuse its connection
 - [ ] T035 [US2] Record the after numbers in `specs/103-tds-hardening/measured/pr2.md` (the wide scan at both packet sizes, ns/row)
