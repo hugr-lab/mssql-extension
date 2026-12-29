@@ -171,8 +171,7 @@ void scenario_cache_namespace_isolation() {
 	std::cout << "  A re-set under the same key does not touch B" << std::endl;
 
 	// 5. Tenant-suffixed keys (the AcquireToken pattern for interactive auth)
-	//    are also independently namespaced. This guards the FedAuthStrategy
-	//    InvalidateToken / IsTokenExpired path which builds `secret[:tenant]`.
+	//    are also independently namespaced (AcquireToken builds `secret[:tenant]`).
 	const std::string tenant_a = "mssql_secret:tenant-aaa";
 	const std::string tenant_b = "mssql_secret:tenant-bbb";
 	cache.SetToken(dia, tenant_a, "A_TENANT_AAA", future_expiry());

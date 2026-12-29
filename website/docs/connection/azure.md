@@ -326,7 +326,9 @@ ATTACH '' AS mydb (TYPE mssql, SECRET mssql_token);
 | `Azure secret 'xyz' not found` | Secret doesn't exist | Check `SELECT * FROM duckdb_secrets();` |
 | `AADSTS7000215: Invalid client secret` | Wrong or expired secret | Generate new secret in Azure Portal |
 | `AADSTS700016: Application not found` | Wrong client ID | Verify Application (client) ID in Azure AD |
-| `Azure CLI credentials expired` | CLI token expired | Run `az login` |
+| `Azure CLI credentials expired` | `az` is not logged in | Run `az login` |
+| `Azure CLI not found` | `az` is not installed, or not on the `PATH` of the process DuckDB runs in | Install it, or fix the `PATH` |
+| `Azure CLI error: ... AADSTS...` | `az` is logged in and Azure AD refused the token (for example multi-factor authentication or consent) | Follow the reason; often `az login` with the `--scope` it names |
 | `Connection reset by peer` | Token too large (older versions) | Update to v0.1.11+ |
 | `Invalid access token format` | Malformed JWT | Verify token format |
 | `Access token audience` | Wrong token audience | Token must be for `https://database.windows.net/` |

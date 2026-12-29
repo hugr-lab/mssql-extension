@@ -23,11 +23,11 @@ namespace tds {
 //===----------------------------------------------------------------------===//
 //
 // This strategy is used when the user provides an Azure AD access token directly
-// via the ACCESS_TOKEN option in ATTACH or MSSQL secret. Unlike FedAuthStrategy,
-// this strategy cannot refresh tokens - it simply uses the provided token.
+// via the ACCESS_TOKEN option in ATTACH or MSSQL secret. Unlike a token acquired
+// from an Azure secret (azure::AcquireToken), this strategy cannot refresh tokens - it simply uses the provided token.
 //
-// Key differences from FedAuthStrategy:
-// - No token acquirer function (token is pre-provided)
+// Key differences from an Azure secret's token:
+// - Nothing to acquire (token is pre-provided)
 // - Cannot refresh tokens (can_refresh = false)
 // - Validates token format at construction time (audience validated by server)
 // - Returns clear error message when token expires
