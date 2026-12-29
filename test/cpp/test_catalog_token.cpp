@@ -801,9 +801,9 @@ static void test_secret_can_prompt() {
 static void test_renew_before_first_login_refused() {
 	World w;
 	auto token = Make(w);
-	auto renewed = token->Renew(RenewRequest(), 1);
+	auto renewed = token->Renew(RenewRequest());
 	ASSERT_TRUE(!renewed.success);
-	ASSERT_TRUE(Contains(renewed.error_message, "has not logged in yet"));
+	ASSERT_TRUE(Contains(renewed.error, "has not logged in yet"));
 	ASSERT_EQ(w.calls.load(), 0);
 	std::cout << "  renew: before the first token, refused by name, nothing acquired" << std::endl;
 }
@@ -814,8 +814,16 @@ static void test_renew_signs_interactive_back_in() {
 	auto token = Make(w, "db");
 	w.Answer(Jwt(w.In(600), "o1", "t1", 1));
 	ASSERT_TRUE(token->Acquire(RenewRequest()).success);
+	// 200 s left: the held token is used, and the warning does not call it expired
+	w.now += seconds(400);
+	w.Set(TokenOutcome::Failed("Azure AD token for secret 's' has expired"));
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	ASSERT_EQ(w.warnings.size(), static_cast<size_t>(1));
+	ASSERT_TRUE(Contains(w.warnings[0], "expires in 200 s"));
+	ASSERT_TRUE(Contains(w.warnings[0], "run mssql_azure_renew_token('db')"));
+	ASSERT_TRUE(!Contains(w.warnings[0], "has expired"));
 	// expired: a pool login is refused, naming the way back
-	w.now += seconds(700);
+	w.now += seconds(300);
 	w.Set(
 		TokenOutcome::Failed("Azure AD token for secret 's' has expired and its credential chain needs "
 							 "interactive authentication, which cannot run from a pooled connection; DETACH "
@@ -826,12 +834,12 @@ static void test_renew_signs_interactive_back_in() {
 		Contains(refused.error_message, "run mssql_azure_renew_token('db') to sign in again, or DETACH and ATTACH"));
 	// the renewal prompts and succeeds; the next login takes its token
 	w.Answer(Jwt(w.In(3600), "o1", "t1", 2));
-	auto renewed = token->Renew(RenewRequest(), 7);
+	auto renewed = token->Renew(RenewRequest());
 	ASSERT_TRUE(renewed.success);
 	ASSERT_TRUE(w.last_allow_interactive);
 	auto next = token->Get(BUDGET);
 	ASSERT_TRUE(next.success);
-	ASSERT_EQ(next.access_token, renewed.access_token);
+	ASSERT_EQ(next.access_token, Jwt(w.In(3600), "o1", "t1", 2));
 	auto held = token->HeldNow();
 	ASSERT_EQ(held.step, std::string("interactive"));
 	ASSERT_EQ(held.oid, std::string("o1"));
@@ -845,9 +853,9 @@ static void test_renew_token_replaces_even_if_earlier() {
 	w.Answer(Jwt(w.In(3600), "o1", "t1", 1));
 	ASSERT_TRUE(token->Get(BUDGET).success);
 	w.Answer(Jwt(w.In(1800), "o1", "t1", 2));  // expires earlier than the held one
-	auto renewed = token->Renew(RenewRequest(), 1);
+	auto renewed = token->Renew(RenewRequest());
 	ASSERT_TRUE(renewed.success);
-	ASSERT_EQ(token->Get(BUDGET).access_token, renewed.access_token);
+	ASSERT_EQ(token->Get(BUDGET).access_token, Jwt(w.In(1800), "o1", "t1", 2));
 	std::cout << "  renew: its token is held even when it expires earlier" << std::endl;
 }
 
@@ -857,12 +865,12 @@ static void test_renew_other_principal_or_failure_keeps_held() {
 	w.Answer(Jwt(w.In(3600), "o1", "t1", 1));
 	auto held = token->Get(BUDGET);
 	w.Answer(Jwt(w.In(3600), "o2", "t1", 2));
-	auto other = token->Renew(RenewRequest(), 1);
+	auto other = token->Renew(RenewRequest());
 	ASSERT_TRUE(!other.success);
-	ASSERT_TRUE(Contains(other.error_message, "another principal"));
+	ASSERT_TRUE(Contains(other.error, "another principal"));
 	ASSERT_EQ(token->Get(BUDGET).access_token, held.access_token);
 	w.Set(TokenOutcome::Failed("Azure AD error: nope"));
-	ASSERT_TRUE(!token->Renew(RenewRequest(), 2).success);
+	ASSERT_TRUE(!token->Renew(RenewRequest()).success);
 	ASSERT_EQ(token->Get(BUDGET).access_token, held.access_token);
 	std::cout << "  renew: another principal or a failure leaves the held token" << std::endl;
 }
@@ -874,45 +882,101 @@ static void test_one_statement_renews_once() {
 	ASSERT_TRUE(token->Get(BUDGET).success);
 	const int before = w.calls.load();
 	w.Answer(Jwt(w.In(3600), "o1", "t1", 2));
-	// ten calls of one statement, one after another: one acquisition, one result
-	std::string first;
+	// ten calls of one statement, one after another: one acquisition
+	StatementRenewals statement;
 	for (int i = 0; i < 10; i++) {
-		auto r = token->Renew(RenewRequest(), 42);
-		ASSERT_TRUE(r.success);
-		if (i == 0) {
-			first = r.access_token;
-		}
-		ASSERT_EQ(r.access_token, first);
+		ASSERT_TRUE(statement.Renew(token, RenewRequest()).success);
 	}
 	ASSERT_EQ(w.calls.load(), before + 1);
-	// spread over threads, the statement still renews once
+	// its end: the next statement renews
+	statement.Clear();
+	// spread over threads, a statement still renews once
 	w.Answer(Jwt(w.In(3600), "o1", "t1", 3));
 	w.HoldNextCall();
 	std::vector<std::thread> calls;
 	std::atomic<int> ok{0};
 	for (int i = 0; i < 6; i++) {
 		calls.emplace_back([&]() {
-			if (token->Renew(RenewRequest(), 43).success) {
+			if (statement.Renew(token, RenewRequest()).success) {
 				ok++;
 			}
 		});
 	}
-	// another statement while statement 43's renewal is held in flight: refused by name
+	// another statement while the renewal is held in flight: refused by name
 	w.WaitHeld();
-	auto other = WithinTwoSeconds([&]() { return token->Renew(RenewRequest(), 44); });
+	StatementRenewals another;
+	auto refused = WithinTwoSeconds([&]() { return another.Renew(token, RenewRequest()); });
 	w.Release();
 	for (auto &t : calls) {
 		t.join();
 	}
 	ASSERT_EQ(ok.load(), 6);
 	ASSERT_EQ(w.calls.load(), before + 2);
-	ASSERT_TRUE(!other.success);
-	ASSERT_TRUE(Contains(other.error_message, "already running"));
-	// another statement afterwards renews
-	ASSERT_TRUE(token->Renew(RenewRequest(), 45).success);
-	ASSERT_EQ(w.calls.load(), before + 3);
-	std::cout << "  renew: one statement renews once (one thread or several); another is refused, then renews"
+	ASSERT_TRUE(!refused.success);
+	ASSERT_TRUE(Contains(refused.error, "already running"));
+	std::cout << "  renew: one statement renews once (one thread or several); another meanwhile is refused"
 			  << std::endl;
+}
+
+//! Statements that interleave: each keeps the outcome of its own renewal, and renews no second time.
+static void test_statements_that_interleave() {
+	World w;
+	auto token = Make(w);
+	w.Answer(Jwt(w.In(3600), "o1", "t1", 1));
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	const int before = w.calls.load();
+	StatementRenewals a, b;
+	w.Answer(Jwt(w.In(3600), "o1", "t1", 2));
+	ASSERT_TRUE(a.Renew(token, RenewRequest()).success);
+	w.Set(TokenOutcome::Failed("declined"));
+	ASSERT_TRUE(!b.Renew(token, RenewRequest()).success);
+	ASSERT_TRUE(a.Renew(token, RenewRequest()).success);
+	ASSERT_TRUE(Contains(b.Renew(token, RenewRequest()).error, "declined"));
+	ASSERT_EQ(w.calls.load(), before + 2);
+	// one statement, two catalogs: each renewed
+	World other_world;
+	auto other = Make(other_world);
+	other_world.Answer(Jwt(other_world.In(3600), "o2", "t2", 1));
+	ASSERT_TRUE(other->Get(BUDGET).success);
+	ASSERT_TRUE(a.Renew(other, RenewRequest()).success);
+	ASSERT_EQ(other_world.calls.load(), 2);
+	std::cout << "  renew: statements that interleave keep their own outcomes" << std::endl;
+}
+
+static void test_renewal_ends_by_exception_or_interrupt() {
+	World w;
+	auto token = Make(w);
+	w.Answer(Jwt(w.In(3600), "o1", "t1", 1));
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	std::atomic<bool> release{false};
+	w.on_acquire = [&]() {
+		WaitFor([&]() { return release.load(); });
+		throw 42;  // no std::exception: Run does not catch it
+	};
+	StatementRenewals statement;
+	bool thrown = false;
+	std::thread leader([&]() {
+		try {
+			statement.Renew(token, RenewRequest());
+		} catch (int) {
+			thrown = true;
+		}
+	});
+	WaitFor([&]() { return w.calls.load() == 2; });
+	// a call that waits for the sign-in ends at an interrupt
+	auto interrupted = RenewRequest();
+	interrupted.interrupted = []() { return true; };
+	ASSERT_TRUE(!WithinTwoSeconds([&]() { return statement.Renew(token, interrupted); }).success);
+	release = true;
+	leader.join();
+	ASSERT_TRUE(thrown);
+	ASSERT_TRUE(!statement.Renew(token, RenewRequest()).success);  // the statement's outcome, not a second renewal
+	ASSERT_EQ(w.calls.load(), 2);
+	// the lane is free again
+	w.on_acquire = nullptr;
+	statement.Clear();
+	ASSERT_TRUE(statement.Renew(token, RenewRequest()).success);
+	std::cout << "  renew: an exception ends the renewal; a waiting call ends at an interrupt" << std::endl;
 }
 
 static void test_refill_token_expiring_earlier_dropped() {
@@ -928,15 +992,14 @@ static void test_refill_token_expiring_earlier_dropped() {
 	std::thread refill([&]() { refill_got = token->Get(BUDGET).access_token; });
 	w.WaitHeld();  // the refill took token 2 (expires at +1000 s) and is in flight
 	// meanwhile a renewal stores token 3, which expires later
-	w.Answer(Jwt(w.In(3600), "o1", "t1", 3));
-	auto renewed = token->Renew(RenewRequest(), 1);
-	ASSERT_TRUE(renewed.success);
-	ASSERT_TRUE(renewed.access_token != refill_token);
+	const std::string renewed_token = Jwt(w.In(3600), "o1", "t1", 3);
+	w.Answer(renewed_token);
+	ASSERT_TRUE(token->Renew(RenewRequest()).success);
 	w.Release();
 	refill.join();
-	ASSERT_EQ(refill_got, renewed.access_token);  // its login is handed what is held
+	ASSERT_EQ(refill_got, renewed_token);  // its login is handed what is held
 	// the refill's token, expiring earlier, was not stored
-	ASSERT_EQ(token->Get(BUDGET).access_token, renewed.access_token);
+	ASSERT_EQ(token->Get(BUDGET).access_token, renewed_token);
 	std::cout << "  lanes: a refill's token expiring before the renewal's is dropped" << std::endl;
 }
 
@@ -946,7 +1009,7 @@ static void test_refill_beside_renewal_does_not_wait() {
 	w.Answer(Jwt(w.In(3600), "o1", "t1", 1));
 	auto held = token->Get(BUDGET);
 	w.HoldNextCall();
-	std::thread renewal([&]() { token->Renew(RenewRequest(), 9); });
+	std::thread renewal([&]() { token->Renew(RenewRequest()); });
 	w.WaitHeld();  // the renewal is in flight
 	auto login = WithinTwoSeconds([&]() { return token->Get(BUDGET); });
 	w.Release();
@@ -988,6 +1051,8 @@ int main() {
 	test_renew_token_replaces_even_if_earlier();
 	test_renew_other_principal_or_failure_keeps_held();
 	test_one_statement_renews_once();
+	test_statements_that_interleave();
+	test_renewal_ends_by_exception_or_interrupt();
 	test_refill_token_expiring_earlier_dropped();
 	test_refill_beside_renewal_does_not_wait();
 	std::cout << "ALL CATALOG TOKEN TESTS PASSED" << std::endl;

@@ -23,6 +23,33 @@ SELECT mssql_azure_renew_token('renew_not_mssql');
 ----
 mssql_azure_renew_token: catalog 'renew_not_mssql' is not an MSSQL catalog (type: duckdb)
 
+# DuckDB would take the session's default catalog for an empty name
+statement error
+SELECT mssql_azure_renew_token('');
+----
+mssql_azure_renew_token: catalog name is required (got empty string)
+
+# A catalog with no azure secret (nothing is dialled: raw queries only, no validation)
+statement ok
+ATTACH 'Server=127.0.0.1,1;Database=x;User Id=u;Password=p' AS renew_sql_auth (TYPE mssql, lazy_validation true, catalog false);
+
+statement error
+SELECT mssql_azure_renew_token('renew_sql_auth');
+----
+does not log in with an azure secret
+
+statement ok
+DETACH renew_sql_auth;
+
+# A NULL name: the struct and each of its fields are NULL (a field left valid read uninitialised memory)
+query IIIII
+SELECT r IS NULL, r.step, r.oid, r.tenant, r.expires_at
+FROM (SELECT mssql_azure_renew_token(n) AS r FROM (VALUES (NULL::VARCHAR), (NULL), (NULL)) t(n));
+----
+true	NULL	NULL	NULL	NULL
+true	NULL	NULL	NULL	NULL
+true	NULL	NULL	NULL	NULL
+
 # The result's shape: never the token
 query I
 SELECT return_type FROM duckdb_functions() WHERE function_name = 'mssql_azure_renew_token';

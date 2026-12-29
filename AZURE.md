@@ -423,6 +423,11 @@ interactive authentication, which cannot run from a pooled connection;
 run mssql_azure_renew_token('db') to sign in again, or DETACH and ATTACH
 ```
 
+That is `PROVIDER access_token` (a fixed string) and the interactive
+device-code chain (nobody is at a terminal inside a query on a worker thread).
+For a script that runs longer than an hour against Azure, use
+`service_principal` or `cli`.
+
 `SELECT mssql_azure_renew_token('db')` renews the catalog's token now, from its
 secret: an interactive catalog signs in again at the prompt and keeps its
 connections and its metadata cache. It returns the step, the token's `oid` and
@@ -430,11 +435,6 @@ connections and its metadata cache. It returns the step, the token's `oid` and
 fails. It keeps the catalog's identity: a token of another principal is
 refused, as at every refresh. A managed identity's endpoint hands back the token
 it holds until that expires, so renewing such a catalog does not replace it.
-
-That is `PROVIDER access_token` (a fixed string) and the interactive
-device-code chain (nobody is at a terminal inside a query on a worker thread).
-For a script that runs longer than an hour against Azure, use
-`service_principal` or `cli`.
 
 Before this, an expired token surfaced as
 `Failed to acquire connection from pool (timeout)` after the full

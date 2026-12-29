@@ -292,9 +292,18 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 		const auto expires_at = expires_at_;
 		const auto left = std::chrono::duration_cast<std::chrono::seconds>(expires_at - now).count();
 		lock.unlock();
-		Warn("Azure AD token refresh for secret '" + secret_name_ + "' failed; the held token, valid for " +
-			 std::to_string(left) + " s more, is used, and the source is asked again in " +
-			 std::to_string(PAUSE_SECONDS) + " s: " + attempt.result.error_message);
+		if (attempt.step == "interactive") {
+			// Nothing was asked: a pool login cannot sign in. The refusal itself speaks of an expired token.
+			const std::string renew =
+				catalog_name_.empty() ? "" : "run mssql_azure_renew_token('" + catalog_name_ + "'), or ";
+			Warn("Azure AD token for secret '" + secret_name_ + "' expires in " + std::to_string(left) +
+				 " s and needs an interactive sign-in, which cannot run from a pooled connection; " + renew +
+				 "DETACH and ATTACH, to sign in again");
+		} else {
+			Warn("Azure AD token refresh for secret '" + secret_name_ + "' failed; the held token, valid for " +
+				 std::to_string(left) + " s more, is used, and the source is asked again in " +
+				 std::to_string(PAUSE_SECONDS) + " s: " + attempt.result.error_message);
+		}
 		return TokenResult::Success(token, expires_at);
 	}
 	return attempt.result;
@@ -327,25 +336,32 @@ TokenResult CatalogToken::GetOutsideLane(std::unique_lock<std::mutex> &lock, std
 	return attempt.result;
 }
 
-TokenResult CatalogToken::Renew(const AcquireRequest &request, uint64_t statement) {
+RenewalOutcome CatalogToken::Renew(const AcquireRequest &request) {
+	RenewalOutcome outcome;
 	std::unique_lock<std::mutex> lock(mutex_);
 	if (!binding_.bound) {
-		return TokenResult::Failure("the catalog has not logged in yet; its first query acquires its token");
+		outcome.error = "the catalog has not logged in yet; its first query acquires its token";
+		return outcome;
 	}
 	if (renewal_running_) {
-		if (renewal_statement_ != statement) {
-			return TokenResult::Failure("a renewal of this catalog is already running");
+		outcome.error = "a renewal of this catalog is already running";
+		return outcome;
+	}
+	const Binding binding = binding_;
+	// Said to be over on every way out, an exception too, with the mutex held.
+	struct RenewalEnd {
+		RenewalEnd(bool &running_p, std::unique_lock<std::mutex> &lock_p) : running(running_p), lock(lock_p) {
+			running = true;
 		}
-		// The same statement: one sign-in for it, its other calls take the outcome.
-		renewal_done_.wait(lock, [this]() { return !renewal_running_; });
-		return renewal_result_;
-	}
-	if (renewal_kept_ && renewal_statement_ == statement) {
-		return renewal_result_;
-	}
-	renewal_running_ = true;
-	renewal_statement_ = statement;
-	Binding binding = binding_;
+		~RenewalEnd() {
+			if (!lock.owns_lock()) {
+				lock.lock();
+			}
+			running = false;
+		}
+		bool &running;
+		std::unique_lock<std::mutex> &lock;
+	} end(renewal_running_, lock);
 	lock.unlock();
 
 	Attempt attempt = Run(request, binding);
@@ -353,12 +369,54 @@ TokenResult CatalogToken::Renew(const AcquireRequest &request, uint64_t statemen
 	lock.lock();
 	if (attempt.result.success) {
 		StoreLocked(attempt);
+		outcome.success = true;
+	} else {
+		outcome.error = attempt.result.error_message;
 	}
-	renewal_running_ = false;
-	renewal_kept_ = true;
-	renewal_result_ = attempt.result;
-	renewal_done_.notify_all();
-	return attempt.result;
+	return outcome;
+}
+
+RenewalOutcome StatementRenewals::Renew(const std::shared_ptr<CatalogToken> &token, const AcquireRequest &request) {
+	std::shared_ptr<Call> call;
+	std::unique_lock<std::mutex> lock(mutex_);
+	auto found = calls_.find(token);
+	if (found != calls_.end()) {
+		call = found->second;
+		// Looks at the interrupt itself: the sign-in it waits for may take minutes.
+		while (!call->done) {
+			done_.wait_for(lock, std::chrono::milliseconds(100));
+			if (!call->done && request.interrupted && request.interrupted()) {
+				RenewalOutcome interrupted;
+				interrupted.error = "interrupted";
+				return interrupted;
+			}
+		}
+		return call->outcome;
+	}
+	call = std::make_shared<Call>();
+	calls_[token] = call;
+	lock.unlock();
+
+	RenewalOutcome outcome;
+	try {
+		outcome = token->Renew(request);
+	} catch (...) {	 // NOLINT: the statement's other calls are woken, with a failure, and it goes on
+		lock.lock();
+		call->outcome.error = "the renewal did not finish";
+		call->done = true;
+		done_.notify_all();
+		throw;
+	}
+	lock.lock();
+	call->outcome = outcome;
+	call->done = true;
+	done_.notify_all();
+	return outcome;
+}
+
+void StatementRenewals::Clear() {
+	std::lock_guard<std::mutex> lock(mutex_);
+	calls_.clear();
 }
 
 CatalogToken::Held CatalogToken::HeldNow() const {

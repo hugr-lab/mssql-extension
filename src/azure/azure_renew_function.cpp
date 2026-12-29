@@ -18,7 +18,8 @@
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/attached_database.hpp"
-#include "duckdb/transaction/meta_transaction.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "mssql_function_docs.hpp"
 
 namespace duckdb {
@@ -36,9 +37,23 @@ static LogicalType RenewResultType() {
 	return LogicalType::STRUCT(std::move(fields));
 }
 
+//! The running statement's renewals. Each EXECUTE of a prepared statement is a query of its own.
+class RenewalsOfQuery : public ClientContextState {
+public:
+	void QueryEnd() override {
+		renewals.Clear();
+	}
+
+	StatementRenewals renewals;
+};
+
 //! The catalog named `name`, which must be an attached MSSQL catalog that logs
 //! in with an azure secret; refused by name otherwise.
 static MSSQLCatalog &AzureCatalog(ClientContext &context, const string &name) {
+	if (name.empty()) {
+		// DuckDB would take the session's default catalog
+		throw InvalidInputException("%s: catalog name is required (got empty string)", FN);
+	}
 	Catalog *raw = nullptr;
 	try {
 		raw = &Catalog::GetCatalog(context, Identifier(name));
@@ -62,8 +77,7 @@ static MSSQLCatalog &AzureCatalog(ClientContext &context, const string &name) {
 static void RenewFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
 	MSSQLRequireExternalAccess(context, FN, "requests a token from Azure AD");
-	// One statement renews a catalog once (§ D0c): each EXECUTE is a new query id.
-	const uint64_t statement = context.transaction.GetActiveQuery();
+	auto &renewals = context.registered_state->GetOrCreate<RenewalsOfQuery>("mssql_azure_renewals")->renewals;
 
 	auto &input = args.data[0];
 	UnifiedVectorFormat format;
@@ -74,14 +88,14 @@ static void RenewFunction(DataChunk &args, ExpressionState &state, Vector &resul
 	auto oid_data = FlatVector::GetDataMutable<string_t>(children[1]);
 	auto tid_data = FlatVector::GetDataMutable<string_t>(children[2]);
 	auto exp_data = FlatVector::GetDataMutable<timestamp_tz_t>(children[3]);
-	auto &result_validity = FlatVector::ValidityMutable(result);
 	auto &oid_validity = FlatVector::ValidityMutable(children[1]);
 	auto &tid_validity = FlatVector::ValidityMutable(children[2]);
 
 	for (idx_t row = 0; row < args.size(); row++) {
 		const auto index = format.sel->get_index(row);
 		if (!format.validity.RowIsValid(index)) {
-			result_validity.SetInvalid(row);
+			// the struct and its fields: a field left valid holds an uninitialised string
+			FlatVector::SetNull(result, row, true);
 			continue;
 		}
 		const string name = names[index].GetString();
@@ -92,9 +106,12 @@ static void RenewFunction(DataChunk &args, ExpressionState &state, Vector &resul
 		request.budget = TokenBudget(static_cast<int>(MSSQLSettingInt(context, "mssql_connection_timeout")));
 		request.interrupted = [&context]() { return context.IsInterrupted(); };
 		request.allow_interactive = true;
-		auto renewed = token->Renew(request, statement);
+		auto renewed = renewals.Renew(token, request);
 		if (!renewed.success) {
-			throw InvalidInputException("%s: catalog '%s': %s", FN, name, renewed.error_message);
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			throw InvalidInputException("%s: catalog '%s': %s", FN, name, renewed.error);
 		}
 
 		// What the catalog holds now, which its next logins use; never the token.
