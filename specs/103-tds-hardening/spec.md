@@ -83,10 +83,13 @@ change above noise is a review point, not a footnote.
   per row.
 - **D3. On the per-value path a value's length is its column's.** `ReadBytePrefixed` (`tds_row_reader.cpp:116`) takes
   any length and leaves the width to the decoder, and the decoders choose the C++ type by `value.size()`
-  (`integer_codec.cpp:206` writes `int64_t` for 8 bytes into whatever vector it was given). For the fixed families of
-  D2, the reader's arm now refuses a non-zero length other than the column's `max_length`. That is one compare per value
-  on a path that is per-value anyway, and the staged path is unchanged (P3). With D1 and D2 it closes F17: the vector
-  is the type `GetDuckDBType(column)` gives for `max_length`, and the value is `max_length` bytes.
+  (`integer_codec.cpp:186-210` writes `int64_t` for 8 bytes into whatever vector it was given). The per-value
+  decoders of D2's families now branch on the column's declared width (INTN / FLOATN / MONEYN / DATETIMEN
+  `max_length`, or the fixed type's own width) and refuse a value of any other size, naming the column. That branch
+  replaces the `size()` switch each one makes today, so it costs nothing. The row reader is not touched: its
+  1-byte-prefix arm was measured on the per-value path (#648), and DECIMAL, DATE, TIME and DATETIME2 share it with
+  prefixes that legitimately vary (research R1). The staged path is unchanged (P3). With D1 and D2 this closes F17:
+  the vector is the type `GetDuckDBType(column)` gives for `max_length`, and the value is `max_length` bytes.
 - **D9. Decimal precision and scale from the catalog queries are checked before they become a type.** `MapDecimal`
   (`mssql_column_info.cpp:363`) and `BCPColumnMetadata::FromServerColumn` (`target_resolver.cpp:1188`) apply the rule
   `CheckDeclaration` applies to COLMETADATA: precision 1..38, scale at most precision. They check the parsed integer
@@ -191,7 +194,7 @@ Independent unless noted; each is small enough to review in one sitting.
 
 | PR | decisions | findings | touches | needs |
 |---|---|---|---|---|
-| 1 | D1, D2, D3, D9 | F1, F17, F14, F25, F15, F16 | `type_converter`, `mssql_returning_parser`, `mssql_result_stream`, `column_ops`, `tds_column_metadata`, `tds_row_reader`, `money_codec`, `datetime_codec`, `mssql_column_info`, `target_resolver` | -- |
+| 1 | D1, D2, D3, D9 | F1, F17, F14, F25, F15, F16 | `type_converter`, `mssql_returning_parser`, `mssql_result_stream`, `column_ops`, `tds_column_metadata`, the integer / float / money / datetime / boolean / uuid codecs, `mssql_column_info`, `target_resolver` | -- |
 | 2 | D4, D5, D6 | F4, F5 | `tds_socket`, `tds_connection`, `mssql_result_stream`, `mssql_functions`, the callers of `ReceiveMessage` | -- |
 | 3 | D7, D8 | F3 | `utf16`, `mssql_identifier` | -- |
 | 4 | D10, D11 | F2, F8, F23 | `mssql_connection_info`, `instance_resolver`, `auth_strategy_factory`, `tds_connection` | DQ-3 |
@@ -211,7 +214,7 @@ None of them needs a SQL Server unless it says so; the hostile server is bytes i
   - (C++) `MSSQLReturningParser`: a RETURNING result set whose COLMETADATA declares DECIMAL(38,0) for a BOOLEAN target,
     and UNIQUEIDENTIFIER for a BLOB target, is refused before any row is decoded. A matching one decodes as before.
   - (C++) the composite-rowid stream with a diverging child is refused at its COLMETADATA.
-  - (C++) the per-value reader refuses INTN(1) carrying 8 bytes. The staged path's `ThrowBadPrefix` case stays as it is.
+  - (C++) the per-value decoder refuses INTN(1) carrying 8 bytes, for each D2 family. The staged path's `ThrowBadPrefix` case stays as it is.
   - (C++) `MapDecimal` / `FromServerColumn`: (39, 0), (10, 11) and (300, 0) are `InvalidInputException`s naming the
     column, and the instance stays valid.
   - **Fuzz:** `fuzz_row_stager` and `fuzz_tds_tokens` take COLMETADATA of the D2 widths. A new
