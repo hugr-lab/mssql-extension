@@ -835,9 +835,9 @@ jobs:
           # load only into the build they came from.
           DUCKDB_TAG=$(scripts/ci/duckdb_release_tag.sh --remote "$DUCKDB_SHA")
           if [ -n "$DUCKDB_TAG" ]; then
-            BUILT="Built against DuckDB $DUCKDB_TAG (\`$DUCKDB_SHORT\`, the commit in the duckdb submodule) and labelled $DUCKDB_TAG, so the binaries below load into a stock DuckDB $DUCKDB_TAG. They are not signed: start DuckDB with \`-unsigned\` (\`allow_unsigned_extensions\` in a client's configuration), or install the signed build from the community repository: \`INSTALL mssql FROM community\`."
+            BUILT="Built against DuckDB $DUCKDB_TAG (\`$DUCKDB_SHORT\`, the commit in the duckdb submodule) and labelled $DUCKDB_TAG, so the binaries below load into a stock DuckDB $DUCKDB_TAG. They are not signed: start DuckDB with \`-unsigned\` (\`allow_unsigned_extensions\` in a client's configuration), or install the signed build from [hugr-lab's extension repository](https://github.com/hugr-lab/extensions) as below."
           else
-            BUILT="Built against a DuckDB development commit, \`$DUCKDB_SHORT\` (the commit in the duckdb submodule). A loadable extension built there loads only in that DuckDB build, so on a released DuckDB install it from the community repository instead: \`INSTALL mssql FROM community\`."
+            BUILT="Built against a DuckDB development commit, \`$DUCKDB_SHORT\` (the commit in the duckdb submodule). A loadable extension built there loads only in that DuckDB build, so on a released DuckDB install it from [hugr-lab's extension repository](https://github.com/hugr-lab/extensions) instead, as below."
           fi
           # A candidate is not in the community repository, whose build is the last release.
           case "$TAG" in
@@ -846,25 +846,19 @@ jobs:
             ;;
           esac
           echo "built=$BUILT" >> $GITHUB_OUTPUT
-          # The install commands on the release page: from a repository. The attached files keep the version and
-          # the platform in their names, and DuckDB takes an extension's name from its file's, up to the first dot
-          # (`mssql-0`), so neither INSTALL nor LOAD takes one as it is.
+          # The install commands on the release page: from Hugr Lab's repository, a candidate by its version, a
+          # release without one (the latest). The attached files keep the version and the platform in their names,
+          # and DuckDB takes an extension's name from its file's, up to the first dot (`mssql-0`), so neither
+          # INSTALL nor LOAD takes one as it is.
           case "$TAG" in
-          *-*)
-            INSTALL=$(printf '%s\n' \
-              "SET allow_extension_repositories = 'allowed';" \
-              "CREATE EXTENSION REPOSITORY IF NOT EXISTS hugr WITH PREFIX 'https://extensions.hugr-lab.com/stable';" \
-              "FORCE INSTALL mssql FROM hugr VERSION '$TAG';" \
-              "LOAD mssql FROM hugr;")
-            ;;
-          *)
-            # The pull request to the community repository follows this release.
-            INSTALL=$(printf '%s\n' \
-              "FORCE INSTALL mssql FROM community;  -- it gets a release some time after this page" \
-              "LOAD mssql;" \
-              "SELECT mssql_version();")
-            ;;
+          *-*) VERSION=" VERSION '$TAG'" ;;
+          *) VERSION="" ;;
           esac
+          INSTALL=$(printf '%s\n' \
+            "SET allow_extension_repositories = 'allowed';" \
+            "CREATE EXTENSION REPOSITORY IF NOT EXISTS hugr WITH PREFIX 'https://extensions.hugr-lab.com/stable';" \
+            "FORCE INSTALL mssql FROM hugr$VERSION;" \
+            "LOAD mssql FROM hugr;")
           {
             echo "install<<INSTALL_END"
             echo "$INSTALL"
