@@ -292,7 +292,9 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 		const auto expires_at = expires_at_;
 		const auto left = std::chrono::duration_cast<std::chrono::seconds>(expires_at - now).count();
 		lock.unlock();
-		if (attempt.step == "interactive") {
+		if (attempt.step == "interactive" && left > REFRESH_MARGIN_SECONDS) {
+			// Signed in again (a renewal) while this login was being refused: nothing to say.
+		} else if (attempt.step == "interactive") {
 			// Nothing was asked: a pool login cannot sign in. The refusal itself speaks of an expired token.
 			const std::string renew =
 				catalog_name_.empty() ? "" : "run mssql_azure_renew_token('" + catalog_name_ + "'), or ";
@@ -328,8 +330,9 @@ TokenResult CatalogToken::GetOutsideLane(std::unique_lock<std::mutex> &lock, std
 		// Stored meanwhile. The pause is the lane's and is left alone.
 		const TokenResult held = TokenResult::Success(token_, expires_at_);
 		lock.unlock();
+		NameRenewal(attempt);
 		Warn("Azure AD token refresh for secret '" + secret_name_ +
-			 "' failed; a token another login acquired meanwhile is used: " + attempt.result.error_message);
+			 "' failed; a token acquired meanwhile is used: " + attempt.result.error_message);
 		return held;
 	}
 	NameRenewal(attempt);

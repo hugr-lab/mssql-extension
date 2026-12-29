@@ -230,6 +230,7 @@ static void test_outside_margin_returns_held() {
 	ASSERT_TRUE(second.success);
 	ASSERT_EQ(second.access_token, first.access_token);
 	ASSERT_EQ(w.calls.load(), 1);
+	ASSERT_TRUE(!w.last_allow_interactive);
 	ASSERT_TRUE(token->IsBound());
 	ASSERT_EQ(token->GetBoundStep(), std::string("service_principal"));
 	std::cout << "  get: outside the margin, the held token, no acquisition" << std::endl;
@@ -408,7 +409,8 @@ static void test_wait_for_hung_refill_is_bounded() {
 	ASSERT_TRUE(std::chrono::steady_clock::now() - start >= SHORT_BUDGET);
 	ASSERT_TRUE(own.success);
 	ASSERT_EQ(own.access_token, own_token);
-	waiting.join();	 // the refill still hangs
+	ASSERT_TRUE(!w.last_allow_interactive);	 // a pool login never prompts, outside the lane neither
+	waiting.join();							 // the refill still hangs
 	ASSERT_TRUE(patient.success);
 	ASSERT_EQ(patient.access_token, own_token);
 	ASSERT_EQ(w.calls.load(), 2);
@@ -1003,6 +1005,31 @@ static void test_refill_token_expiring_earlier_dropped() {
 	std::cout << "  lanes: a refill's token expiring before the renewal's is dropped" << std::endl;
 }
 
+//! The user signs in again while a pool login is being refused: the login takes the token, and no warning asks for a
+//! sign-in that has just been made.
+static void test_renewal_during_an_interactive_refusal() {
+	World w;
+	w.step = "interactive";
+	auto token = Make(w, "db");
+	w.Answer(Jwt(w.In(600), "o1", "t1", 1));
+	ASSERT_TRUE(token->Acquire(RenewRequest()).success);
+	w.now += seconds(400);	// inside the margin: the next Get leads a refill, which is refused
+	w.Set(TokenOutcome::Failed("Azure AD token for secret 's' has expired"));
+	w.HoldNextCall();
+	TokenResult login = TokenResult::Failure("");
+	std::thread refill([&]() { login = token->Get(BUDGET); });
+	w.WaitHeld();
+	const std::string renewed_token = Jwt(w.In(3600), "o1", "t1", 2);
+	w.Answer(renewed_token);
+	ASSERT_TRUE(token->Renew(RenewRequest()).success);
+	w.Release();
+	refill.join();
+	ASSERT_TRUE(login.success);
+	ASSERT_EQ(login.access_token, renewed_token);
+	ASSERT_TRUE(w.warnings.empty());
+	std::cout << "  lanes: a renewal during an interactive refusal, no warning" << std::endl;
+}
+
 static void test_refill_beside_renewal_does_not_wait() {
 	World w;
 	auto token = Make(w);
@@ -1055,6 +1082,7 @@ int main() {
 	test_renewal_ends_by_exception_or_interrupt();
 	test_refill_token_expiring_earlier_dropped();
 	test_refill_beside_renewal_does_not_wait();
+	test_renewal_during_an_interactive_refusal();
 	std::cout << "ALL CATALOG TOKEN TESTS PASSED" << std::endl;
 	return 0;
 }
