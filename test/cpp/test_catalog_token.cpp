@@ -87,6 +87,8 @@ struct World {
 	int sleep_ms = 0;
 	std::vector<std::string> warnings;
 	std::function<void()> on_acquire;  // run inside the acquisition
+	std::function<void()> on_secret;   // run where the secret is read
+	bool silent = false;			   // no answer: a call fails at its deadline
 
 	int64_t In(int s) const {
 		return static_cast<int64_t>(system_clock::to_time_t(now)) + s;
@@ -111,6 +113,10 @@ public:
 		if (world_->sleep_ms > 0) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(world_->sleep_ms));
 		}
+		if (world_->silent) {
+			std::this_thread::sleep_until(call.deadline);
+			return TokenOutcome::Failed("no answer");
+		}
 		return world_->next;
 	}
 
@@ -122,6 +128,9 @@ static std::shared_ptr<CatalogToken> Make(World &world) {
 	return std::make_shared<CatalogToken>(
 		"s",
 		[&world]() {
+			if (world.on_secret) {
+				world.on_secret();
+			}
 			TokenSourceList list;
 			list.emplace_back(new StubSource(&world));
 			return list;
@@ -294,6 +303,141 @@ static void test_waiters_get_a_last_minute_token() {
 	}
 	ASSERT_EQ(ok.load(), 8);
 	std::cout << "  refill: a token with 30 s left is handed to all eight logins" << std::endl;
+}
+
+//! A refill that hangs (a stuck `az`) with no token held: `leader` runs until Release.
+struct HungRefill {
+	HungRefill(World &world, const std::shared_ptr<CatalogToken> &token) {
+		world.on_acquire = [this]() {
+			if (!taken.exchange(true)) {  // the first call alone
+				held = true;
+				WaitFor([this]() { return release.load(); });
+			}
+		};
+		leader = std::thread([this, token]() { result = token->Get(BUDGET); });
+		WaitFor([this]() { return held.load(); });
+	}
+	void Release() {
+		release = true;
+		leader.join();
+	}
+	std::atomic<bool> taken{false};
+	std::atomic<bool> held{false};
+	std::atomic<bool> release{false};
+	TokenResult result = TokenResult::Failure("");
+	std::thread leader;
+};
+
+static const std::chrono::milliseconds SHORT_BUDGET = std::chrono::milliseconds(500);
+
+static void test_wait_for_hung_refill_is_bounded() {
+	World w;
+	auto token = Make(w);
+	HungRefill hung(w, token);
+	// a login with a long budget waits; the one whose budget ends first acquires, and its token serves both
+	TokenResult patient = TokenResult::Failure("");
+	std::thread waiting([&]() { patient = token->Get(std::chrono::seconds(60)); });
+	const std::string own_token = Jwt(w.In(3600), "o1", "t1", 1);
+	w.Answer(own_token);
+	const auto start = std::chrono::steady_clock::now();
+	auto own = token->Get(SHORT_BUDGET);
+	ASSERT_TRUE(std::chrono::steady_clock::now() - start >= SHORT_BUDGET);
+	ASSERT_TRUE(own.success);
+	ASSERT_EQ(own.access_token, own_token);
+	waiting.join();	 // the refill still hangs
+	ASSERT_TRUE(patient.success);
+	ASSERT_EQ(patient.access_token, own_token);
+	ASSERT_EQ(w.calls.load(), 2);
+	// the refill ends at last, with a token that expires earlier: the held one stays, for its login too
+	w.Answer(Jwt(w.In(1800), "o1", "t1", 2));
+	hung.Release();
+	ASSERT_TRUE(hung.result.success);
+	ASSERT_EQ(hung.result.access_token, own_token);
+	ASSERT_EQ(token->Get(BUDGET).access_token, own_token);
+	ASSERT_EQ(w.calls.load(), 2);
+	std::cout << "  refill: one that hangs holds a login for its budget, then the login acquires" << std::endl;
+}
+
+//! The catalog's first token came from the login that stopped waiting: the late refill is held to it.
+static void test_late_refill_is_checked_against_the_binding() {
+	World w;
+	auto token = Make(w);
+	HungRefill hung(w, token);
+	const std::string own_token = Jwt(w.In(3600), "o1", "t1", 1);
+	w.Answer(own_token);
+	ASSERT_TRUE(token->Get(SHORT_BUDGET).success);
+	w.Answer(Jwt(w.In(7200), "o2", "t1", 2));  // expires later, but of another principal
+	hung.Release();
+	ASSERT_TRUE(!hung.result.success);
+	ASSERT_TRUE(Contains(hung.result.error_message, "another principal"));
+	ASSERT_EQ(token->Get(BUDGET).access_token, own_token);
+	std::cout << "  refill: one that ends after the first token is checked against its principal" << std::endl;
+}
+
+//! Azure AD does not answer: the logins that wait take the refill's failure, they do not give up just before it.
+static void test_silent_source_is_asked_once() {
+	World w;
+	auto token = Make(w);
+	w.silent = true;
+	w.on_secret = []() { std::this_thread::sleep_for(std::chrono::milliseconds(20)); };
+	std::vector<std::thread> logins;
+	std::atomic<int> failed{0};
+	for (int i = 0; i < 8; i++) {
+		logins.emplace_back([&]() {
+			auto result = token->Get(SHORT_BUDGET);
+			if (!result.success && result.error_message == "no answer") {
+				failed++;
+			}
+		});
+	}
+	for (auto &t : logins) {
+		t.join();
+	}
+	ASSERT_EQ(failed.load(), 8);
+	ASSERT_EQ(w.calls.load(), 1);
+	std::cout << "  refill: a source that never answers is asked once for eight logins" << std::endl;
+}
+
+//! A login's own acquisition fails after another's stored a token: that token, and a warning.
+static void test_own_failure_beside_a_token_stored_meanwhile() {
+	World w;
+	auto token = Make(w);
+	HungRefill hung(w, token);
+	const std::string late_token = Jwt(w.In(3600), "o1", "t1", 1);
+	std::atomic<bool> go{false};
+	w.on_secret = [&]() {  // this login's alone: the refill has read it
+		go = true;
+		WaitFor([&]() { return token->IsBound(); });
+		w.next = TokenOutcome::Failed("throttled");
+	};
+	TokenResult own = TokenResult::Failure("");
+	std::thread login([&]() { own = token->Get(SHORT_BUDGET); });
+	WaitFor([&]() { return go.load(); });
+	w.Answer(late_token);
+	hung.Release();
+	login.join();
+	ASSERT_TRUE(own.success);
+	ASSERT_EQ(own.access_token, late_token);
+	ASSERT_EQ(w.warnings.size(), static_cast<size_t>(1));
+	ASSERT_TRUE(Contains(w.warnings[0], "throttled"));
+	std::cout << "  refill: a login's own failure beside a token stored meanwhile is a warning" << std::endl;
+}
+
+static void test_own_acquisition_failure() {
+	World w;
+	auto token = Make(w);
+	HungRefill hung(w, token);
+	w.next = TokenOutcome::Failed("throttled");
+	auto own = token->Get(SHORT_BUDGET);
+	ASSERT_TRUE(!own.success);
+	ASSERT_EQ(own.error_message, std::string("throttled"));
+	const std::string late_token = Jwt(w.In(3600), "o1", "t1", 1);
+	w.Answer(late_token);
+	hung.Release();
+	ASSERT_TRUE(hung.result.success);
+	ASSERT_EQ(token->Get(BUDGET).access_token, late_token);	 // no pause, and the refill's token is held
+	ASSERT_EQ(w.calls.load(), 2);
+	std::cout << "  refill: a login's own acquisition that fails is its failure, the lane goes on" << std::endl;
 }
 
 //! Refills one after another, with no pause between them: a login woken by one meets the next already running. What it
@@ -596,6 +740,11 @@ int main() {
 	test_login_beside_working_token_never_waits();
 	test_waiters_get_a_last_minute_token();
 	test_waiters_of_back_to_back_refills();
+	test_wait_for_hung_refill_is_bounded();
+	test_late_refill_is_checked_against_the_binding();
+	test_own_acquisition_failure();
+	test_silent_source_is_asked_once();
+	test_own_failure_beside_a_token_stored_meanwhile();
 	test_failure_judged_when_the_refill_ends();
 	test_exception_ends_the_refill();
 	test_message_like_json();

@@ -45,6 +45,10 @@ public:
 	//! After a refresh failure absorbed beside a working token, the source is
 	//! not asked again for this long (Q18: fixed, no backoff).
 	static constexpr int PAUSE_SECONDS = 30;
+	//! A login waits for a refill this much longer than the budget they share: the
+	//! refill's own starts later, once the secret is read. Without it the logins
+	//! that wait give up just before a source that ends at its budget, and each asks it again.
+	static constexpr int WAIT_GRACE_MILLISECONDS = 1000;
 
 	CatalogToken(std::string secret_name, SourcesFor sources, TokenWarning warn = nullptr, TokenClock now = nullptr);
 	~CatalogToken();
@@ -57,6 +61,8 @@ public:
 	TokenResult Acquire(const AcquireRequest &request);
 
 	//! A pool login: the refill lane, no interrupt, no prompt (Get's table, § D0b).
+	//! With no usable token it waits for a refill that runs for `budget` and a
+	//! little more at most, then acquires for itself: a refill that hangs does not hold the catalog.
 	TokenResult Get(std::chrono::milliseconds budget);
 
 	bool IsBound() const;
@@ -109,12 +115,22 @@ private:
 	//! One acquisition, the mutex released: the secret read, its list built,
 	//! the bound step alone run, the principal checked.
 	Attempt Run(const AcquireRequest &request, const Binding &binding);
-	//! With the mutex held: keeps the token (wiping the one it replaces) and
-	//! binds the catalog if it is not yet.
+	//! Turns a token of another principal than `binding`'s into a failure.
+	static void CheckPrincipal(Attempt &attempt, const Binding &binding);
+	//! With the mutex held: keeps the token (wiping the one it replaces),
+	//! binds the catalog if it is not yet and wakes the waiters it serves.
 	void StoreLocked(const Attempt &attempt);
+	//! With the mutex held: a pool login's acquisition, run against `checked`,
+	//! is over. Checked again if the catalog was bound meanwhile; its token is
+	//! kept only if it expires later than the held one.
+	void StoreRefilledLocked(Attempt &attempt, const Binding &checked);
+	//! A login whose wait for the running refill is over: one acquisition of its own.
+	TokenResult GetOutsideLane(std::unique_lock<std::mutex> &lock, std::chrono::milliseconds budget);
 	std::chrono::system_clock::time_point Now() const;
 	bool HasTokenLocked(std::chrono::system_clock::time_point now, int more_than_seconds) const;
 	void WipeLocked();
+	//! With the mutex released: a log that cannot be written fails no login that has its token.
+	void Warn(const std::string &message) const;
 
 	const std::string secret_name_;
 	const SourcesFor sources_;
