@@ -197,6 +197,12 @@ struct MSSQLColumnInfo {
 	//! Spec 102 D6: what a list of columns keeps on the heap.
 	static idx_t MemoryBytes(const vector<MSSQLColumnInfo> &columns);
 
+	//! Spec 103 D9: a decimal / numeric column's precision and scale as the server's catalog gives them, checked before
+	//! they are narrowed to a byte: DuckDB's DECIMAL of an impossible shape is an InternalException, which invalidates
+	//! the instance. Any other type passes. `table` may be empty.
+	static void RequireDecimalShape(const string &sql_type_name, int64_t precision, int64_t scale, const string &column,
+									const string &table = string());
+
 	static LogicalType MapSQLServerTypeToDuckDB(const string &sql_type_name, int16_t max_length, uint8_t precision,
 												uint8_t scale, MSSQLDatetime2Read datetime2_read);
 

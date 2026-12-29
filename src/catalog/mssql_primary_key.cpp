@@ -242,6 +242,7 @@ bool RowIdKeyInfo::AppendCandidateRow(RowIdKeyInfo &info, const vector<string> &
 	col.key_ordinal = ToInt(values(9));
 	col.type_name = values(10);
 	col.max_length = static_cast<int16_t>(ToInt(values(11)));
+	MSSQLColumnInfo::RequireDecimalShape(col.type_name, ToInt(values(12)), ToInt(values(13)), col.name);
 	col.precision = static_cast<uint8_t>(ToInt(values(12)));
 	col.scale = static_cast<uint8_t>(ToInt(values(13)));
 	col.collation_name = values(14);

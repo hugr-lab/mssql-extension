@@ -397,6 +397,27 @@ void CheckVector(const ColumnMetadata &column) {
 	}
 }
 
+//! The widths a nullable fixed type has: anything else is no declaration a server sends.
+bool IsServerWidth(uint8_t type_id, uint16_t bytes) {
+	switch (type_id) {
+	case TDS_TYPE_INTN:
+		return bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8;
+	case TDS_TYPE_BITN:
+		return bytes == 1;
+	case TDS_TYPE_UNIQUEIDENTIFIER:
+		return bytes == 16;
+	default:  // FLOATN, MONEYN, DATETIMEN
+		return bytes == 4 || bytes == 8;
+	}
+}
+
+void CheckByteLength(const ColumnMetadata &column) {
+	if (!IsServerWidth(column.type_id, column.max_length)) {
+		Malformed(column, "a width of " + std::to_string(column.max_length) + " bytes, which " + column.GetTypeName() +
+							  " does not have.");
+	}
+}
+
 // What a declaration may say, checked HERE, once per column, because the consumers trust it on the
 // per-value path, where a test would catch only what the metadata already knows:
 //   - a fractional-second scale: everything downstream scales by ten to that power, and `Pow10(scale)`
@@ -405,6 +426,8 @@ void CheckVector(const ColumnMetadata &column) {
 //   - a DECIMAL / NUMERIC precision and scale: they become DuckDB's DECIMAL(p, s), and a precision past
 //     38 is an InternalException there (measured), where a malformed stream is an error of the stream.
 //   - a vector's element type and length.
+//   - the width of a nullable fixed type: the staged kernels and the per-value decoders read a value at it
+//     (spec 103 D2).
 // After the name, so the error can say which column.
 void CheckDeclaration(const TypeEntry &type, const ColumnMetadata &column) {
 	switch (type.form) {
@@ -423,6 +446,9 @@ void CheckDeclaration(const TypeEntry &type, const ColumnMetadata &column) {
 		break;
 	case TypeInfoForm::VECTOR:
 		CheckVector(column);
+		break;
+	case TypeInfoForm::BYTE_LENGTH:
+		CheckByteLength(column);
 		break;
 	default:
 		break;

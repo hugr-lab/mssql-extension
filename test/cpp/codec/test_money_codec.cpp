@@ -245,9 +245,7 @@ void TestDecodeMoneyNVariant8() {
 	std::cout << "Test: MONEYN with 8-byte payload — same path as MONEY\n";
 
 	std::vector<uint8_t> wire = {0x00, 0x00, 0x00, 0x00, 0x98, 0x3a, 0x00, 0x00};
-	// MONEYN dispatch is on bytes.size(); column.max_length lets the caller
-	// allocate the right vector type but the decoder itself only cares about
-	// the byte count.
+	// MONEYN dispatch is on bytes.size(), which must be the column's max_length.
 	auto col = MakeColumn(duckdb::tds::TDS_TYPE_MONEYN, 8);
 
 	duckdb::Vector vec(LogicalType::DECIMAL(19, 4), 1);

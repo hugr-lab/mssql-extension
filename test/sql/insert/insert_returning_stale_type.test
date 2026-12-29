@@ -1,0 +1,107 @@
+# name: test/sql/insert/insert_returning_stale_type.test
+# description: A column altered outside the catalog: RETURNING and a composite rowid refuse the other type by name (spec 103 D1)
+# group: [mssql]
+
+# The catalog's cached entry says int, the server sends bigint. The scan has refused that since issue #554; the two
+# paths that read a value at a time refuse it the same way.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS rst (TYPE mssql);
+
+# The changes are made through a second catalog: rst's cache does not see them.
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS rst_other (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('rst_other', 'DROP TABLE IF EXISTS dbo.returning_stale; DROP TABLE IF EXISTS dbo.rowid_stale');
+
+statement ok
+SELECT mssql_exec('rst_other', 'CREATE TABLE dbo.returning_stale (id int NOT NULL, v int NULL)');
+
+query II
+INSERT INTO rst.dbo.returning_stale VALUES (1, 11), (2, 12) RETURNING id, v;
+----
+1	11
+2	12
+
+statement ok
+SELECT mssql_exec('rst_other', 'ALTER TABLE dbo.returning_stale ALTER COLUMN v bigint NULL');
+
+statement error
+INSERT INTO rst.dbo.returning_stale VALUES (3, 101), (4, 102), (5, 103), (6, 104) RETURNING id, v;
+----
+INSERT ... RETURNING on 'dbo.returning_stale': column 'v' is declared INTEGER in the catalog, and SQL Server sent bigint
+
+# The statement failed as a whole: none of its rows stays.
+query I
+SELECT count(*) FROM rst_other.dbo.returning_stale;
+----
+2
+
+# In a transaction the connection stays usable: the refusal comes after the whole response was read.
+statement ok
+BEGIN;
+
+statement error
+INSERT INTO rst.dbo.returning_stale VALUES (3, 101) RETURNING id;
+----
+column 'v' is declared INTEGER in the catalog, and SQL Server sent bigint
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(id) FROM rst.dbo.returning_stale;
+----
+2
+
+statement ok
+SELECT mssql_invalidate_cache('rst');
+
+query II
+INSERT INTO rst.dbo.returning_stale VALUES (3, 5000000000), (4, NULL) RETURNING id, v;
+----
+3	5000000000
+4	NULL
+
+# A composite rowid: its key columns are written into the STRUCT's children.
+statement ok
+SELECT mssql_exec('rst_other', 'CREATE TABLE dbo.rowid_stale (a int NOT NULL, b int NOT NULL, v int NULL, CONSTRAINT pk_rowid_stale PRIMARY KEY (a, b)); INSERT INTO dbo.rowid_stale VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)');
+
+query I
+SELECT rowid FROM rst.dbo.rowid_stale ORDER BY rowid;
+----
+{'a': 1, 'b': 10}
+{'a': 2, 'b': 20}
+{'a': 3, 'b': 30}
+
+statement ok
+SELECT mssql_exec('rst_other', 'ALTER TABLE dbo.rowid_stale DROP CONSTRAINT pk_rowid_stale; ALTER TABLE dbo.rowid_stale ALTER COLUMN b bigint NOT NULL; ALTER TABLE dbo.rowid_stale ADD CONSTRAINT pk_rowid_stale PRIMARY KEY (a, b)');
+
+statement error
+SELECT rowid FROM rst.dbo.rowid_stale;
+----
+column 'b' is declared INTEGER in the catalog, and SQL Server sent bigint
+
+# A user column beside the rowid takes the same path.
+statement error
+SELECT v, rowid FROM rst.dbo.rowid_stale;
+----
+column 'b' is declared INTEGER in the catalog, and SQL Server sent bigint
+
+statement ok
+SELECT mssql_invalidate_cache('rst');
+
+query II
+SELECT v, rowid FROM rst.dbo.rowid_stale ORDER BY v;
+----
+100	{'a': 1, 'b': 10}
+200	{'a': 2, 'b': 20}
+300	{'a': 3, 'b': 30}
+
+statement ok
+SELECT mssql_exec('rst_other', 'DROP TABLE dbo.returning_stale; DROP TABLE dbo.rowid_stale');

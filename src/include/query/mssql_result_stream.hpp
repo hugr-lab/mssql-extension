@@ -179,6 +179,7 @@ public:
 	// Used for composite PK rowid-only case where we write directly to STRUCT children
 	void SetTargetVectors(vector<Vector *> targets) {
 		target_vectors_ = std::move(targets);
+		targets_checked_ = false;
 	}
 
 	//! Mark this stream as belonging to a catalog table scan rather than a raw
@@ -241,6 +242,8 @@ private:
 	bool ReadyToFill();
 	//! Whether this chunk takes the staged read path, which is then set up for it.
 	bool BeginStagedChunk(DataChunk &chunk);
+	//! Spec 103 D1: refuse a target vector whose type the wire's bytes cannot be written into.
+	void RequireWritableTargets(const DataChunk &chunk);
 	//! FillChunk's phase times, in nanoseconds (measured only when timing_enabled_).
 	struct FillPhaseTimes {
 		uint64_t parse_ns = 0;
@@ -416,6 +419,8 @@ private:
 	// Used for composite PK rowid-only case where we write to STRUCT children
 	// If non-empty, these vectors are used instead of chunk.data
 	vector<Vector *> target_vectors_;
+	// Spec 103 D1: their types were compared with the wire's (once: RequireWritableTargets).
+	bool targets_checked_ = false;
 
 	// Staged read path (spec 055 T5): one walk of each row, column-major where
 	// the wire form is already DuckDB's. Not used when target_vectors_ is set —

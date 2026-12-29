@@ -143,6 +143,32 @@ void TestPrefixes() {
 		  "bytes after the token are left");
 }
 
+void TestByteLengthWidths() {
+	std::cout << "[2b] the width of a nullable fixed type (spec 103 D2)" << std::endl;
+	const struct {
+		uint8_t type_id;
+		const char *name;
+		std::vector<int> widths;
+	} TYPES[] = {{TDS_TYPE_INTN, "INTN", {1, 2, 4, 8}},		{TDS_TYPE_BITN, "BITN", {1}},
+				 {TDS_TYPE_FLOATN, "FLOATN", {4, 8}},		{TDS_TYPE_MONEYN, "MONEYN", {4, 8}},
+				 {TDS_TYPE_DATETIMEN, "DATETIMEN", {4, 8}}, {TDS_TYPE_UNIQUEIDENTIFIER, "UNIQUEIDENTIFIER", {16}}};
+	for (auto &type : TYPES) {
+		std::string wrong;
+		for (int width = 0; width < 256; width++) {
+			bool allowed = false;
+			for (int w : type.widths) {
+				allowed = allowed || w == width;
+			}
+			const std::string answer = Answer(Token({Column({type.type_id, static_cast<uint8_t>(width)}, "wide")}));
+			const bool refused = Has(answer, "wide") && Has(answer, "a width of " + std::to_string(width) + " bytes");
+			if (allowed ? answer != "OK" : !refused) {
+				wrong += " " + std::to_string(width);
+			}
+		}
+		Check(wrong.empty(), std::string(type.name) + ": its own widths and no other" + wrong);
+	}
+}
+
 void TestTypeNames() {
 	std::cout << "[3] type names" << std::endl;
 	ColumnMetadata column;
@@ -200,6 +226,7 @@ void TestMalformedDeclarations() {
 int main() {
 	TestEveryForm();
 	TestPrefixes();
+	TestByteLengthWidths();
 	TestTypeNames();
 	TestMalformedDeclarations();
 	if (failures != 0) {

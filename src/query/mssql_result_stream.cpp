@@ -349,6 +349,9 @@ idx_t MSSQLResultStream::FillChunk(DataChunk &chunk) {
 	chunk.Reset();
 
 	const bool staged = BeginStagedChunk(chunk);
+	if (!staged && !targets_checked_) {
+		RequireWritableTargets(chunk);
+	}
 
 	FillPhaseTimes times;
 	// D4: snapshot the thread-local fallback counter; the delta at exit is
@@ -431,6 +434,14 @@ bool MSSQLResultStream::BeginStagedChunk(DataChunk &chunk) {
 		stager_.BeginChunk(staged_targets_);
 	}
 	return staged;
+}
+
+void MSSQLResultStream::RequireWritableTargets(const DataChunk &chunk) {
+	const idx_t count = target_vectors_.empty() ? 0 : ColumnsToFill(chunk);
+	for (idx_t i = 0; i < count; i++) {
+		mssql::codec::staging::RequireWritableTarget(column_metadata_[i], target_vectors_[i]->GetType());
+	}
+	targets_checked_ = true;
 }
 
 idx_t MSSQLResultStream::ReadRows(DataChunk &chunk, bool staged, FillPhaseTimes &times) {

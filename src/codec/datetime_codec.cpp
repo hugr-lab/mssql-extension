@@ -52,6 +52,7 @@
 
 #include "codec/datetime_codec.hpp"
 #include "codec/day_ticks.hpp"
+#include "codec/declared_width.hpp"
 #include "codec/literal_format.hpp"
 #include "duckdb/common/error_data.hpp"
 
@@ -824,6 +825,7 @@ void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata 
 	case TDS_TYPE_DATETIMEN: {
 		// Length-dispatched: 4 → smalldatetime, 8 → datetime. Both have fixed
 		// precision below µs so always decode to TIMESTAMP.
+		RequireDeclaredWidth(bytes.size(), col, TDS_TYPE_DATETIMEN);
 		timestamp_t ts;
 		if (bytes.size() == 8) {
 			ts = tds::encoding::DateTimeEncoding::ConvertDatetime(bytes.data());
@@ -928,6 +930,12 @@ void DecodeChunkFromStaging(const staging::ColumnStaging &st, idx_t count, const
 	case TDS_TYPE_DATETIMEN:
 		// Length-dispatched in the per-value path, but the width is a property of
 		// the COLUMN, so the choice is made once here instead of per value.
+		if (st.stride != 8 && st.stride != 4) {
+			throw InvalidInputException(
+				"MSSQL: column '%s' was staged %d bytes a value; datetime is 8 bytes and "
+				"smalldatetime 4. The TDS stream is malformed.",
+				col.name, static_cast<int>(st.stride));
+		}
 		if (st.stride == 8) {
 			DecodeStagedRows<timestamp_t>(st, count, out,
 										  [](const uint8_t *data) { return DateTimeEncoding::ConvertDatetime(data); });

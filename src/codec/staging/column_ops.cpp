@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <initializer_list>
 
+#include "duckdb/common/exception.hpp"
 #include "tds/encoding/type_converter.hpp"
 #include "tds/tds_types.hpp"
 
@@ -669,6 +670,34 @@ ColumnOps ResolveColumnOps(const tds::ColumnMetadata &column, const LogicalType 
 	ColumnOps ops = ResolveAppend(column, target_type);
 	ops.kernel = ResolveKernel(ops, column, target_type);
 	return ops;
+}
+
+void ThrowTypeDivergence(const tds::ColumnMetadata &column, const LogicalType &target_type, const std::string &what) {
+	// Issue #554: the server's type by its T-SQL name, and every cause: the catalog's entry stale (a table
+	// changed outside it), the server's own view metadata stale (a column under the view changed type; only
+	// sp_refreshview mends it, re-attaching reads the same sys.columns), or a view that casts the column.
+	throw InvalidInputException(
+		"MSSQL: %scolumn '%s' is declared %s in the catalog, and SQL Server sent %s (TDS type 0x%02X). If a table "
+		"it reads was changed outside this catalog, call mssql_invalidate_cache(). If it is a view's, the "
+		"view's metadata on the server may be stale (a column of a table under it changed type): run EXEC "
+		"sp_refreshview '<schema>.<view>' on the server, then mssql_invalidate_cache(); a view that casts the "
+		"column is read with mssql_scan() and an explicit CAST.",
+		what.empty() ? what : what + ": ", column.name, target_type.ToString(), column.GetSqlTypeName(),
+		column.type_id);
+}
+
+void RequireWritableTarget(const tds::ColumnMetadata &column, const LogicalType &target_type, const std::string &what) {
+	ColumnOps vector_ops;
+	if (StageVector(column, target_type, vector_ops)) {
+		return;
+	}
+	// `known` false is a wire type GetDuckDBType does not know: nothing decodes it, so it is refused too.
+	bool diverges = false;
+	const bool known = WireTypeDiverges(column, target_type, diverges);
+	if (known && (!diverges || target_type.id() == LogicalTypeId::VARCHAR)) {
+		return;	 // a diverging column into VARCHAR is rendered as text (issue #89)
+	}
+	ThrowTypeDivergence(column, target_type, what);
 }
 
 }  // namespace staging

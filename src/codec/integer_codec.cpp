@@ -24,6 +24,7 @@
 
 #include "codec/integer_codec.hpp"
 
+#include "codec/declared_width.hpp"
 #include "codec/vector_format.hpp"
 #include "copy/target_resolver.hpp"
 #include "dml/insert/mssql_value_serializer.hpp"
@@ -182,7 +183,7 @@ int64_t NarrowSourceInteger(const hugeint_t &value, int64_t min, int64_t max, co
 }  // namespace
 
 void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata &col, Vector &out, idx_t row) {
-	(void)col;	// size-dispatched
+	RequireDeclaredWidth(bytes.size(), col, tds::TDS_TYPE_INTN);
 	switch (bytes.size()) {
 	case 1:
 		// SQL Server TINYINT is unsigned (0-255).

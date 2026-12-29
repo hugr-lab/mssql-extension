@@ -23,6 +23,7 @@
 
 #include "codec/float_codec.hpp"
 
+#include "codec/declared_width.hpp"
 #include "codec/vector_format.hpp"
 #include "copy/target_resolver.hpp"
 #include "duckdb/common/exception.hpp"
@@ -97,7 +98,8 @@ std::string RenderFloatLiteral(T value, int precision, const char *type_name) {
 
 }  // namespace
 
-void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata & /*col*/, Vector &out, idx_t row) {
+void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata &col, Vector &out, idx_t row) {
+	RequireDeclaredWidth(bytes.size(), col, tds::TDS_TYPE_FLOATN);
 	if (bytes.size() == 4) {
 		float f = 0;
 		std::memcpy(&f, bytes.data(), 4);

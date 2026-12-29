@@ -278,6 +278,7 @@ void TestDecodeDatetimen8() {
 	std::memcpy(&wire[4], &ticks, 4);
 	duckdb::Vector vec(LogicalType::TIMESTAMP, 1);
 	auto col = MakeTdsColumn(duckdb::tds::TDS_TYPE_DATETIMEN, 0);
+	col.max_length = static_cast<uint16_t>(wire.size());
 	duckdb::mssql::codec::datetime::DecodeFromTds(wire, col, vec, 0);
 	auto expected = duckdb::Timestamp::FromDatetime(target_date, duckdb::Time::FromTime(14, 30, 0, 0));
 	CHECK_EQ(duckdb::FlatVector::GetDataMutable<timestamp_t>(vec)[0].value, expected.value);
@@ -293,6 +294,7 @@ void TestDecodeDatetimen4() {
 	std::memcpy(&wire[2], &minutes, 2);
 	duckdb::Vector vec(LogicalType::TIMESTAMP, 1);
 	auto col = MakeTdsColumn(duckdb::tds::TDS_TYPE_DATETIMEN, 0);
+	col.max_length = static_cast<uint16_t>(wire.size());
 	duckdb::mssql::codec::datetime::DecodeFromTds(wire, col, vec, 0);
 	auto expected = duckdb::Timestamp::FromDatetime(target_date, duckdb::Time::FromTime(14, 30, 0, 0));
 	CHECK_EQ(duckdb::FlatVector::GetDataMutable<timestamp_t>(vec)[0].value, expected.value);

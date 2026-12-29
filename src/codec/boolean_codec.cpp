@@ -19,6 +19,7 @@
 
 #include "codec/boolean_codec.hpp"
 
+#include "codec/declared_width.hpp"
 #include "codec/vector_format.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -30,7 +31,8 @@ namespace mssql {
 namespace codec {
 namespace boolean {
 
-void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata & /*col*/, Vector &out, idx_t row) {
+void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata &col, Vector &out, idx_t row) {
+	RequireDeclaredWidth(bytes.size(), col, tds::TDS_TYPE_BITN);
 	bool b = !bytes.empty() && bytes[0] != 0;
 	FlatVector::GetDataMutableUnsafe<bool>(out)[row] = b;
 }

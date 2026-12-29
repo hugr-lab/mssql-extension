@@ -1,5 +1,6 @@
 #include "dml/insert/mssql_returning_parser.hpp"
 #include "codec/code_page/code_page_codec.hpp"
+#include "codec/staging/column_ops.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "query/mssql_result_stream.hpp"
@@ -56,6 +57,13 @@ unique_ptr<DataChunk> MSSQLReturningParser::TakeResult(ClientContext &context, M
 			"the RETURNING list %llu",
 			target_.schema_name, target_.table_name, (unsigned long long)columns_.size(),
 			(unsigned long long)result_types_.size());
+	}
+	// Spec 103 D1: the types are the catalog's, the bytes the server's. A table changed outside the catalog (a column
+	// altered from int to bigint) sends another width than the chunk's vectors hold.
+	for (idx_t i = 0; i < columns_.size(); i++) {
+		mssql::codec::staging::RequireWritableTarget(
+			columns_[i], result_types_[i],
+			"INSERT ... RETURNING on '" + target_.schema_name + "." + target_.table_name + "'");
 	}
 	// One INSERT statement carries at most 1000 rows (the 1000-constant cap,
 	// spec 062 W1b), so its RETURNING rows fit one chunk.
