@@ -79,12 +79,12 @@ one; no catalog decimal can invalidate the instance (spec D1, D2, D3, D9).
   - a VARCHAR target against an INT wire type keeps issue #89's text fallback.
 - [ ] T007 [P] [US1] In `test/cpp/codec/test_integer_codec.cpp`, `test_float_codec.cpp`, `test_money_codec.cpp` and `test_datetime_codec.cpp`: the per-value `DecodeFromTds` given a size other than the declared width (INTN(1) with 8 bytes, FLOATN(4) with 8, MONEYN(4) with 8, DATETIMEN(4) with 8) throws `InvalidInputException` naming the column and leaves the vector untouched; the declared size decodes as today. BITN and GUID need no case (research R1: already safe on main)
 - [ ] T008 [P] [US1] Create `test/cpp/test_catalog_decimal_shape.cpp` (add to `STANDALONE_TEST_SOURCES`): the type mapping of `src/catalog/mssql_column_info.cpp` given `decimal` / `numeric` precision-scale text of (39,0), (10,11) and (300,0) throws `InvalidInputException` naming table and column; (38,38), (1,0), (18,2) map as today; a `float` row with precision 53 and a `datetime2` row with 27 map as today. In `test/cpp/test_bcp_column_metadata.cpp`, add the same cases for `BCPColumnMetadata::FromServerColumn`
-- [ ] T009 [P] [US1] In `test/cpp/codec/test_column_staging.cpp`: the staged MONEYN kernel (`money::DecodeChunkFromStaging`) refuses strides 1-3 at chunk entry, and a DATETIMEN column staged at stride 1-3 is refused by `RequireStagedTemporalWidth`
+- [ ] T009 [P] [US1] In `test/cpp/codec/test_column_staging.cpp`: the staged MONEYN kernel (`money::DecodeChunkFromStaging`) refuses strides 1-3 at chunk entry, and the DATETIMEN staged kernel refuses strides 1-3
 
 ### Implementation for User Story 1
 
 - [ ] T010 [US1] In `src/tds/tds_column_metadata.cpp` `CheckDeclaration` (~409), add a `TypeInfoForm::BYTE_LENGTH` case for data-model.md § 1's table, worded like the DECIMAL case (T004 passes)
-- [ ] T011 [P] [US1] Refuse a stride other than 4 or 8 once at the top of `money::DecodeChunkFromStaging` (`src/codec/money_codec.cpp`). Add DATETIMEN (4) to `FixedTemporalReadLen` in `src/codec/datetime_codec.cpp`, so that the existing `RequireStagedTemporalWidth` (~859) refuses a shorter stride; write no new guard for it (T009 passes)
+- [ ] T011 [P] [US1] Refuse a stride other than 4 or 8 once at the top of `money::DecodeChunkFromStaging` (`src/codec/money_codec.cpp`). Refuse the same in the DATETIMEN arm of the staged datetime kernel in `src/codec/datetime_codec.cpp`, inline (as #984 built it; `FixedTemporalReadLen` would compare the column with itself) (T009 passes)
 - [ ] T012 [US1] Declare `RequireWritableTarget(const tds::ColumnMetadata &, const LogicalType &, const std::string &what)` in `src/include/codec/staging/column_ops.hpp` and define it in `src/codec/staging/column_ops.cpp` with data-model.md § 2's four steps:
   - a vector column into ARRAY of FLOAT as `StageVector` admits it;
   - `WireTypeDiverges`' `false` return refused, `diverges == false` writable;

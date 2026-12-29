@@ -108,9 +108,10 @@ reported, not hidden.
   checks SCALE, DECIMAL and VECTOR. It now also checks the `BYTE_LENGTH` form, with the widths MS-TDS allows:
   INTN 1 / 2 / 4 / 8, BITN 1, FLOATN 4 / 8, MONEYN 4 / 8, DATETIMEN 4 / 8, GUID 16. Exactly these six types use the
   form. Anything else is `Malformed`, as a precision of 39 is today. This runs once per COLMETADATA (P1).
-  - As a second line, at chunk entry and not per row: `money::DecodeChunkFromStaging` refuses a stride other than 4
-    or 8, and DATETIMEN joins `FixedTemporalReadLen` (4), so the existing `RequireStagedTemporalWidth`
-    (`datetime_codec.cpp:859`) refuses a shorter stride. No new guard is written for it.
+  - As a second line, at chunk entry and not per row: `money::DecodeChunkFromStaging` and the DATETIMEN arm of the
+    datetime kernel each refuse a stride other than 4 or 8. DATETIMEN's check is written inline in the kernel
+    (#984). Going through `FixedTemporalReadLen` would compare the column with its own `max_length`, which is a
+    weaker test.
 - **D3. On the per-value path, a value's length is its column's.** `ReadBytePrefixed` (`tds_row_reader.cpp:116`)
   takes any length, and the integer, float, money and DATETIMEN decoders choose the C++ type by `value.size()`
   (`integer_codec.cpp:186-210` writes `int64_t` for 8 bytes into whatever vector it was given).
@@ -355,7 +356,7 @@ VGSML answered all five on #981 (2026-12-29). The owner confirms or overrides ea
 - **D1:** the rowid check moves to `SetTargetVectors` / before the first chunk, and covers `pk_columns_added`'s
   projected columns. `WireTypeDiverges`' `false` return is a refusal. The wording is the scan's (#554). The empty
   result's change is stated. Moving to `RowStager` is postponed.
-- **D2:** DATETIMEN goes through the existing `RequireStagedTemporalWidth`.
+- **D2:** DATETIMEN's stride check (as built in #984: inline, 4 or 8).
 - **D3:** only the four families that choose by size; its cost is stated and measured.
 - **D4:** one unsigned compare, and `ReceivePayloadView`'s check is removed.
 - **D5:** per-read timeouts kept; the drain tests a rolling 13-byte tail, not `ParseDoneForAttentionAck`; its

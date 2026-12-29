@@ -19,8 +19,8 @@ Decided once per COLMETADATA (P1). A violation is `Malformed(column, …)`, whic
 | BYTE_LENGTH | DATETIMEN | `max_length` ∈ {4, 8} | **new** |
 | BYTE_LENGTH | GUID | `max_length` = 16 | **new** |
 
-At chunk entry, not per row: the staged MONEYN kernel refuses a stride other than 4 or 8. DATETIMEN joins
-`FixedTemporalReadLen` (4), so `RequireStagedTemporalWidth` refuses a shorter stride.
+At chunk entry, not per row: the staged MONEYN and DATETIMEN kernels refuse a stride other than 4 or 8 (DATETIMEN's
+check is inline in the kernel, #984).
 
 The catalog queries (D9) apply DECIMAL's rule to `decimal` and `numeric` rows of `sys.columns` only, on the parsed
 integer before its `uint8_t` truncation. `float` (precision 53) and `datetime2` (27) are not checked.
