@@ -5,9 +5,10 @@
 //
 // Spec 096 § D0: every way of getting an Azure AD token is a TokenSource. One
 // factory builds the list for a secret, one loop runs it. PR 0 moves today's
-// five sources here with their behaviour kept: the chain's fixed priority (its
-// list holds the one step today's dispatch picks) and the shared cache, which
-// AcquireToken still reads and writes around the loop.
+// five sources here with their behaviour kept, but for how `cli` reads az's
+// answer: the chain's fixed priority (its list holds the one step today's
+// dispatch picks) and the shared cache, which AcquireToken still reads and
+// writes around the loop.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -65,9 +66,15 @@ struct Environment {
 	static Environment Process();
 };
 
-//! Runs a command and returns its exit code, its output (stdout and stderr) in
-//! `output`. False when the command could not be started. The `cli` source's
-//! seam: production runs `popen`.
+//! The command ran, and how it ended could not be learnt (the host process
+//! ignores SIGCHLD, or collects its children itself): not a failure of the command.
+static constexpr int EXIT_CODE_UNKNOWN = -1;
+
+//! Runs a command through the shell: its stdout in `output` (stderr too when the
+//! command redirects it there), and in `exit_code` the code it exited with (not
+//! a wait status), 128 + the signal that ended it, or EXIT_CODE_UNKNOWN. False
+//! when the shell could not be started; a command the shell does not find is
+//! started, and exits 127 on POSIX. The `cli` source's seam: production runs `popen`.
 using CommandRunner = std::function<bool(const std::string &command, std::string &output, int &exit_code)>;
 CommandRunner ProcessCommandRunner();
 

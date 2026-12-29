@@ -4,7 +4,8 @@
 // azure_token_source.cpp
 //
 // Spec 096 § D0: today's five token sources behind TokenSource, the factory
-// and the loop. Their behaviour is AcquireToken's before PR 0, moved.
+// and the loop. Their behaviour is AcquireToken's before PR 0, moved, but for
+// `cli`, whose reading of az's answer was put right.
 //===----------------------------------------------------------------------===//
 
 #include "azure/azure_token_source.hpp"
@@ -15,6 +16,7 @@
 
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -24,6 +26,8 @@
 #ifdef _WIN32
 #define popen _popen
 #define pclose _pclose
+#else
+#include <sys/wait.h>
 #endif
 
 namespace duckdb {
@@ -73,6 +77,20 @@ Environment Environment::Process() {
 	return environment;
 }
 
+//! What pclose() returned as CommandRunner's exit code.
+static int ExitCodeOf(int status) {
+	if (status == -1) {
+		// The child's status could not be collected: a host that ignores SIGCHLD
+		// or reaps every child itself leaves pclose() with ECHILD. az may have succeeded.
+		return EXIT_CODE_UNKNOWN;
+	}
+#ifdef _WIN32
+	return status;
+#else
+	return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+#endif
+}
+
 CommandRunner ProcessCommandRunner() {
 	return [](const std::string &command, std::string &output, int &exit_code) {
 		FILE *pipe = popen(command.c_str(), "r");
@@ -81,10 +99,19 @@ CommandRunner ProcessCommandRunner() {
 		}
 		std::array<char, 4096> buffer;
 		output.clear();
-		while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe) != nullptr) {
-			output += buffer.data();
+		while (true) {
+			// fread, not fgets: it says how much it read before a signal cut it short
+			errno = 0;
+			const size_t count = fread(buffer.data(), 1, buffer.size(), pipe);
+			const bool interrupted = ferror(pipe) && errno == EINTR;
+			output.append(buffer.data(), count);
+			if (interrupted) {
+				clearerr(pipe);
+			} else if (count < buffer.size()) {
+				break;
+			}
 		}
-		exit_code = pclose(pipe);
+		exit_code = ExitCodeOf(pclose(pipe));
 		return true;
 	};
 }
@@ -289,9 +316,31 @@ private:
 	Environment environment_;
 };
 
+//! The token in `az`'s output, empty when there is none: the last word that
+//! reads as a JWT. The output holds stderr too, so a warning of az's or of
+//! Python's may stand beside the token.
+static std::string FindJwt(const std::string &output) {
+	std::istringstream words(output);
+	std::string word;
+	std::string found;
+	while (words >> word) {
+		// base64url and the two dots: whatever is glued on behind is not the token's
+		word =
+			word.substr(0, word.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_."));
+		if (word.compare(0, 3, "eyJ") == 0 && ParseJwtClaims(word).valid) {
+			found = word;
+		}
+	}
+	return found;
+}
+
 //! The chain's `cli` step: `az account get-access-token`. A failure's message
-//! never carries what `az` printed when it exited 0: that output is the token
-//! (§ Problem: a token is base64url text and can contain the letters ERROR).
+//! never carries what may be a token: nothing of the output when `az` exited 0,
+//! nor when a JWT's beginning is anywhere in it, nor when the exit status is not
+//! known and the output does not read as an error. Which refusal it is (§ D6) was
+//! measured in M9: the exit code is 1 both for "not logged in" and for an
+//! account Azure AD refused, and both texts name `az login`; AADSTS, the code of
+//! a refusal, tells them apart.
 class CliSource : public TokenSource {
 public:
 	explicit CliSource(const CommandRunner &run_command) : run_command_(run_command) {}
@@ -309,36 +358,47 @@ public:
 			return TokenOutcome::Failed("Failed to execute az command");
 		}
 
-		size_t start = result.find_first_not_of(" \t\n\r");
-		size_t end = result.find_last_not_of(" \t\n\r");
-		if (start != std::string::npos) {
-			result = result.substr(start, end - start + 1);
-		} else {
-			result.clear();
+		const std::string token = FindJwt(result);
+		if (!token.empty() && (exit_code == 0 || exit_code == EXIT_CODE_UNKNOWN)) {
+			// Assume 1 hour expiry (AcquireToken reads the JWT's exp)
+			return TokenOutcome::Token(
+				token, std::chrono::system_clock::now() + std::chrono::seconds(DEFAULT_TOKEN_LIFETIME_SECONDS));
 		}
 
-		if (exit_code != 0) {
-			if (result.find("az login") != std::string::npos ||
-				result.find("Please run 'az login'") != std::string::npos) {
-				return TokenOutcome::Unavailable("Azure CLI credentials expired. Run 'az login' to refresh.");
-			}
-			// az failed: what it printed is its error, not a token.
-			return TokenOutcome::Failed("Azure CLI error: " + result);
+		size_t start = result.find_first_not_of(" \t\n\r");
+		if (start == std::string::npos) {
+			return TokenOutcome::Failed("Failed to get token from Azure CLI: az printed nothing (" +
+										DescribeExit(exit_code) + ")");
 		}
-		if (result.empty()) {
-			return TokenOutcome::Failed("Failed to get token from Azure CLI: az exited 0 and printed nothing");
+		result = result.substr(start, result.find_last_not_of(" \t\n\r") - start + 1);
+		const bool not_found = exit_code == 127 || Has(result, "'az' is not recognized") ||
+							   Has(result, "az: command not found") || Has(result, "az: not found");
+		const bool reads_as_error =
+			not_found || Has(result, "ERROR:") || Has(result, "AADSTS") || Has(result, "az login");
+		if (exit_code == 0 || Has(result, "eyJ") || (exit_code == EXIT_CODE_UNKNOWN && !reads_as_error)) {
+			return TokenOutcome::Failed("Failed to get token from Azure CLI: no usable token in az's output (" +
+										DescribeExit(exit_code) + "; not shown: it may hold a token)");
 		}
-		if (result.find("ERROR") != std::string::npos) {
-			return TokenOutcome::Failed(
-				"Failed to get token from Azure CLI: az exited 0 and its output contains ERROR "
-				"(not shown: it may hold the token)");
+
+		// az failed, and what it printed is its error, not a token.
+		if (not_found) {
+			return TokenOutcome::Unavailable(
+				"Azure CLI not found: install it, or add az to the PATH of this process (" + result + ")");
 		}
-		// Token from CLI - assume 1 hour expiry (AcquireToken reads the JWT's exp)
-		return TokenOutcome::Token(
-			result, std::chrono::system_clock::now() + std::chrono::seconds(DEFAULT_TOKEN_LIFETIME_SECONDS));
+		if (Has(result, "az login") && !Has(result, "AADSTS")) {
+			return TokenOutcome::Unavailable("Azure CLI credentials expired. Run 'az login' to refresh.");
+		}
+		return TokenOutcome::Failed("Azure CLI error: " + result);
 	}
 
 private:
+	static bool Has(const std::string &text, const char *part) {
+		return text.find(part) != std::string::npos;
+	}
+	static std::string DescribeExit(int exit_code) {
+		return exit_code == EXIT_CODE_UNKNOWN ? "its exit status is not known" : "exit " + std::to_string(exit_code);
+	}
+
 	CommandRunner run_command_;
 };
 

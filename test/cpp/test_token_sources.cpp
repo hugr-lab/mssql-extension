@@ -8,11 +8,16 @@
 
 #include <cassert>
 #include <chrono>
+#include <csignal>
 #include <ctime>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <string>
+
+#ifndef _WIN32
+#include <sys/time.h>
+#endif
 
 #include "azure/azure_token_source.hpp"
 
@@ -248,13 +253,55 @@ static void test_cli() {
 	ASSERT_EQ(run.step, std::string("cli"));
 	ASSERT_EQ(stub->calls, 1);
 
-	// exit 0 with ERROR in the output: refused, and the output is not in the message
-	stub->output = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJFUlJPUiJ9ERRORsecretpart";
+	// a token may spell ERROR: it is a token all the same
+	stub->output = MakeJwt(exp) + "ERROR\n";
+	run = RunOne(secret, MapEnvironment({}), runner);
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Token);
+	ASSERT_EQ(run.outcome.access_token, MakeJwt(exp) + "ERROR");
+
+	// stderr beside the token, before it or after it, is no part of it
+	stub->output = "WARNING: a new version of az is available\r\n" + MakeJwt(exp) + "\r\nsys:1: ResourceWarning\n";
+	run = RunOne(secret, MapEnvironment({}), runner);
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Token);
+	ASSERT_EQ(run.outcome.access_token, MakeJwt(exp));
+
+	// text glued to its end is cut off; of two tokens the last is az's answer
+	stub->output = MakeJwt(exp - 100) + "\n" + MakeJwt(exp) + ":1: ResourceWarning\n";
+	run = RunOne(secret, MapEnvironment({}), runner);
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Token);
+	ASSERT_EQ(run.outcome.access_token, MakeJwt(exp));
+	stub->output = MakeJwt(exp);
+
+	// an unknown exit status is not a failure of az: its token is used
+	stub->exit_code = EXIT_CODE_UNKNOWN;
+	run = RunOne(secret, MapEnvironment({}), runner);
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Token);
+	ASSERT_EQ(run.outcome.access_token, MakeJwt(exp));
+
+	// what may be a token is in no message, whatever the exit code
+	for (int exit_code : {0, 1, 127, EXIT_CODE_UNKNOWN}) {
+		stub->exit_code = exit_code;
+		stub->output = "az login eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJFUlJPUiJ9ERRORsecretpart";
+		run = RunOne(secret, MapEnvironment({}), runner);
+		ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
+		ASSERT_TRUE(Contains(run.outcome.reason, "no usable token in az's output"));
+		ASSERT_TRUE(!Contains(run.outcome.reason, "secretpart"));
+		ASSERT_TRUE(!Contains(run.outcome.reason, "eyJ"));
+	}
+	stub->exit_code = 1;
+	stub->output = MakeJwt(exp);
 	run = RunOne(secret, MapEnvironment({}), runner);
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
-	ASSERT_TRUE(Contains(run.outcome.reason, "az exited 0 and its output contains ERROR"));
-	ASSERT_TRUE(!Contains(run.outcome.reason, "secretpart"));
 	ASSERT_TRUE(!Contains(run.outcome.reason, "eyJ"));
+
+	// az exited 0, or may have, and gave no token: the output is not shown
+	for (int exit_code : {EXIT_CODE_UNKNOWN, 0}) {
+		stub->exit_code = exit_code;
+		stub->output = "opaque-secret";
+		run = RunOne(secret, MapEnvironment({}), runner);
+		ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
+		ASSERT_TRUE(!Contains(run.outcome.reason, "opaque-secret"));
+	}
 
 	stub->output = "  \n";
 	run = RunOne(secret, MapEnvironment({}), runner);
@@ -268,6 +315,38 @@ static void test_cli() {
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Unavailable);
 	ASSERT_EQ(run.outcome.reason, std::string("Azure CLI credentials expired. Run 'az login' to refresh."));
 
+	// the same when the exit status is not known
+	stub->exit_code = EXIT_CODE_UNKNOWN;
+	run = RunOne(secret, MapEnvironment({}), runner);
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Unavailable);
+	stub->exit_code = 1;
+
+	// logged in and refused by Azure AD (M9): az's text names `az login` here too, and it is no reason
+	// to try another identity
+	stub->output =
+		"ERROR: AADSTS500011: The resource principal named x was not found in the tenant.\n"
+		"Run the command below to authenticate interactively:\naz logout\naz login --tenant t --scope s";
+	run = RunOne(secret, MapEnvironment({}), runner);
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
+	ASSERT_EQ(run.outcome.reason, "Azure CLI error: " + stub->output);
+
+	// az is not installed: nothing to try
+	stub->exit_code = 127;
+	stub->output = "sh: az: command not found";
+	run = RunOne(secret, MapEnvironment({}), runner);
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Unavailable);
+	ASSERT_TRUE(Contains(run.outcome.reason, "Azure CLI not found"));
+	stub->exit_code = EXIT_CODE_UNKNOWN;
+	for (const char *text : {"sh: az: command not found", "sh: 1: az: not found"}) {
+		stub->output = text;
+		run = RunOne(secret, MapEnvironment({}), runner);
+		ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Unavailable);
+	}
+	stub->exit_code = 1;
+	stub->output = "'az' is not recognized as an internal or external command,\r\noperable program or batch file.";
+	run = RunOne(secret, MapEnvironment({}), runner);
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Unavailable);
+
 	// another failure of az: its error is shown, as today
 	stub->output = "ERROR: The resource is not found";
 	run = RunOne(secret, MapEnvironment({}), runner);
@@ -278,7 +357,48 @@ static void test_cli() {
 	run = RunOne(secret, MapEnvironment({}), runner);
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
 	ASSERT_EQ(run.outcome.reason, std::string("Failed to execute az command"));
-	std::cout << "  cli: token, ERROR output hidden, not logged in, az error" << std::endl;
+	std::cout << "  cli: token, token never shown, not logged in, refused, not installed, az error" << std::endl;
+}
+
+//==============================================================================
+// The process's command runner: exit codes, not wait statuses
+//==============================================================================
+
+static void test_process_command_runner() {
+#ifndef _WIN32
+	auto runner = ProcessCommandRunner();
+	std::string output;
+	int exit_code = 99;
+	ASSERT_TRUE(runner("echo out", output, exit_code));
+	ASSERT_EQ(exit_code, 0);
+	ASSERT_TRUE(Contains(output, "out"));
+	ASSERT_TRUE(runner("exit 3", output, exit_code));
+	ASSERT_EQ(exit_code, 3);
+	ASSERT_TRUE(runner("mssql_no_such_command_096 2>&1", output, exit_code));
+	ASSERT_EQ(exit_code, 127);
+	ASSERT_TRUE(runner("kill -9 $$", output, exit_code));
+	ASSERT_EQ(exit_code, 128 + 9);
+
+	// a host that ignores SIGCHLD: the output is whole, the status is not known
+	auto previous = std::signal(SIGCHLD, SIG_IGN);
+	ASSERT_TRUE(runner("echo out", output, exit_code));
+	std::signal(SIGCHLD, previous);
+	ASSERT_EQ(exit_code, EXIT_CODE_UNKNOWN);
+	ASSERT_EQ(output, std::string("out\n"));
+
+	// a signal that interrupts the read loses nothing of the output
+	struct sigaction on_alarm = {}, before = {};
+	on_alarm.sa_handler = [](int) {};  // no SA_RESTART: the read returns EINTR
+	sigaction(SIGALRM, &on_alarm, &before);
+	struct itimerval timer = {};
+	timer.it_value.tv_usec = 100000;
+	setitimer(ITIMER_REAL, &timer, nullptr);
+	ASSERT_TRUE(runner("printf AAAA; sleep 0.4; printf BBBB", output, exit_code));
+	sigaction(SIGALRM, &before, nullptr);
+	ASSERT_EQ(exit_code, 0);
+	ASSERT_EQ(output, std::string("AAAABBBB"));
+	std::cout << "  command runner: exit codes, a signal, an unknown status, an interrupted read" << std::endl;
+#endif
 }
 
 //==============================================================================
@@ -365,6 +485,7 @@ int main() {
 	test_access_token();
 	test_env_unavailable_and_failed();
 	test_cli();
+	test_process_command_runner();
 	test_interactive_refused_without_prompt();
 	test_loop();
 	std::cout << "ALL TOKEN SOURCE TESTS PASSED" << std::endl;

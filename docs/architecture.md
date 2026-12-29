@@ -552,8 +552,9 @@ if (!info.access_token.empty()) {
     return CreateManualToken(info.access_token, info.database);
 }
 if (info.use_azure_auth) {
-    // refused: an Azure secret's token is acquired by the catalog's pool factory
-    // (azure::AcquireToken); spec 096 PR 0 removed FedAuthStrategy, which nothing reached
+    // An Azure secret's token is acquired by the catalog's pool factory
+    // (azure::AcquireToken), never through a strategy built here
+    throw std::runtime_error("AuthStrategyFactory: Azure authentication is not built here; ...");
 }
 return CreateSqlAuth(info.user, info.password, info.database, info.UsesTls());
 ```
