@@ -1,0 +1,14 @@
+# The page of the extension on hugr-lab.com/extensions: docs/extension-page/ against the rules of the site,
+# which reads page.md from the latest release's tag and nightly.md from the commit nightly was built from.
+name: Extension page
+on:
+  push:
+    branches: [main]
+    paths: [docs/extension-page/**]
+  pull_request:
+    paths: [docs/extension-page/**]
+permissions:
+  contents: read
+jobs:
+  check:
+    uses: hugr-lab/extensions/.github/workflows/check-page.yml@main

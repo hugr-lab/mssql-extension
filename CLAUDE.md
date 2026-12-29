@@ -305,6 +305,13 @@ duckdb --unsigned -c "INSTALL mssql FROM local_build_debug; LOAD mssql;"
 - Keep architecture/internals diagrams in `DATAMODEL.md`; keep `README.md` user-facing (link into `DATAMODEL.md` rather than duplicating internals).
 - Use GitHub-rendered ```mermaid``` fenced blocks for diagrams.
 
+## Documentation for users
+
+Which text to update and when (docs site, changelog, the page on hugr-lab.com/extensions) is in the skill
+`extension-docs:extension-docs`. Use it before a pull request that changes what users see and before a release. If you do
+not have it, ask the user to install it:
+`claude plugin marketplace add hugr-lab/extensions && claude plugin install extension-docs@hugr-lab`
+
 ## Key Architecture Concepts
 
 - **Custom TDS implementation**: No external TDS/ODBC library. TDS v7.4 protocol, and TDS 8.0 under `Encrypt=Strict` (TLS first on the socket, ALPN `tds/8.0`; spec 098), with PRELOGIN, LOGIN7, SQL_BATCH, RPC, ATTENTION packet types. A request is a `tds::Request` (`tds/tds_request.hpp`): batch text, or an RPC body (`tds::RpcRequestBuilder`, `tds/tds_rpc.hpp`) with the batch text beside it for logs and errors; `TdsConnection::ExecuteRequest` sends either through one path (descriptor, RESET_CONNECTION, fragmentation).
