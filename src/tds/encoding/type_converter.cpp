@@ -10,6 +10,7 @@
 #include "codec/clr/spatial_codec.hpp"
 #include "codec/datetime_codec.hpp"
 #include "codec/decimal_codec.hpp"
+#include "codec/declared_width.hpp"
 #include "codec/float_codec.hpp"
 #include "codec/integer_codec.hpp"
 #include "codec/json/json_codec.hpp"
@@ -361,6 +362,7 @@ void TypeConverter::ConvertValue(const std::vector<uint8_t> &value, bool is_null
 	// A hierarchyid's VARCHAR is its own decoded text (spec 093 T4), not a divergence.
 	if (vector.GetType().id() == LogicalTypeId::VARCHAR && !IsStringTdsType(column.type_id) &&
 		!column.IsHierarchyIdUdt()) {
+		mssql::codec::RequireDeclaredWidth(value.size(), column);  // spec 103 D3
 		WriteAsStringFallback(value, column, vector, row_idx);
 		return;
 	}

@@ -22,6 +22,7 @@
 #include "dml/insert/mssql_returning_parser.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
+#include "tds/encoding/type_converter.hpp"
 #include "tds/tds_types.hpp"
 
 using namespace duckdb;
@@ -130,6 +131,16 @@ void TestDecoders() {
 	CheckDecoder("DATETIMEN", LogicalType::TIMESTAMP, tds::TDS_TYPE_DATETIMEN, 4, codec::datetime::DecodeFromTds);
 	CheckDecoder("DATETIMEN", LogicalType::TIMESTAMP, tds::TDS_TYPE_DATETIMEN, 8, codec::datetime::DecodeFromTds);
 	CheckDecoder("UNIQUEIDENTIFIER", LogicalType::UUID, tds::TDS_TYPE_UNIQUEIDENTIFIER, 16, codec::uuid::DecodeFromTds);
+	// Into VARCHAR a value is rendered as text (issue #89), by its length again.
+	for (idx_t size : {idx_t(4), idx_t(8)}) {
+		Vector text(LogicalType::VARCHAR, 1);
+		const std::string answer = Answer([&]() {
+			tds::encoding::TypeConverter::ConvertValue(std::vector<uint8_t>(size, 0), false,
+													   Column(tds::TDS_TYPE_INTN, 4), text, 0, nullptr, nullptr);
+		});
+		Check(size == 4 ? answer == "OK" : Has(answer, "column 'wide' is declared 4 bytes wide"),
+			  "INTN(4) as text, a value of " + std::to_string(size) + " bytes");
+	}
 }
 
 void TestKernels() {

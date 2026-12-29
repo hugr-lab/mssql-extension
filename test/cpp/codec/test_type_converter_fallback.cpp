@@ -111,6 +111,7 @@ void TestIntegerIntoVarcharVector() {
 	// INT (4 bytes LE) — value 12345.
 	std::vector<uint8_t> wire = {0x39, 0x30, 0x00, 0x00};
 	auto col = MakeColumn(duckdb::tds::TDS_TYPE_INTN);
+	col.max_length = 4;
 
 	duckdb::Vector vec(LogicalType::VARCHAR, 1);
 	TypeConverter::ConvertValue(wire, /*is_null*/ false, col, vec, 0, nullptr, nullptr);
@@ -202,6 +203,7 @@ void TestUuidIntoVarcharVector() {
 	std::vector<uint8_t> wire = {0x10, 0xB8, 0xA7, 0x6B, 0xAD, 0x9D, 0xD1, 0x11,
 								 0x80, 0xB4, 0x00, 0xC0, 0x4F, 0xD4, 0x30, 0xC8};
 	auto col = MakeColumn(duckdb::tds::TDS_TYPE_UNIQUEIDENTIFIER);
+	col.max_length = 16;
 
 	duckdb::Vector vec(LogicalType::VARCHAR, 1);
 	TypeConverter::ConvertValue(wire, /*is_null*/ false, col, vec, 0, nullptr, nullptr);

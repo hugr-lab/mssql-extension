@@ -354,6 +354,8 @@ void TestTargetVectorTypes() {
 	const std::string refused = ReadIntoTarget(8, LogicalType::INTEGER, state);
 	CHECK(refused.find("column 'k' is declared INTEGER in the catalog, and SQL Server sent bigint") !=
 		  std::string::npos);
+	// The stream was cancelled with its rows unread, and the drain left the connection reusable.
+	CHECK(state == tds::ConnectionState::Idle);
 }
 
 }  // namespace

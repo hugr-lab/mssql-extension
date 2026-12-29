@@ -736,7 +736,7 @@ bool MSSQLMetadataCache::GetTableMetadata(optional_ptr<ClientContext> context, t
 				return;
 			}
 			if (result_set == 2) {
-				mssql::RowIdKeyInfo::AppendCandidateRow(table_meta.pk_info, values);
+				mssql::RowIdKeyInfo::AppendCandidateRow(table_meta.pk_info, values, 0, table_meta.name);
 			}
 		},
 		reset_table);
@@ -1185,7 +1185,7 @@ void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext>
 				// The keys: object_id, then the key discovery's 17 columns.
 				auto found = by_object_id.find(values.empty() ? string() : values[0]);
 				if (found != by_object_id.end()) {
-					mssql::RowIdKeyInfo::AppendCandidateRow(found->second->pk_info, values, 1);
+					mssql::RowIdKeyInfo::AppendCandidateRow(found->second->pk_info, values, 1, found->second->name);
 				}
 			}
 		},
