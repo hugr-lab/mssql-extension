@@ -11,6 +11,7 @@
 #   RESULT_URL       where the report goes (optional)
 #   SQL_SERVER       the lab's server, <name>.database.windows.net; SQL_DATABASE its database
 #   UAMI_CLIENT_ID   the lab's user-assigned identity (optional): asked for beside the system-assigned one
+#   UAMI_OBJECT_ID, UAMI_RESOURCE_ID  its other two names (optional), for the metadata service (M2)
 #   EXT_URL, CLI_URL the extension and the DuckDB CLI to run (optional: without them, the endpoints alone)
 #   SQL_URL          a SQL file to run instead of the token's ATTACH (optional: spec 096's own providers, once built)
 #   PROBE_RESOURCE   the token's resource (default https://database.windows.net/)
@@ -91,6 +92,10 @@ ask() {
 	return 0
 }
 
+last_token() { # the last answer's token, or nothing
+	python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("access_token", ""))' "${WORK}/body" 2>/dev/null || true
+}
+
 section "platform: ${PROBE_PLATFORM:-unknown}; $(date -u +%Y-%m-%dT%H:%M:%SZ); $(uname -srm)"
 section "identity variables"
 for v in IDENTITY_ENDPOINT IDENTITY_HEADER IDENTITY_SERVER_THUMBPRINT IDENTITY_API_VERSION IMDS_ENDPOINT MSI_ENDPOINT \
@@ -165,18 +170,34 @@ elif [ -n "${MSI_ENDPOINT-}" ]; then
 fi
 
 # The instance metadata service: a VM's, an AKS node's -- and its answer where it is not the platform's (M3, M7).
-ask "IMDS, system-assigned" -H "Metadata: true" --connect-timeout 3 \
+ask "IMDS, no id named" -H "Metadata: true" --connect-timeout 3 \
 	"http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&${q}"
+imds_token="$(last_token)" # the first answer's, against the second's below
 [ -n "${uami}" ] && ask "IMDS, user-assigned" -H "Metadata: true" --connect-timeout 3 \
 	"http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&${q}${uami}"
+# On a VM alone (nothing above gave a platform): the other names of an identity, one not assigned, and the service's
+# own cache (M2, M4).
+if [ -z "${IDENTITY_ENDPOINT-}${MSI_ENDPOINT-}${AZURE_FEDERATED_TOKEN_FILE-}" ]; then
+	imds="http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&${q}"
+	[ -n "${UAMI_OBJECT_ID-}" ] && ask "IMDS, user-assigned by object_id" -H "Metadata: true" --connect-timeout 3 \
+		"${imds}&object_id=${UAMI_OBJECT_ID}"
+	[ -n "${UAMI_RESOURCE_ID-}" ] && ask "IMDS, user-assigned by msi_res_id" -H "Metadata: true" --connect-timeout 3 \
+		"${imds}&msi_res_id=$(urlencode "${UAMI_RESOURCE_ID}")"
+	ask "IMDS, an id not assigned" -H "Metadata: true" --connect-timeout 3 "${imds}&client_id=00000000-0000-0000-0000-000000000001"
+	if [ -n "${imds_token}" ]; then
+		ask "IMDS, no id named, again" -H "Metadata: true" --connect-timeout 3 "${imds}"
+		if [ "$(last_token)" = "${imds_token}" ]; then say "-> the same token as the first time"; else say "-> another token than the first time"; fi
+	fi
+fi
 
-if [ -s "${TOKEN_FILE}" ] && [ -n "${EXT_URL-}" ] && [ -n "${CLI_URL-}" ] && [ -n "${SQL_SERVER-}" ]; then
-	section "DuckDB with the extension, attached with the token"
+# A SQL file of your own runs with no token too: its secret asks the platform itself.
+if { [ -s "${TOKEN_FILE}" ] || [ -n "${SQL_URL-}" ]; } && [ -n "${EXT_URL-}" ] && [ -n "${CLI_URL-}" ] && [ -n "${SQL_SERVER-}" ]; then
+	section "DuckDB with the extension, $([ -n "${SQL_URL-}" ] && echo "your SQL file" || echo "attached with the token")"
 	curl -fsS -m 300 -o "${WORK}/mssql.duckdb_extension" "${EXT_URL}" && curl -fsS -m 300 -o "${WORK}/duckdb" "${CLI_URL}" ||
 		say "could not download the extension or the CLI"
 	chmod +x "${WORK}/duckdb" 2>/dev/null
 	if [ -n "${SQL_URL-}" ]; then
-		curl -fsS -m 60 -o "${WORK}/probe.sql" "${SQL_URL}"
+		curl -fsS -m 60 -o "${WORK}/probe.sql" "${SQL_URL}" || say "could not download the SQL file"
 		sed -i.bak "s#{EXTENSION}#${WORK}/mssql.duckdb_extension#g; s#{SQL_SERVER}#${SQL_SERVER}#g; s#{SQL_DATABASE}#${SQL_DATABASE}#g" "${WORK}/probe.sql"
 	else
 		{
@@ -186,6 +207,7 @@ if [ -s "${TOKEN_FILE}" ] && [ -n "${EXT_URL-}" ] && [ -n "${CLI_URL-}" ] && [ -
 		} >"${WORK}/probe.sql"
 	fi
 	chmod 600 "${WORK}/probe.sql"
+	export HOME="${HOME:-${WORK}}" # DuckDB installs an extension under it; run-command may give none
 	"${WORK}/duckdb" -unsigned -no-agent -csv -bail -c ".read ${WORK}/probe.sql" >"${WORK}/sql.out" 2>&1
 	say "duckdb exit $?"
 	sed -E 's/eyJ[A-Za-z0-9._-]{20,}/<token>/g' "${WORK}/sql.out" | tee -a "${REPORT}"
