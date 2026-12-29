@@ -1,12 +1,17 @@
 # Spec 096: Azure AD tokens from a managed identity and from a workload identity
 
-Status: **approved by the owner** on #678 on 2026-12-06 at the thirteenth revision; this is the
-fourteenth, of the same day, which folds in the answers given with the approval: Q12 to Q22, each as
+Status: **approved by the owner** on #678 on 2026-12-06 at the thirteenth revision; the
+fourteenth, of the same day, folded in the answers given with the approval: Q12 to Q22, each as
 proposed, and one rule the owner asked for (§ D0b: a login beside a token with more than a minute left
 takes it at once). The fifteenth revision, of 2026-12-09, answers the design review of the fourteenth
 (roborev job 2876) and opened one question, Q23: ATTACH's collation login under `lazy_validation`.
 The sixteenth, of the same day, records the owner's answers to it and to Q22's narrowing; no question
-is open. Tracked in
+is open. The seventeenth, of 2026-12-22, answers the design review of the sixteenth (roborev job 3147)
+with no design change; the eighteenth, of 2026-12-27, the design review of the seventeenth (job 3360),
+and the nineteenth, of 2026-12-28, the review of the eighteenth on #886, with none either. The
+twentieth, of 2026-12-29, takes in the design changes agreed on #890 and #891 (a bounded wait for a
+running refill, a renewal's outcomes kept with the statement, a refill's token kept only if it expires
+later) and records a limit on the `az` call as an open follow-up (§ D1). Tracked in
 #515 (§ Azure AD authentication,
 next release); the report behind it is #656. Line references into the code were taken at main `adee0c29`
 (the files cited are unchanged at `b8694d7f`); § D7's references into the documents at `c2eb4fc0`. The
@@ -279,8 +284,9 @@ sharing goes.
   callable reads the secret and calls `MakeTokenSources`. A test passes one that returns stub sources,
   and changes what it returns to stand for a replaced secret. This is a constructor argument, not a
   setting: no user can reach it. From PR 5 the callable takes the factory's `mode`: `CatalogToken`, which
-  alone knows whether it is bound, asks for `Choosing` at its first acquisition and `Outright` at every
-  later one. A renewal is always a later one (below), so it is always `Outright`.
+  alone knows whether it is bound, asks for `Choosing` at every acquisition while it is unbound -- a
+  first acquisition that failed leaves it unbound, so the next one chooses again -- and `Outright` once
+  it is bound. A renewal is refused until the catalog is bound (below), so it is always `Outright`.
 - **Its life is the catalog's.** ATTACH creates it, makes the first acquisition through it with a
   `ClientContext` (the interrupt; ATTACH and a renewal, § D0c, are the two moments `interactive` can
   prompt) unless `lazy_validation` defers it (below), and hands it to the
@@ -319,8 +325,14 @@ sharing goes.
     refill's lane -- the token's budget, no interrupt, the binding set when it succeeds. A failure is
     swallowed, as today, and the first query's login acquires again and reports it. What Q11 asked
     for holds: an identity endpoint not ready at boot does not fail the ATTACH. What it costs is
-    stated, not hidden: such an ATTACH waits out the token's budget before it returns, and a wrong
-    client secret is tried once, silently, at ATTACH. The collation query stays where it is: no
+    stated, not hidden: such an ATTACH waits out the token's budget before it returns (a `cli` step has
+    no budget, § D1, and nothing bounds it there), and a wrong client secret is tried once, silently, at
+    ATTACH. And a collation login that fails at ATTACH leaves the catalog without its database's
+    collation, code page and snapshot state until DETACH, as a lazy ATTACH to a server not reachable
+    yet already does today: `QueryDatabaseCollation` has one call site (`mssql_catalog.cpp:456`) and
+    nothing sets them later. CTAS and COPY into a UTF-8 database then take `mssql_utf8_collation`
+    rather than the database's own, `transaction_isolation 'auto'` never picks SNAPSHOT, and an explicit
+    `snapshot` on a database with it OFF is not refused at ATTACH. The collation query stays where it is: no
     change to `Initialize` in this spec. Reading the collation at the catalog's first use under
     `lazy_validation`, after which ATTACH would reach no token source at all, is a separate change,
     outside it. Only with `catalog false` does the first acquisition wait for a query;
@@ -380,15 +392,25 @@ sharing goes.
     failure with its reason. It looks at the held token again at that moment: a renewal (§ D0c) may
     have stored a fresh one meanwhile. A refill that was started beside a token with more than a
     minute left and is still running when that token enters its last minute is the one such a login
-    waits for; no second one starts.
+    waits for; none starts beside it until that wait is over (below).
   - This is sound here, where it was not across catalogs, because the logins are all the same
     request: the same catalog's pool refills, with the same budget, no interrupt, and
     `allow_interactive = false`. ATTACH's own acquisition has no waiters; the pool does not exist
     yet. So eight bulk writers past the margin make one metadata request, not eight, and the 429
     that § D1 retries is not self-inflicted.
-  - A waiter is later by no more than the acquisition it waited for, which the budget bounds for
-    every source but `cli`. A stuck `az` holds its own login today; here it also holds the logins
-    that have no usable token, and no others (§ D1).
+  - **The wait is bounded** (agreed in #890, 2026-12-29). A waiter waits for the running refill for the
+    budget the two share (§ D1) and one second more; then it makes one acquisition of its own, outside
+    the lane, and the running refill stays the lane's. So an `az` that hangs once no longer holds every
+    login that has no usable token. The second is there because the refill's own budget starts once the
+    secret is read: without it the waiters gave up just before a source that never answers, and each
+    asked it again.
+    - That token is checked against the binding like any other. An acquisition that began before the
+      catalog's first token, and ends after it, is checked against the binding set meanwhile.
+    - Any token stored wakes the waiters it serves; they do not wait for the refill to end.
+    - A failure beside a usable token stored meanwhile is logged as a WARNING, and that token is used. A
+      changed secret or principal still fails the login. Neither starts a pause: the pause is the lane's.
+  - **A pool login's token is stored only if it expires later than the held one.** Two acquisitions may
+    now be under way, and the one that ends last is not the newer one.
 - **The process-wide `TokenCache` is removed** with its three other users (§ D7). It was the last state
   shared between catalogs.
 - **What it costs,** all of it, accepted by the owner (Q9):
@@ -439,20 +461,24 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
   - **One statement renews a catalog once.** The function is VOLATILE, so `SELECT
     mssql_azure_renew_token('db') FROM range(10)` calls it ten times, one after another on one thread or
     spread over several. Waiting for a call in flight would not be enough: on one thread the first call
-    has returned before the second starts. So `CatalogToken::Renew(request, statement)` takes the
-    statement's identity -- DuckDB's active query id, so each EXECUTE of a prepared statement is a new
-    one -- and keeps the last renewal's statement and outcome:
-    - a call with the same statement returns that outcome, waiting for it if it is still running, or
-      throws its error;
-    - a call with another statement while one is running is refused by name;
-    - a call with another statement afterwards renews, and its outcome replaces the kept one.
+    has returned before the second starts.
+    So the outcomes are kept with the statement, not with the catalog: a `ClientContextState` of the
+    connection holds one outcome per `CatalogToken` and is cleared when the query ends, so each EXECUTE
+    of a prepared statement renews again.
+    - The statement's first call renews. Its other calls, on any thread, wait for that outcome and return
+      it, or throw its error; the wait looks at the interrupt.
+    - `CatalogToken` keeps only that a renewal is running: a call of another statement meanwhile is
+      refused by name, and one afterwards renews.
+
+    With the last statement's identity kept in `CatalogToken`, two statements that interleaved took each
+    other's outcome or signed in twice (#891's review).
 
     So one statement is one sign-in, never ten prompts and never a refusal of itself.
-  - **A renewal's token always replaces the held one; a refill's does unless it expires earlier.** A
+  - **A renewal's token always replaces the held one; a refill's does only if it expires later.** A
     token from either lane has passed the binding's check. The user asked for the renewal, perhaps
     because the held token was revoked, and Azure AD's lifetimes vary, so a token acquired later can
     expire earlier: a rule that kept the later expiry would discard it and report success. A refill's
-    token that expires before the held one is dropped. That happens when a refill was in flight while
+    token that does not expire later than the held one is dropped. That happens when a refill was in flight while
     a renewal stored its token: the two were acquired at about the same time, neither is known to be
     the newer, and the renewal's is the one the user asked for. (The tenth revision kept the later expiry whenever a token
     was stored, in either order; that made a renewal a possible no-op.)
@@ -465,7 +491,7 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
 - **What it returns,** as a scalar: `STRUCT(step VARCHAR, oid VARCHAR, tenant VARCHAR, expires_at
   TIMESTAMP WITH TIME ZONE)`, never the token or any part of it. `expires_at` is the expiry of the token
   the catalog holds when the call returns, which is what its next logins use: the renewal's own, or a
-  refill's that was stored after it and expires no earlier. `step`
+  refill's that was stored after it and expires later. `step`
   is the bound step's name (§ D6). For a token that is not a JWT, `oid` and `tenant`
   are NULL. It is not `mssql_azure_auth_test`'s form, which
   returns a string with the token's first ten characters and stays as it is.
@@ -514,7 +540,9 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
     Not taken: the request with verification off, which is what some SDKs are believed to do (M10).
     The owner took the pin, with the chain and host-name checks off (Q17): verification off would
     send the header to whatever answers at that address.
-- **The caller gives a budget; the loop keeps the clock.** `AcquireRequest::budget` is a duration. The
+- **The caller gives a budget; the loop keeps the clock.** The deadline does not bound the whole
+  request; what it leaves out is listed at `HttpPost`'s declaration (`azure_http.hpp`).
+  `AcquireRequest::budget` is a duration. The
   loop sets a deadline of now plus the budget when it starts, hands every source that same deadline in
   its `SourceCall`, and each source gives every HTTP call what is left of it. A source that finds none
   left answers `Failed`, naming itself and the timeout. So a chain of N steps takes one budget, not N.
@@ -552,6 +580,11 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
     take seconds (M9). A token it returns late is a good token: discarding it would fail a `CHAIN 'cli'`
     ATTACH that works today under a lowered timeout, and would end `CHAIN 'cli;interactive'` before the
     sign-in. So `cli` behaves as it does today. Killing a running `az` is out of scope.
+
+    **Open: a limit on the `az` call itself.** With an `az` that hangs for good, each login past its wait
+    (§ D0b) starts another and hangs on it: one stuck process for each connection the pool opens. Killing
+    the process after a generous limit, and failing the step with a message that says so, would end both
+    the hang and the pile-up. A follow-up, not part of PR 1b (#890).
 - **Plain HTTP goes to one fixed place per endpoint (derived).** Not to any loopback or link-local host:
   off Azure a link-local address can be a neighbour on the same segment, and the request carries
   `X-IDENTITY-HEADER` or the Arc key.
@@ -973,8 +1006,9 @@ relies on each.
     change and the source is not called;
   - (PR 5) the bound step removed from a list of several: the refresh fails naming the change;
   - (PR 1b) ATTACH's token not a JWT: no check, the refresh succeeds;
-  - (PR 5) the callable is asked for `Choosing` once, at the first acquisition, and for `Outright` at
-    every bound one, a renewal among them;
+  - (PR 5) the callable is asked for `Choosing` at every acquisition of an unbound catalog -- a first
+    acquisition that fails and a second on the still-unbound catalog are both `Choosing` -- and for
+    `Outright` at every bound one, a renewal among them;
   - (PR 2) a token that arrives inside the margin is handed out until a minute before its expiry, and its
     source is asked no more than once in 30 s, also when it hands back the same token every time.
 - **`Get`'s table** (`CatalogToken` alone): each row.
@@ -1003,10 +1037,24 @@ relies on each.
   - a chain whose string holds `interactive`, first or after another step: ATTACH's token step
     reaches the source once, as without the option. The predicate is given the secret's chain
     string (`'cli;interactive'`, whose list before PR 5 is `cli` alone), not a list of stubs;
-  - (a real ATTACH, with a stub source through the callable; Q23) a lazy ATTACH with the catalog
-    enabled reaches the source once, through the collation login: with a source that fails the
-    ATTACH succeeds and the first query reports the reason; with a source that sleeps the ATTACH
-    returns within the token's budget; with `catalog false` the ATTACH reaches no source;
+  - (Q23, a SQL test with no stub, in `test/sql/azure/`) a `PROVIDER access_token` secret holding an
+    expired JWT, attached with `lazy_validation true`: the ATTACH succeeds, its collation login
+    failing in silence, and the first query fails naming the token's expiry. With `catalog false` the
+    ATTACH makes no login and reaches no source, and the first query (a raw `mssql_scan`) fails naming
+    the token's expiry. The secret is the azure extension's (`require azure`), which only the
+    `azure-test` job installs, and the MSSQL-side `ACCESS_TOKEN` cannot stand in: its expiry is
+    refused at ATTACH under `lazy_validation` too. So the file runs in that lane, not on a pull
+    request, and that lane is manual: `ci.yml`'s `azure-test` runs only on a `workflow_dispatch` with
+    `run_build` and `run_azure_tests` checked, never on a pull request or a push to main, so this ATTACH
+    has no SQL test that runs unasked. The file is `# group: [azure]`, which the lane selects
+    (`unittest "[azure],[fabric]"`), and it has no `require-env`: the expiry is told from the token's
+    own `exp` before anything is dialled, so it ATTACHes to a placeholder host and runs in the lane
+    whether or not the lane's environment names an Azure SQL endpoint. On every pull request the order
+    it shows is the `CatalogToken` case above (a first login
+    whose acquisition fails reports its reason and the next one tries again); the ATTACH swallowing
+    the collation login's failure is today's `Initialize`, unchanged. The callable is a constructor
+    argument no SQL reaches, so the source count and the budget of a source that sleeps are not
+    asserted through a real ATTACH: the `CatalogToken` cases above pin them;
   - a renewal before any login is refused by name and does not reach the source; the first login
     after it acquires and sets the binding, and a renewal after that succeeds (Q16).
 - **Two catalogs on one secret,** in place of `test_token_cache_isolation`:
@@ -1028,7 +1076,7 @@ relies on each.
     without waiting, and with none leads its own acquisition and is not held up; eight refills beside a
     renewal that fails reach the source once between them; a renewal beside a refill in flight does not
     take the refill's result; both returning a token, the renewal's is held unless the refill's came
-    after it and expires no earlier; a second renewal while one runs is refused by name;
+    after it and expires later; a second renewal while one runs is refused by name;
   - (SQL, no server) a `context` that is not attached, and one that is not a TYPE mssql catalog, each
     throw by name; under `enable_external_access = false` the function is refused;
   - (SQL, the integration lane's server) a catalog on SQL authentication throws by name;
@@ -1038,8 +1086,8 @@ relies on each.
   - (`CatalogToken` alone) ten calls of one statement reach the source once and all return its result,
     one after another on one thread and spread over several; a call of another statement meanwhile is
     refused by name; a call of another statement afterwards renews;
-  - (`CatalogToken` alone) a refill's token that expires before the held one is dropped, and one that
-    expires at the same moment or later replaces it;
+  - (`CatalogToken` alone) a refill's token that does not expire later than the held one is dropped,
+    and one that expires later replaces it;
   - (`CatalogToken` alone) a `PROVIDER access_token` secret replaced with a new token of the same
     principal is picked up by a renewal; one of another principal is refused;
   - a token's bytes are zeroed when it is let go: the token is held in a small owned buffer type whose
@@ -1127,7 +1175,8 @@ component, a lifetime or the acquisition flow (PR 1b, PR 5).
   Q10). It also moves the first acquisition of a `lazy_validation` ATTACH to the first login, for every
   secret that cannot prompt (§ D0b, Q11, Q13): a wrong client secret is then reported by the first
   query. With the catalog enabled the collation login at ATTACH has tried it once before that,
-  silently (Q23). And a login beside a token with more than a minute left no longer waits for a refill in
+  silently (Q23), and when that login fails the catalog keeps no collation, code page or snapshot
+  state until DETACH, as a lazy ATTACH to an unreachable server does today (§ D0b). And a login beside a token with more than a minute left no longer waits for a refill in
   flight (§ D0b).
 - **PR 1c** adds a function and rewords one error message. It is apart from PR 1b so that PR 1b's
   argument stays whole (its waiters are all the same request) and the function's contract is reviewed on
@@ -1238,8 +1287,10 @@ Each answer is recorded here and built into the section named.
   through the pool whatever the validation setting says, and drops a login that fails
   (`mssql_catalog.cpp:456, 510-518`), so its collation login is the first pool login and makes the
   first acquisition. **The query stays at ATTACH:** no change to `Initialize` in spec 096. An
-  endpoint not ready at boot does not fail the ATTACH; the ATTACH waits out the token's budget, and
-  a wrong client secret is tried once in silence before the first query reports it. Q16's refusal is
+  endpoint not ready at boot does not fail the ATTACH; the ATTACH waits out the token's budget (a
+  `cli` step, which has none, is not bounded there), a wrong client secret is tried once in silence
+  before the first query reports it, and a collation login that fails leaves the catalog without its
+  collation, code page and snapshot state until DETACH (§ D0b). Q16's refusal is
   met only after such a failure, or under `catalog false`. Reading the collation at the catalog's
   first use is a separate change, outside this spec (§ D0b).
 
@@ -1249,7 +1300,45 @@ None.
 
 ## Revisions
 
-**Sixteenth (this one).** The owner's answers of 2026-12-09 on #678 to what the fifteenth asked.
+**Twentieth (this one).** VGSML's texts for #890 and #891 (#886, 2026-12-29), describing the code as
+pushed there (f99adc0b, a14f14bc).
+- **A login's wait for a running refill is bounded:** the shared budget and one second, then one
+  acquisition of its own outside the lane; a pool login's token is stored only if it expires later
+  (§ D0b);
+- **one statement's renewal outcomes are kept with the statement,** in a `ClientContextState` cleared
+  when the query ends, not as the last statement's identity in `CatalogToken` (§ D0c, § Tests);
+- **a refill's token replaces the held one only if it expires later;** an equal expiry keeps the held
+  one (§ D0c, § Tests);
+- § D1 points at what the deadline leaves out (`azure_http.hpp`) and records a limit on the `az` call as
+  an open follow-up.
+
+**Nineteenth.** From the review of the eighteenth revision on #886 (one medium, one low).
+No design change.
+- **The `azure-test` lane is manual,** run by a `workflow_dispatch` alone: § Tests says so, and that
+  Q23's ATTACH therefore has no SQL test that runs unasked, only the `CatalogToken` case on pull
+  requests;
+- Q23's file is `# group: [azure]`, the group the lane selects, with no `require-env`: it attaches to a
+  placeholder host, the expiry being told before dialling (§ Tests).
+
+**Eighteenth.** From the design review of the seventeenth revision (roborev job 3360: one
+medium, two low). No design change.
+- **Q23's SQL test runs in the `azure-test` lane:** its secret needs the azure extension, which no
+  pull-request lane installs; on pull requests the same order is the `CatalogToken` case (§ Tests);
+- the `catalog false` case is stated on its own: no login at ATTACH, the first query fails (§ Tests);
+- `QueryDatabaseCollation`'s call site is cited at `adee0c29`, as the other references are (§ D0b).
+
+**Seventeenth.** From the design review of the sixteenth revision (roborev job 3147:
+one medium, three low). No design change.
+- **What Q23's decision costs, stated in full:** a collation login that fails at ATTACH leaves the
+  catalog without its collation, code page and snapshot state until DETACH, and a `cli` step is not
+  bounded there (§ D0b, PR 1b, § Questions);
+- **`mode` follows the binding,** not the count: `Choosing` while unbound, a failed first acquisition
+  included (§ D0b, § Tests);
+- **Q23's test is a SQL one** with an expired `access_token`; its source count and budget are left to
+  the `CatalogToken` cases (§ Tests);
+- the status paragraph names one current revision.
+
+**Sixteenth.** The owner's answers of 2026-12-09 on #678 to what the fifteenth asked.
 No design change; the text states both as decided and § Questions has none open.
 - **Q23:** the collation query stays at ATTACH, with no change to `Initialize` in this spec; reading
   it at the catalog's first use is a separate change, outside it (§ D0b, § Questions);
