@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <map>
 #include <string>
 
@@ -26,13 +27,29 @@ struct HttpResponse {
 	}
 };
 
+//! Spec 096 § D1: a request is given a deadline, not a timeout; none left and it
+//! is not sent. The wait for the answer ends at the deadline, however slowly
+//! the answer comes, and `error` then says "timed out". What can outlast it:
+//! - the dial and the TLS handshake, each given what was left when the request
+//!   was made, and both made once more when the peer closes the new connection;
+//! - a peer that trickles its handshake or the inside of one TLS record;
+//! - the DNS lookup, and on Windows the system's check of the certificate, which
+//!   may ask the network whether it was revoked.
+//! The device code's calls, which the token's budget does not bound, pass
+//! now + HTTP_FIXED_TIMEOUT_SECONDS: 30 s a call.
+//!
+//! `host` is a name, or name:port (the tests' servers); 443 without one. Not an IPv6
+//! literal: its last group would be taken for a port.
+constexpr int HTTP_FIXED_TIMEOUT_SECONDS = 30;
+std::chrono::steady_clock::time_point HttpFixedDeadline();
+
 //! POST with form-encoded parameters (auto URL-encodes values)
 HttpResponse HttpPost(const std::string &host, const std::string &path,
-					  const std::map<std::string, std::string> &params, int timeout_seconds = 30);
+					  const std::map<std::string, std::string> &params, std::chrono::steady_clock::time_point deadline);
 
 //! POST with raw body string
 HttpResponse HttpPost(const std::string &host, const std::string &path, const std::string &body,
-					  const std::string &content_type, int timeout_seconds = 30);
+					  const std::string &content_type, std::chrono::steady_clock::time_point deadline);
 
 //! URL-encode a single string value
 std::string UrlEncode(const std::string &value);

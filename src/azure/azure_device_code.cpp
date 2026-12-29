@@ -90,7 +90,7 @@ DeviceCodeResponse RequestDeviceCode(const std::string &tenant_id, const std::st
 	params["client_id"] = effective_client;
 	params["scope"] = AZURE_SQL_SCOPE;
 
-	auto response = HttpPost(AZURE_AD_BASE_URL, path, params);
+	auto response = HttpPost(AZURE_AD_BASE_URL, path, params, HttpFixedDeadline());
 
 	if (!response.error.empty()) {
 		throw InvalidInputException("HTTP request failed: %s", response.error);
@@ -134,7 +134,7 @@ DeviceCodeResponse RequestDeviceCode(const std::string &tenant_id, const std::st
 //===----------------------------------------------------------------------===//
 
 TokenResult PollForToken(const std::string &tenant_id, const std::string &client_id, const std::string &device_code,
-						 int interval, int timeout) {
+						 int interval, int timeout, const std::function<bool()> &interrupted) {
 	std::string effective_tenant = tenant_id.empty() ? AZURE_DEFAULT_TENANT : tenant_id;
 	std::string effective_client = client_id.empty() ? AZURE_INTERACTIVE_CLIENT_ID : client_id;
 
@@ -154,8 +154,11 @@ TokenResult PollForToken(const std::string &tenant_id, const std::string &client
 		if (elapsed >= timeout_duration) {
 			return TokenResult::Failure("Error: Device code expired. Please try again.");
 		}
+		if (interrupted && interrupted()) {
+			return TokenResult::Failure("Device code sign-in interrupted");
+		}
 
-		auto response = HttpPost(AZURE_AD_BASE_URL, path, params);
+		auto response = HttpPost(AZURE_AD_BASE_URL, path, params, HttpFixedDeadline());
 
 		if (!response.error.empty()) {
 			// Network error - retry with backoff
@@ -215,7 +218,7 @@ void DisplayDeviceCodeMessage(const DeviceCodeResponse &response) {
 // AcquireInteractiveToken
 //===----------------------------------------------------------------------===//
 
-TokenResult AcquireInteractiveToken(const AzureSecretInfo &info) {
+TokenResult AcquireInteractiveToken(const AzureSecretInfo &info, const std::function<bool()> &interrupted) {
 	// Note: Exceptions propagate to AcquireToken() for proper error message extraction
 
 	// Request device code
@@ -226,7 +229,7 @@ TokenResult AcquireInteractiveToken(const AzureSecretInfo &info) {
 
 	// Poll for token
 	return PollForToken(info.tenant_id, info.client_id, device_code_response.device_code, device_code_response.interval,
-						device_code_response.expires_in);
+						device_code_response.expires_in, interrupted);
 }
 
 }  // namespace azure

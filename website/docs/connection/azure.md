@@ -402,6 +402,12 @@ extension handles both (issue #302):
   secret is read again and a new token minted. `service_principal`, `cli` and
   `env` refresh silently.
 
+How long a token request may take is `mssql_connection_timeout` (at ATTACH
+`mssql_attach_validation_timeout`, when set), and at least 10 seconds, so a
+timeout lowered for SQL Server does not starve Azure AD. Two are not bounded by
+it: `cli`, which waits for `az`, and `interactive`, which waits for the person
+signing in (Ctrl-C ends that wait at its next check, within seconds as a rule).
+
 Two kinds of secret cannot refresh, and they say so **by name** rather than
 timing out — Azure SQL does not answer an expired token with an error, it
 drops the connection, so the client has to diagnose expiry itself:

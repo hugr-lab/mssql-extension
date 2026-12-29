@@ -16,21 +16,87 @@
 #include "azure/azure_http.hpp"
 #include "tds/tls/tls_ca_bundle.hpp"
 
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+
 namespace duckdb {
 namespace mssql {
 namespace azure {
 
 namespace httplib = duckdb_httplib_openssl;
 
-// The client's timeouts and, on Linux, the distribution's CA bundle: httplib's system certificates there are OpenSSL's
+std::chrono::steady_clock::time_point HttpFixedDeadline() {
+	return std::chrono::steady_clock::now() + std::chrono::seconds(HTTP_FIXED_TIMEOUT_SECONDS);
+}
+
+// What is left of the deadline, or false when none is: the request is then not sent.
+static bool Remaining(std::chrono::steady_clock::time_point deadline, std::chrono::microseconds &left) {
+	left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now());
+	return left.count() > 0;
+}
+
+static HttpResponse DeadlinePassed() {
+	HttpResponse response;
+	response.status = 0;
+	response.error = "the deadline passed before the request was sent";
+	return response;
+}
+
+// Far above any answer of Azure AD's: a token is a few KB.
+static constexpr size_t MAX_ANSWER_BYTES = 1024 * 1024;
+
+// A request httplib gave up on. Its own reason does not tell a timeout from a lost connection.
+static HttpResponse NoAnswer(httplib::Error error, std::chrono::steady_clock::time_point deadline) {
+	HttpResponse response;
+	response.status = 0;
+	response.error = httplib::to_string(error);
+	// httplib waits in whole milliseconds, rounded down: its wait can end just before the deadline
+	if (std::chrono::steady_clock::now() + std::chrono::milliseconds(10) >= deadline) {
+		response.error = "timed out (" + response.error + ")";
+	}
+	return response;
+}
+
+// "host" or "host:port"; 443 when no port is named.
+static int SplitPort(std::string &host) {
+	const auto colon = host.rfind(':');
+	if (colon == std::string::npos) {
+		return 443;
+	}
+	const int port = std::atoi(host.c_str() + colon + 1);
+	host.resize(colon);
+	return port;
+}
+
+// The client's clock. The three timeouts bound one wait each, so the request as a whole needs two things more:
+// - the maximum counts from the request's start, the dial and the TLS handshake included, and cuts the wait for more
+//   of the answer: a server that sends a little at a time no longer restarts the clock. It does not cut an answer
+//   whose bytes are always there already, so the answer's size is bounded too;
+// - a quiet shutdown: httplib's SSL_shutdown waits for the peer's close_notify, a whole read timeout again after a
+//   server that never answered. The client serves one request, so nothing is lost by not waiting.
+// What the deadline does not bound is listed at HttpPost's declaration.
+static void SetDeadline(httplib::SSLClient &client, std::chrono::microseconds left) {
+	const time_t sec = static_cast<time_t>(left.count() / 1000000);
+	const time_t usec = static_cast<time_t>(left.count() % 1000000);
+	client.set_connection_timeout(sec, usec);
+	client.set_read_timeout(sec, usec);
+	client.set_write_timeout(sec, usec);
+	// 0 is "no maximum" to httplib
+	client.set_max_timeout(static_cast<time_t>(std::max<int64_t>(1, left.count() / 1000)));
+	client.set_payload_max_length(MAX_ANSWER_BYTES);
+	if (auto *ctx = static_cast<SSL_CTX *>(client.tls_context())) {
+		SSL_CTX_set_quiet_shutdown(ctx, 1);
+	}
+}
+
+// The client's clock and, on Linux, the distribution's CA bundle: httplib's system certificates there are OpenSSL's
 // default paths alone, which a distribution keeping neither /etc/ssl/cert.pem nor hashed links (Azure Linux, the RHEL
 // family) leaves empty (spec 096's lab). The bundle is added to them (enable_system_ca: else a CA file replaces them),
 // so the token requests trust what the TDS tunnel trusts; SSL_CERT_FILE / SSL_CERT_DIR, when set, are httplib's to
 // honour as before.
-static void Configure(httplib::SSLClient &client, int timeout_seconds) {
-	client.set_connection_timeout(timeout_seconds);
-	client.set_read_timeout(timeout_seconds);
-	client.set_write_timeout(timeout_seconds);
+static void Configure(httplib::SSLClient &client, std::chrono::microseconds left) {
+	SetDeadline(client, left);
 	const std::string bundle = duckdb::tds::tls::SystemCaBundle();
 	if (!bundle.empty()) {
 		client.set_ca_cert_path(bundle);
@@ -39,9 +105,16 @@ static void Configure(httplib::SSLClient &client, int timeout_seconds) {
 }
 
 HttpResponse HttpPost(const std::string &host, const std::string &path,
-					  const std::map<std::string, std::string> &params, int timeout_seconds) {
-	httplib::SSLClient client(host);
-	Configure(client, timeout_seconds);
+					  const std::map<std::string, std::string> &params,
+					  std::chrono::steady_clock::time_point deadline) {
+	std::chrono::microseconds left;
+	if (!Remaining(deadline, left)) {
+		return DeadlinePassed();
+	}
+	std::string name = host;
+	const int port = SplitPort(name);
+	httplib::SSLClient client(name, port);
+	Configure(client, left);
 
 	// Convert std::map to httplib::Params (multimap)
 	httplib::Params http_params;
@@ -51,32 +124,34 @@ HttpResponse HttpPost(const std::string &host, const std::string &path,
 
 	auto res = client.Post(path, http_params);
 
-	HttpResponse response;
 	if (!res) {
-		response.status = 0;
-		response.error = httplib::to_string(res.error());
-		return response;
+		return NoAnswer(res.error(), deadline);
 	}
 
+	HttpResponse response;
 	response.status = res->status;
 	response.body = res->body;
 	return response;
 }
 
 HttpResponse HttpPost(const std::string &host, const std::string &path, const std::string &body,
-					  const std::string &content_type, int timeout_seconds) {
-	httplib::SSLClient client(host);
-	Configure(client, timeout_seconds);
+					  const std::string &content_type, std::chrono::steady_clock::time_point deadline) {
+	std::chrono::microseconds left;
+	if (!Remaining(deadline, left)) {
+		return DeadlinePassed();
+	}
+	std::string name = host;
+	const int port = SplitPort(name);
+	httplib::SSLClient client(name, port);
+	Configure(client, left);
 
 	auto res = client.Post(path, body, content_type);
 
-	HttpResponse response;
 	if (!res) {
-		response.status = 0;
-		response.error = httplib::to_string(res.error());
-		return response;
+		return NoAnswer(res.error(), deadline);
 	}
 
+	HttpResponse response;
 	response.status = res->status;
 	response.body = res->body;
 	return response;

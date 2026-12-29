@@ -102,13 +102,29 @@ static std::string ExtractErrorMessage(const std::exception &e) {
 // AcquireToken - Main entry point
 //===----------------------------------------------------------------------===//
 
-TokenResult AcquireToken(ClientContext &context, const std::string &secret_name,
-						 const std::string &tenant_id_override) {
-	return AcquireToken(*context.db, secret_name, tenant_id_override, /*allow_interactive=*/true);
+static TokenResult AcquireTokenFor(DatabaseInstance &db_instance, const std::string &secret_name,
+								   const std::string &tenant_id_override, const AcquireRequest &request);
+
+TokenResult AcquireToken(ClientContext &context, const std::string &secret_name, const std::string &tenant_id_override,
+						 std::chrono::milliseconds budget) {
+	AcquireRequest request;
+	request.budget = budget;
+	request.interrupted = [&context]() { return context.IsInterrupted(); };
+	request.allow_interactive = true;
+	return AcquireTokenFor(*context.db, secret_name, tenant_id_override, request);
 }
 
 TokenResult AcquireToken(DatabaseInstance &db_instance, const std::string &secret_name,
-						 const std::string &tenant_id_override, bool allow_interactive) {
+						 const std::string &tenant_id_override, bool allow_interactive,
+						 std::chrono::milliseconds budget) {
+	AcquireRequest request;
+	request.budget = budget;
+	request.allow_interactive = allow_interactive;
+	return AcquireTokenFor(db_instance, secret_name, tenant_id_override, request);
+}
+
+static TokenResult AcquireTokenFor(DatabaseInstance &db_instance, const std::string &secret_name,
+								   const std::string &tenant_id_override, const AcquireRequest &request) {
 	// Spec 047 FR-012: cache lookups are namespaced by DatabaseInstance address
 	// so two DuckDB instances sharing a secret name cannot alias each other's tokens.
 
@@ -135,7 +151,7 @@ TokenResult AcquireToken(DatabaseInstance &db_instance, const std::string &secre
 
 		// Spec 096 § D0: the secret's list of sources, run in order. The list
 		// holds the one source today's dispatch would pick (PR 0).
-		TokenRun run = RunTokenSources(MakeTokenSources(info), allow_interactive);
+		TokenRun run = RunTokenSources(MakeTokenSources(info), request);
 		if (run.outcome.kind != TokenOutcomeKind::Token) {
 			return TokenResult::Failure(run.outcome.reason);
 		}
