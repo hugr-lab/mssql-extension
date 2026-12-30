@@ -485,17 +485,6 @@ void RegisterMSSQLSettings(DBConfig &config) {
 	config.AddExtensionOption("mssql_insert_max_sql_bytes", "Maximum SQL statement size in bytes", LogicalType::BIGINT,
 							  Value::BIGINT(MSSQL_DEFAULT_INSERT_MAX_SQL_BYTES), ValidatePositive, SetScope::GLOBAL);
 
-	// mssql_insert_use_returning_output - DEPRECATED (review of #471): read by
-	// nothing -- an INSERT ... RETURNING always uses OUTPUT, and the
-	// MSSQLInsertConfig field it filled was consulted by no code and is gone.
-	// Hidden from duckdb_settings() unless asked with deprecated := true; kept
-	// registered for one release so a SET of it in a .duckdbrc does not throw,
-	// as mssql_dml_use_prepared; removed in the release after.
-	config.AddExtensionOption("mssql_insert_use_returning_output",
-							  "Deprecated, has no effect; removed in the next release", LogicalType::BOOLEAN,
-							  Value::BOOLEAN(MSSQL_DEFAULT_INSERT_USE_RETURNING_OUTPUT), nullptr, SetScope::GLOBAL,
-							  false, true);
-
 	// mssql_insert_use_bcp - INSERT loads through INSERT BULK (spec 062 W1);
 	// the escape hatch mssql_ctas_use_bcp is for CTAS. RETURNING and an
 	// explicit identity column stay on the statement path whatever this says.
@@ -546,16 +535,6 @@ void RegisterMSSQLSettings(DBConfig &config) {
 	config.AddExtensionOption(
 		"mssql_dml_max_parameters", "Maximum parameters per UPDATE/DELETE statement (SQL Server limit ~2100)",
 		LogicalType::BIGINT, Value::BIGINT(MSSQL_DEFAULT_DML_MAX_PARAMETERS), ValidatePositive, SetScope::GLOBAL);
-
-	// mssql_dml_use_prepared - DEPRECATED (spec 080): read by nothing (the
-	// DMLConfig field it filled was used by nothing and is gone). Hidden from
-	// duckdb_settings() unless asked with deprecated := true. Kept
-	// registered for one release so `SET mssql_dml_use_prepared = …` in a
-	// .duckdbrc does not throw and abort the rest of the file; removed in the
-	// release after.
-	config.AddExtensionOption("mssql_dml_use_prepared", "Deprecated, has no effect; removed in the next release",
-							  LogicalType::BOOLEAN, Value::BOOLEAN(MSSQL_DEFAULT_DML_USE_PREPARED), nullptr,
-							  SetScope::GLOBAL, false, true);
 
 	//===----------------------------------------------------------------------===//
 	// CTAS (CREATE TABLE AS SELECT) Settings
