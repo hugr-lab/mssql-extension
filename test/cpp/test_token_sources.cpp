@@ -576,12 +576,21 @@ static void test_federated_request() {
 	ASSERT_EQ(request.params["client_assertion"], std::string("token"));
 
 	const std::string host = "AZURE_AUTHORITY_HOST";
-	ASSERT_EQ(build({{host, "https://login.microsoftonline.us/"}}, request), std::string());
-	ASSERT_EQ(request.host, std::string("login.microsoftonline.us"));
-	ASSERT_EQ(build({{host, "https://a.example:8443"}}, request), std::string());
-	ASSERT_EQ(request.host, std::string("a.example:8443"));
-	ASSERT_EQ(build({{host, "https://a.example:443/"}}, request), std::string());
-	ASSERT_EQ(request.host, std::string("a.example"));
+	for (const char *good : {"https://login.microsoftonline.com/", "https://login.microsoftonline.com",
+							 "https://login.microsoftonline.com:443/"}) {
+		ASSERT_EQ(build({{host, good}}, request), std::string());
+		ASSERT_EQ(request.host, std::string("login.microsoftonline.com"));
+	}
+	ASSERT_EQ(build({{host, "https://127.0.0.1:8443"}}, request), std::string());
+	ASSERT_EQ(request.host, std::string("127.0.0.1:8443"));
+	// the token goes to Azure AD alone, before the file is read
+	for (const char *other :
+		 {"https://login.microsoftonline.us/", "https://a.example", "https://login.microsoftonline.com.a.example/",
+		  "https://login.microsoftonline.com:8443/", "https://127.0.0.1.a.example:8443/"}) {
+		request.params.clear();
+		ASSERT_TRUE(Contains(build({{host, other}}, request), "only login.microsoftonline.com"));
+		ASSERT_TRUE(request.params.empty());
+	}
 	for (const char *bad :
 		 {"http://a.example/", "a.example", "https://a.example/x", "https://a.example/?q", "https://u@a.example/",
 		  "https://a.example:0/", "https://[::1]/", "https:///", "https://a.example//"}) {
@@ -600,7 +609,7 @@ static void test_federated_request() {
 	std::ofstream(path) << " \n";
 	ASSERT_TRUE(Contains(build({}, request), "is empty"));
 	std::remove(path.c_str());
-	ASSERT_TRUE(Contains(build({}, request), "cannot be opened"));
+	ASSERT_TRUE(Contains(build({}, request), "cannot be opened: "));
 #ifndef _WIN32
 	ASSERT_TRUE(Contains(build({{"AZURE_FEDERATED_TOKEN_FILE", "/tmp"}}, request), "is not a file"));
 #endif

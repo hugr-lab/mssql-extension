@@ -359,13 +359,15 @@ client id. The platform then sets `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID
 
 **In a longer chain.** `CHAIN 'env'` makes the same exchange when `AZURE_CLIENT_SECRET` is not set, so a secret with no
 `CHAIN` signs in as the pod too. The Azure SDKs' own environment credential does not do that. With a client secret set,
-`env` uses the secret.
+`env` uses the secret, and takes the tenant from `AZURE_TENANT_ID` alone. With no `CHAIN` the exchange is made by `env`, the
+first step, so that is the step `mssql_azure_renew_token` reports in a pod.
 
 **Azure setup:** give the identity a user in the database, by the identity's name, as for a
 [managed identity](#7-managed-identity-azure-vm-app-service-functions-container-apps).
 
 **Not supported:** AKS identity bindings (`AZURE_KUBERNETES_TOKEN_PROXY` is set in the pod), and databases outside the
-public Azure cloud: the token is always asked for `https://database.windows.net/`.
+public Azure cloud: the token is always asked for `https://database.windows.net/`, and an `AZURE_AUTHORITY_HOST` other than
+`https://login.microsoftonline.com/` is refused, so that the pod's token goes nowhere else.
 
 ---
 
@@ -461,6 +463,7 @@ ATTACH '' AS mydb (TYPE mssql, SECRET mssql_token);
 | `Managed identity: IDENTITY_ENDPOINT is on '...', which the setting mssql_azure_identity_hosts does not allow` | The platform's identity endpoint has another host than those allowed | If the host is the platform's, add it: `SET GLOBAL mssql_azure_identity_hosts = 'localhost, 169.254.0.0/16, <address>'` |
 | `Managed identity (...): HTTP 400: Multiple user assigned identities exist...` | Several identities, none named | Name one: `CLIENT_ID`, `OBJECT_ID` or `RESOURCE_ID` |
 | `Workload identity: Azure AD error: AADSTS70025...` | The identity has no federated credential, or `AZURE_CLIENT_ID` names no identity | Add a federated credential for the pod's service account to the identity, or correct the client id in the service account's annotation |
+| `Workload identity: AZURE_AUTHORITY_HOST names '...'` | The pod is set up for another Azure cloud, or something replaced the variable | Only the public Azure cloud is supported |
 | `Workload identity: ... identity bindings...` | The cluster uses AKS identity bindings | Not supported: use a workload identity without them |
 | `Connection reset by peer` | Token too large (older versions) | Update to v0.1.11+ |
 | `Invalid access token format` | Malformed JWT | Verify token format |

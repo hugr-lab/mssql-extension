@@ -27,7 +27,7 @@ bool HasFederatedToken(const Environment &environment);
 
 //! The exchange's request: a POST of `params` to https://<host><path>.
 struct FederatedTokenRequest {
-	std::string host;  //! AZURE_AUTHORITY_HOST's, with its port when it names one; else Azure AD's
+	std::string host;  //! login.microsoftonline.com, the one AZURE_AUTHORITY_HOST may name; the tests' 127.0.0.1:port
 	std::string path;
 	std::map<std::string, std::string> params;
 };

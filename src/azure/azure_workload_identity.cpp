@@ -8,7 +8,9 @@
 #include "azure/azure_token.hpp"
 #include "azure/azure_url.hpp"
 
+#include <cerrno>
 #include <fstream>
+#include <system_error>
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -37,9 +39,11 @@ static bool ReadTokenFile(const std::string &path, std::string &token, std::stri
 		return false;
 	}
 #endif
+	errno = 0;
 	std::ifstream file(path, std::ios::binary);
 	if (!file) {
-		error = whose + "cannot be opened";
+		const int reason = errno;
+		error = whose + "cannot be opened" + (reason ? ": " + std::generic_category().message(reason) : "");
 		return false;
 	}
 	token.resize(FEDERATED_TOKEN_MAX_BYTES + 1);
@@ -100,6 +104,13 @@ bool BuildFederatedTokenRequest(const Environment &environment, const std::strin
 		error =
 			"AZURE_AUTHORITY_HOST is not usable: it must be https:// with a host and a port at most, as "
 			"https://login.microsoftonline.com/";
+		return false;
+	}
+	// The pod's token goes to no one else, who could sign in with it; and a sovereign cloud's authority gives no token
+	// for AZURE_SQL_SCOPE, the public cloud's. 127.0.0.1 is the tests' server.
+	if (request.host != AZURE_AD_BASE_URL && request.host.compare(0, 10, "127.0.0.1:") != 0) {
+		error = "AZURE_AUTHORITY_HOST names '" + ForMessage(request.host) + "'; only " + AZURE_AD_BASE_URL +
+				", the public Azure cloud's, is supported";
 		return false;
 	}
 	request.path = "/" + tenant + "/oauth2/v2.0/token";

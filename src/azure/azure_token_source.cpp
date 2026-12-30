@@ -154,7 +154,12 @@ static TokenOutcome RequestFederatedToken(const Environment &environment, const 
 	if (outcome.kind == TokenOutcomeKind::Token) {
 		return outcome;
 	}
-	if (outcome.reason.find(request.params["client_assertion"]) != std::string::npos) {
+	// The signature alone, too: an answer may repeat the token's end.
+	const std::string &assertion = request.params["client_assertion"];
+	const size_t dot = assertion.rfind('.');
+	const std::string signature = dot == std::string::npos ? assertion : assertion.substr(dot + 1);
+	if (outcome.reason.find(assertion) != std::string::npos ||
+		(signature.size() >= 16 && outcome.reason.find(signature) != std::string::npos)) {
 		return TokenOutcome::Failed("Workload identity: refused (not shown: the answer holds the federated token)");
 	}
 	const std::string hint = FederatedRefusalHint(environment, outcome.reason);

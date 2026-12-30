@@ -131,10 +131,9 @@ Out of scope:
   at hand to measure. Its variables are the ones an Azure ML compute sets, so it meets § D2's rule 5a
   (the owner's answer to Q14).
 - A certificate credential for a service principal.
-- Sovereign clouds beyond honouring `AZURE_AUTHORITY_HOST` in R4 (§ D5). The scope stays
-  `https://database.windows.net//.default` (`azure_token.hpp:39`), so a pod whose authority is a
-  sovereign cloud's is handed a token for the public cloud's resource, which that cloud's Azure SQL
-  does not take. `AZURE.md` says so; it is today's state for a service principal there too.
+- Sovereign clouds. The scope stays `https://database.windows.net//.default` (`azure_token.hpp:39`),
+  which no sovereign authority gives a usable token for, so such an `AZURE_AUTHORITY_HOST` is refused by
+  name (§ D5). `AZURE.md` says so.
 - Using the azure extension's own token acquisition. duckdb-azure answered on #656 that the handling is not
   shared; this spec keeps the extension's own.
 - A timeout that kills a running `az` (§ D1 says what the `cli` step gets).
@@ -791,7 +790,9 @@ relies on each.
   `HttpPost` takes a bare host today, so it is parsed: the scheme must be `https`; the host and an
   optional port are kept and passed on as the origin § D1 gives `HttpPost`; a trailing slash is dropped;
   any other path, a query, user information or an IPv6 literal, which `HttpPost` does not take, is refused by
-  name. `env`'s client-secret form keeps `login.microsoftonline.com`, as before.
+  name. **So is any host but `login.microsoftonline.com`** (the review of #996), and `127.0.0.1` with a port,
+  the tests' server: whoever got the pod's token could sign in with it until it expires, and no other
+  authority gives a token for the scope. `env`'s client-secret form keeps `login.microsoftonline.com`, as before.
 - **Where it is reached from:**
   - a chain step `workload_identity` (§ D6), the name duckdb-azure is believed to use (M1);
   - a provider of its own only if M1 finds one in the azure extension's secret;
@@ -1323,6 +1324,7 @@ None.
 - the default chain is Q1's, `workload_identity` in it (§ D6);
 - the authority's refused forms, the tenant's check, which tenant `env` reads in each form, and what a
   refusal adds (§ D5);
+- `AZURE_AUTHORITY_HOST` may name the public cloud's authority alone (§ D5, the review of #996);
 - the exchange is tested on every pull request without a CA-file argument (§ Tests).
 
 **Twenty-second.** With PR 5, what M1, M7 and M9 left to it:

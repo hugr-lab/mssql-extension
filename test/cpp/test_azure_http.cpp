@@ -379,6 +379,10 @@ static void TestFederatedToken(const ServerIdentity &id) {
 	refused = RunExchange(id, "env", path, "400 Bad Request", "{\"error_description\":\"bad assertion second\"}");
 	Check(Has(refused.outcome.reason, "not shown") && !Has(refused.outcome.reason, "second"),
 		  "an answer that repeats the token is not shown: " + refused.outcome.reason);
+	WriteFile(path, "head.claims.signature-of-the-pod");
+	refused = RunExchange(id, "env", path, "400 Bad Request", "{\"error_description\":\"...signature-of-the-pod\"}");
+	Check(Has(refused.outcome.reason, "not shown") && !Has(refused.outcome.reason, "of-the-pod"),
+		  "nor one that repeats its signature: " + refused.outcome.reason);
 	unlink(path.c_str());
 }
 
