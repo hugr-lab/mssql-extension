@@ -787,9 +787,10 @@ Names verbatim from `microsoft/go-mssqldb`'s `integratedauth/` package.
 - The raw-mode MEMORY ccache is destroyed after `gss_acquire_cred_from`
   has its own internal copy, so cleartext credentials don't linger in the
   process-global MIT ccache registry.
-- Kerberos itself provides mutual authentication: the server identity is
-  cryptographically verified by the KDC. `TrustServerCertificate=yes` only
-  affects TLS certificate validation — it does not weaken Kerberos.
+- **This version does not check the server's certificate**, whatever
+  `TrustServerCertificate` says. Somebody on the network path can stand between
+  you and the server, pass your login on, and use the session it opens. Upgrade
+  to 0.3.0 or later, which checks the certificate by default.
 
 #### Operational security checklist
 
