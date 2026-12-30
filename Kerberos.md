@@ -310,8 +310,12 @@ the reason and `service_principal_name`, which is the way in when the DNS record
 cannot be corrected.
 
 A confirmed name is kept until `DETACH`. The check stops a stale or planted
-reverse record, not somebody who can change your DNS answers on the way;
-connecting by name, or `service_principal_name`, needs no reverse DNS.
+reverse record, not somebody who can change your DNS answers on the way, or who
+answers for one-word names on the local network (LLMNR on Windows); connecting
+by name, or `service_principal_name`, needs no reverse DNS.
+
+`Server=.\instance` and `(local)\instance` connect to `localhost`, for which no
+SPN is registered: for Kerberos, name the server or set `service_principal_name`.
 
 ### SPNs when the server redirects you (login routing)
 

@@ -209,9 +209,12 @@ reported, not hidden.
   - Release-blocking.
 - **D11. A PTR answer becomes an SPN only for an address the user typed, and only if it is confirmed.**
   `ResolveHostForSpn`:
-  - **forward-confirms** the PTR name: it must resolve back to the same address, or the IP is used as given (the
-    pre-#259 SPN), with a WARNING naming `service_principal_name`. This stops a stale or planted PTR record. It does
-    not stop an on-path DNS spoofer, who can forge both answers; channel bindings (D14) are the answer to that;
+  - **forward-confirms** the PTR name: that very name, not one a search list makes of it, must resolve back to the
+    same address, or the login is refused, naming `service_principal_name`, as it is for an address with no PTR
+    record (#259). Decided by VGSML on 2026-12-30, instead of the IP as the SPN with a WARNING: AD rarely has an SPN
+    for an address. A login whose lookup failed is refused too, with the cause; no refusal is held. This stops a
+    stale or planted PTR record. It does not stop an on-path DNS spoofer, who can forge both answers; channel
+    bindings (D14) are the answer to that;
   - **is not used for a routed hop**: an IP-literal routing target under integrated authentication with no explicit
     `service_principal_name` is refused by name. A routed name is used as sent, as today;
   - **caches a confirmed answer per catalog** for at most the ATTACH's life, not per process. The cache has to be

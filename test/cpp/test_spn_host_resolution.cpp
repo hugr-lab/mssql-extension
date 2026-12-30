@@ -110,7 +110,7 @@ void TestHostnamePassesThroughUnchanged() {
 // cause. Nothing else in the suite used a hex-only name, so nothing caught it.
 void TestShortHexLookingHostnamesArePassedThrough() {
 	StubDns dns;
-	for (const char *name : {"db01", "dc01", "ad01", "cafe", "abe", "db", "feed", "0"}) {
+	for (const char *name : {"db01", "dc01", "ad01", "cafe", "abe", "db", "feed"}) {
 		CHECK(dns.Resolve(name) == name);
 	}
 	CHECK(dns.asked == 0);
@@ -137,7 +137,19 @@ void TestForwardLookupComparesAddresses() {
 	CHECK(RealDns::HasAddress("localhost", "127.0.0.1"));
 	CHECK(RealDns::HasAddress("localhost", "::ffff:127.0.0.1"));
 	CHECK(!RealDns::HasAddress("localhost", "192.0.2.111"));
+	CHECK(!RealDns::HasAddress("localhost", "db01"));  // not an address
 	std::cout << "  [ok] localhost has 127.0.0.1, mapped into IPv6 too, and not 192.0.2.111" << std::endl;
+}
+
+// What the dial takes for an address is one here too, whatever its spelling.
+void TestNumericSpellingsAreAddresses() {
+	StubDns dns;
+	for (const char *ip : {"10.1.2.3", "167838211", "2001:db8::1"}) {
+		CHECK(dns.Resolve(ip).empty());
+		CHECK(dns.reason.find("no reverse DNS record") != std::string::npos);
+	}
+	CHECK(dns.asked == 3);
+	std::cout << "  [ok] every numeric spelling is looked up as an address" << std::endl;
 }
 
 void TestConfirmedNameIsUsed() {
@@ -238,6 +250,7 @@ int main() {
 	TestShortHexLookingHostnamesArePassedThrough();
 	TestIPv4LiteralIsReverseResolved();
 	TestForwardLookupComparesAddresses();
+	TestNumericSpellingsAreAddresses();
 	TestConfirmedNameIsUsed();
 	TestUnconfirmedNameIsRefused();
 	TestNoAnswerIsNotHeld();

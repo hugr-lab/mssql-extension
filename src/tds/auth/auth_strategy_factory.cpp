@@ -34,6 +34,7 @@
 
 #include "tds/auth/auth_strategy_factory.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "mssql_storage.hpp"
 #include "tds/auth/integrated_auth_strategy.hpp"
 
@@ -105,10 +106,10 @@ static std::string DeriveSpn(const MSSQLConnectionInfo &info, SpnHostResolver &h
 }  // namespace
 
 #if defined(_WIN32)
-// inet_pton and getnameinfo are Winsock calls and need WSAStartup first.
+// getaddrinfo and getnameinfo are Winsock calls and need WSAStartup first.
 // TdsSocket does that inside Connect(), which has NOT run when
 // mssql_winsspi_auth_test() is the first thing a process does -- resolution
-// would then fail with WSANOTINITIALISED, or inet_pton would fail and the
+// would then fail with WSANOTINITIALISED, and the
 // address be treated as a name, which is the unmatchable SPN issue #259 is
 // about. So this path initialises Winsock itself.
 static std::once_flag spn_winsock_once;
@@ -142,6 +143,20 @@ struct IpAddress {
 		v6 = address;
 	}
 
+	//! False: neither IPv4 nor IPv6.
+	bool Set(const addrinfo &entry) {
+		if (entry.ai_family == AF_INET) {
+			family = AF_INET;
+			v4 = reinterpret_cast<const sockaddr_in *>(entry.ai_addr)->sin_addr;
+			return true;
+		}
+		if (entry.ai_family == AF_INET6) {
+			SetV6(reinterpret_cast<const sockaddr_in6 *>(entry.ai_addr)->sin6_addr);
+			return true;
+		}
+		return false;
+	}
+
 	bool operator==(const IpAddress &other) const {
 		if (family != other.family) {
 			return false;
@@ -151,25 +166,27 @@ struct IpAddress {
 	}
 };
 
-//! False: not an address, so it is a name.
+//! False: not an address, so it is a name. getaddrinfo's own answer, as the dial and IsNumericAddress
+//! (tds_socket.hpp) have it: 010.1.2.3 and 167838211 are dialled as addresses, so they are looked up as ones.
 //!
 //! There is deliberately NO "does this look like an address anyway" heuristic
 //! here. One was tried, refusing any host made only of hex digits, dots and
 //! colons -- which is every short hostname a Windows shop uses: db01, dc01,
 //! ad01 all match, and integrated auth against them broke outright. The case it
-//! guarded against (inet_pton failing because Winsock never started) is handled
-//! by the readiness gate in SpnHostResolver::Resolve.
+//! guarded against (Winsock never started) is handled by the readiness gate in
+//! SpnHostResolver::Resolve.
 bool ParseIp(const std::string &host, IpAddress &ip) {
-	if (inet_pton(AF_INET, host.c_str(), &ip.v4) == 1) {
-		ip.family = AF_INET;
-		return true;
+	addrinfo hints = {};
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_flags = AI_NUMERICHOST;
+	addrinfo *found = nullptr;
+	if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0) {
+		return false;
 	}
-	in6_addr v6 = {};
-	if (inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
-		ip.SetV6(v6);
-		return true;
-	}
-	return false;
+	const bool is_ip = ip.Set(*found);
+	freeaddrinfo(found);
+	return is_ip;
 }
 
 //! Did a failed getnameinfo / getaddrinfo answer "there is no such record",
@@ -251,35 +268,36 @@ SpnHostResolver::Lookup SpnHostResolver::NameHasAddress(const std::string &name,
 	if (!ParseIp(host, ip)) {
 		return Lookup::No;
 	}
+	// The name itself, not one the resolver makes of it: a search list would confirm `sql01` by the address of
+	// sql01.corp.example. So an answer counts only if the resolver says that this is the name it found; an alias
+	// (CNAME) says another too, and is asked again with the trailing dot, which keeps the search list out. In this
+	// order: a name of /etc/hosts alone is not found with the dot (glibc), and must not wait for a DNS that is down.
 	addrinfo hints = {};
 	hints.ai_family = ip.family;
 	hints.ai_socktype = SOCK_STREAM;
-	addrinfo *found = nullptr;
-	const int rc = getaddrinfo(name.c_str(), nullptr, &hints, &found);
-	if (rc != 0) {
-		if (IsNoSuchRecord(rc)) {
-			return Lookup::No;
-		}
-		cause = LookupCause(rc);
-		return Lookup::Unknown;
-	}
+	hints.ai_flags = AI_CANONNAME;
 	Lookup result = Lookup::No;
-	for (const addrinfo *entry = found; entry; entry = entry->ai_next) {
-		IpAddress candidate;
-		if (entry->ai_family == AF_INET) {
-			candidate.family = AF_INET;
-			candidate.v4 = reinterpret_cast<const sockaddr_in *>(entry->ai_addr)->sin_addr;
-		} else if (entry->ai_family == AF_INET6) {
-			candidate.SetV6(reinterpret_cast<const sockaddr_in6 *>(entry->ai_addr)->sin6_addr);
-		} else {
+	for (const bool absolute : {false, true}) {
+		addrinfo *found = nullptr;
+		const int rc = getaddrinfo((absolute ? name + "." : name).c_str(), nullptr, &hints, &found);
+		if (rc != 0) {
+			if (!IsNoSuchRecord(rc)) {
+				cause = LookupCause(rc);
+				result = Lookup::Unknown;
+			}
 			continue;
 		}
-		if (candidate == ip) {
-			result = Lookup::Yes;
-			break;
+		bool same = absolute || (found->ai_canonname && StringUtil::CIEquals(found->ai_canonname, name));
+		bool has_address = false;
+		for (const addrinfo *entry = found; entry && !has_address; entry = entry->ai_next) {
+			IpAddress candidate;
+			has_address = candidate.Set(*entry) && candidate == ip;
+		}
+		freeaddrinfo(found);
+		if (same && has_address) {
+			return Lookup::Yes;
 		}
 	}
-	freeaddrinfo(found);
 	return result;
 }
 

@@ -202,7 +202,7 @@ test-login-routing-hops` pass; `test/named-instance/` still connects by `host\in
 - [ ] T045 [P] [US4] Create `test/cpp/test_named_instance_host.cpp` (built with DuckDB, add to `STANDALONE_TEST_SOURCES`): `ResolveNamedInstance` with a stubbed Browser reply naming another `ServerName` keeps the host the user named and takes the reply's TCP port. It needs a `ClientContext`, so it is not part of the DuckDB-free `test-instance-resolver`
 - [ ] T046 [P] [US4] In `test/cpp/test_spn_host_resolution.cpp`, with a stub resolver:
   - a PTR name that resolves back to the IP gives `MSSQLSvc/<name>:<port>`;
-  - one that does not gives `MSSQLSvc/<ip>:<port>` and a WARNING naming `service_principal_name`;
+  - one that does not is refused, naming `service_principal_name`;
   - two catalogs share no cache entry.
 - [ ] T047 [P] [US4] In `test/cpp/test_login_routing_hops.cpp`, a routed IP-literal target under krb5 with no `service_principal_name` is refused by name before any authenticator is built
 - [ ] T048 [US4] In `src/mssql_connection_info.cpp` `ResolveNamedInstance` (~928), stop assigning `resolved.host` and keep `port = resolved.port`, with no opt-in (DQ-3) (T045 passes)
