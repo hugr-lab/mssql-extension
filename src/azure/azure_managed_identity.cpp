@@ -146,6 +146,10 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 		if (IsSet(environment, "MSI_SECRET")) {
 			endpoint.platform = ManagedIdentityPlatform::AzureML;
 			UseEndpointWithSecret(environment, "MSI_ENDPOINT", "MSI_SECRET", allowed, endpoint);
+		} else if (environment.Get("MSI_SECRET", endpoint.header)) {
+			// Only a secret that is not there says Cloud Shell: this is some endpoint that takes one.
+			endpoint.platform = ManagedIdentityPlatform::AzureML;
+			endpoint.refusal = "MSI_SECRET is set beside MSI_ENDPOINT and is empty";
 		} else {
 			endpoint.platform = ManagedIdentityPlatform::CloudShell;
 			std::string url;
@@ -428,7 +432,7 @@ private:
 		case ManagedIdentityPlatform::Arc:
 			return "Azure Arc's agent";
 		case ManagedIdentityPlatform::AzureML:
-			return "the Azure Machine Learning compute's identity endpoint";
+			return "the identity endpoint of an Azure Machine Learning compute (or App Service's older one)";
 		case ManagedIdentityPlatform::CloudShell:
 			return "Cloud Shell, for the signed-in user,";
 		case ManagedIdentityPlatform::ServiceFabric:
@@ -455,7 +459,7 @@ private:
 			return "Service Fabric takes no id: the application's manifest says which identity it has";
 		}
 		if (endpoint.platform == ManagedIdentityPlatform::AzureML && id_key_ != "client_id") {
-			return "an Azure Machine Learning compute takes a client id alone";
+			return "an Azure Machine Learning compute (or App Service's older endpoint) takes a client id alone";
 		}
 		return "";
 	}
@@ -652,7 +656,7 @@ private:
 			return TokenOutcome::Failed(text);
 		}
 		if (!id_key_.empty()) {
-			return TokenOutcome::Failed(text + "; it is probably not assigned to this compute");
+			return TokenOutcome::Failed(text + "; it is probably not assigned to this compute or app");
 		}
 		if (Has(response.body, "IdentityNotPresent")) {
 			return TokenOutcome::Unavailable(text + "; this compute has no system-assigned identity");

@@ -391,6 +391,7 @@ static void TestRules() {
 		{{{"MSI_ENDPOINT", "http://127.0.0.1/x"}, {"MSI_SECRET", "h-value\r\nX: y"}},
 		 P::AzureML,
 		 "MSI_SECRET is not usable"},
+		{{{"MSI_ENDPOINT", "http://127.0.0.1/x"}, {"MSI_SECRET", ""}}, P::AzureML, "MSI_SECRET is set beside"},
 		{{{"MSI_ENDPOINT", "http://localhost:50342/oauth2/token"}}, P::CloudShell, ""},
 		{{{"MSI_ENDPOINT", "https://localhost/x"}}, P::CloudShell, "MSI_ENDPOINT is not usable"},
 		// a Service Fabric application with no identity (M10), and its exception
@@ -805,6 +806,7 @@ static void TestRulesInChain() {
 		{{"IDENTITY_ENDPOINT", "http://10.0.0.1/x"}, {"IDENTITY_HEADER", "h"}},
 		{{"MSI_ENDPOINT", "http://10.0.0.1/x"}, {"MSI_SECRET", "s"}},
 		{{"MSI_ENDPOINT", "http://10.0.0.1/x"}},
+		{{"MSI_ENDPOINT", url}, {"MSI_SECRET", ""}},
 		{{"AZURE_POD_IDENTITY_AUTHORITY_HOST", "http://10.0.0.1"}}};
 	for (const auto &variables : nothing) {
 		auto asked = AskInChain(variables);
@@ -1408,7 +1410,8 @@ static void TestMachineLearning() {
 		Check(request.compare(0, 16, "GET /MSI/token?a") == 0 && QueryValue(request, "api-version") == "2017-09-01" &&
 				  Has(QueryValue(request, "resource"), "database.windows.net") && !Has(request, "Metadata:"),
 			  "the request: " + request);
-		Check(asked.log.size() == 1 && Has(asked.log[0], "Azure Machine Learning compute's identity endpoint at ") &&
+		Check(asked.log.size() == 1 &&
+				  Has(asked.log[0], "Azure Machine Learning compute (or App Service's older one) at ") &&
 				  !Has(asked.log[0], "m-secret"),
 			  "one INFO line, without the secret");
 		asked = Ask(MlVariables(service), "client_id", "u1-c");
@@ -1468,6 +1471,9 @@ static void TestMachineLearning() {
 			Check(asked.outcome.kind == TokenOutcomeKind::Failed && service.Requests().size() == before &&
 					  Has(asked.outcome.reason, "Managed identity: mssql_azure_identity_hosts: "),
 				  "a setting that cannot be read: " + asked.outcome.reason);
+			asked = AskInChain(variables, SourceMode::Choosing, "managed_identity;cli", "nonsense");
+			Check(asked.outcome.kind == TokenOutcomeKind::Failed && service.Requests().size() == before,
+				  "it ends a chain: " + asked.outcome.reason);
 		}
 	}
 }

@@ -284,8 +284,9 @@ CREATE SECRET azure_vm_user (
 );
 ```
 
-Two at once, or an empty one, is refused when the catalog is attached. The `AZURE_CLIENT_ID` environment variable is
-not read for a managed identity, and `azure_tenant_id` has no effect: an identity belongs to one tenant.
+Two at once, or an empty one, is refused when the catalog is attached. The environment variables
+`AZURE_CLIENT_ID` and `DEFAULT_IDENTITY_CLIENT_ID` are not read for a managed identity, and
+`azure_tenant_id` has no effect: an identity belongs to one tenant.
 
 **Azure setup:** assign an identity to the machine or the app, then give it a user in the database, by the identity's
 name (a system-assigned identity has the machine's or the app's name):
@@ -701,7 +702,7 @@ The steps of a `CHAIN` are tried **in the order written**, from left to right:
 |---|---|---|
 | `env` | neither `AZURE_CLIENT_SECRET` nor `AZURE_FEDERATED_TOKEN_FILE` is set | one is set and the tenant or the client id is missing, or Azure AD refuses them |
 | `workload_identity` | `AZURE_FEDERATED_TOKEN_FILE` is not set | the file cannot be read, the tenant or the client id is missing, or Azure AD refuses them |
-| `managed_identity` | nothing answers at the metadata address, or not Azure's service, or it is busy at that moment; the machine or the app has no identity; the platform is not supported yet; on an Azure Arc-enabled server, the process may not read the agent's key; an Azure Machine Learning compute instance; Cloud Shell refuses or does not answer. As the last step a service that does not answer is asked again for as long as the login may wait | an app's own endpoint, Azure Arc's agent or an Azure Machine Learning compute's endpoint keeps failing, the machine has several identities and none of its own, or this is a pod with a workload identity |
+| `managed_identity` | nothing answers at the metadata address, or not Azure's service, or it is busy at that moment; the machine or the app has no identity; on an Azure Arc-enabled server, the process may not read the agent's key; an Azure Machine Learning compute instance; Cloud Shell refuses or does not answer. As the last step a service that does not answer is asked again for as long as the login may wait | an app's own endpoint, Azure Arc's agent or an Azure Machine Learning compute's endpoint keeps failing, the machine has several identities and none of its own, or this is a pod with a workload identity |
 | `cli` | `az` is not installed or not logged in | `az` is logged in and the token is refused, an expired login (`AADSTS...`) too |
 | `interactive` | never | the sign-in is refused, expires or is interrupted |
 

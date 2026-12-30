@@ -656,7 +656,8 @@ relies on each.
 | 6c | none of the above, the Arc agent's program is installed (`/opt/azcmagent/bin/himds`, `%ProgramFiles%\AzureConnectedMachineAgent\himds.exe`) and `AZURE_POD_IDENTITY_AUTHORITY_HOST` not set | Azure Arc: a login shell has none of the agent's variables (M8) | rule 3's, at `http://localhost:40342/metadata/identity/oauth2/token`; a chain still choosing asks it once and passes over it for anything but a token -- nothing answers, a refusal, a key that cannot be used, a host `mssql_azure_identity_hosts` does not allow --: no variable named it (the review of #997) |
 | 7 | no rule above matched (so also a token file beside the pod-identity override) | VM / VMSS | GET `http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=…`, header `Metadata: true` [doc] |
 
-- **An empty variable counts as not set,** as today's `env` code reads it (`azure_token.cpp:245`).
+- **An empty variable counts as not set,** as today's `env` code reads it (`azure_token.cpp:245`). One exception: an
+  empty `MSI_SECRET` beside `MSI_ENDPOINT` is refused by name, since only a missing one says Cloud Shell (rule 5b).
 - **Inside a chain still choosing its step, a platform that is not supported yet is `Unavailable`, not
   `Failed`.** Rule 4, and the "not yet" forms of rules 1, 2, 3, 5a and 5b while their PRs are out, mean
   this source has nothing to try here; the chain's error lists the reason, and the chain goes on.
@@ -866,7 +867,7 @@ relies on each.
   |---|---|---|
   | `env` | neither `AZURE_CLIENT_SECRET` nor `AZURE_FEDERATED_TOKEN_FILE` is set, whatever else is: a host with a user-assigned identity often has `AZURE_CLIENT_ID` alone, which the Azure SDKs read to choose that identity, and the chain must get past it to `managed_identity` | `AZURE_CLIENT_SECRET` is set and the tenant or the client id is missing (today's error, `azure_token.cpp:264-289`); a complete form refused; with no client secret and the token file set (§ D5): the file cannot be read, the tenant or the client id is missing, the exchange is refused |
   | `workload_identity` | `AZURE_FEDERATED_TOKEN_FILE` is not set | the file cannot be read; the tenant or the client id is missing; the exchange is refused |
-  | `managed_identity` | no rule of § D2 but the VM's matches and its address does not answer the probe, or answers as something that is not Azure's metadata service (another cloud's: M3); the endpoint § D2 chose -- the VM's, App Service's, Arc's, Azure ML's, Cloud Shell's, Service Fabric's -- says there is no identity to give here when none was named (each platform's measurement fixes how that answer is told from others: M2, M5, M8, M10 to M12; until it has, that platform's answer is `Failed`); Arc's key is closed to this user (§ D4); Arc's agent, found by its program alone, gives no token (§ D2's rule 6c); an Azure ML compute instance's *SSO failure* when no identity was named (M12; the owner, 2026-12-26); anything but a token from Cloud Shell, whose user the next step's `az` is as well (M11): it is asked once, and a status that is retried or no answer is not waited out | § D2's rules 6 and 6b; an endpoint whose variables cannot be used; a named identity refused; any other answer after the retries. (§ D2's other refusals, rule 4 and a platform not supported yet, are `Unavailable` in a chain still choosing: § D2) |
+  | `managed_identity` | no rule of § D2 but the VM's matches and its address does not answer the probe, or answers as something that is not Azure's metadata service (another cloud's: M3); the endpoint § D2 chose -- the VM's, App Service's, Arc's, Azure ML's, Cloud Shell's, Service Fabric's -- says there is no identity to give here when none was named (each platform's measurement fixes how that answer is told from others: M2, M5, M8, M10 to M12; until it has, that platform's answer is `Failed`); Arc's key is closed to this user (§ D4); Arc's agent, found by its program alone, gives no token (§ D2's rule 6c); an Azure ML compute instance's *SSO failure* when no identity was named (M12; the owner, 2026-12-26); anything but a token from Cloud Shell, whose user the next step's `az` is as well (M11): it is asked once, and a status that is retried or no answer is not waited out | § D2's rules 6 and 6b; an endpoint whose variables cannot be used; a `mssql_azure_identity_hosts` that cannot be read, where the environment names an endpoint asked over plain HTTP; a named identity refused; any other answer after the retries. (§ D2's other refusals, rule 4 and a platform not supported yet, are `Unavailable` in a chain still choosing: § D2) |
   | `cli` | `az` is not installed; `az` is installed and not logged in (M9 fixes how that is recognised) | `az` is logged in and the token is refused |
   | `interactive` | never | reached from a pool refill: today's refusal (`azure_token.cpp:477-486`), which from PR 1c names `mssql_azure_renew_token`; the device code refused or expired; interrupted |
 
@@ -1337,7 +1338,9 @@ None.
 **Twenty-sixth (this one).** With PR 8, what M10 left to it:
 - the pinned GET is a function of its own, `HttpPinnedGet` (§ D1);
 - Service Fabric's 500 is final, its other busy statuses are retried as App Service's are (§ D1);
-- no platform is refused as "not supported yet" any more; rule 4 stays.
+- no platform is refused as "not supported yet" any more; rule 4 stays;
+- from the review of #1002: an empty `MSI_SECRET` is not Cloud Shell (§ D2); the messages of rule 5a name App Service's
+  older endpoint too; a `mssql_azure_identity_hosts` that cannot be read ends a chain, Cloud Shell included (§ D6).
 
 **Twenty-fifth.** With PR 7, what M11 and M12 left to it:
 - M11 is read from the libraries' source, by commit; Cloud Shell itself was not asked;

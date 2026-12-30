@@ -60,9 +60,9 @@ struct ManagedIdentityEndpoint {
 };
 
 //! § D2: the first rule the environment matches. An empty variable counts as
-//! not set. An endpoint the environment names must be on a host of `allowed`
-//! (mssql_azure_identity_hosts), but for Service Fabric's, which is HTTPS. Asks nothing of the network;
-//! of the file system, whether Arc's agent is installed.
+//! not set, but for MSI_SECRET beside MSI_ENDPOINT, which is refused. An endpoint the environment names must be on a
+//! host of `allowed` (mssql_azure_identity_hosts), but for Service Fabric's, which is HTTPS. Asks nothing of the
+//! network; of the file system, whether Arc's agent is installed.
 ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environment, const IdentityHosts &allowed);
 
 //! § D3: which identity a secret names, of the ids it was given (key, value):
