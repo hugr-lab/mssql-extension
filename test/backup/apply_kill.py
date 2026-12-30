@@ -293,6 +293,15 @@ def late_files(args):
             except (ProcessLookupError, PermissionError):
                 pass  # it ended just now
 
+    def stop(p):
+        """SIGSTOP, and every thread of it stopped: that takes up to tens of ms on a busy machine, in which a check
+        of the folder would find some of the files put next and not the others (a chain with a hole, applied as one)."""
+        tell(p, signal.SIGSTOP)
+        if p.returncode is None:
+            _, status = os.waitpid(p.pid, os.WUNTRACED)
+            if not os.WIFSTOPPED(status):
+                p.returncode = os.waitstatus_to_exitcode(status)
+
     with tempfile.TemporaryDirectory(prefix="apply_late.") as directory:
         folder, run = lake_of(directory, "few")
         put(first, folder)
@@ -317,7 +326,7 @@ def late_files(args):
             # Once so many data files are there: it has read the versions, and further on committed some.
             while p.poll() is None and data_files(directory, name) < max(1, whole * part // (parts + 1)):
                 time.sleep(0.002)
-            tell(p, signal.SIGSTOP)
+            stop(p)
             try:
                 put(late, folder)
                 time.sleep(1.2)

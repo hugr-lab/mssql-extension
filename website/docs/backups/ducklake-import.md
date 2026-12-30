@@ -346,6 +346,9 @@ FROM mssql_backup_import_status('lake');
   from there. A step that loses to another writer, or to the lake's own maintenance (files merged, inlined rows
   flushed), is tried again, `conflict_retries := 3` times by default.
 - **A call cut short loses nothing committed.** The next one goes on from the last version applied.
+- **A backup that arrives late is not applied afterwards.** Once a newer version is in the lake, one older than it gets
+  no snapshot of its own: its changes came with the newer one. Where every version matters, copy the files in the order
+  they were made.
 - **The applied tables belong to `mssql_backup_apply`.** Rows or columns another writer changed in them stop the next
   call, which names the table. [`repair`](#a-table-another-writer-changed) puts it back; `foreign_writes := 'ignore'`
   goes on and leaves it as it is. Tables of your own in the same lake are not touched, and neither compaction nor
