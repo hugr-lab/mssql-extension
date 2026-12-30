@@ -6,8 +6,8 @@ Status: **draft, second revision**, 2026-12-29; nothing is built.
   read again against main `5cbe38ab`.
 - **This revision** answers VGSML's review on #981 and an independent read of the first revision (§ Revisions).
 - **The split** (settled on #981, 2026-12-30):
-  - VGSML builds every PR before 0.4.0: PR 1 (#984, merged), PR 2 (#989), PR 3 (#988), PR 4, PR 5, and the
-    `Kerberos.md` correction (T003) as a docs PR of its own;
+  - VGSML built every PR before 0.4.0, all merged: PR 1 (#984), PR 2 (#989), PR 3 (#988), PR 4 (#993), PR 5 (#992,
+    #995), the `Kerberos.md` correction (T003, #991) and the RETURNING fuzzer (T020-T023, #994);
   - PR 6 and PR 7 come after 0.4.0;
   - the owner reviews each of them.
 
