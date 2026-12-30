@@ -212,6 +212,10 @@ the message is OpenSSL's own (`self-signed certificate`, `unable to get local
 issuer certificate`, `hostname mismatch`, `certificate has expired`), so it can
 be searched for.
 
+Not with Kerberos or SSPI: without the check, somebody on the network path can
+pass your login on ([why](./kerberos.md#security-notes)). Install a certificate
+on the server and [name it](#pinning-the-servers-certificate) instead.
+
 #### Strict encryption (TDS 8.0)
 
 `Encrypt=Strict` starts TLS before any other byte is sent, as HTTPS does, where `Encrypt=true` first
