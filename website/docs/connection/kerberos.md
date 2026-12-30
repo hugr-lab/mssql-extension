@@ -299,6 +299,25 @@ ATTACH 'Server=sql-internal.local,1433;Database=db;Trusted_Connection=yes;servic
 Accepts either the canonical Kerberos principal form (`MSSQLSvc/host:port`) or
 the hostbased-service form (`MSSQLSvc@host`).
 
+**Connecting by IP address without the override.** Active Directory registers
+the server's name, not its address, so the address is looked up in reverse DNS,
+and the name found is used if this machine (`/etc/hosts` included) resolves it
+back to the same address:
+
+| Reverse DNS of the address | SPN |
+|---|---|
+| A name that resolves back to the address | `MSSQLSvc/<that name>:<port>` |
+| A name that does not | `MSSQLSvc/<address>:<port>`, with a WARNING in DuckDB's log: the name is not trusted. The login works only if that SPN is registered |
+| No record | The login fails with an error that says so |
+
+An attached database keeps what it found until `DETACH`. The check stops a stale
+or planted reverse record, not somebody who can change your DNS answers on the
+way; connecting by name, or `service_principal_name`, needs no reverse DNS.
+
+A login the server redirects to an IP address is refused, before anything of it
+is sent there: the server would choose the service your ticket is for. Set
+`service_principal_name`.
+
 ## Using MSSQL Secrets
 
 Use a secret when you want to:

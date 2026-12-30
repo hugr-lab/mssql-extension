@@ -250,11 +250,13 @@ struct MSSQLConnectionInfo {
 	// Browser (spec 045). No-op unless instance_name is set and no explicit
 	// port was given. Reads mssql_named_instance_resolution (gate) and
 	// mssql_browser_timeout_seconds (UDP timeout) from context, sends one
-	// MC-SQLR query, and updates host/port with the advertised endpoint.
+	// MC-SQLR query, and takes the port of the answer; the host stays the one
+	// the user named (spec 103 D10), with `.` and `(local)` made `localhost`.
 	// Throws InvalidInputException if resolution is disabled, or IOException
 	// on an unreachable Browser / unknown instance. Called at ATTACH time,
 	// where a ClientContext (and thus the settings) is available.
-	void ResolveNamedInstance(ClientContext &context);
+	// `browser_port` is the Browser's own, 1434 but for a test's.
+	void ResolveNamedInstance(ClientContext &context, uint16_t browser_port = 1434);
 
 	// Validate connection string format
 	// Returns: empty string if valid, error message if invalid

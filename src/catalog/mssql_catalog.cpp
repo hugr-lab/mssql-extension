@@ -314,7 +314,14 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 		// kinit-refreshed ticket is picked up on the next fill. (Spec 042.)
 		MSSQLConnectionInfo info_copy = *connection_info_;
 		auto connect_timeout = connect_timeout_;
-		factory = [new_connection, info_copy, app_name, connect_timeout]() -> std::shared_ptr<tds::TdsConnection> {
+		// Spec 103 D11: what reverse DNS said of an address is this catalog's, held while its pool lives. The
+		// logger is the instance's, which outlives the pool; a login may run on a thread with no ClientContext.
+		auto &instance = GetDatabase();
+		auto spn_hosts = std::make_shared<tds::SpnHostResolver>([&instance, catalog_name](const std::string &message) {
+			DUCKDB_LOG_WARNING(instance, "mssql %s: %s", catalog_name, message);
+		});
+		factory = [new_connection, info_copy, app_name, connect_timeout,
+				   spn_hosts]() -> std::shared_ptr<tds::TdsConnection> {
 			auto conn = new_connection();
 			conn->SetRequestedPacketSize(info_copy.tds_packet_size);
 			conn->SetRequestUtf8Support(info_copy.utf8_support);
@@ -338,14 +345,14 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 			// cannot throw across the TDS layer. By reference, because this
 			// callable is built and consumed inside this one synchronous call.
 			string strategy_error;
-			auto auth_factory = [&info_copy, &strategy_error](const std::string &host,
-															  uint16_t port) -> std::shared_ptr<tds::IAuthenticator> {
+			auto auth_factory = [&info_copy, &strategy_error, &spn_hosts](
+									const std::string &host, uint16_t port) -> std::shared_ptr<tds::IAuthenticator> {
 				MSSQLConnectionInfo hop_info = info_copy;
 				hop_info.host = host;
 				hop_info.port = port;
 				std::shared_ptr<tds::AuthenticationStrategy> strategy;
 				try {
-					strategy = tds::AuthStrategyFactory::Create(hop_info);
+					strategy = tds::AuthStrategyFactory::Create(hop_info, *spn_hosts);
 				} catch (const std::exception &e) {
 					strategy_error = ErrorData(e).RawMessage();
 					return nullptr;
@@ -360,8 +367,8 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 				}
 				return authenticator;
 			};
-			if (!conn->AuthenticateIntegrated(info_copy.database, auth_factory, app_name,
-											  info_copy.login7_max_packet)) {
+			if (!conn->AuthenticateIntegrated(info_copy.database, auth_factory, app_name, info_copy.login7_max_packet,
+											  !info_copy.service_principal_name.empty())) {
 				// Both messages: the connection's names WHICH target failed --
 				// after a routing hop the routed server and its SPN, which
 				// Kerberos.md documents as the one-round diagnosis -- and

@@ -577,6 +577,10 @@ default instance, not `SQLEXPRESS`). The ATTACH logs a WARNING naming the instan
 to reach the instance by its name. Named-instance resolution is available since v0.2.2 (DuckDB 1.5.5 and later);
 DuckDB 1.5.4 and older get mssql 0.2.1 or older from the community repository.
 
+Only the port is taken from the Browser's answer; the connection goes to the host you named, and its certificate
+and Kerberos SPN are checked against that name. If the instance runs on another host than its Browser, name that
+host: `Server=host2,port`.
+
 In environments that strip outbound UDP 1434, set
 `mssql_named_instance_resolution = false` — a named instance then errors
 instead of silently trying port 1433 — and connect with an explicit

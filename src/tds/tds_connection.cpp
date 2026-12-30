@@ -836,7 +836,7 @@ LoginAttemptOutcome TdsConnection::DoLogin7WithFedAuth(const std::string &databa
 // per connection, spec 042 semantics preserved).
 //===----------------------------------------------------------------------===//
 bool TdsConnection::AuthenticateIntegrated(const std::string &database, AuthenticatorFactory authenticator_factory,
-										   const std::string &app_name, size_t login7_max_packet) {
+										   const std::string &app_name, size_t login7_max_packet, bool explicit_spn) {
 	// Validate the (DuckDB-setting-sourced) fragmentation boundary. 0 or an
 	// out-of-range value falls back to the 4096 pre-negotiation default; small
 	// in-range values are the TEST hook to force the multi-packet path. The
@@ -860,6 +860,13 @@ bool TdsConnection::AuthenticateIntegrated(const std::string &database, Authenti
 		// Step 0: a fresh authenticator for THIS target. On a hop the SPN
 		// follows the routed host (an explicit service_principal_name= override
 		// is honoured verbatim by the strategy factory, so it survives hops).
+		if (!first_attempt && !explicit_spn && IsNumericAddress(host_)) {
+			last_error_ = "MSSQL Kerberos auth failed: the login was routed to the IP address " + host_ + ":" +
+						  std::to_string(port_) +
+						  ", and integrated authentication asks for a ticket by the server's name. Give it: "
+						  "service_principal_name=MSSQLSvc/<fqdn>:<port>";
+			return LoginAttemptOutcome::Failure;
+		}
 		std::shared_ptr<IAuthenticator> authenticator;
 		if (authenticator_factory) {
 			authenticator = authenticator_factory(host_, port_);

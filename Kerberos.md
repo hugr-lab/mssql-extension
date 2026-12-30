@@ -293,6 +293,21 @@ ATTACH 'Server=sql-internal.local,1433;Database=db;Trusted_Connection=yes;servic
 Accepts either the canonical Kerberos principal form (`MSSQLSvc/host:port`) or
 the hostbased-service form (`MSSQLSvc@host`).
 
+**Connecting by IP address without the override.** Active Directory registers
+the server's name, not its address, so the address is looked up in reverse DNS,
+and the name found is used if this machine (`/etc/hosts` included) resolves it
+back to the same address:
+
+| Reverse DNS of the address | SPN |
+|---|---|
+| A name that resolves back to the address | `MSSQLSvc/<that name>:<port>` |
+| A name that does not | `MSSQLSvc/<address>:<port>`, with a WARNING in DuckDB's log: the name is not trusted. The login works only if that SPN is registered |
+| No record | The login fails with an error that says so |
+
+An attached database keeps what it found until `DETACH`. The check stops a stale
+or planted reverse record, not somebody who can change your DNS answers on the
+way; connecting by name, or `service_principal_name`, needs no reverse DNS.
+
 ### SPNs when the server redirects you (login routing)
 
 Some endpoints answer a login by telling the client to log in somewhere else
@@ -306,7 +321,9 @@ The extension therefore acquires a **fresh ticket per hop**:
 - **No override set** — the SPN is re-derived for the routed host as
   `MSSQLSvc/<routed-host>:<routed-port>`. This is normally what you want, and it
   requires that the routed host's SPN is registered in AD. On Azure SQL MI the
-  routed name is inside the `*.database.windows.net` zone.
+  routed name is inside the `*.database.windows.net` zone. A redirect to an
+  **IP address** is refused, before a login is sent there: the server would
+  choose the service your ticket is for. Set `service_principal_name`.
 - **`service_principal_name=` set** — your value is used **verbatim on every
   hop**, gateway and routed server alike. You pinned it; the extension does not
   second-guess it. If the routed server needs a different SPN than the gateway,

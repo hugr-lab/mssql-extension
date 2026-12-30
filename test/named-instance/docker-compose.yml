@@ -12,13 +12,11 @@
 #   docker compose exec test-client /run-tests.sh
 #   docker compose down -v
 #
-# Two-hostname layout (research.md §R3): the mock browser advertises
-# sql.example.com:11433 as the TCP endpoint. Clients first send the UDP
-# Browser query to browser.example.com, then connect TCP to whatever
-# hostname the Browser response named. This matches real-world Browser
-# semantics (Browser can advertise a different host than itself — common
-# in failover-cluster scenarios) and avoids any Docker DNS round-robin
-# trickery.
+# One host, as a real server is: the mock Browser shares the SQL Server
+# container's network, so sql.example.com answers on 1434/udp and on
+# 11433/tcp. The Browser's reply names another host, one that does not exist
+# (advertised.invalid): its port is taken, its name must not be (spec 103
+# D10), and a client that followed it could not connect.
 #
 # Spec: specs/045-named-instance-resolution/
 # Test/kerberos precedent: test/kerberos/docker-compose.yml (spec 042)
@@ -27,16 +25,10 @@ services:
   mock-browser:
     build: ./mock-browser
     container_name: mssql-spec045-browser
-    hostname: browser.example.com
-    networks:
-      spec045_net:
-        aliases:
-          - browser.example.com
+    network_mode: "service:sql"
     environment:
       MOCK_BROWSER_MODE: "${MOCK_BROWSER_MODE:-respond}"
-      MOCK_BROWSER_INSTANCES: "${MOCK_BROWSER_INSTANCES:-TESTINST:sql.example.com:11433:15.0.4123.1;SECONDARY:sql.example.com:11434:15.0.4123.1}"
-    expose:
-      - "1434/udp"
+      MOCK_BROWSER_INSTANCES: "${MOCK_BROWSER_INSTANCES:-TESTINST:advertised.invalid:11433:15.0.4123.1;SECONDARY:advertised.invalid:11434:15.0.4123.1}"
     # Healthcheck sends a real CLNT_UCAST_INST and asserts the reply
     # starts with the SVR_RESP opcode (0x05). Proves the responder is
     # wire-compatible, not just that the python process is up.

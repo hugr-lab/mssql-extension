@@ -193,5 +193,11 @@ private:
 	bool WaitForReady(bool for_write, int timeout_ms);
 };
 
+// Would Connect dial `host` as an address, with no name lookup? getaddrinfo's own
+// answer, so it covers every form the dial takes (10.1.2.3, ::1, fe80::1%en0, and
+// the numeric spellings of an IPv4 address: 010.1.2.3, 167838211), where another
+// parser would let one of them pass for a name. On Windows, after a Connect.
+bool IsNumericAddress(const std::string &host);
+
 }  // namespace tds
 }  // namespace duckdb

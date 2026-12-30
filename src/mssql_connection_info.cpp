@@ -857,7 +857,7 @@ shared_ptr<MSSQLConnectionInfo> MSSQLConnectionInfo::FromConnectionString(const 
 // Named-instance resolution (spec 045)
 //===----------------------------------------------------------------------===//
 
-void MSSQLConnectionInfo::ResolveNamedInstance(ClientContext &context) {
+void MSSQLConnectionInfo::ResolveNamedInstance(ClientContext &context, uint16_t browser_port) {
 	// Nothing to resolve for a default instance, and an explicit port always
 	// wins over the Browser-advertised one -- as SqlClient's does. Said, though
 	// (#513, umbrella #515): `host\instance` with a port, a secret's `port` beside
@@ -884,18 +884,16 @@ void MSSQLConnectionInfo::ResolveNamedInstance(ClientContext &context) {
 
 	const int timeout_seconds = static_cast<int>(MSSQLSettingInt(context, "mssql_browser_timeout_seconds"));
 
-	auto resolved = mssql::InstanceResolver::Resolve(host, instance_name, timeout_seconds);
+	auto resolved = mssql::InstanceResolver::Resolve(host, instance_name, timeout_seconds, browser_port);
 	if (!resolved.ok) {
 		// Surface the resolver's typed diagnostic verbatim (it already names the
 		// host + instance and distinguishes browser-down from instance-not-found).
 		throw IOException("MSSQL Error: %s", resolved.error.message);
 	}
 
-	// The Browser may advertise the engine on a different hostname than the one
-	// running Browser (failover cluster, two-hostname layouts); honour it.
-	if (!resolved.host.empty()) {
-		host = resolved.host;
-	}
+	// The host the user named -- `localhost` for `.` and `(local)`, which TCP does not know -- at the port the
+	// Browser gave (spec 103 D10).
+	host = resolved.host;
 	port = resolved.port;
 }
 

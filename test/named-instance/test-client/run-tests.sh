@@ -29,7 +29,6 @@
 set -euo pipefail
 
 RESOLVER=/usr/local/bin/test_instance_resolver
-BROWSER_HOST="${BROWSER_HOST:-browser.example.com}"
 BROWSER_PORT="${BROWSER_PORT:-1434}"
 SQL_HOST="${SQL_HOST:-sql.example.com}"
 EXPECTED_PORT="${EXPECTED_PORT:-11433}"
@@ -42,8 +41,8 @@ if [[ ! -x "${RESOLVER}" ]]; then
 fi
 file "${RESOLVER}" 2>/dev/null || true
 
-echo "[run-tests] step 2: resolve ${BROWSER_HOST}\\${INSTANCE} via mock browser"
-result=$("${RESOLVER}" --resolve "${BROWSER_HOST}" "${BROWSER_PORT}" "${INSTANCE}" 5)
+echo "[run-tests] step 2: resolve ${SQL_HOST}\\${INSTANCE} via mock browser"
+result=$("${RESOLVER}" --resolve "${SQL_HOST}" "${BROWSER_PORT}" "${INSTANCE}" 5)
 echo "  resolver output: ${result}"
 
 case "${result}" in
@@ -60,23 +59,21 @@ case "${result}" in
         ;;
 esac
 
-# Also verify the advertised host points at the SQL Server container, not
-# at the mock-browser host (this is the two-hostname semantics check that
-# the original Phase 2 test missed -- the resolver used to discard the
-# advertised ServerName and just return the port, so the caller would
-# connect to browser.example.com:11433 instead of sql.example.com:11433).
+# The mock advertises another host, advertised.invalid. The reply is an
+# unauthenticated datagram: only its port is taken, and the host stays the one
+# the user named (spec 103 D10).
 case "${result}" in
-    "OK host=${SQL_HOST}"*)
-        echo "  PASS -- advertised host is ${SQL_HOST} (not the mock browser host)"
+    "OK host=${SQL_HOST} "*)
+        echo "  PASS -- the host stays ${SQL_HOST}, not the advertised one"
         ;;
     *)
-        echo "  FAIL: resolver advertised host doesn't match ${SQL_HOST}; got: ${result}" >&2
+        echo "  FAIL: expected the host asked for, ${SQL_HOST}; got: ${result}" >&2
         exit 3
         ;;
 esac
 
 echo "[run-tests] step 3: negative — unknown instance"
-result=$("${RESOLVER}" --resolve "${BROWSER_HOST}" "${BROWSER_PORT}" "NONESUCH" 5 || true)
+result=$("${RESOLVER}" --resolve "${SQL_HOST}" "${BROWSER_PORT}" "NONESUCH" 5 || true)
 echo "  resolver output: ${result}"
 case "${result}" in
     "FAIL InstanceNotFound:"*)

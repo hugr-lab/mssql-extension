@@ -514,14 +514,12 @@ ResolveResult ResolveCore(const std::string &raw_host, uint16_t browser_port, co
 				oss << "instance '" << instance << "' exists on " << host << " but TCP transport is disabled";
 				return ResolveResult::Failure(ResolveError::Kind::TcpDisabled, oss.str());
 			}
-			// Honour the advertised ServerName from the SVR_RESP. Browser
-			// is allowed to point the client at a different host than
-			// itself (failover-cluster scenarios, two-hostname test
-			// layout). Fall back to the queried host when the response
-			// didn't include a ServerName field (defensive; real SQL
-			// Server always emits it).
-			std::string advertised_host = r.server_name.empty() ? host : r.server_name;
-			return ResolveResult::Success(std::move(advertised_host), r.tcp_port);
+			// The port, and nothing else (spec 103 D10). The reply is one
+			// unauthenticated datagram: were its ServerName dialled, whoever
+			// answers first would choose the server, and with it the name its
+			// certificate and its SPN are checked against. SqlClient and the
+			// ODBC driver take the port alone too.
+			return ResolveResult::Success(host, r.tcp_port);
 		}
 	}
 
@@ -542,8 +540,9 @@ ResolveResult ResolveCore(const std::string &raw_host, uint16_t browser_port, co
 
 }  // namespace
 
-ResolveResult InstanceResolver::Resolve(const std::string &host, const std::string &instance, int timeout_seconds) {
-	return ResolveCore(host, BROWSER_PORT, instance, timeout_seconds);
+ResolveResult InstanceResolver::Resolve(const std::string &host, const std::string &instance, int timeout_seconds,
+										uint16_t browser_port) {
+	return ResolveCore(host, browser_port, instance, timeout_seconds);
 }
 
 ResolveResult InstanceResolver::ResolveForTest(const std::string &host, uint16_t browser_port,

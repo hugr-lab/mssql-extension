@@ -131,10 +131,12 @@ static void Krb5TestHost(DataChunk &args, ExpressionState &state, Vector &result
 		std::string h = host.GetString();
 		tds::Krb5Config cfg;
 		std::string spn_error;
-		if (!tds::TryDeriveDefaultSpn(h, 1433, cfg.spn, spn_error)) {
+		std::string note;
+		tds::SpnHostResolver hosts([&note](const std::string &message) { note = "; " + message; });
+		if (!tds::TryDeriveDefaultSpn(h, 1433, hosts, cfg.spn, spn_error)) {
 			return StringVector::AddString(result, std::string("MSSQL Kerberos auth test: ") + spn_error);
 		}
-		return StringVector::AddString(result, RunKrb5Test(std::move(cfg)));
+		return StringVector::AddString(result, RunKrb5Test(std::move(cfg)) + note);
 	});
 }
 
@@ -151,10 +153,12 @@ static void Krb5TestHostPort(DataChunk &args, ExpressionState &state, Vector &re
 			std::string h = host.GetString();
 			tds::Krb5Config cfg;
 			std::string spn_error;
-			if (!tds::TryDeriveDefaultSpn(h, static_cast<uint16_t>(port), cfg.spn, spn_error)) {
+			std::string note;
+			tds::SpnHostResolver hosts([&note](const std::string &message) { note = "; " + message; });
+			if (!tds::TryDeriveDefaultSpn(h, static_cast<uint16_t>(port), hosts, cfg.spn, spn_error)) {
 				return StringVector::AddString(result, std::string("MSSQL Kerberos auth test: ") + spn_error);
 			}
-			return StringVector::AddString(result, RunKrb5Test(std::move(cfg)));
+			return StringVector::AddString(result, RunKrb5Test(std::move(cfg)) + note);
 		});
 }
 
@@ -189,6 +193,7 @@ static void Krb5TestSecret(DataChunk &args, ExpressionState &state, Vector &resu
 		}
 
 		tds::Krb5Config cfg;
+		std::string note;
 		// Honor service_principal_name override exactly the way the factory does.
 		if (!info->service_principal_name.empty()) {
 			const std::string &spn = info->service_principal_name;
@@ -201,7 +206,8 @@ static void Krb5TestSecret(DataChunk &args, ExpressionState &state, Vector &resu
 			}
 		} else {
 			std::string spn_error;
-			if (!tds::TryDeriveDefaultSpn(info->host, info->port, cfg.spn, spn_error)) {
+			tds::SpnHostResolver hosts([&note](const std::string &message) { note = "; " + message; });
+			if (!tds::TryDeriveDefaultSpn(info->host, info->port, hosts, cfg.spn, spn_error)) {
 				return StringVector::AddString(result, std::string("MSSQL Kerberos auth test: ") + spn_error);
 			}
 		}
@@ -212,7 +218,7 @@ static void Krb5TestSecret(DataChunk &args, ExpressionState &state, Vector &resu
 		cfg.raw_username = info->user;
 		cfg.raw_password = info->password;
 
-		return StringVector::AddString(result, RunKrb5Test(std::move(cfg)));
+		return StringVector::AddString(result, RunKrb5Test(std::move(cfg)) + note);
 	});
 }
 

@@ -135,10 +135,12 @@ static void WinSspiTestHost(DataChunk &args, ExpressionState &state, Vector &res
 		std::string h = host.GetString();
 		tds::WinSspiConfig cfg;
 		std::string spn_error;
-		if (!tds::TryDeriveDefaultSpn(h, 1433, cfg.spn, spn_error)) {
+		std::string note;
+		tds::SpnHostResolver hosts([&note](const std::string &message) { note = "; " + message; });
+		if (!tds::TryDeriveDefaultSpn(h, 1433, hosts, cfg.spn, spn_error)) {
 			return StringVector::AddString(result, std::string("MSSQL SSPI auth test: ") + spn_error);
 		}
-		return StringVector::AddString(result, RunWinSspiTest(std::move(cfg)));
+		return StringVector::AddString(result, RunWinSspiTest(std::move(cfg)) + note);
 	});
 }
 
@@ -155,10 +157,12 @@ static void WinSspiTestHostPort(DataChunk &args, ExpressionState &state, Vector 
 			std::string h = host.GetString();
 			tds::WinSspiConfig cfg;
 			std::string spn_error;
-			if (!tds::TryDeriveDefaultSpn(h, static_cast<uint16_t>(port), cfg.spn, spn_error)) {
+			std::string note;
+			tds::SpnHostResolver hosts([&note](const std::string &message) { note = "; " + message; });
+			if (!tds::TryDeriveDefaultSpn(h, static_cast<uint16_t>(port), hosts, cfg.spn, spn_error)) {
 				return StringVector::AddString(result, std::string("MSSQL SSPI auth test: ") + spn_error);
 			}
-			return StringVector::AddString(result, RunWinSspiTest(std::move(cfg)));
+			return StringVector::AddString(result, RunWinSspiTest(std::move(cfg)) + note);
 		});
 }
 

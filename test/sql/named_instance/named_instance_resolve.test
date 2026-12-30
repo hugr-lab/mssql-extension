@@ -1,8 +1,9 @@
 # name: test/sql/named_instance/named_instance_resolve.test
 # description: End-to-end named-instance resolution against the mock SQL Server
 #              Browser stack (spec 045, test/named-instance/). Requires that
-#              stack: browser.example.com advertising TESTINST -> sql.example.com:11433,
-#              a NamedInstTest database with dbo.Probe(id, payload). Gated on
+#              stack: sql.example.com, whose Browser gives TESTINST the port 11433 and
+#              names a host that does not exist, which must not be dialled (spec 103 D10),
+#              and a NamedInstTest database with dbo.Probe(id, payload). Gated on
 #              MSSQL_NAMED_INSTANCE_HOST so it is skipped in the ordinary suite.
 # group: [mssql]
 
