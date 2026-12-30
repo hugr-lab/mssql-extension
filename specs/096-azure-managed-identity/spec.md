@@ -641,12 +641,13 @@ relies on each.
 |---|---|---|---|
 | 1 | `IDENTITY_SERVER_THUMBPRINT` set | Service Fabric | GET `$IDENTITY_ENDPOINT?resource=…&api-version=2019-07-01-preview`, header `secret: $IDENTITY_HEADER`, over HTTPS to the certificate the thumbprint names (§ D1); without `IDENTITY_ENDPOINT` and `IDENTITY_HEADER` beside it, refused by name, listing the variables found (M10) |
 | 2 | `IDENTITY_ENDPOINT` and `IDENTITY_HEADER` | App Service, Functions, Container Apps | GET `$IDENTITY_ENDPOINT?resource=…&api-version=2019-08-01`, header `X-IDENTITY-HEADER` [doc] |
-| 3 | `IDENTITY_ENDPOINT` and `IMDS_ENDPOINT` | Azure Arc | GET with header `Metadata: true`, then the challenge (§ D4), the header on both requests; the API version is M8's (Microsoft's samples say `2020-06-01` and `2019-11-01`) |
+| 3 | `IDENTITY_ENDPOINT` and `IMDS_ENDPOINT` | Azure Arc | GET with header `Metadata: true`, then the challenge (§ D4), the header on both requests; `api-version=2020-06-01` (M8) |
 | 4 | `IDENTITY_ENDPOINT` alone | unknown | refused by name, listing the variables found |
 | 5a | `MSI_ENDPOINT` and `MSI_SECRET`, without rule 2's pair | an Azure ML compute (and the legacy App Service form, which sets the same two; accepted, Q14) | GET `$MSI_ENDPOINT?resource=…&api-version=2017-09-01`, header `secret: $MSI_SECRET` (M12) |
 | 5b | `MSI_ENDPOINT` alone | Cloud Shell | POST `$MSI_ENDPOINT`, form body `resource=…`, header `Metadata: true` (M11) |
 | 6 | none of the above, `AZURE_FEDERATED_TOKEN_FILE` set and `AZURE_POD_IDENTITY_AUTHORITY_HOST` not set | an AKS pod with workload identity | refused by name: "this pod has a workload identity; use `workload_identity`" (the step, or the provider M1 finds) |
 | 6b | none of the above, `Fabric_ApplicationName` set and `AZURE_POD_IDENTITY_AUTHORITY_HOST` not set | a Service Fabric application with no identity of its own (M10) | refused by name: the identity that would answer is the node's |
+| 6c | none of the above, the Arc agent's program is installed (`/opt/azcmagent/bin/himds`, `%ProgramFiles%\AzureConnectedMachineAgent\himds.exe`) and `AZURE_POD_IDENTITY_AUTHORITY_HOST` not set | Azure Arc: a login shell has none of the agent's variables (M8) | rule 3's, at `http://localhost:40342/metadata/identity/oauth2/token`; a chain still choosing asks it once and passes over it where nothing answers, where the answer is a status that is retried, and where `mssql_azure_identity_hosts` does not allow it: no variable named it |
 | 7 | no rule above matched (so also a token file beside the pod-identity override) | VM / VMSS | GET `http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=…`, header `Metadata: true` [doc] |
 
 - **An empty variable counts as not set,** as today's `env` code reads it (`azure_token.cpp:245`).
@@ -709,7 +710,8 @@ relies on each.
   | Cloud Shell | refused | refused | refused |
   | Azure ML | `clientid` (M12) | refused | refused |
 
-- **Arc has a system-assigned identity only.** An id in the secret there is refused by name, not dropped:
+- **On Arc only the system-assigned identity is supported** (user-assigned ones exist since M8's API, for a
+  server with a TPM). An id in the secret there is refused by name, not dropped:
   a dropped id would authenticate as another identity than the one asked for.
 - **Service Fabric and Cloud Shell take no id either** (from recollection; M10, M11): a Service Fabric
   application's identity is set in its manifest, and Cloud Shell answers as the signed-in user. An id
@@ -762,15 +764,18 @@ relies on each.
   case for each.
 - **The Arc challenge** [doc]: the first GET answers 401 with `WWW-Authenticate: Basic realm=<path>`. The
   file at that path is read and the request sent again with `Authorization: Basic <contents>`. The path is
-  checked before it is opened (derived, the SDKs' rule to confirm in M8), and checked on the path the
-  system resolves it to (`realpath`; `GetFinalPathNameByHandle` on Windows, MSVC and MinGW alike), not on
-  the text of the realm: a regular file, no symbolic link on
-  the way, directly inside the key directory the source was constructed with
+  not used as it came: the realm must be the key directory, one separator and a name of letters, digits,
+  `-`, `_` and `.` that ends in `.key`, and what is opened is the directory the source was constructed with
+  and that name. So nothing in the text can lead elsewhere and there is no path to resolve. The file is a
+  regular one, no symbolic link (`O_NOFOLLOW`; `FILE_FLAG_OPEN_REPARSE_POINT` on Windows), directly inside the key directory the source was constructed with
   (`/var/opt/azcmagent/tokens`, `%ProgramData%\AzureConnectedMachineAgent\Tokens`), a `.key` file, no
   larger than 4096 bytes. Reading it needs membership of the agent's local group (`himds` on Linux;
   `Hybrid Agent Extension Applications`, or an administrator, on Windows) [doc]; a permission failure
   says so. The file is checked on the handle that is then read, not on the path before it is opened,
-  so nothing can be put in its place between the two.
+  so nothing can be put in its place between the two. **A permission failure is `Unavailable`:** the
+  server's identity is not this user's to take, which is the ordinary case for a user's own DuckDB (M8),
+  and the default chain must reach a logged-in `az` there as it did before PR 6. Anything else about the
+  key is `Failed`. A retry starts with a new challenge, a key being good for one request (M8).
 
 ### D5: workload identity (R4)
 
@@ -852,7 +857,7 @@ relies on each.
   |---|---|---|
   | `env` | neither `AZURE_CLIENT_SECRET` nor `AZURE_FEDERATED_TOKEN_FILE` is set, whatever else is: a host with a user-assigned identity often has `AZURE_CLIENT_ID` alone, which the Azure SDKs read to choose that identity, and the chain must get past it to `managed_identity` | `AZURE_CLIENT_SECRET` is set and the tenant or the client id is missing (today's error, `azure_token.cpp:264-289`); a complete form refused; with no client secret and the token file set (§ D5): the file cannot be read, the tenant or the client id is missing, the exchange is refused |
   | `workload_identity` | `AZURE_FEDERATED_TOKEN_FILE` is not set | the file cannot be read; the tenant or the client id is missing; the exchange is refused |
-  | `managed_identity` | no rule of § D2 but the VM's matches and its address does not answer the probe, or answers as something that is not Azure's metadata service (another cloud's: M3); the endpoint § D2 chose -- the VM's, App Service's, Arc's, Azure ML's, Cloud Shell's, Service Fabric's -- says there is no identity to give here when none was named (each platform's measurement fixes how that answer is told from others: M2, M5, M8, M10 to M12; until it has, that platform's answer is `Failed`) | § D2's rules 6 and 6b; an endpoint whose variables cannot be used; a named identity refused; any other answer after the retries. (§ D2's other refusals, rule 4 and a platform not supported yet, are `Unavailable` in a chain still choosing: § D2) |
+  | `managed_identity` | no rule of § D2 but the VM's matches and its address does not answer the probe, or answers as something that is not Azure's metadata service (another cloud's: M3); the endpoint § D2 chose -- the VM's, App Service's, Arc's, Azure ML's, Cloud Shell's, Service Fabric's -- says there is no identity to give here when none was named (each platform's measurement fixes how that answer is told from others: M2, M5, M8, M10 to M12; until it has, that platform's answer is `Failed`); Arc's key is closed to this user (§ D4) | § D2's rules 6 and 6b; an endpoint whose variables cannot be used; a named identity refused; any other answer after the retries. (§ D2's other refusals, rule 4 and a platform not supported yet, are `Unavailable` in a chain still choosing: § D2) |
   | `cli` | `az` is not installed; `az` is installed and not logged in (M9 fixes how that is recognised) | `az` is logged in and the token is refused |
   | `interactive` | never | reached from a pool refill: today's refusal (`azure_token.cpp:477-486`), which from PR 1c names `mssql_azure_renew_token`; the device code refused or expired; interrupted |
 
@@ -1320,7 +1325,12 @@ None.
 
 ## Revisions
 
-**Twenty-third (this one).** With PR 4, what M1 and M6 left to it:
+**Twenty-fourth (this one).** With PR 6, what M8 left to it:
+- rule 6c: a process without the agent's variables finds it by its program (§ D2);
+- the key's path is built, not resolved; a key this user may not read is `Unavailable` (§ D4);
+- user-assigned identities exist on Arc now and stay refused (§ D3).
+
+**Twenty-third.** With PR 4, what M1 and M6 left to it:
 - the default chain is Q1's, `workload_identity` in it (§ D6);
 - the authority's refused forms, the tenant's check, which tenant `env` reads in each form, and what a
   refusal adds (§ D5);

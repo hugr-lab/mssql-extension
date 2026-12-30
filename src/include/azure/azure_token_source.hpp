@@ -84,9 +84,12 @@ using TokenSourceList = std::vector<std::unique_ptr<TokenSource>>;
 struct Environment {
 	//! The variable's value, or false when it is not set.
 	std::function<bool(const std::string &name, std::string &value)> lookup;
+	//! An Azure Arc-enabled server's: the agent's key directory and its program (azure_arc.hpp). "": not looked for.
+	std::string arc_key_directory;
+	std::string arc_agent_program;
 
 	bool Get(const std::string &name, std::string &value) const;
-	//! The process's own environment.
+	//! The process's own environment, and the platform's paths.
 	static Environment Process();
 };
 

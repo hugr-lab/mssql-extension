@@ -252,7 +252,7 @@ ATTACH '' AS mydb (TYPE mssql, SECRET azure_sql_conn);
 
 On a virtual machine in Azure, or in an App Service, Functions or Container Apps app, the machine's or the app's own
 identity signs in: no password, no client secret, no `az login`. The token comes from the platform's identity endpoint.
-The same secret works on all of them.
+The same secret works on all of them, and on a server outside Azure that is connected by [Azure Arc](https://learn.microsoft.com/en-us/azure/azure-arc/servers/managed-identity-authentication).
 
 ```sql
 INSTALL azure;
@@ -271,7 +271,8 @@ ATTACH 'Server=myserver.database.windows.net;Database=mydb' AS db (
 
 **Which identity.** With no id the platform decides. On a virtual machine: the system-assigned identity where there is
 one, else the only user-assigned one; with several it refuses and asks for an id. In an app: the system-assigned
-identity alone, so a user-assigned one always has to be named. Name a user-assigned identity by **one** of these:
+identity alone, so a user-assigned one always has to be named. On an Arc-enabled server only the server's own
+identity is supported, and an id in the secret is refused. Name a user-assigned identity by **one** of these:
 
 ```sql
 CREATE SECRET azure_vm_user (
@@ -292,14 +293,21 @@ CREATE USER [my-vm-name] FROM EXTERNAL PROVIDER;
 ALTER ROLE db_datareader ADD MEMBER [my-vm-name];
 ```
 
-**Where it works.** Virtual machines, App Service, Functions and Container Apps, so far. On Azure Arc, Azure Machine
-Learning, Cloud Shell or Service Fabric the ATTACH says at once that the platform is not supported yet. A pod with a
+**Where it works.** Virtual machines, App Service, Functions, Container Apps and Azure Arc-enabled servers, so far. On
+Azure Machine Learning, Cloud Shell or Service Fabric the ATTACH says at once that the platform is not supported yet. A pod with a
 workload identity is refused as well, because the identity that would answer there is the node's: use
 `CHAIN 'workload_identity'`. An app with **no** identity
 assigned mostly cannot be told from a virtual machine: the metadata service is asked, and where none answers the
 ATTACH fails once its time is up. A Service Fabric application with no identity is refused at once, as the pod is. To
 sign in as the node on purpose, set `AZURE_POD_IDENTITY_AUTHORITY_HOST=http://169.254.169.254`. In a
 `credential_chain` the step `managed_identity` names no identity; see [Chain Priority](#chain-priority).
+
+**On an Azure Arc-enabled server** the agent asks for a proof: it writes a key into a file, and the process has to read it.
+On Linux root and the members of the group `himds` can; on Windows an elevated administrator and the members of the group
+`Hybrid Agent Extension Applications`. Anyone else gets an error that names the file. Every member of that group can sign
+in as the server, so give it to a service, not to a person: on Linux with `SupplementaryGroups=himds` in the systemd unit.
+The agent sets its variables for services only; in a login shell it is found by its program. In a `credential_chain` a
+process that may not read the key goes on to the next step. Windows was not tested.
 
 **The app's endpoint** is named by the platform in `IDENTITY_ENDPOINT`, and the request carries a secret header over
 plain HTTP. It is sent only to the hosts of the setting `mssql_azure_identity_hosts`: `localhost, 169.254.0.0/16` by
@@ -445,6 +453,7 @@ ATTACH '' AS mydb (TYPE mssql, SECRET mssql_token);
 | `Managed identity (...): no answer: ...` | The address in the message did not answer. `169.254.169.254`: the process does not run on an Azure virtual machine, or a firewall blocks the address. Another one: the app's own identity endpoint | Off Azure use another provider; in an app restart it |
 | `Managed identity (...): this machine has no managed identity` | None is assigned to the machine | Assign one in the Azure Portal, under the machine's Identity |
 | `Managed identity (...): this app has no system-assigned identity...` | The app has none, or user-assigned ones only | Name a user-assigned identity in the secret: `CLIENT_ID`, `OBJECT_ID` or `RESOURCE_ID` |
+| `Managed identity (...): the agent's key file '...' is closed to this process's user...` | An Azure Arc-enabled server: the process may not read the agent's key | Run it as a service with the group the message names, or as root / an elevated administrator |
 | `Managed identity: IDENTITY_ENDPOINT is on '...', which the setting mssql_azure_identity_hosts does not allow` | The platform's identity endpoint has another host than those allowed | If the host is the platform's, add it: `SET GLOBAL mssql_azure_identity_hosts = 'localhost, 169.254.0.0/16, <address>'` |
 | `Managed identity (...): HTTP 400: Multiple user assigned identities exist...` | Several identities, none named | Name one: `CLIENT_ID`, `OBJECT_ID` or `RESOURCE_ID` |
 | `Workload identity: Azure AD error: AADSTS70025...` | The identity has no federated credential, or `AZURE_CLIENT_ID` names no identity | Add a federated credential for the pod's service account to the identity, or correct the client id in the service account's annotation |
@@ -679,7 +688,7 @@ The steps of a `CHAIN` are tried **in the order written**, from left to right:
 |---|---|---|
 | `env` | neither `AZURE_CLIENT_SECRET` nor `AZURE_FEDERATED_TOKEN_FILE` is set | one is set and the tenant or the client id is missing, or Azure AD refuses them |
 | `workload_identity` | `AZURE_FEDERATED_TOKEN_FILE` is not set | the file cannot be read, the tenant or the client id is missing, or Azure AD refuses them |
-| `managed_identity` | nothing answers at the metadata address, or not Azure's service, or it is busy at that moment; the machine or the app has no identity; the platform is not supported yet. As the last step it is asked again for as long as the login may wait | an app's own endpoint keeps failing, the machine has several identities and none of its own, or this is a pod with a workload identity |
+| `managed_identity` | nothing answers at the metadata address, or not Azure's service, or it is busy at that moment; the machine or the app has no identity; the platform is not supported yet; on an Azure Arc-enabled server, the process may not read the agent's key. As the last step a service that does not answer is asked again for as long as the login may wait | an app's own endpoint or Azure Arc's agent keeps failing, the machine has several identities and none of its own, or this is a pod with a workload identity |
 | `cli` | `az` is not installed or not logged in | `az` is logged in and the token is refused, an expired login (`AADSTS...`) too |
 | `interactive` | never | the sign-in is refused, expires or is interrupted |
 

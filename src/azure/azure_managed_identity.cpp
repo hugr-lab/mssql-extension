@@ -3,13 +3,14 @@
 //
 // azure_managed_identity.cpp
 //
-// Spec 096 PR 2 and 3: § D2's choice of the endpoint, § D3's identity, and the
-// VM's metadata service and App Service's endpoint as a token source with § D1's
-// retries and § D4's answers. What they answer was measured: measured/M2.md, M4.md
-// and M5.md.
+// Spec 096 PR 2, 3 and 6: § D2's choice of the endpoint, § D3's identity, and the
+// VM's metadata service, App Service's endpoint and Azure Arc's agent as a token
+// source with § D1's retries and § D4's answers. What they answer was measured:
+// measured/M2.md, M4.md, M5.md and M8.md.
 //===----------------------------------------------------------------------===//
 
 #include "azure/azure_managed_identity.hpp"
+#include "azure/azure_arc.hpp"
 #include "azure/azure_http.hpp"
 #include "azure/azure_json.hpp"
 #include "azure/azure_token.hpp"
@@ -31,6 +32,8 @@ namespace azure {
 //===----------------------------------------------------------------------===//
 
 static constexpr const char *VM_METADATA_HOST = "169.254.169.254";
+//! What the agent's variables say where a process has them (M8).
+static constexpr const char *ARC_ENDPOINT = "http://localhost:40342/metadata/identity/oauth2/token";
 static constexpr const char *VM_OVERRIDE_VARIABLE = "AZURE_POD_IDENTITY_AUTHORITY_HOST";
 
 std::string ManagedIdentityEndpoint::Origin() const {
@@ -59,6 +62,17 @@ static std::string NotYet(const std::string &platform) {
 	return "managed identity on " + platform + " is not supported yet";
 }
 
+//! The endpoint `url` names, IDENTITY_ENDPOINT's value or Arc's own.
+static void UseEndpoint(const std::string &url, const IdentityHosts &allowed, ManagedIdentityEndpoint &endpoint) {
+	if (!ParseUrl(url, "http://", 80, endpoint.host, endpoint.port, endpoint.path)) {
+		endpoint.refusal = "IDENTITY_ENDPOINT is not usable: it must be http:// with a host, a port and a path at most";
+	} else if (!allowed.AllowsHost(endpoint.host)) {
+		endpoint.nothing_here = endpoint.guessed;
+		endpoint.refusal = (endpoint.guessed ? "Azure Arc's agent is on '" : "IDENTITY_ENDPOINT is on '") +
+						   ForMessage(endpoint.host) + "', which the setting mssql_azure_identity_hosts does not allow";
+	}
+}
+
 //! § D2's rule 2: the endpoint and the header the platform gave this process.
 static void ChooseAppService(const Environment &environment, const IdentityHosts &allowed,
 							 ManagedIdentityEndpoint &endpoint) {
@@ -66,12 +80,8 @@ static void ChooseAppService(const Environment &environment, const IdentityHosts
 	std::string url;
 	environment.Get("IDENTITY_ENDPOINT", url);
 	environment.Get("IDENTITY_HEADER", endpoint.header);
-	if (!ParseUrl(url, "http://", 80, endpoint.host, endpoint.port, endpoint.path)) {
-		endpoint.refusal = "IDENTITY_ENDPOINT is not usable: it must be http:// with a host, a port and a path at most";
-	} else if (!allowed.AllowsHost(endpoint.host)) {
-		endpoint.refusal = "IDENTITY_ENDPOINT is on '" + ForMessage(endpoint.host) +
-						   "', which the setting mssql_azure_identity_hosts does not allow";
-	} else if (!IsVisibleAscii(endpoint.header)) {
+	UseEndpoint(url, allowed, endpoint);
+	if (endpoint.refusal.empty() && !IsVisibleAscii(endpoint.header)) {
 		endpoint.refusal = "IDENTITY_HEADER is not usable: it holds a space or another character no header may have";
 	}
 }
@@ -97,8 +107,9 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 		ChooseAppService(environment, allowed, endpoint);
 	} else if (identity_endpoint && IsSet(environment, "IMDS_ENDPOINT")) {
 		endpoint.platform = ManagedIdentityPlatform::Arc;
-		endpoint.nothing_here = true;
-		endpoint.refusal = NotYet("an Azure Arc-enabled server");
+		std::string url;
+		environment.Get("IDENTITY_ENDPOINT", url);
+		UseEndpoint(url, allowed, endpoint);
 	} else if (identity_endpoint) {
 		// A Linux function app with no identity looks so, MSI_ENDPOINT included (M5): before 5b.
 		endpoint.platform = ManagedIdentityPlatform::Unknown;
@@ -123,6 +134,11 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 		endpoint.refusal =
 			"this Service Fabric application has no identity of its own (Fabric_ApplicationName is set, "
 			"IDENTITY_SERVER_THUMBPRINT is not); the managed identity that would answer here is the node's";
+	} else if (!has_override && FileExists(environment.arc_agent_program)) {
+		// A login shell on an Arc-enabled server has none of the agent's variables, a service has them (M8).
+		endpoint.platform = ManagedIdentityPlatform::Arc;
+		endpoint.guessed = true;
+		UseEndpoint(ARC_ENDPOINT, allowed, endpoint);
 	} else {
 		endpoint.host = VM_METADATA_HOST;
 		std::string path;
@@ -184,8 +200,8 @@ bool IsBearerToken(const std::string &token) {
 								 "-._~+/=") == std::string::npos;
 }
 
-//! The statuses Microsoft documents for a retry of the VM's service; for App
-//! Service's, those its own library retries (MSAL for Go, `retryStatusCodes`).
+//! The statuses Microsoft documents for a retry of the VM's service; for the
+//! others', those its own library retries (MSAL for Go, `retryStatusCodes`).
 bool IsRetried(ManagedIdentityPlatform platform, int status) {
 	if (platform != ManagedIdentityPlatform::VirtualMachine) {
 		return status == 408 || status == 429 || status == 500 || (status >= 502 && status <= 504);
@@ -215,17 +231,27 @@ public:
 		// Checked by SET; a value given when the database was opened is not. The VM's service does not need it.
 		const bool parsed = IdentityHosts::Parse(hosts_, hosts, error);
 		const ManagedIdentityEndpoint endpoint = ChooseManagedIdentityEndpoint(environment_, hosts);
-		if (!parsed && endpoint.platform == ManagedIdentityPlatform::AppService) {
-			return TokenOutcome::Failed("Managed identity: mssql_azure_identity_hosts: " + ForMessage(error));
+		if (!parsed && (endpoint.platform == ManagedIdentityPlatform::AppService || OnArc(endpoint))) {
+			const std::string reason = "Managed identity: mssql_azure_identity_hosts: " + ForMessage(error);
+			return mode_ == SourceMode::Choosing && endpoint.guessed ? TokenOutcome::Unavailable(reason)
+																	 : TokenOutcome::Failed(reason);
 		}
 		if (!endpoint.refusal.empty()) {
 			const std::string reason = "Managed identity: " + endpoint.refusal;
 			return mode_ == SourceMode::Choosing && endpoint.nothing_here ? TokenOutcome::Unavailable(reason)
 																		  : TokenOutcome::Failed(reason);
 		}
+		if (OnArc(endpoint) && !id_key_.empty()) {
+			// An older agent ignores an id and answers as the system-assigned identity (M8).
+			return TokenOutcome::Failed("Managed identity: the secret names " + Identity() +
+										"; on an Azure Arc-enabled server only the server's own (system-assigned) "
+										"identity is supported, and it is not named");
+		}
 		const std::string whose = "Managed identity (" + endpoint.Origin() + ", " + Identity() + "): ";
 		Log("Azure AD token for secret '" + secret_name_ + "': asking " +
-			(OnVm(endpoint) ? "the virtual machine's metadata service at " : "the app's identity endpoint at ") +
+			(OnVm(endpoint)	   ? "the virtual machine's metadata service at "
+			 : OnArc(endpoint) ? "Azure Arc's agent at "
+							   : "the app's identity endpoint at ") +
 			endpoint.Origin() + ", " + Identity());
 		if (IsSet(environment_, "AZURE_CLIENT_ID")) {
 			Log("Azure AD token for secret '" + secret_name_ +
@@ -234,8 +260,12 @@ public:
 		}
 
 		const std::string path = Path(endpoint);
-		const std::map<std::string, std::string> headers = {
-			{OnVm(endpoint) ? "Metadata" : "X-IDENTITY-HEADER", OnVm(endpoint) ? "true" : endpoint.header}};
+		std::map<std::string, std::string> headers;
+		if (endpoint.platform == ManagedIdentityPlatform::AppService) {
+			headers["X-IDENTITY-HEADER"] = endpoint.header;
+		} else {
+			headers["Metadata"] = "true";
+		}
 		const IdentityHosts &allowed = OnVm(endpoint) ? IdentityHosts::VirtualMachine() : hosts;
 		std::string last;
 		bool no_answer = false;
@@ -255,9 +285,31 @@ public:
 			}
 			const auto attempt_ends =
 				std::min(call.deadline, std::chrono::steady_clock::now() + std::chrono::seconds(ATTEMPT_SECONDS));
-			const HttpResponse response = Ask(endpoint, path, headers, allowed, attempt_ends, probing);
+			std::string address;
+			HttpResponse response = Ask(endpoint, path, headers, allowed, attempt_ends, probing, address);
 			asked++;
+			if (OnArc(endpoint) && response.error.empty() && response.status == 401) {
+				// § D4: each attempt answers a challenge of its own, since a key is good for one request
+				std::string key, error;
+				const ArcKeyResult read = ReadArcKey(response.challenge, environment_.arc_key_directory, key, error);
+				if (read != ArcKeyResult::Read) {
+					// Closed to this user, the server's identity is not this process's to use: a chain goes on.
+					return read == ArcKeyResult::NotAllowed ? TokenOutcome::Unavailable(whose + error)
+															: TokenOutcome::Failed(whose + error);
+				}
+				// to the address that sent the challenge, whatever name it was reached by
+				auto with_key = headers;
+				with_key["Host"] = HostHeader(endpoint);
+				with_key["Authorization"] = "Basic " + key;
+				response = HttpGet(address, endpoint.port, path, with_key, allowed, attempt_ends);
+			}
 			no_answer = !response.error.empty();
+			if (endpoint.guessed && mode_ == SourceMode::Choosing &&
+				(no_answer || IsRetried(endpoint.platform, response.status))) {
+				// as the VM's probe: no variable named this endpoint, so it is not waited for
+				return TokenOutcome::Unavailable(whose +
+												 (no_answer ? "no answer: " + response.error : Refusal(response)));
+			}
 			if (probing && !AnswersAsAzure(response)) {
 				return TokenOutcome::Unavailable(
 					whose + (no_answer ? "no answer: " + response.error
@@ -324,9 +376,15 @@ private:
 		return endpoint.platform == ManagedIdentityPlatform::VirtualMachine;
 	}
 
+	static bool OnArc(const ManagedIdentityEndpoint &endpoint) {
+		return endpoint.platform == ManagedIdentityPlatform::Arc;
+	}
+
 	std::string Path(const ManagedIdentityEndpoint &endpoint) const {
-		std::string path = OnVm(endpoint) ? "/metadata/identity/oauth2/token?api-version=2018-02-01"
-										  : (endpoint.path.empty() ? "/" : endpoint.path) + "?api-version=2019-08-01";
+		std::string path = OnVm(endpoint)
+							   ? "/metadata/identity/oauth2/token?api-version=2018-02-01"
+							   : (endpoint.path.empty() ? "/" : endpoint.path) +
+									 (OnArc(endpoint) ? "?api-version=2020-06-01" : "?api-version=2019-08-01");
 		path += "&resource=" + UrlEncode(AZURE_SQL_AUDIENCE);
 		if (!id_key_.empty()) {
 			path += "&" + std::string(IdParameter(endpoint)) + "=" + UrlEncode(id_value_);
@@ -346,22 +404,30 @@ private:
 		return "client_id";
 	}
 
+	static std::string HostHeader(const ManagedIdentityEndpoint &endpoint) {
+		return endpoint.Origin().substr(std::string("http://").size());
+	}
+
 	//! One attempt. `localhost` is dialled as its two addresses, IPv4 first, and keeps its name in Host. The second
-	//! only where the first took no connection: the header is sent once an attempt.
+	//! only where the first took no connection: the header is sent once an attempt. `address`: who answered.
 	static HttpResponse Ask(const ManagedIdentityEndpoint &endpoint, const std::string &path,
 							std::map<std::string, std::string> headers, const IdentityHosts &allowed,
-							std::chrono::steady_clock::time_point ends, bool probing) {
+							std::chrono::steady_clock::time_point ends, bool probing, std::string &address) {
+		address = endpoint.host;
 		if (endpoint.host != "localhost") {
 			return HttpGet(endpoint.host, endpoint.port, path, headers, allowed, ends,
 						   std::chrono::milliseconds(probing ? int(PROBE_CONNECT_MILLISECONDS) : 0));
 		}
-		// Never a probe: only an app's endpoint may be `localhost`, the VM's override takes an IP literal alone.
-		headers["Host"] = endpoint.Origin().substr(std::string("http://").size());
-		HttpResponse response = HttpGet("127.0.0.1", endpoint.port, path, headers, allowed, ends);
+		// Never a probe: only an app's or Arc's endpoint may be `localhost`, the VM's override takes an IP literal
+		// alone.
+		headers["Host"] = HostHeader(endpoint);
+		address = "127.0.0.1";
+		HttpResponse response = HttpGet(address, endpoint.port, path, headers, allowed, ends);
 		if (!response.not_connected) {
 			return response;
 		}
-		const HttpResponse second = HttpGet("::1", endpoint.port, path, headers, allowed, ends);
+		address = "::1";
+		const HttpResponse second = HttpGet(address, endpoint.port, path, headers, allowed, ends);
 		if (second.error.empty() || second.too_large) {
 			return second;
 		}
@@ -410,7 +476,10 @@ private:
 	TokenOutcome Refused(const ManagedIdentityEndpoint &endpoint, const std::string &whose,
 						 const HttpResponse &response) const {
 		if (!OnVm(endpoint)) {
-			return RefusedByApp(whose, response);
+			return OnArc(endpoint)
+					   ? TokenOutcome::Failed(whose + Refusal(response) +
+											  (response.status == 401 ? "; the agent did not take its key" : ""))
+					   : RefusedByApp(whose, response);
 		}
 		const bool not_found =
 			response.status == 400 && JsonStringField(response.body, "error_description") == "Identity not found";

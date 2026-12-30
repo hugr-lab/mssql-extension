@@ -432,6 +432,7 @@ set(EXTENSION_SOURCES
     src/copy/copy_function.cpp
     # Azure AD authentication layer
     src/azure/azure_command_runner.cpp
+    src/azure/azure_arc.cpp
     src/azure/azure_http.cpp
     src/azure/azure_json.cpp
     src/azure/azure_identity_hosts.cpp
