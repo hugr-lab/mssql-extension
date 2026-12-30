@@ -78,7 +78,7 @@ Read on main `5cbe38ab` (2026-12-29). Each entry gives a decision, why, and what
 
 ## R5. The control-message cap (D5, DQ-2)
 
-- **Decision:** `TDS_CONTROL_MESSAGE_MAX = 1 MiB` (proposed; DQ-2 is the owner's).
+- **Decision:** `TDS_CONTROL_MESSAGE_MAX = 1 MiB` (DQ-2, confirmed by the owner).
 - **Rationale:** a LOGIN7 answer is LOGINACK, ENVCHANGEs and INFOs, a few KB; a FEDAUTHINFO is under 1 KB; a
   PRELOGIN answer is under 100 bytes; DONE answers to BEGIN / COMMIT / BCP are tens of bytes. A logon trigger's
   PRINTs are the only legitimate growth, and 1 MiB is 500 PRINTs of 1 KB each.
@@ -131,7 +131,7 @@ Read on main `5cbe38ab` (2026-12-29). Each entry gives a decision, why, and what
 
 ## R10. What waits for what
 
-- **DQ-1 to DQ-5:** VGSML answered them on #981; the owner confirms.
+- **DQ-1 to DQ-5:** VGSML answered them on #981; the owner confirmed them (2026-12-30).
 - **PR 1 and PR 3:** depend on none of them.
 - **PR 2:** after #925, which touches the same socket code.
 - **PR 4:** after the spec 096 stack (`auth_strategy_factory`). **PR 5:** after #888.

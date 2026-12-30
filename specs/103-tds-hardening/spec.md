@@ -5,11 +5,11 @@ Status: **draft, second revision**, 2026-12-29; nothing is built.
   effort, verified by its panel). The report stays local; F1 to F25 below are its finding numbers. Each finding was
   read again against main `5cbe38ab`.
 - **This revision** answers VGSML's review on #981 and an independent read of the first revision (§ Revisions).
-- **The split** (VGSML, proposed on #981; the owner confirms):
-  - VGSML builds PR 1 (started) and PR 3;
-  - the owner builds PR 2 (after #925), PR 4 (after the spec 096 stack) and PR 5 (after #888);
+- **The split** (settled on #981, 2026-12-30):
+  - VGSML builds every PR before 0.4.0: PR 1 (#984, merged), PR 2 (#989), PR 3 (#988), PR 4, PR 5, and the
+    `Kerberos.md` correction (T003) as a docs PR of its own;
   - PR 6 and PR 7 come after 0.4.0;
-  - each side reviews the other's.
+  - the owner reviews each of them.
 
 ## Problem
 
@@ -269,13 +269,13 @@ reported, not hidden.
 | PR | decisions | findings | touches | who | needs |
 |---|---|---|---|---|---|
 | 1 | D1, D2, D3, D9 | F1, F17, F14, F25, F15, F16 | `type_converter`, `mssql_returning_parser`, `mssql_result_stream`, `column_ops`, `row_stager` (wording), `tds_column_metadata`, the integer / float / money / datetime codecs, `mssql_column_info`, `target_resolver` | VGSML | -- |
-| 2 | D4, D5, D6 | F4, F5 | `tds_socket`, `tds_connection`, `mssql_result_stream`, `mssql_functions`, `bcp_writer`, the callers of `ReceiveMessage` | owner | #925 (same files) |
+| 2 | D4, D5, D6 | F4, F5 | `tds_socket`, `tds_connection`, `mssql_result_stream`, `mssql_functions`, `bcp_writer`, the callers of `ReceiveMessage` | VGSML | #925 (same files) |
 | 3 | D7, D8 | F3 | `utf16`, `mssql_identifier.hpp` | VGSML | -- |
-| 4 | D10, D11 | F2, F8, F23 | `mssql_connection_info`, `auth_strategy_factory`, `tds_connection`, the pool factories | owner | the 096 stack |
-| 5 | D12 | F10 | `azure_token_source.cpp` | owner | #888 |
+| 4 | D10, D11 | F2, F8, F23 | `mssql_connection_info`, `auth_strategy_factory`, `tds_connection`, the pool factories | VGSML | the 096 stack |
+| 5 | D12 | F10 | `azure_token_source.cpp` | VGSML | #888 |
 | 6 | D13 | F6, F7 | `tds_tls_impl` | -- | after 0.4.0 |
 | 7 | D14 | F12, F13 | `tds_tls_impl`, `krb5_authenticator`, `winsspi_authenticator`, `Kerberos.md` | -- | after 0.4.0, R9 |
-| docs | -- | F12, F13 (the claim) | `Kerberos.md:826-828` | owner | -- |
+| docs | -- | F12, F13 (the claim) | `Kerberos.md:826-828` | VGSML | -- |
 
 F9 and F11 close with #890, which removes the `TokenCache`.
 
@@ -333,7 +333,7 @@ repository's standalone programs (`STANDALONE_TEST_SOURCES`, run by `make test-c
 
 ## Questions
 
-VGSML answered all five on #981 (2026-12-29). The owner confirms or overrides each.
+VGSML answered all five on #981 (2026-12-29). The owner confirmed all five as answered (2026-12-30).
 
 - **DQ-1. Disclosure.** The spec is already public, so time to the fixes matters more than order. VGSML proposes a
   private GitHub security advisory for F1 / F17, F2 and F3 now, published with the release that has the fixes.

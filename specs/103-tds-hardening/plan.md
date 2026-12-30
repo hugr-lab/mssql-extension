@@ -9,7 +9,7 @@
 Close the scan's 16 findings without slowing the scan path. A value the server sends is checked where its shape is
 decided: the COLMETADATA parse, the binding of a result set to its target vectors, the packet header. It is not
 checked per row. Seven independent PRs. PR 1 to PR 3 (memory safety, process abort, SQL injection) depend on no
-owner question and go first. PR 4 to PR 7 wait on DQ-3 to DQ-5 and one measurement (research R9).
+owner question and go first. DQ-1 to DQ-5 are answered (2026-12-30); PR 7 still waits on one measurement (research R9).
 
 ## Technical Context
 
