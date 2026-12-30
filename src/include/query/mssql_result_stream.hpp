@@ -197,6 +197,11 @@ public:
 	//! first time was the one shape that said nothing.
 	void SurfaceWarnings(ClientContext &context);
 
+	//! For tests: another limit than TDS_HELD_ANSWER_MAX on the messages held, set before Initialize.
+	void SetMessageLimit(size_t bytes) {
+		message_limit_ = bytes;
+	}
+
 	//! A warning the stream found while filling a chunk and has not logged yet (spec 093 D8: a
 	//! datetime2 value read as NULL for not fitting TIMESTAMP_NS; T1: a sql_variant value read as its
 	//! bytes). A scan's Execute asks after every FillChunk and calls SurfaceWarnings when it is true,
@@ -357,8 +362,9 @@ private:
 	// Accumulated messages
 	std::vector<tds::TdsError> errors_;
 	std::vector<tds::TdsInfo> info_messages_;  // since SurfaceWarnings last logged them
-	//! What both hold, at most TDS_HELD_ANSWER_MAX (spec 103 D15); a message past it is counted, not kept.
+	//! What both hold, at most message_limit_ (spec 103 D15); a message past it is counted, not kept.
 	size_t message_bytes_ = 0;
+	size_t message_limit_ = tds::TDS_HELD_ANSWER_MAX;
 	size_t messages_dropped_ = 0;
 	bool KeepMessage(size_t bytes);
 	void KeepInfo();

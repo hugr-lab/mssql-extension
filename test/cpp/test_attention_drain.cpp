@@ -565,10 +565,11 @@ void TestScanMessagesAreBounded() {
 	db.LoadStaticExtension<duckdb::MssqlExtension>();
 	duckdb::Connection conn(db);
 	conn.Query("CALL enable_logging(level := 'info')");
-	Peer peer(Repeated(TEXT_COLUMN, Info(std::string(200, 'm'), 0xAB, std::string(200, 'n')), size_t(170) << 20), {});
+	Peer peer(Repeated(TEXT_COLUMN, Info(std::string(200, 'm'), 0xAB, std::string(200, 'n')), size_t(3) << 20), {});
 	{
 		duckdb::MSSQLResultStream stream(peer.connection, duckdb::tds::Request("select a from t"), "ctx", true,
 										 duckdb::tds::GeometryAs::Geometry);
+		stream.SetMessageLimit(size_t(1) << 20);
 		stream.Initialize();
 		duckdb::DataChunk chunk;
 		chunk.Initialize(duckdb::Allocator::DefaultAllocator(), stream.GetColumnTypes());
@@ -582,7 +583,7 @@ void TestScanMessagesAreBounded() {
 		return result->HasError() ? int64_t(-1) : result->Fetch()->GetValue(0, 0).GetValue<int64_t>();
 	};
 	const int64_t kept = count("%mmmm%");
-	Check(kept > 1000 && kept * 600 <= (int64_t(64) << 20), "at most 64 MiB are kept: " + std::to_string(kept));
+	Check(kept > 1000 && kept * 600 <= (int64_t(1) << 20), "at most the limit is kept: " + std::to_string(kept));
 	Check(count("%more messages of the server were not kept%") == 1, "the rest is counted in one warning");
 }
 

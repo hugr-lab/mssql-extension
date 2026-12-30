@@ -252,8 +252,8 @@ reported, not hidden.
   - **Past a limit** the statement fails by name and the connection is disconnected, not drained. A COMMIT then says
     that the server may or may not have committed, also when an error came before the limit.
   - **After the review of #1000:** DDL, COPY's and CTAS's own statements and the staged UPDATE / DELETE / MERGE pass
-    over rows as `mssql_exec` does: only a trigger returns any. `mssql_exec` waits in slices of a second and stops when
-    the query is interrupted. A scan holds at most 64 MiB of messages between two chunks; more are counted, not kept.
+    over rows as `mssql_exec` does: only a trigger returns any. `mssql_exec` and the staged statements wait in slices
+    of a second and stop when the query is interrupted. A scan holds at most 64 MiB of messages between two chunks; more are counted, not kept.
 
 ### PR 6: the platform's distrust is kept (after 0.4.0)
 

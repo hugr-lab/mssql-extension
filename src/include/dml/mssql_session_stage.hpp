@@ -26,6 +26,7 @@
 #include "copy/target_resolver.hpp"
 #include "dml/mssql_statement_connection.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "query/mssql_simple_query.hpp"
 
 namespace duckdb {
 
@@ -59,6 +60,10 @@ public:
 
 	//! The pinned connection's lock (MSSQLStatementConnection::LockPinned).
 	MSSQLStatementConnection::PinnedLock LockPinned(ClientContext &context) const;
+
+	//! One of the owner's statements on that connection, for its count (MSSQLSimpleQuery::ExecuteForCount). Ctrl-C
+	//! cancels it and fails the stage. Call with LockPinned held.
+	SimpleQueryResult Execute(ClientContext &context, const string &sql, int timeout_ms);
 
 	//! The statement's connection, for the statements that read the stage.
 	//! Valid between Open and Commit / FailAndThrow.

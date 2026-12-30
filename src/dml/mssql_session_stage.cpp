@@ -29,6 +29,22 @@ void MSSQLSessionStage::FailAndThrow(ClientContext &context, const string &messa
 							 : "(nothing was written: the statement's server transaction was rolled back)");
 }
 
+SimpleQueryResult MSSQLSessionStage::Execute(ClientContext &context, const string &sql, int timeout_ms) {
+	MSSQLSimpleQuery::CountOptions options;
+	options.timeout_ms = timeout_ms;
+	options.on_wait = [&context]() {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+	};
+	try {
+		return MSSQLSimpleQuery::ExecuteForCount(*connection_, sql, options);
+	} catch (const InterruptException &) {
+		Fail(context);
+		throw;
+	}
+}
+
 void MSSQLSessionStage::Open(ClientContext &context, const char *operation, const string &create_sql,
 							 const string &stage_name, vector<mssql::BCPColumnMetadata> columns, idx_t flush_rows,
 							 int timeout_ms) {
@@ -36,7 +52,7 @@ void MSSQLSessionStage::Open(ClientContext &context, const char *operation, cons
 	{
 		auto pinned_lock = stmt_conn_.LockPinned(context, catalog_);
 		MSSQLStatementConnection::RequireIdle(*connection_, operation);
-		auto result = MSSQLSimpleQuery::ExecuteForCount(*connection_, create_sql, timeout_ms);
+		auto result = Execute(context, create_sql, timeout_ms);
 		if (!result.success) {
 			FailAndThrow(context, label_ + ": creating the stage failed: " + result.error_message);
 		}

@@ -570,14 +570,12 @@ idx_t MSSQLStagedDml::Finalize(ClientContext &context) {
 		return 0;
 	}
 	const char *verb = VerbOf(target_);
-	auto &connection = stage_.GetConnection();
 	idx_t rows = 0;
 	{
 		auto pinned_lock = stage_.LockPinned(context);
 		stage_.CloseFill(context);
 		if (target_.returning) {
-			auto created = MSSQLSimpleQuery::ExecuteForCount(connection, CreateOutSql(target_, out_name_),
-															 QueryTimeoutMs(target_));
+			auto created = stage_.Execute(context, CreateOutSql(target_, out_name_), QueryTimeoutMs(target_));
 			if (!created.success) {
 				stage_.FailAndThrow(
 					context, StringUtil::Format("MSSQL %s on '%s.%s': creating the RETURNING table failed: %s", verb,
@@ -587,7 +585,7 @@ idx_t MSSQLStagedDml::Finalize(ClientContext &context) {
 		const auto sql = mssql::WithMaxdop(
 			JoinStatementSql(target_, stage_name_, target_.returning ? out_name_ : string()),
 			Catalog::GetCatalog(context, Identifier(target_.catalog_name)).Cast<MSSQLCatalog>().Maxdop(context));
-		auto result = MSSQLSimpleQuery::ExecuteForCount(connection, sql, QueryTimeoutMs(target_));
+		auto result = stage_.Execute(context, sql, QueryTimeoutMs(target_));
 		if (!result.success) {
 			stage_.FailAndThrow(context, StringUtil::Format("MSSQL %s on '%s.%s' failed: %s", verb, target_.schema_name,
 															target_.table_name, result.error_message));
@@ -599,7 +597,7 @@ idx_t MSSQLStagedDml::Finalize(ClientContext &context) {
 			ReadReturned(context);
 			drop += "; DROP TABLE " + mssql::QuoteIdentifier(out_name_);
 		}
-		auto dropped = MSSQLSimpleQuery::ExecuteForCount(connection, drop, QueryTimeoutMs(target_));
+		auto dropped = stage_.Execute(context, drop, QueryTimeoutMs(target_));
 		if (!dropped.success) {
 			stage_.FailAndThrow(context,
 								StringUtil::Format("MSSQL %s on '%s.%s': dropping the stage failed: %s", verb,

@@ -292,7 +292,7 @@ static size_t MessageBytes(const MESSAGE &message) {
 }
 
 bool MSSQLResultStream::KeepMessage(size_t bytes) {
-	if (bytes > tds::TDS_HELD_ANSWER_MAX - message_bytes_) {
+	if (bytes > message_limit_ - message_bytes_) {
 		return false;
 	}
 	message_bytes_ += bytes;
@@ -1299,9 +1299,10 @@ void MSSQLResultStream::NoteVectorText(idx_t c) {
 }
 
 void MSSQLResultStream::SurfaceWarnings(ClientContext &context) {
-	// Called when the stream has its COLMETADATA and again when it is drained --
-	// never per row, never per chunk. Both loops below walk metadata, not data,
-	// and both are written to be safe under repeated calls.
+	// Called when the stream has its COLMETADATA, after a chunk that left something
+	// to say (HasPendingWarnings), and when the stream is drained -- never per row.
+	// The loops below walk messages and metadata, not data, and are safe under
+	// repeated calls.
 
 	// SQL Server INFO tokens: PRINT output, RAISERROR at severity <= 10, the
 	// "Changed database context" notices, and anything a stored procedure says
