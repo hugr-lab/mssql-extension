@@ -17,6 +17,7 @@
 #include "catalog/backup/mssql_backup_catalog.hpp"
 #include "mssql_function_docs.hpp"
 
+#include <algorithm>
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -100,7 +101,12 @@ struct SnapshotsBindData : public TableFunctionData {
 		return std::move(copy);
 	}
 	bool Equals(const FunctionData &other) const override {
-		return rows == other.Cast<SnapshotsBindData>().rows;
+		// Not `==`: Value's throws on a NULL, and most rows hold some.
+		const auto &other_rows = other.Cast<SnapshotsBindData>().rows;
+		return std::equal(rows.begin(), rows.end(), other_rows.begin(), other_rows.end(),
+						  [](const vector<Value> &a, const vector<Value> &b) {
+							  return std::equal(a.begin(), a.end(), b.begin(), b.end(), Value::NotDistinctFrom);
+						  });
 	}
 	//! Every EXECUTE binds again: an ATTACH OR REPLACE, or a file added, changes the versions.
 	bool SupportStatementCache() const override {

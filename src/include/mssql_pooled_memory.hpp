@@ -56,6 +56,19 @@ private:
 	std::string catalog_;
 };
 
+//! What an mssql_exec statement has read of a row that has not ended.
+class StatementMemory final : public PooledMemory {
+public:
+	StatementMemory(Allocator &allocator, std::string catalog)
+		: PooledMemory(allocator), catalog_(std::move(catalog)) {}
+
+protected:
+	std::string Refusal(size_t bytes, size_t held, const std::string &why) const override;
+
+private:
+	std::string catalog_;
+};
+
 //! A bulk load's encoded rows (spec 102 D5): one writer's.
 class BulkLoadMemory final : public PooledMemory {
 public:

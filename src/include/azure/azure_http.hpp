@@ -68,6 +68,11 @@ HttpResponse HttpGet(const std::string &address, int port, const std::string &pa
 					 std::chrono::steady_clock::time_point deadline,
 					 std::chrono::milliseconds connect_limit = std::chrono::milliseconds(0));
 
+//! The same as a POST of `form`, already encoded: Cloud Shell's (§ D1).
+HttpResponse HttpPlainPost(const std::string &address, int port, const std::string &path, const std::string &form,
+						   const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
+						   std::chrono::steady_clock::time_point deadline);
+
 //! URL-encode a single string value
 std::string UrlEncode(const std::string &value);
 

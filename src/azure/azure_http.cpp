@@ -161,9 +161,11 @@ HttpResponse HttpPost(const std::string &host, const std::string &path, const st
 	return response;
 }
 
-HttpResponse HttpGet(const std::string &address, int port, const std::string &path,
-					 const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
-					 std::chrono::steady_clock::time_point deadline, std::chrono::milliseconds connect_limit) {
+// HttpGet, and HttpPlainPost when `form` is given.
+static HttpResponse PlainRequest(const std::string &address, int port, const std::string &path, const std::string *form,
+								 const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
+								 std::chrono::steady_clock::time_point deadline,
+								 std::chrono::milliseconds connect_limit) {
 	if (!allowed.AllowsAddress(address)) {
 		HttpResponse response;
 		response.status = 0;
@@ -190,14 +192,16 @@ HttpResponse HttpGet(const std::string &address, int port, const std::string &pa
 	client.set_payload_max_length(2 * MAX_ANSWER_BYTES);
 	HttpResponse response;
 	response.status = 0;
-	auto res = client.Get(path, http_headers, [&response](const char *data, size_t length) {
+	const auto receive = [&response](const char *data, size_t length) {
 		if (length > MAX_ANSWER_BYTES - response.body.size()) {
 			response.too_large = true;
 			return false;
 		}
 		response.body.append(data, length);
 		return true;
-	});
+	};
+	auto res = form ? client.Post(path, http_headers, *form, "application/x-www-form-urlencoded", receive)
+					: client.Get(path, http_headers, receive);
 	if (response.too_large) {
 		response.body.clear();
 		response.error = "the answer is larger than 1 MiB";
@@ -214,6 +218,18 @@ HttpResponse HttpGet(const std::string &address, int port, const std::string &pa
 	response.retry_after = res->get_header_value("Retry-After");
 	response.challenge = res->get_header_value("WWW-Authenticate");
 	return response;
+}
+
+HttpResponse HttpGet(const std::string &address, int port, const std::string &path,
+					 const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
+					 std::chrono::steady_clock::time_point deadline, std::chrono::milliseconds connect_limit) {
+	return PlainRequest(address, port, path, nullptr, headers, allowed, deadline, connect_limit);
+}
+
+HttpResponse HttpPlainPost(const std::string &address, int port, const std::string &path, const std::string &form,
+						   const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
+						   std::chrono::steady_clock::time_point deadline) {
+	return PlainRequest(address, port, path, &form, headers, allowed, deadline, std::chrono::milliseconds(0));
 }
 
 std::string UrlEncode(const std::string &value) {

@@ -6,8 +6,8 @@ Status: **draft, second revision**, 2026-12-29; nothing is built.
   read again against main `5cbe38ab`.
 - **This revision** answers VGSML's review on #981 and an independent read of the first revision (§ Revisions).
 - **The split** (settled on #981, 2026-12-30):
-  - VGSML builds every PR before 0.4.0: PR 1 (#984, merged), PR 2 (#989), PR 3 (#988), PR 4, PR 5, and the
-    `Kerberos.md` correction (T003) as a docs PR of its own;
+  - VGSML built every PR before 0.4.0, all merged: PR 1 (#984), PR 2 (#989), PR 3 (#988), PR 4 (#993), PR 5 (#992,
+    #995), the `Kerberos.md` correction (T003, #991) and the RETURNING fuzzer (T020-T023, #994);
   - PR 6 and PR 7 come after 0.4.0;
   - the owner reviews each of them.
 
@@ -236,6 +236,21 @@ reported, not hidden.
     This is Azure.Identity's `AzureCliCredential` (research R8).
   - POSIX keeps `popen` with `PATH`, which never searches the working directory.
   - It changes the `cli` `TokenSource` that #888 introduced (`src/azure/azure_token_source.cpp`).
+
+### The answers of simple queries (before 0.4.0, added 2026-12-30)
+
+- **D15. What `MSSQLSimpleQuery` keeps of an answer is bounded.** D4 to D6 bounded the messages read whole; COMMIT,
+  ROLLBACK, DDL, the catalog reads and `mssql_exec` read a packet at a time but kept every row, column description and
+  message, with no limit.
+  - **`mssql_exec` keeps nothing.** It returns a count, so rows are passed over by their lengths and each message is
+    logged as it comes. This one needed no hostile server: a `SELECT` of 1M rows of 80 bytes held 272 MB outside
+    `memory_limit`, and now 46 MB, the process itself. A row that has not ended is held in DuckDB's memory.
+  - **Control statements** (COMMIT, ROLLBACK, `SET`, `SELECT @@TRANCOUNT`): 1 MiB for the whole answer
+    (`TDS_CONTROL_MESSAGE_MAX`), as BEGIN and the login have.
+  - **Everything else:** 64 MiB of what is kept (`TDS_HELD_ANSWER_MAX`): rows, descriptions, a token that has not
+    ended. The catalog reads take their rows one at a time and keep none here, so a large catalog is not refused.
+  - **Past a limit** the statement fails by name and the connection is disconnected, not drained. A COMMIT then says
+    that the server may or may not have committed.
 
 ### PR 6: the platform's distrust is kept (after 0.4.0)
 

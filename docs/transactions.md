@@ -234,7 +234,7 @@ MSSQLTransactionManager::CommitTransaction()
   ├─ Check: HasPinnedConnection() && IsSqlServerTransactionActive()
   │
   ├─ YES:
-  │   ├─ MSSQLSimpleQuery::Execute("COMMIT TRANSACTION")
+  │   ├─ MSSQLSimpleQuery::ExecuteControl("COMMIT TRANSACTION")
   │   ├─ On failure: return ErrorData (user must rollback)
   │   ├─ On success:
   │   │   ├─ Clear SQL Server transaction state
@@ -258,7 +258,7 @@ MSSQLTransactionManager::RollbackTransaction()
   ├─ Check: HasPinnedConnection() && IsSqlServerTransactionActive()
   │
   ├─ YES:
-  │   ├─ MSSQLSimpleQuery::Execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
+  │   ├─ MSSQLSimpleQuery::ExecuteControl("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
   │   ├─ Log errors as WARNING but continue cleanup
   │   ├─ Clear SQL Server transaction state
   │   ├─ conn->ClearTransactionDescriptor()
@@ -276,7 +276,7 @@ MSSQLTransactionManager::RollbackTransaction()
 
 ### Reading the answer
 
-COMMIT and ROLLBACK run through `MSSQLSimpleQuery::Execute`, which reads the whole answer and leaves the connection Idle. `BEGIN TRANSACTION` is read by `TdsSocket::ReceiveMessage`, whole and limited to 1 MiB (`TDS_CONTROL_MESSAGE_MAX`): the transaction descriptor is taken from it.
+COMMIT and ROLLBACK run through `MSSQLSimpleQuery::ExecuteControl`, which reads the whole answer and leaves the connection Idle; past 1 MiB it disconnects and the statement fails. `BEGIN TRANSACTION` is read by `TdsSocket::ReceiveMessage`, whole and limited to 1 MiB (`TDS_CONTROL_MESSAGE_MAX`): the transaction descriptor is taken from it.
 
 ## SQL Server Isolation Behavior
 

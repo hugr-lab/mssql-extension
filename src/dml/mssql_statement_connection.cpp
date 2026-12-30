@@ -52,7 +52,7 @@ void MSSQLStatementConnection::EnableIdentityInsert(const string &schema_name, c
 		throw InternalException("EnableIdentityInsert called before Acquire");
 	}
 	const string sql = mssql::IdentityInsertSql(schema_name, table_name, true);
-	auto result = MSSQLSimpleQuery::Execute(*connection_, sql);
+	auto result = MSSQLSimpleQuery::ExecuteControl(*connection_, sql);
 	if (!result.success) {
 		const string explained =
 			mssql::ExplainIdentityInsertError(result.error_number, result.error_message, schema_name, table_name);
@@ -98,7 +98,7 @@ bool MSSQLStatementConnection::DisableIdentityInsert(int timeout_ms) noexcept {
 	}
 	bool confirmed = false;
 	try {
-		auto result = MSSQLSimpleQuery::Execute(
+		auto result = MSSQLSimpleQuery::ExecuteControl(
 			*connection_, mssql::IdentityInsertSql(identity_schema_, identity_table_, false), timeout_ms);
 		confirmed = result.success;
 	} catch (...) {

@@ -52,6 +52,13 @@ std::string ConnectionMemory::Refusal(size_t bytes, size_t held, const std::stri
 		catalog_, StringUtil::BytesToHumanReadableString(held + bytes), why);
 }
 
+std::string StatementMemory::Refusal(size_t bytes, size_t held, const std::string &why) const {
+	return StringUtil::Format(
+		"MSSQL: a statement on '%s' returns a row that needs %s to be read, more than DuckDB's memory_limit leaves "
+		"(%s)",
+		catalog_, StringUtil::BytesToHumanReadableString(held + bytes), why);
+}
+
 std::string BulkLoadMemory::Refusal(size_t bytes, size_t held, const std::string &why) const {
 	return StringUtil::Format(
 		"MSSQL: a bulk load's encoded rows in flight (%s) passes what DuckDB's memory_limit leaves: %s",
