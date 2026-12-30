@@ -14,7 +14,6 @@
 #include "tds/auth/sql_auth_strategy.hpp"
 
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -46,35 +45,32 @@ namespace tds {
 // of their own for each call, so they report DNS as it is now.
 class SpnHostResolver {
 public:
-	// `warn` gets the message of an address whose PTR name does not lead back to
-	// it, once for as long as that answer is held.
-	explicit SpnHostResolver(std::function<void(const std::string &)> warn = nullptr) : warn_(std::move(warn)) {}
 	virtual ~SpnHostResolver() = default;
 
 	// `host` unchanged when it is a name (the overwhelmingly common case; no
-	// lookup). For an IP literal: its confirmed PTR name; the literal itself,
-	// with a warning, when the PTR name does not resolve back to it; empty when
-	// it has no PTR record, which the caller turns into an error naming the fix.
-	std::string Resolve(const std::string &host);
+	// lookup). For an IP literal: its confirmed PTR name, or empty with `reason`
+	// saying what DNS answered, which the caller turns into an error naming the
+	// fix.
+	std::string Resolve(const std::string &host, std::string &reason);
 
 protected:
 	enum class Lookup : uint8_t {
 		Yes,	 // a PTR name was found / the name has the address
 		No,		 // DNS answered: no such record / the name has other addresses or none
-		Unknown	 // no answer this time (a resolver that is down): not held
+		Unknown	 // no answer this time (a resolver that is down)
 	};
-	// The two DNS questions, virtual for the tests' stub. `ip` is an IP literal.
-	virtual Lookup ReverseName(const std::string &ip, std::string &name);
-	virtual Lookup NameHasAddress(const std::string &name, const std::string &ip);
+	// The two DNS questions, virtual for the tests' stub. `ip` is an IP literal;
+	// `cause` is what the system said of an Unknown.
+	virtual Lookup ReverseName(const std::string &ip, std::string &name, std::string &cause);
+	virtual Lookup NameHasAddress(const std::string &name, const std::string &ip, std::string &cause);
 
 private:
-	std::function<void(const std::string &)> warn_;
 	std::mutex mutex_;
-	std::map<std::string, std::string> held_;  // IP literal -> what Resolve answers
+	std::map<std::string, std::string> held_;  // IP literal -> its confirmed name
 };
 
 // The canonical default SPN, "MSSQLSvc/<fqdn>:<port>", with `host` run through
-// `hosts` first. Throws when `host` is an IP literal with no PTR record,
+// `hosts` first. Throws when `host` is an IP literal without a confirmed name,
 // because a silently-unmatchable SPN is worse than a clear refusal.
 //
 // Shared deliberately: mssql_kerberos_auth_test / mssql_winsspi_auth_test are

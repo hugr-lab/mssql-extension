@@ -298,15 +298,20 @@ the server's name, not its address, so the address is looked up in reverse DNS,
 and the name found is used if this machine (`/etc/hosts` included) resolves it
 back to the same address:
 
-| Reverse DNS of the address | SPN |
+| Reverse DNS of the address | The login |
 |---|---|
-| A name that resolves back to the address | `MSSQLSvc/<that name>:<port>` |
-| A name that does not | `MSSQLSvc/<address>:<port>`, with a WARNING in DuckDB's log: the name is not trusted. The login works only if that SPN is registered |
-| No record | The login fails with an error that says so |
+| A name that resolves back to the address | uses the SPN `MSSQLSvc/<that name>:<port>` |
+| A name that does not | is refused: the name is not trusted |
+| No record | is refused |
+| No answer (DNS is down) | is refused |
 
-An attached database keeps what it found until `DETACH`. The check stops a stale
-or planted reverse record, not somebody who can change your DNS answers on the
-way; connecting by name, or `service_principal_name`, needs no reverse DNS.
+A refused login is not remembered: the next one asks DNS again. The error names
+the reason and `service_principal_name`, which is the way in when the DNS records
+cannot be corrected.
+
+A confirmed name is kept until `DETACH`. The check stops a stale or planted
+reverse record, not somebody who can change your DNS answers on the way;
+connecting by name, or `service_principal_name`, needs no reverse DNS.
 
 ### SPNs when the server redirects you (login routing)
 

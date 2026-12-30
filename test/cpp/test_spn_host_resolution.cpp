@@ -19,7 +19,6 @@
 #include <iostream>
 #include <map>
 #include <string>
-#include <vector>
 
 #include "tds/auth/auth_strategy_factory.hpp"
 
@@ -42,19 +41,22 @@ int g_checks = 0;
 // PTR and A / AAAA records, and the questions asked of them.
 class StubDns : public SpnHostResolver {
 public:
-	StubDns() : SpnHostResolver([this](const std::string &message) { warnings.push_back(message); }) {}
-
 	std::map<std::string, std::string> ptr;		   // address -> name
 	std::map<std::string, std::string> addresses;  // name -> address
 	bool reverse_down = false;
 	bool forward_down = false;
 	int asked = 0;
-	std::vector<std::string> warnings;
+
+	std::string Resolve(const std::string &host) {
+		return SpnHostResolver::Resolve(host, reason);
+	}
+	std::string reason;
 
 protected:
-	Lookup ReverseName(const std::string &ip, std::string &name) override {
+	Lookup ReverseName(const std::string &ip, std::string &name, std::string &cause) override {
 		asked++;
 		if (reverse_down) {
+			cause = "try again";
 			return Lookup::Unknown;
 		}
 		auto it = ptr.find(ip);
@@ -64,9 +66,10 @@ protected:
 		name = it->second;
 		return Lookup::Yes;
 	}
-	Lookup NameHasAddress(const std::string &name, const std::string &ip) override {
+	Lookup NameHasAddress(const std::string &name, const std::string &ip, std::string &cause) override {
 		asked++;
 		if (forward_down) {
+			cause = "try again";
 			return Lookup::Unknown;
 		}
 		auto it = addresses.find(name);
@@ -79,7 +82,8 @@ class RealDns : public SpnHostResolver {
 public:
 	static bool HasAddress(const std::string &name, const std::string &ip) {
 		RealDns dns;
-		return dns.NameHasAddress(name, ip) == Lookup::Yes;
+		std::string cause;
+		return dns.NameHasAddress(name, ip, cause) == Lookup::Yes;
 	}
 };
 
@@ -116,7 +120,9 @@ void TestShortHexLookingHostnamesArePassedThrough() {
 // The reported case: an IPv4 literal must be turned into a name.
 void TestIPv4LiteralIsReverseResolved() {
 	SpnHostResolver dns;
-	const std::string resolved = dns.Resolve("127.0.0.1");
+	std::string reason;
+	const std::string resolved = dns.Resolve("127.0.0.1", reason);
+	CHECK(reason.empty());
 	CHECK(!resolved.empty());
 	CHECK(resolved != "127.0.0.1");					 // the whole point: no longer an address
 	CHECK(resolved.find('/') == std::string::npos);	 // characters that would be
@@ -143,44 +149,51 @@ void TestConfirmedNameIsUsed() {
 		CHECK(dns.asked == 2);
 		CHECK(DeriveDefaultSpn(ip, 1434, dns) == "MSSQLSvc/sql.corp.example.com:1434");
 		CHECK(dns.asked == 2);	// held
-		CHECK(dns.warnings.empty());
 	}
 	std::cout << "  [ok] a PTR name that resolves back to the address is the SPN's host, asked once" << std::endl;
 }
 
-void TestUnconfirmedNameIsNotUsed() {
+// The error an address without a confirmed name is refused with.
+std::string RefusalOf(SpnHostResolver &dns, const std::string &ip) {
+	std::string spn, error;
+	CHECK(!TryDeriveDefaultSpn(ip, 1433, dns, spn, error));
+	CHECK(spn.empty());
+	CHECK(error.find(ip) != std::string::npos);
+	CHECK(error.find("service_principal_name") != std::string::npos);
+	return error;
+}
+
+void TestUnconfirmedNameIsRefused() {
 	StubDns dns;
 	dns.ptr["10.1.2.3"] = "other.corp.example.com";
 	dns.addresses["other.corp.example.com"] = "10.9.9.9";
-	CHECK(DeriveDefaultSpn("10.1.2.3", 1433, dns) == "MSSQLSvc/10.1.2.3:1433");
-	CHECK(DeriveDefaultSpn("10.1.2.3", 1433, dns) == "MSSQLSvc/10.1.2.3:1433");
-	CHECK(dns.asked == 2);
-	CHECK(dns.warnings.size() == 1);  // said once, not at every connection
-	CHECK(dns.warnings[0].find("other.corp.example.com") != std::string::npos);
-	CHECK(dns.warnings[0].find("10.1.2.3") != std::string::npos);
-	CHECK(dns.warnings[0].find("service_principal_name") != std::string::npos);
+	const std::string error = RefusalOf(dns, "10.1.2.3");
+	CHECK(error.find("'other.corp.example.com' does not resolve back to it") != std::string::npos);
+	// Not held: the record corrected, the next login is let in.
+	dns.addresses["other.corp.example.com"] = "10.1.2.3";
+	CHECK(dns.Resolve("10.1.2.3") == "other.corp.example.com");
 
 	StubDns nowhere;  // the PTR name has no address at all
 	nowhere.ptr["10.1.2.3"] = "gone.corp.example.com";
-	CHECK(nowhere.Resolve("10.1.2.3") == "10.1.2.3");
-	CHECK(nowhere.warnings.size() == 1);
-	std::cout << "  [ok] a PTR name that leads elsewhere is not used: the address is, with one warning" << std::endl;
+	CHECK(RefusalOf(nowhere, "10.1.2.3").find("'gone.corp.example.com' does not resolve back") != std::string::npos);
+	std::cout << "  [ok] an address whose PTR name leads elsewhere is refused, naming both" << std::endl;
 }
 
-// A resolver that is down says nothing about the host: nothing is held.
+// A resolver that is down says nothing about the host: this login is refused with
+// the cause, and the next one asks again.
 void TestNoAnswerIsNotHeld() {
 	StubDns dns;
 	dns.ptr["10.1.2.3"] = "sql.corp.example.com";
 	dns.addresses["sql.corp.example.com"] = "10.1.2.3";
 	dns.reverse_down = true;
-	CHECK(dns.Resolve("10.1.2.3").empty());
+	CHECK(RefusalOf(dns, "10.1.2.3").find("reverse DNS lookup failed (try again)") != std::string::npos);
 	dns.reverse_down = false;
 	dns.forward_down = true;
-	CHECK(dns.Resolve("10.1.2.3") == "10.1.2.3");
-	CHECK(dns.warnings.size() == 1);
+	CHECK(RefusalOf(dns, "10.1.2.3").find("'sql.corp.example.com' failed (try again)") != std::string::npos);
 	dns.forward_down = false;
 	CHECK(dns.Resolve("10.1.2.3") == "sql.corp.example.com");
-	std::cout << "  [ok] a lookup that failed is asked again" << std::endl;
+	CHECK(dns.reason.empty());
+	std::cout << "  [ok] a lookup that failed refuses the login with its cause, and is asked again" << std::endl;
 }
 
 // An IP with no PTR record: an error that says what to do about it, rather than
@@ -188,12 +201,11 @@ void TestNoAnswerIsNotHeld() {
 void TestNoReverseRecordIsAnError() {
 	StubDns dns;
 	CHECK(dns.Resolve("192.0.2.111").empty());
-	CHECK(dns.Resolve("192.0.2.111").empty());
-	CHECK(dns.asked == 1);	// "no such record" is an answer
-	std::string spn, error;
-	CHECK(!TryDeriveDefaultSpn("2001:db8::1", 1433, dns, spn, error));
-	CHECK(error.find("2001:db8::1") != std::string::npos);
-	CHECK(error.find("service_principal_name") != std::string::npos);
+	dns.ptr["192.0.2.111"] = "late.example.com";
+	dns.addresses["late.example.com"] = "192.0.2.111";
+	CHECK(dns.Resolve("192.0.2.111") ==
+		  "late.example.com");	// asked again: macOS says the same of a DNS it cannot reach
+	CHECK(RefusalOf(dns, "2001:db8::1").find("no reverse DNS record") != std::string::npos);
 	std::cout << "  [ok] an address with no PTR record is refused, naming service_principal_name" << std::endl;
 }
 
@@ -227,7 +239,7 @@ int main() {
 	TestIPv4LiteralIsReverseResolved();
 	TestForwardLookupComparesAddresses();
 	TestConfirmedNameIsUsed();
-	TestUnconfirmedNameIsNotUsed();
+	TestUnconfirmedNameIsRefused();
 	TestNoAnswerIsNotHeld();
 	TestNoReverseRecordIsAnError();
 	TestResolversShareNothing();

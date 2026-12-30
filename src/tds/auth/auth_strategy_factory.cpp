@@ -172,18 +172,14 @@ bool ParseIp(const std::string &host, IpAddress &ip) {
 	return false;
 }
 
-//! Did a failed getnameinfo / getaddrinfo answer "there is no such record"? A
-//! resolver that is unreachable or timing out (EAI_AGAIN, EAI_FAIL) says nothing
-//! about the host -- routine while a container stack is coming up, which is the
-//! situation lazy_validation exists for -- and holding that as an answer would
-//! keep failing every later login long after DNS recovered.
+//! Did a failed getnameinfo / getaddrinfo answer "there is no such record",
+//! rather than fail to ask? It words the refusal and nothing more: macOS says
+//! EAI_NONAME of a resolver it cannot reach too, so no refusal is held.
 bool IsNoSuchRecord(int rc) {
 #if defined(_WIN32)
 	// The two calls document "nonzero on failure", the code from
 	// WSAGetLastError. WSANO_DATA is "the name exists but has no record of this
-	// type", as definitive as WSAHOST_NOT_FOUND: without it a negative would
-	// never be held on Windows, and the full resolver timeout paid at every
-	// pool refill.
+	// type".
 	(void)rc;
 	const int wsa_err = WSAGetLastError();
 	return wsa_err == WSAHOST_NOT_FOUND || wsa_err == WSANO_DATA;
@@ -198,9 +194,19 @@ bool IsNoSuchRecord(int rc) {
 #endif
 }
 
+//! What a failed getnameinfo / getaddrinfo says for itself.
+std::string LookupCause(int rc) {
+#if defined(_WIN32)
+	(void)rc;
+	return "Windows socket error " + std::to_string(WSAGetLastError());
+#else
+	return gai_strerror(rc);
+#endif
+}
+
 }  // namespace
 
-SpnHostResolver::Lookup SpnHostResolver::ReverseName(const std::string &host, std::string &name) {
+SpnHostResolver::Lookup SpnHostResolver::ReverseName(const std::string &host, std::string &name, std::string &cause) {
 	IpAddress ip;
 	if (!ParseIp(host, ip)) {
 		return Lookup::No;
@@ -225,7 +231,11 @@ SpnHostResolver::Lookup SpnHostResolver::ReverseName(const std::string &host, st
 	// getnameinfo does by default and would silently reproduce issue #259.
 	const int rc = getnameinfo(addr, addr_len, fqdn, sizeof(fqdn), nullptr, 0, NI_NAMEREQD);
 	if (rc != 0) {
-		return IsNoSuchRecord(rc) ? Lookup::No : Lookup::Unknown;
+		if (IsNoSuchRecord(rc)) {
+			return Lookup::No;
+		}
+		cause = LookupCause(rc);
+		return Lookup::Unknown;
 	}
 	name = fqdn;
 	// A trailing dot is legal in DNS and not wanted in an SPN.
@@ -235,7 +245,8 @@ SpnHostResolver::Lookup SpnHostResolver::ReverseName(const std::string &host, st
 	return name.empty() ? Lookup::No : Lookup::Yes;
 }
 
-SpnHostResolver::Lookup SpnHostResolver::NameHasAddress(const std::string &name, const std::string &host) {
+SpnHostResolver::Lookup SpnHostResolver::NameHasAddress(const std::string &name, const std::string &host,
+														std::string &cause) {
 	IpAddress ip;
 	if (!ParseIp(host, ip)) {
 		return Lookup::No;
@@ -246,7 +257,11 @@ SpnHostResolver::Lookup SpnHostResolver::NameHasAddress(const std::string &name,
 	addrinfo *found = nullptr;
 	const int rc = getaddrinfo(name.c_str(), nullptr, &hints, &found);
 	if (rc != 0) {
-		return IsNoSuchRecord(rc) ? Lookup::No : Lookup::Unknown;
+		if (IsNoSuchRecord(rc)) {
+			return Lookup::No;
+		}
+		cause = LookupCause(rc);
+		return Lookup::Unknown;
 	}
 	Lookup result = Lookup::No;
 	for (const addrinfo *entry = found; entry; entry = entry->ai_next) {
@@ -268,7 +283,8 @@ SpnHostResolver::Lookup SpnHostResolver::NameHasAddress(const std::string &name,
 	return result;
 }
 
-std::string SpnHostResolver::Resolve(const std::string &host) {
+std::string SpnHostResolver::Resolve(const std::string &host, std::string &reason) {
+	reason.clear();
 	if (host.empty()) {
 		return host;
 	}
@@ -293,9 +309,10 @@ std::string SpnHostResolver::Resolve(const std::string &host) {
 	}
 
 	// Held because this sits on the pool-refill path: a fresh strategy is built
-	// per login, and the two lookups block. Only answers are held, never a
-	// lookup that failed (Lookup::Unknown). A changed DNS record is seen by the
-	// next ATTACH.
+	// per login, and the two lookups block. Only a confirmed name is held: a
+	// refusal may be a resolver that is down -- routine while a container stack
+	// is coming up, which is what lazy_validation is for --, and the next login
+	// asks again.
 	{
 		std::lock_guard<std::mutex> guard(mutex_);
 		auto it = held_.find(host);
@@ -305,44 +322,40 @@ std::string SpnHostResolver::Resolve(const std::string &host) {
 	}
 
 	std::string name;
-	const Lookup reverse = ReverseName(host, name);
-	Lookup outcome = reverse;
-	std::string resolved;
-	std::string warning;
-	if (reverse == Lookup::Yes) {
-		outcome = NameHasAddress(name, host);
-		resolved = outcome == Lookup::Yes ? name : host;
-		if (outcome != Lookup::Yes) {
-			warning = "integrated auth: the reverse DNS name of " + host + ", '" + name + "', " +
-					  (outcome == Lookup::No ? "does not resolve back to that address"
-											 : "could not be resolved to confirm it") +
-					  ", so it is not used for the server's Kerberos SPN; the address is. If the login fails, connect "
-					  "by name, or pass the SPN: service_principal_name=MSSQLSvc/<fqdn>:<port>";
+	std::string cause;
+	Lookup outcome = ReverseName(host, name, cause);
+	if (outcome == Lookup::No) {
+		reason = "no reverse DNS record was found for it";
+	} else if (outcome == Lookup::Unknown) {
+		reason = "its reverse DNS lookup failed (" + cause + ")";
+	} else {
+		outcome = NameHasAddress(name, host, cause);
+		if (outcome == Lookup::No) {
+			reason = "its reverse DNS name '" + name + "' does not resolve back to it";
+		} else if (outcome == Lookup::Unknown) {
+			reason = "the lookup that would confirm its reverse DNS name '" + name + "' failed (" + cause + ")";
 		}
 	}
-	if (outcome != Lookup::Unknown) {
-		std::lock_guard<std::mutex> guard(mutex_);
-		if (!held_.emplace(host, resolved).second) {
-			warning.clear();  // another thread asked at the same time, and has said it
-		}
+	if (outcome != Lookup::Yes) {
+		return std::string();
 	}
-	if (!warning.empty() && warn_) {
-		warn_(warning);
-	}
-	return resolved;
+	std::lock_guard<std::mutex> guard(mutex_);
+	held_[host] = name;
+	return name;
 }
 
 std::string DeriveDefaultSpn(const std::string &host, uint16_t port, SpnHostResolver &hosts) {
-	const std::string spn_host = hosts.Resolve(host);
+	std::string reason;
+	const std::string spn_host = hosts.Resolve(host, reason);
 	if (spn_host.empty()) {
 		if (host.empty()) {
 			throw InvalidInputException("Cannot derive a Kerberos SPN: no host was supplied.");
 		}
 		throw InvalidInputException(
 			"Cannot derive a Kerberos SPN from the IP address '%s': Active Directory registers SQL Server SPNs "
-			"against the host's FQDN, and no reverse DNS record was found for it. Connect by name, add a PTR "
-			"record, or pass the SPN explicitly: service_principal_name=MSSQLSvc/<fqdn>:%d",
-			host, port);
+			"against the host's FQDN, and %s. Connect by name, correct the reverse DNS record, or pass the SPN "
+			"explicitly: service_principal_name=MSSQLSvc/<fqdn>:%d",
+			host, reason, port);
 	}
 	return std::string("MSSQLSvc/") + spn_host + ":" + std::to_string(port);
 }

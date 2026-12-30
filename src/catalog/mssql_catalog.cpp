@@ -314,12 +314,8 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 		// kinit-refreshed ticket is picked up on the next fill. (Spec 042.)
 		MSSQLConnectionInfo info_copy = *connection_info_;
 		auto connect_timeout = connect_timeout_;
-		// Spec 103 D11: what reverse DNS said of an address is this catalog's, held while its pool lives. The
-		// logger is the instance's, which outlives the pool; a login may run on a thread with no ClientContext.
-		auto &instance = GetDatabase();
-		auto spn_hosts = std::make_shared<tds::SpnHostResolver>([&instance, catalog_name](const std::string &message) {
-			DUCKDB_LOG_WARNING(instance, "mssql %s: %s", catalog_name, message);
-		});
+		// Spec 103 D11: an address's confirmed reverse DNS name is this catalog's, held while its pool lives.
+		auto spn_hosts = std::make_shared<tds::SpnHostResolver>();
 		factory = [new_connection, info_copy, app_name, connect_timeout,
 				   spn_hosts]() -> std::shared_ptr<tds::TdsConnection> {
 			auto conn = new_connection();
@@ -345,8 +341,10 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 			// cannot throw across the TDS layer. By reference, because this
 			// callable is built and consumed inside this one synchronous call.
 			string strategy_error;
-			auto auth_factory = [&info_copy, &strategy_error, &spn_hosts](
+			idx_t targets = 0;
+			auto auth_factory = [&info_copy, &strategy_error, &targets, &spn_hosts](
 									const std::string &host, uint16_t port) -> std::shared_ptr<tds::IAuthenticator> {
+				targets++;
 				MSSQLConnectionInfo hop_info = info_copy;
 				hop_info.host = host;
 				hop_info.port = port;
@@ -369,6 +367,11 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 			};
 			if (!conn->AuthenticateIntegrated(info_copy.database, auth_factory, app_name, info_copy.login7_max_packet,
 											  !info_copy.service_principal_name.empty())) {
+				// No authenticator for the server named: its cause alone. The connection can only guess at one there,
+				// a build without Kerberos, and such a build says so itself.
+				if (!strategy_error.empty() && targets == 1) {
+					throw ConnectionException("integrated-auth: %s", strategy_error);
+				}
 				// Both messages: the connection's names WHICH target failed --
 				// after a routing hop the routed server and its SPN, which
 				// Kerberos.md documents as the one-round diagnosis -- and
