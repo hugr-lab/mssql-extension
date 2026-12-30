@@ -40,7 +40,7 @@ Three modes:
 |---|---|---|---|
 | `fuzz_browser_response` | `mssql::ParseBrowserResponse(const uint8_t*, size_t)` | `src/connection/instance_resolver.cpp` | ✅ standalone (PoC) |
 | `fuzz_tds_tokens` | `tds::TokenParser::Feed` + `TryParseNext()` loop | `src/tds/tds_token_parser.cpp` (+ row reader, column metadata, types, utf16) | ✅ |
-| `fuzz_utf16` | `tds::encoding::Utf16LEDecode` / `LegacyUtf16LEDecode` | `src/tds/encoding/utf16.cpp` | ✅ (uses simdutf) |
+| `fuzz_utf16` | `tds::encoding::Utf16LEDecode`, `Utf16LEEncode` / `Utf16LEEncodeDirect` / `Utf16LEByteLength` | `src/tds/encoding/utf16.cpp` | ✅ (uses simdutf) |
 | `fuzz_envchange_txn` | `tds::FindBeginTxnDescriptor` | `src/tds/tds_token_parser.cpp` | ✅ |
 | `fuzz_login_response` | `tds::TdsProtocol::ParseLoginResponse` | `src/tds/tds_protocol.cpp` (+ packet, types, utf16) | ✅ |
 | `fuzz_code_page` | `codec::code_page::DecodeToUtf8` / `DecodeToUtf16` / `DecodeValues` / `ExactUtf8Length` / `CopyAscii` / `DecodeToUtf8Block` (block by block, a lone lead carried: the whole input's bytes), each against the others | `src/codec/code_page/code_page.cpp` (+ the generated tables) | ✅ (simdutf for its UTF-8 / UTF-16 oracles) |
@@ -152,8 +152,8 @@ single 0xFF     input=1 ->  12 bytes:  FE FF FF FF FF FF FF FF | 00 00 00 00    
 ```
 
 `AppendNVarcharPlp`'s zero-guard tested the *input* length; only the encode
-knows the *payload* length, and the legacy fallback that path exists for emits
-nothing at all for an invalid or truncated lead byte. Oracle A caught it because
+knows the *payload* length, and the converter for invalid UTF-8 emitted nothing
+at all for an invalid or truncated lead byte (since spec 103 D7 it is a U+FFFD). Oracle A caught it because
 a zero chunk length **is** the PLP terminator, so a 16-byte frame cannot account
 for itself. Pinned by `TestPlpEmptyFrameIsTwelveBytes` in
 `test/cpp/codec/test_string_codec.cpp` and by three seeds named
@@ -190,7 +190,7 @@ propagates and crashes the process.
    `tds::FindBeginTxnDescriptor(data, len, out[8])` so it is fuzzable. The new
    version keeps `offset` monotonic and bounds every read by `len`; fuzzing
    confirms no server-advertised length causes an OOB or a hang.
-4. **`Utf16LEEncodeDirect` / `LegacyUtf16LEEncodeDirect`** — `fuzz_utf16`.
+4. **`Utf16LEEncodeDirect`** — `fuzz_utf16`, on input that need not be valid UTF-8.
 
 ## Build & run locally (Docker, Linux)
 

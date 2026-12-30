@@ -12,6 +12,7 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "mssql_connection_string.hpp"
 #include "mssql_platform.hpp"
+#include "tds/encoding/utf16.hpp"
 
 #include <openssl/crypto.h>
 
@@ -53,12 +54,7 @@ MSSQLConnectionInfo::~MSSQLConnectionInfo() {
 //      fake log lines (CR/LF injection — flagged by PR #118 review H2).
 //   2. UTF-16 code unit clamp at 128, mirroring SQL Server's program_name
 //      limit and the wire encoding in `tds_protocol.cpp::BuildLogin7`.
-//      Walks the UTF-8 input forward by codepoint; counts UTF-16 code
-//      units (1 for BMP codepoints in 1/2/3-byte UTF-8 sequences, 2 for
-//      supplementary plane codepoints in 4-byte UTF-8 sequences =
-//      surrogate pair). Invalid UTF-8 bytes advance defensively by 1
-//      byte / 1 code unit so a malformed input still terminates rather
-//      than looping.
+//      Counted over the encoded name, a surrogate pair never cut.
 //===----------------------------------------------------------------------===//
 static const char *const DEFAULT_APP_NAME = "DuckDB MSSQL Extension";
 
@@ -75,41 +71,18 @@ static string StripControlCharacters(const string &raw) {
 	return sanitized;
 }
 
-//! The UTF-8 sequence a lead byte starts: its bytes, and the UTF-16 code units it encodes to.
-static void Utf8Sequence(unsigned char lead, size_t &advance, size_t &units) {
-	units = 1;
-	if (lead < 0x80) {
-		advance = 1;  // ASCII
-	} else if ((lead & 0xE0) == 0xC0) {
-		advance = 2;  // 2-byte UTF-8 → 1 UCS-2 code unit
-	} else if ((lead & 0xF0) == 0xE0) {
-		advance = 3;  // 3-byte UTF-8 → 1 UCS-2 code unit
-	} else if ((lead & 0xF8) == 0xF0) {
-		advance = 4;
-		units = 2;	// 4-byte UTF-8 → surrogate pair (2 code units)
-	} else {
-		advance = 1;  // invalid lead byte — defensive single-byte step
+//! Step 2: `s` cut to `max_units` UTF-16 code units, never inside a surrogate pair. Counted in what the login
+//! sends, so a name that is not valid UTF-8 fits too.
+static string ClampUtf16Units(const string &s, size_t max_units) {
+	if (tds::encoding::Utf16LEByteLength(s) <= max_units * 2) {
+		return s;
 	}
-}
-
-//! Step 2: how many bytes of `s` fit in `max_units` UTF-16 code units, whole sequences only.
-static size_t ClampUtf16Units(const string &s, size_t max_units) {
-	size_t byte_pos = 0;
-	size_t utf16_units = 0;
-	while (byte_pos < s.size() && utf16_units < max_units) {
-		size_t advance;
-		size_t units;
-		Utf8Sequence(static_cast<unsigned char>(s[byte_pos]), advance, units);
-		if (utf16_units + units > max_units) {
-			break;
-		}
-		if (byte_pos + advance > s.size()) {
-			break;	// truncated UTF-8 at end of input
-		}
-		byte_pos += advance;
-		utf16_units += units;
+	const auto encoded = tds::encoding::Utf16LEEncode(s);
+	size_t units = max_units;
+	if ((encoded[units * 2 - 1] & 0xFC) == 0xD8) {
+		units--;  // a high surrogate whose low one is past the limit
 	}
-	return byte_pos;
+	return tds::encoding::Utf16LEDecode(encoded.data(), units * 2);
 }
 
 string ResolveAppName(const MSSQLConnectionInfo &info) {
@@ -121,11 +94,7 @@ string ResolveAppName(const MSSQLConnectionInfo &info) {
 	if (sanitized.empty()) {
 		return DEFAULT_APP_NAME;
 	}
-	const size_t byte_pos = ClampUtf16Units(sanitized, MAX_UTF16_CODE_UNITS);
-	if (byte_pos == sanitized.size()) {
-		return sanitized;
-	}
-	return sanitized.substr(0, byte_pos);
+	return ClampUtf16Units(sanitized, MAX_UTF16_CODE_UNITS);
 }
 
 //===----------------------------------------------------------------------===//

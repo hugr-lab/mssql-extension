@@ -342,7 +342,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 				if (values[r].is_null) {
 					continue;
 				}
-				duckdb::vector<uint8_t> one;
+				duckdb::mssql::HookedBuffer one;
 				if (is_nvarchar) {
 					duckdb::mssql::codec::string::EncodeToBcp(vec, fmt, r, col, one);
 				} else {
@@ -402,7 +402,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 			if (is_binary) {
 				continue;
 			}
-			duckdb::vector<uint8_t> one;
+			duckdb::mssql::HookedBuffer one;
 			if (is_nvarchar) {
 				duckdb::mssql::codec::string::EncodeToBcp(vec, fmt, r, col, one);
 			} else {

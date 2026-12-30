@@ -146,11 +146,21 @@ inline idx_t Utf8UpperBound(idx_t units) {
 // one implementation.
 
 // Append a raw UTF-16LE non-PLP nvarchar payload to `buf` with a 2-byte
-// length prefix. Mirrors BCPRowEncoder::EncodeNVarchar bit-for-bit.
-void AppendNVarcharNonPlp(HookedBuffer &buf, const char *input, size_t input_len) {
+// length prefix, cut to the column's `max_bytes`. The input is not valid UTF-8,
+// so the cut is made in what it encoded to: only there is it known how many
+// U+FFFD its bytes became. A surrogate pair is kept or dropped whole, as
+// Utf8PrefixForUtf16Limit does for valid input.
+void AppendNVarcharNonPlp(HookedBuffer &buf, const char *input, size_t input_len, size_t max_bytes) {
 	size_t start_pos = buf.size();
 	buf.resize(start_pos + 2 + input_len * 2);
+	const uint8_t *payload = buf.data() + start_pos + 2;
 	size_t utf16_len = tds::encoding::Utf16LEEncodeDirect(input, input_len, buf.data() + start_pos + 2);
+	if (utf16_len > max_bytes) {
+		utf16_len = max_bytes & ~static_cast<size_t>(1);
+		if (utf16_len > 0 && (payload[utf16_len - 1] & 0xFC) == 0xD8) {
+			utf16_len -= 2;	 // a high surrogate whose low one is past the bound
+		}
+	}
 	buf[start_pos] = static_cast<uint8_t>(utf16_len & 0xFF);
 	buf[start_pos + 1] = static_cast<uint8_t>((utf16_len >> 8) & 0xFF);
 	buf.resize(start_pos + 2 + utf16_len);
@@ -209,27 +219,8 @@ void AppendNVarcharPlp(HookedBuffer &buf, const char *input, size_t input_len) {
 	// the buffer above is already sized -- but the declaration is what desyncs
 	// the session, and this is the last point before it is written.
 	RequirePlpWireBytes(utf16_len, "nvarchar(max)");
-	if (utf16_len == 0) {
-		// A NON-EMPTY input that encoded to nothing. The legacy fallback this
-		// path exists for emits no code unit at all for an invalid or truncated
-		// lead byte -- a lone `\xFF` takes its `else` arm, a bare `\xE0` breaks
-		// out of the loop for want of continuation bytes -- so `input_len != 0`
-		// does not imply a payload.
-		//
-		// The guard above tested the INPUT length; only the encode knows the
-		// PAYLOAD length, and the payload is what the frame has to describe.
-		// Writing a zero chunk length here and a terminator after it emitted
-		// SIXTEEN bytes where the value ends at twelve (a zero chunk length is
-		// itself the terminator), leaving four stray bytes for the server to
-		// read as the next column or the next token.
-		//
-		// The two siblings already keyed on the encoded length and were never
-		// wrong: EncodeBinaryPLP writes its chunk under `if (chunk_len > 0)`,
-		// AppendNVarcharNonPlp resizes to `2 + utf16_len`.
-		buf.resize(start_pos);
-		AppendEmptyPlp(buf);
-		return;
-	}
+	// Never zero, which would be the terminator: an input that is not empty encodes to at least one code unit, U+FFFD
+	// where it is ill-formed (spec 103 D7).
 	WriteLe32(chunk_len_ptr, static_cast<uint32_t>(utf16_len));
 	WriteLe32(chunk_len_ptr + 4 + utf16_len, 0);
 
@@ -245,11 +236,19 @@ void AppendNVarcharPlp(HookedBuffer &buf, const char *input, size_t input_len) {
 // up front, conversion via Utf16LEEncodeValidDirect with no re-validation
 // and no oversize-resize-then-shrink). The pre-W3 flow validated twice and
 // allocated a temporary std::string per value. Invalid UTF-8 (cold path)
-// keeps the legacy append flow bit-for-bit.
+// is encoded into an oversized buffer, cut to size after.
 void EncodeNVarcharFromUtf8(const char *utf8_data, size_t utf8_len, const mssql::BCPColumnMetadata &col,
 							HookedBuffer &buf) {
 	bool valid_utf8 = false;
 	size_t utf16_byte_len = tds::encoding::Utf16LEByteLengthView(utf8_data, utf8_len, valid_utf8);
+	if (!valid_utf8) {
+		if (col.IsPLPType()) {
+			AppendNVarcharPlp(buf, utf8_data, utf8_len);
+		} else {
+			AppendNVarcharNonPlp(buf, utf8_data, utf8_len, col.max_length);
+		}
+		return;
+	}
 
 	// The column's declared bound, applied by TRUNCATION (spec 057 §3g) where
 	// issue #91 originally raised. A column that says nvarchar(20) has stated its
@@ -264,16 +263,6 @@ void EncodeNVarcharFromUtf8(const char *utf8_data, size_t utf8_len, const mssql:
 		uint32_t clamped = 0;
 		utf8_len = Utf8PrefixForUtf16Limit(utf8_data, utf8_len, col.max_length, clamped);
 		utf16_byte_len = clamped;
-	}
-
-	if (!valid_utf8) {
-		// Cold path: legacy oversize-append flow, bit-identical to pre-W3.
-		if (col.IsPLPType()) {
-			AppendNVarcharPlp(buf, utf8_data, utf8_len);
-		} else {
-			AppendNVarcharNonPlp(buf, utf8_data, utf8_len);
-		}
-		return;
 	}
 
 	if (col.IsPLPType()) {
@@ -756,8 +745,8 @@ bool PlanColumn(Vector &in, const UnifiedVectorFormat &fmt, idx_t row_begin, idx
 			bool valid = false;
 			const size_t u16 = tds::encoding::Utf16LEByteLengthView(sv.GetData(), sv.GetSize(), valid);
 			if (!valid) {
-				// Invalid UTF-8 takes the legacy per-value fallback, which
-				// reproduces pre-spec-043 bytes exactly. Not worth planning around.
+				// Invalid UTF-8 takes the per-value path, which replaces each
+				// ill-formed sequence. Not worth planning around.
 				return false;
 			}
 			wide = u16;
