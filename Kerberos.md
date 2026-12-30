@@ -31,7 +31,7 @@ Then in DuckDB:
 
 ```sql
 LOAD mssql;
-ATTACH 'Server=sqlhost.corp.example.com,1433;Database=AdventureWorks;Trusted_Connection=yes;Encrypt=yes;TrustServerCertificate=yes'
+ATTACH 'Server=sqlhost.corp.example.com,1433;Database=AdventureWorks;Trusted_Connection=yes;Encrypt=yes'
     AS adw (TYPE mssql);
 
 SELECT TOP 5 name FROM adw.sys.tables;
@@ -39,6 +39,11 @@ SELECT TOP 5 name FROM adw.sys.tables;
 
 That's it. The extension picks up your `kinit` ticket from the credential cache,
 negotiates SPNEGO with the SQL Server's SPN, and connects.
+
+The server's certificate must be one this machine trusts. The one SQL Server makes
+for itself is not: install a certificate on the server, and if it is self-signed,
+[name it](https://hugr-lab.com/docs/mssql-extension/next/connection/#pinning-the-servers-certificate).
+Turning the check off opens a way to your login: see [Security notes](#security-notes).
 
 ## Prerequisites
 
@@ -88,14 +93,14 @@ Windows logon session — no `kinit` needed. Same connection-string surface as
 POSIX:
 
 ```sql
-ATTACH 'Server=sqlhost.corp.example.com,1433;Database=YourDB;Trusted_Connection=yes;Encrypt=yes;TrustServerCertificate=yes'
+ATTACH 'Server=sqlhost.corp.example.com,1433;Database=YourDB;Trusted_Connection=yes;Encrypt=yes'
     AS db (TYPE mssql);
 ```
 
 Or the explicit form:
 
 ```sql
-ATTACH 'Server=sqlhost.corp.example.com,1433;Database=YourDB;authenticator=winsspi;Encrypt=yes;TrustServerCertificate=yes'
+ATTACH 'Server=sqlhost.corp.example.com,1433;Database=YourDB;authenticator=winsspi;Encrypt=yes'
     AS db (TYPE mssql);
 ```
 
@@ -141,7 +146,7 @@ klist
 # 4. Use the extension (built or downloaded as a Linux .duckdb_extension)
 duckdb --unsigned -c "
   LOAD '/path/to/mssql.duckdb_extension';
-  ATTACH 'Server=sqlhost.corp.example.com;Database=YourDB;Trusted_Connection=yes;Encrypt=yes;TrustServerCertificate=yes' AS p (TYPE mssql);
+  ATTACH 'Server=sqlhost.corp.example.com;Database=YourDB;Trusted_Connection=yes;Encrypt=yes' AS p (TYPE mssql);
   SELECT TOP 5 name FROM p.sys.tables;
 "
 ```
@@ -823,9 +828,14 @@ Names verbatim from `microsoft/go-mssqldb`'s `integratedauth/` package.
 - The raw-mode MEMORY ccache is destroyed after `gss_acquire_cred_from`
   has its own internal copy, so cleartext credentials don't linger in the
   process-global MIT ccache registry.
-- Kerberos itself provides mutual authentication: the server identity is
-  cryptographically verified by the KDC. `TrustServerCertificate=yes` only
-  affects TLS certificate validation — it does not weaken Kerberos.
+- **Let the server's certificate be checked.** Your Kerberos ticket is for the
+  right server, but nothing ties the login to the TLS session it travels in
+  (the extension sends no channel bindings). With `TrustServerCertificate=yes`,
+  or with `Encrypt=no`, somebody on the network path can stand between you and
+  the server, pass your login on, and use the session it opens. Use a
+  certificate this machine trusts, name the server's own with
+  `ServerCertificate`, or connect with `Encrypt=Strict`, which always checks it.
+  How to [name the server's certificate](https://hugr-lab.com/docs/mssql-extension/next/connection/#pinning-the-servers-certificate).
 
 #### Operational security checklist
 

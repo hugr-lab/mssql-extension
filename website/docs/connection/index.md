@@ -144,7 +144,7 @@ POSIX users with an Active-Directory-joined SQL Server can authenticate via
 Kerberos after running `kinit`. The simplest form (pyodbc-compatible alias):
 
 ```sql
-ATTACH 'Server=sqlhost.corp.example.com;Database=YourDB;Trusted_Connection=yes;Encrypt=yes;TrustServerCertificate=yes'
+ATTACH 'Server=sqlhost.corp.example.com;Database=YourDB;Trusted_Connection=yes;Encrypt=yes'
     AS db (TYPE mssql);
 ```
 
