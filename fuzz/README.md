@@ -103,10 +103,10 @@ DYLD_LIBRARY_PATH=build/release/src fuzz/out/fuzz_returning_parser fuzz/corpus/r
 ```
 
 `make fuzz-encode-replay` does that for all three (`fuzz_row_stager` over `tds_tokens`' corpus
-too). They share one list of sources in `build.sh`. A libduckdb of a release build here holds this
-extension and would supply, uninstrumented, whatever the list lacks; so the build fails when a
-harness takes a symbol of ours from it. Discovery is the workflow "Fuzz row_stager (manual)",
-against a plain libduckdb.
+too), and so does `ci.yml`'s Linux build on every pull request, without sanitizers. They share one
+list of sources in `build.sh`. A libduckdb of a release build here holds this extension and would
+supply, uninstrumented, whatever the list lacks; so the build fails when a harness takes a symbol of
+ours from it. Discovery is the workflow "Fuzz row_stager (manual)", against a plain libduckdb.
 
 `gen_type_seeds.py` writes the seeds of every width a wire type has and of its refused neighbours;
 with `--matrix DIR`, every wire type into every catalog type (560 streams, not committed).

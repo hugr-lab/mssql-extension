@@ -89,9 +89,11 @@ data_ptr_t GuardedReallocate(PrivateAllocatorData *data, data_ptr_t pointer, idx
 
 //! One database for the process, on the guarded allocator.
 ClientContext &Context() {
-	static DBConfig config;
-	config.allocator = make_uniq<Allocator>(GuardedAllocate, GuardedFree, GuardedReallocate, nullptr);
-	static DuckDB db(nullptr, &config);
+	static DuckDB db = []() {
+		DBConfig config;
+		config.allocator = make_uniq<Allocator>(GuardedAllocate, GuardedFree, GuardedReallocate, nullptr);
+		return DuckDB(nullptr, &config);
+	}();
 	static Connection connection(db);
 	return *connection.context;
 }
@@ -213,6 +215,36 @@ std::string Text(DataChunk &chunk, idx_t column, idx_t row) {
 	return "'" + FlatVector::GetData<string_t>(vector)[row].GetString() + "'";
 }
 
+constexpr const char *DIVERGES = "in the catalog, and SQL Server sent";
+constexpr const char *NO_DECODER = "which this extension cannot decode";
+
+//! Whether a refusal is of the pair of types, not of a malformed value: told by its words. DIVERGES is checked once
+//! against the function that writes it; test_row_stager holds NO_DECODER's to "cannot decode".
+bool RefusesPair(const ResultSet &set, const std::string &refusal) {
+	static const bool worded = []() {
+		try {
+			mssql::codec::staging::ThrowTypeDivergence(tds::ColumnMetadata(), LogicalType::INTEGER);
+		} catch (const std::exception &e) {
+			if (std::string(e.what()).find(DIVERGES) != std::string::npos) {
+				return true;
+			}
+		}
+		std::fprintf(stderr, "ThrowTypeDivergence is worded otherwise now: change DIVERGES\n");
+		std::abort();
+	}();
+	if (!worded || refusal.find(DIVERGES) != std::string::npos) {
+		return true;
+	}
+	// The staged path has no arm for a string or binary column of a declared length of 0 either. SQL Server sends none
+	// (an empty literal is declared longer), and the per-value path reads it: not compared.
+	for (const auto &column : set.columns) {
+		if (column.max_length == 0) {
+			return false;
+		}
+	}
+	return refusal.find(NO_DECODER) != std::string::npos;
+}
+
 void Compare(const ResultSet &set, const MSSQLInsertTarget &target, DataChunk &returned, DataChunk &staged) {
 	if (returned.size() != staged.size()) {
 		Differs("RETURNING gave " + std::to_string(returned.size()) + " rows, the staged path " +
@@ -221,7 +253,8 @@ void Compare(const ResultSet &set, const MSSQLInsertTarget &target, DataChunk &r
 	staged.Flatten();
 	for (idx_t c = 0; c < set.columns.size(); c++) {
 		if (target.columns[c].duckdb_type.id() == LogicalTypeId::BOOLEAN) {
-			// The scan stores a bit's byte as it comes; SQL Server sends 0 or 1, this input anything.
+			// The scan stores a bit's byte as it comes; SQL Server sends 0 or 1, this input anything. Folded here, so
+			// this harness does not see a byte of 2 stored in a DuckDB bool.
 			auto bytes = data_ptr_cast(FlatVector::GetDataMutable<bool>(staged.data[c]));
 			for (idx_t r = 0; r < staged.size(); r++) {
 				bytes[r] = bytes[r] != 0;
@@ -302,7 +335,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		staged.Initialize(Allocator::Get(Context()), types);
 		ReadStaged(set, data, size, staged);
 	});
-	if (returning_refused.empty() && staged_refused.find("in the catalog, and SQL Server sent") != std::string::npos) {
+	if (returning_refused.empty() && RefusesPair(set, staged_refused)) {
 		Differs("only the staged path refused: " + staged_refused);
 	}
 	if (returned && staged_refused.empty()) {

@@ -143,6 +143,11 @@ def main():
 
     regression("varbinary_into_varchar", WIRE["varbinary"][0], b"\xd1\x02\x00\xff\xfe", "varchar")
     regression("all_null_of_no_arm", b"\x62\x49\x1f\x00\x00", b"\xd2\x01", "varchar")  # sql_variant, NULL by the bitmap
+    regression("null_of_no_arm_in_row", b"\x62\x49\x1f\x00\x00", b"\xd1\x00\x00\x00\x00\xd2\x01", "varchar")
+    regression("null_of_no_arm_present_in_nbcrow", b"\x62\x49\x1f\x00\x00", b"\xd2\x00\x00\x00\x00\x00", "varchar")
+    # A CLR type: its largest size, database "", schema sys, type geometry, the assembly's name "".
+    clr = b"\xf0\xff\xff\x00\x03" + "sys".encode("utf-16le") + b"\x08" + "geometry".encode("utf-16le") + b"\x00\x00"
+    regression("null_clr_of_no_arm_in_row", clr, b"\xd1" + b"\xff" * 8, "varchar")
     regression("guid_prefix_4", WIRE["guid16"][0], b"\xd1\x04" + b"\x01" * 16)
     regression("nbc_length_0", WIRE["decimal9_18_2"][0], b"\xd2\x00\x00")
     regression("datetimeoffset_longer", WIRE["datetimeoffset_0"][0], b"\xd1\x0a" + b"\x01" * 10)

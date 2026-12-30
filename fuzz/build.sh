@@ -63,13 +63,20 @@ echo ">> engine: ${FUZZ_ENGINE}"
 # --- simdutf (only external dep; used by the TDS/utf16 decoders) -------------
 # Fetched lazily as a pinned single-header amalgamation and compiled with the
 # same sanitizer flags. The browser_response PoC does NOT need it, so a clean
-# offline checkout can still build/run that harness.
+# offline checkout can still build/run that harness. SIMDUTF_PREFIX names an
+# installed one instead (include/, lib/libsimdutf.a), as ci.yml has from vcpkg:
+# nothing is fetched then, and it is not instrumented.
 SIMDUTF_VER="${SIMDUTF_VER:-5.6.0}"
 SIMDUTF_DIR="${WORK}/simdutf-${SIMDUTF_VER}"
 SIMDUTF_OBJ="${WORK}/simdutf.o"
 SIMDUTF_INC=""
 ensure_simdutf() {
 	[[ -n "${SIMDUTF_INC}" ]] && return 0
+	if [[ -n "${SIMDUTF_PREFIX:-}" ]]; then
+		SIMDUTF_INC="-I${SIMDUTF_PREFIX}/include"
+		SIMDUTF_OBJ="${SIMDUTF_PREFIX}/lib/libsimdutf.a"
+		return 0
+	fi
 	if [[ ! -f "${SIMDUTF_DIR}/simdutf.cpp" ]]; then
 		mkdir -p "${SIMDUTF_DIR}"
 		echo ">> fetching simdutf v${SIMDUTF_VER} singleheader"

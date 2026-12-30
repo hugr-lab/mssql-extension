@@ -48,6 +48,21 @@ static const uint64_t PLP_NULL_MARKER = 0xFFFFFFFFFFFFFFFFULL;
 //! TypeConverter::GetDuckDBType, upstream of here, until its type's PR decodes
 //! it. Catalog scans never produce them at all — BuildColumnExpression casts
 //! them server-side.
+//! The bytes of a NULL at `p` in a column with no arm, 0 for a value. Such a NULL is as good as one the NBCROW's bitmap
+//! says (which form a row takes is the server's choice); only a value is refused. The column is a sql_variant or a CLR
+//! type behind another catalog type.
+idx_t NullLengthWithoutArm(const tds::ColumnMetadata &column, const uint8_t *p) {
+	static constexpr uint8_t NO_VARIANT[4] = {0, 0, 0, 0};
+	static constexpr uint8_t PLP_NULL[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+	if (column.type_id == tds::TDS_TYPE_SQL_VARIANT && std::memcmp(p, NO_VARIANT, sizeof(NO_VARIANT)) == 0) {
+		return sizeof(NO_VARIANT);
+	}
+	if (column.type_id == tds::TDS_TYPE_UDT && std::memcmp(p, PLP_NULL, sizeof(PLP_NULL)) == 0) {
+		return sizeof(PLP_NULL);
+	}
+	return 0;
+}
+
 [[noreturn]] void ThrowUnsupportedType(const tds::ColumnMetadata &column) {
 	throw InvalidInputException(
 		"MSSQL: column '%s' arrives as TDS type 0x%02X, which this extension cannot decode. CAST it in the query to a "
@@ -571,6 +586,10 @@ size_t RowStager::StageRow(const uint8_t *row, size_t row_length, idx_t row_idx)
 			break;
 		}
 		case AppendArm::Unsupported:
+			if (const idx_t null_length = NullLengthWithoutArm((*metadata_)[c], p)) {
+				p += null_length;
+				break;
+			}
 			ThrowUnsupportedType((*metadata_)[c]);
 		case AppendArm::Skip:
 			p += reader_ptr_->SkipValue(p, static_cast<size_t>(end - p), c);
@@ -695,6 +714,10 @@ size_t RowStager::StageNBCRow(const uint8_t *row, size_t row_length, idx_t row_i
 			break;
 		}
 		case AppendArm::Unsupported:
+			if (const idx_t null_length = NullLengthWithoutArm((*metadata_)[c], p)) {
+				p += null_length;
+				break;
+			}
 			ThrowUnsupportedType((*metadata_)[c]);
 		case AppendArm::Skip:
 			p += reader_ptr_->SkipValueNBC(p, static_cast<size_t>(end - p), c);
@@ -713,8 +736,8 @@ void RowStager::FinalizeChunk(idx_t row_count) {
 								StagedBytesExceed(payload_budget_ / 2);
 	for (idx_t c = 0; c < ops_.size(); c++) {
 		if (ops_[c].arm == AppendArm::Unsupported) {
-			// A value of it is refused, so a chunk that got here holds NULLs alone (an NBC row's bitmap). Nothing was
-			// staged, and the vector is as DataChunk::Reset left it: valid rows over whatever its memory holds.
+			// A value of it is refused, so a chunk that got here holds NULLs alone. Nothing was staged, and the vector
+			// is as DataChunk::Reset left it: valid rows over whatever its memory holds.
 			ConstantVector::SetNull(*targets_[c], count_t(row_count));
 			chunk_nulls_[c] = row_count;
 			continue;
