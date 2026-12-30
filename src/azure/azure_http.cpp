@@ -163,7 +163,7 @@ HttpResponse HttpPost(const std::string &host, const std::string &path, const st
 
 HttpResponse HttpGet(const std::string &address, int port, const std::string &path,
 					 const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
-					 std::chrono::steady_clock::time_point deadline) {
+					 std::chrono::steady_clock::time_point deadline, std::chrono::milliseconds connect_limit) {
 	if (!allowed.AllowsAddress(address)) {
 		HttpResponse response;
 		response.status = 0;
@@ -176,6 +176,10 @@ HttpResponse HttpGet(const std::string &address, int port, const std::string &pa
 	}
 	httplib::ClientImpl client(address, port);
 	SetTimeouts(client, left);
+	if (connect_limit.count() > 0 && connect_limit < left) {
+		client.set_connection_timeout(static_cast<time_t>(connect_limit.count() / 1000),
+									  static_cast<time_t>(connect_limit.count() % 1000 * 1000));
+	}
 	client.set_follow_location(false);	// the headers and the token stay with the host that was checked
 
 	httplib::Headers http_headers;

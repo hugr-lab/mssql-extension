@@ -4,10 +4,8 @@
 // azure_token_source.hpp
 //
 // Spec 096 § D0: every way of getting an Azure AD token is a TokenSource. One
-// factory builds the list for a secret, one loop runs it. PR 0 moves today's
-// five sources here with their behaviour kept, but for how `cli` reads az's
-// answer: the chain's fixed priority (its list holds the one step today's
-// dispatch picks). A catalog runs them through its CatalogToken (PR 1b), which
+// factory builds the list for a secret, one loop runs it: a credential_chain's
+// steps in the order written (§ D6). A catalog runs them through its CatalogToken (PR 1b), which
 // holds the token; AcquireToken holds none.
 //===----------------------------------------------------------------------===//
 
@@ -111,29 +109,44 @@ using TokenLog = std::function<void(const std::string &message)>;
 //! replaces it with the way back, mssql_azure_renew_token (spec 096 § D0c).
 constexpr const char *INTERACTIVE_POOL_REFUSAL_TAIL = "; DETACH and ATTACH to authenticate again";
 
-//! A CHAIN string's items, trimmed; no CHAIN is today's default list.
-std::vector<std::string> ParseChain(const std::string &chain);
+//! The chain's steps in the order written (§ D6), each once, at its first place. No CHAIN, and the item `default`
+//! wherever it stands, are `env;managed_identity;cli`. False with `error` for a step no one knows, or a CHAIN that
+//! names none. The names are matched as duckdb-azure matches them, in lower case; blanks around one are dropped.
+bool ParseChain(const std::string &chain, std::vector<std::string> &steps, std::string &error);
+
+//! What a list is built for (§ D6). `Choosing`: a chain that has not settled on a step, where `managed_identity`
+//! probes the metadata address briefly and passes when it is not Azure's. `Outright`: a provider asked for by name,
+//! a chain's last step, or the step a catalog is bound to, with the whole budget and the retries.
+enum class SourceMode { Choosing, Outright };
 
 //! The ordered list for a secret. A plain provider gives one entry; a
-//! `credential_chain` gives the one step today's fixed priority picks
-//! (env, then cli, then interactive) until the chain runs as written (PR 5).
-TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, const Environment &environment,
+//! `credential_chain` gives its steps in the order written.
+TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, SourceMode mode, const Environment &environment,
 								 const CommandRunner &run_command, const TokenLog &log = nullptr);
 //! The same with the process's environment and `popen`.
-TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, const TokenLog &log = nullptr);
+TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, SourceMode mode, const TokenLog &log = nullptr);
+
+//! A step that had nothing to try, and why.
+struct PassedStep {
+	std::string step;
+	std::string reason;
+};
 
 struct TokenRun {
+	//! For a list of several steps the reason names each step that was run, a line each.
 	TokenOutcome outcome;
 	//! The step that gave the outcome; empty for an empty list.
 	std::string step;
+	//! The steps passed over on the way to `step`.
+	std::vector<PassedStep> passed;
 };
 
 //! Runs the list in order (§ D6): a token or a `Failed` step ends it, an
-//! `Unavailable` one passes to the next; when every step is unavailable the
-//! last one's answer is the run's. Keeps the clock (§ D1): one deadline, now
+//! `Unavailable` one passes to the next; when every step is unavailable, so
+//! is the run. A sign-in reached by passing others is announced in `log`. Keeps the clock (§ D1): one deadline, now
 //! plus the budget, for every step; a step with none left, or a run
 //! interrupted between steps, is `Failed` by name. Reads and writes no cache.
-TokenRun RunTokenSources(const TokenSourceList &sources, const AcquireRequest &request);
+TokenRun RunTokenSources(const TokenSourceList &sources, const AcquireRequest &request, const TokenLog &log = nullptr);
 
 }  // namespace azure
 }  // namespace mssql

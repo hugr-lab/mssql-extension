@@ -514,7 +514,8 @@ static std::vector<uint8_t> BuildFedAuthToken(ClientContext &context, const MSSQ
 		catalog_token = std::make_shared<mssql::azure::CatalogToken>(
 			connection_info.azure_secret_name,
 			mssql::azure::SecretSources(db, connection_info.azure_secret_name, connection_info.azure_tenant_id),
-			[&db](const std::string &message) { DUCKDB_LOG_WARNING(db, "%s", message); }, nullptr, catalog_name);
+			[&db](const std::string &message) { DUCKDB_LOG_WARNING(db, "%s", message); }, nullptr, catalog_name,
+			[&db](const std::string &message) { DUCKDB_LOG_INFO(db, "%s", message); });
 		MSSQL_STORAGE_DEBUG_LOG(
 			1, "Azure auth: %s at ATTACH time",
 			acquire_now ? "acquiring the token" : "token deferred to the first login (lazy_validation)");

@@ -17,6 +17,7 @@ int main() {
 #else
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -254,7 +255,7 @@ static Asked Ask(const std::map<std::string, std::string> &variables, const std:
 	secret.identity_value = id_value;
 	secret.identity_hosts = hosts;
 	auto log = std::make_shared<std::vector<std::string>>();
-	auto sources = MakeTokenSources(secret, MapEnvironment(variables), nullptr,
+	auto sources = MakeTokenSources(secret, SourceMode::Choosing, MapEnvironment(variables), nullptr,
 									[log](const std::string &message) { log->push_back(message); });
 	Check(sources.size() == 1 && std::string(sources[0]->Name()) == "managed_identity", "one step, managed_identity");
 	SourceCall call;
@@ -272,6 +273,34 @@ static Asked Ask(MetadataService &service, const std::string &id_key = "", const
 				 std::chrono::milliseconds budget = std::chrono::seconds(20),
 				 std::function<bool()> interrupted = nullptr) {
 	return Ask({{"AZURE_POD_IDENTITY_AUTHORITY_HOST", service.Url()}}, id_key, id_value, budget, interrupted);
+}
+
+//! The `managed_identity` step of CHAIN 'managed_identity;cli', built for `mode`.
+static Asked AskInChain(const std::map<std::string, std::string> &variables, SourceMode mode = SourceMode::Choosing,
+						const std::string &chain = "managed_identity;cli") {
+	Asked asked;
+	AzureSecretInfo secret;
+	secret.secret_name = "chain";
+	secret.provider = "credential_chain";
+	secret.chain = chain;
+	secret.identity_hosts = DEFAULT_IDENTITY_HOSTS;
+	auto sources = MakeTokenSources(secret, mode, MapEnvironment(variables), nullptr);
+	size_t step = 0;
+	while (step < sources.size() && sources[step]->Name() != std::string("managed_identity")) {
+		step++;
+	}
+	Check(step < sources.size(), "the step is in the chain");
+	SourceCall call;
+	const auto start = std::chrono::steady_clock::now();
+	call.deadline = start + std::chrono::seconds(20);
+	call.allow_interactive = false;
+	asked.outcome = sources[step]->Acquire(call);
+	asked.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+	return asked;
+}
+
+static std::map<std::string, std::string> At(const MetadataService &service) {
+	return {{"AZURE_POD_IDENTITY_AUTHORITY_HOST", service.Url()}};
 }
 
 static IdentityHosts Hosts(const std::string &text = DEFAULT_IDENTITY_HOSTS) {
@@ -635,6 +664,129 @@ static void TestNeverAnswers() {
 	Check(asked.seconds > 4.9 && asked.seconds < 15, "it took " + std::to_string(asked.seconds) + " s");
 }
 
+//! § D6: inside a chain still choosing, the VM's address is asked once, until it has shown itself to be Azure's.
+static void TestProbe() {
+	auto passes = [](const Answer &answer, const std::string &what, const std::string &says) {
+		MetadataService service({answer, Token(Jwt(3600))});
+		auto asked = AskInChain(At(service));
+		Check(asked.outcome.kind == TokenOutcomeKind::Unavailable && service.Requests().size() == 1 &&
+				  Has(asked.outcome.reason, says),
+			  what + " passes to the next step after one request: " + asked.outcome.reason);
+		// the step a catalog is bound to is asked outright: the answer is refused or waited out, never passed over
+		MetadataService again({answer, Token(Jwt(3600))});
+		asked = AskInChain(At(again), SourceMode::Outright);
+		Check(asked.outcome.kind != TokenOutcomeKind::Unavailable, what + ", bound: " + asked.outcome.reason);
+	};
+	Answer html;
+	html.status = 401;
+	html.body = "<html>Unauthorized</html>";
+	passes(html, "another cloud's 401", "not an answer of Azure's metadata service (HTTP 401)");
+	html.status = 200;
+	passes(html, "a page", "not an answer of Azure's metadata service");
+	passes(Refuse(404), "another cloud's 404", "HTTP 404");
+	passes(Refuse(302, "", "Location: http://127.0.0.1:1/\r\n"), "a redirect", "not followed");
+	passes(Refuse(503, "busy"), "a status that is retried", "HTTP 503: busy");
+	{
+		MetadataService service({Token(Jwt(3600))});
+		auto asked = AskInChain(At(service));
+		Check(asked.outcome.kind == TokenOutcomeKind::Token, "a token: " + asked.outcome.reason);
+	}
+	for (const std::string chain : {"cli;managed_identity", "managed_identity"}) {
+		// the last step is no choice: a service that is busy is waited for
+		MetadataService service({Refuse(503), Token(Jwt(3600))});
+		auto asked = AskInChain(At(service), SourceMode::Choosing, chain);
+		Check(asked.outcome.kind == TokenOutcomeKind::Token && service.Requests().size() == 2,
+			  "last in '" + chain + "': " + asked.outcome.reason);
+	}
+	{
+		// Azure's own answers: no identity passes, several are a refusal
+		MetadataService none({Refuse(400, "Identity not found")});
+		Check(AskInChain(At(none)).outcome.kind == TokenOutcomeKind::Unavailable, "no identity here");
+		MetadataService several({Refuse(400, "Multiple user assigned identities exist, please specify the clientId")});
+		auto asked = AskInChain(At(several));
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed,
+			  "several identities end the chain: " + asked.outcome.reason);
+	}
+	{
+		// a token in its last minute is Azure's answer: from there on asked again, as outright
+		MetadataService service({Token(Jwt(30)), Refuse(503), Token(Jwt(3600))});
+		auto asked = AskInChain(At(service));
+		Check(asked.outcome.kind == TokenOutcomeKind::Token && service.Requests().size() == 3,
+			  "retried once Azure has answered: " + asked.outcome.reason);
+	}
+	{
+		int port;
+		{
+			MetadataService gone({Token("x")});
+			port = gone.Port();
+		}
+		auto asked = AskInChain({{"AZURE_POD_IDENTITY_AUTHORITY_HOST", "http://127.0.0.1:" + std::to_string(port)}});
+		Check(asked.outcome.kind == TokenOutcomeKind::Unavailable && asked.seconds < 1 &&
+				  Has(asked.outcome.reason, "no answer: "),
+			  "nobody there: " + asked.outcome.reason);
+	}
+}
+
+//! A listener whose queue is full takes no connection: the probe's connect is cut at 1 s, not at the attempt's 5.
+static void TestProbeConnect() {
+	const int full = socket(AF_INET, SOCK_STREAM, 0);
+	sockaddr_in addr;
+	std::memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t length = sizeof(addr);
+	Check(bind(full, reinterpret_cast<sockaddr *>(&addr), length) == 0 && listen(full, 1) == 0 &&
+			  getsockname(full, reinterpret_cast<sockaddr *>(&addr), &length) == 0,
+		  "a listener");
+	std::vector<int> waiting;
+	for (int i = 0; i < 16; i++) {
+		const int fd = socket(AF_INET, SOCK_STREAM, 0);
+		fcntl(fd, F_SETFL, O_NONBLOCK);
+		(void)connect(fd, reinterpret_cast<sockaddr *>(&addr), length);
+		waiting.push_back(fd);
+	}
+	auto asked =
+		AskInChain({{"AZURE_POD_IDENTITY_AUTHORITY_HOST", "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port))}});
+	Check(asked.outcome.kind == TokenOutcomeKind::Unavailable && asked.seconds > 0.9 && asked.seconds < 3,
+		  "a connect nobody takes: " + std::to_string(asked.seconds) + " s, " + asked.outcome.reason);
+	for (int fd : waiting) {
+		close(fd);
+	}
+	close(full);
+}
+
+//! § D2 inside a chain: a platform not served yet has nothing to ask; a pod's identity and a refused host end it.
+static void TestRulesInChain() {
+	const std::string url = "http://localhost:1/x";
+	const std::vector<std::map<std::string, std::string>> nothing = {
+		{{"IDENTITY_SERVER_THUMBPRINT", "t"}, {"IDENTITY_ENDPOINT", url}, {"IDENTITY_HEADER", "h"}},
+		{{"IDENTITY_ENDPOINT", url}, {"IMDS_ENDPOINT", url}},
+		{{"IDENTITY_ENDPOINT", url}},
+		{{"MSI_ENDPOINT", url}, {"MSI_SECRET", "s"}},
+		{{"MSI_ENDPOINT", url}}};
+	const std::vector<std::map<std::string, std::string>> refused = {
+		{{"AZURE_FEDERATED_TOKEN_FILE", "/f"}},
+		{{"Fabric_ApplicationName", "a"}},
+		{{"IDENTITY_SERVER_THUMBPRINT", "t"}},
+		{{"IDENTITY_ENDPOINT", "http://10.0.0.1/x"}, {"IDENTITY_HEADER", "h"}},
+		{{"AZURE_POD_IDENTITY_AUTHORITY_HOST", "http://10.0.0.1"}}};
+	for (const auto &variables : nothing) {
+		auto asked = AskInChain(variables);
+		Check(asked.outcome.kind == TokenOutcomeKind::Unavailable, "passed over: " + asked.outcome.reason);
+		Check(AskInChain(variables, SourceMode::Outright).outcome.kind == TokenOutcomeKind::Failed,
+			  "outright: an error");
+	}
+	for (const auto &variables : refused) {
+		auto asked = AskInChain(variables);
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed, "ends the chain: " + asked.outcome.reason);
+	}
+	// the app's endpoint is served inside a chain, under the setting's hosts
+	MetadataService service({Refuse(500), Token(Jwt(3600))});
+	auto asked = AskInChain({{"IDENTITY_ENDPOINT", service.Url() + "/msi/token"}, {"IDENTITY_HEADER", "h"}});
+	Check(asked.outcome.kind == TokenOutcomeKind::Token && service.Requests().size() == 2,
+		  "an app's endpoint, named by the platform, is not probed: " + asked.outcome.reason);
+}
+
 static void TestLastMinute() {
 	{
 		const std::string fresh = Jwt(86700, "fresh");
@@ -950,6 +1102,9 @@ int main() {
 	TestRefusals();
 	TestRetries();
 	TestNeverAnswers();
+	TestProbe();
+	TestProbeConnect();
+	TestRulesInChain();
 	TestLastMinute();
 	TestHosts();
 	TestAppEndpoint();

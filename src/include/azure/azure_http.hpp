@@ -60,10 +60,12 @@ HttpResponse HttpPost(const std::string &host, const std::string &path, const st
 //! is an IP literal `allowed` takes, else the request is refused before a socket is
 //! opened: no name, whose address a DNS answer would decide. `path` with its query,
 //! already encoded. Never through a proxy, never follows a redirect. One request:
-//! the retries are the caller's.
+//! the retries are the caller's. `connect_limit`, when above 0, cuts the wait for the
+//! connection alone, shorter than the deadline.
 HttpResponse HttpGet(const std::string &address, int port, const std::string &path,
 					 const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
-					 std::chrono::steady_clock::time_point deadline);
+					 std::chrono::steady_clock::time_point deadline,
+					 std::chrono::milliseconds connect_limit = std::chrono::milliseconds(0));
 
 //! URL-encode a single string value
 std::string UrlEncode(const std::string &value);

@@ -156,7 +156,8 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 	if (IsSet(environment, "IDENTITY_SERVER_THUMBPRINT")) {
 		// First: a Service Fabric application has rule 2's pair as well (M10).
 		endpoint.platform = ManagedIdentityPlatform::ServiceFabric;
-		endpoint.refusal = identity_endpoint && identity_header
+		endpoint.nothing_here = identity_endpoint && identity_header;
+		endpoint.refusal = endpoint.nothing_here
 							   ? NotYet("Service Fabric")
 							   : "IDENTITY_SERVER_THUMBPRINT is set without IDENTITY_ENDPOINT and IDENTITY_HEADER, "
 								 "which Service Fabric sets beside it (set: " +
@@ -166,16 +167,19 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 		ChooseAppService(environment, allowed, endpoint);
 	} else if (identity_endpoint && IsSet(environment, "IMDS_ENDPOINT")) {
 		endpoint.platform = ManagedIdentityPlatform::Arc;
+		endpoint.nothing_here = true;
 		endpoint.refusal = NotYet("an Azure Arc-enabled server");
 	} else if (identity_endpoint) {
 		// A Linux function app with no identity looks so, MSI_ENDPOINT included (M5): before 5b.
 		endpoint.platform = ManagedIdentityPlatform::Unknown;
+		endpoint.nothing_here = true;
 		endpoint.refusal = "IDENTITY_ENDPOINT is set without the variable that says whose endpoint it is (set: " +
 						   VariablesFound(environment) +
 						   "); an app with no identity assigned looks like this on Azure Functions";
 	} else if (IsSet(environment, "MSI_ENDPOINT")) {
 		const bool with_secret = IsSet(environment, "MSI_SECRET");
 		endpoint.platform = with_secret ? ManagedIdentityPlatform::AzureML : ManagedIdentityPlatform::CloudShell;
+		endpoint.nothing_here = true;
 		endpoint.refusal = NotYet(with_secret ? "an Azure Machine Learning compute" : "Azure Cloud Shell");
 	} else if (IsSet(environment, "AZURE_FEDERATED_TOKEN_FILE") && !has_override) {
 		// The pod reaches its node's metadata service, which would answer as the node (M6).
@@ -233,6 +237,9 @@ namespace {
 
 //! One attempt's own limit, so that a connect nobody answers does not spend the budget the retries are for.
 constexpr int ATTEMPT_SECONDS = 5;
+//! A chain's probe: off Azure nothing takes the connection, for 75 s where it was measured (M7). The answer itself
+//! keeps the attempt's time: a first token took over half a second.
+constexpr int PROBE_CONNECT_MILLISECONDS = 1000;
 constexpr int FIRST_WAIT_MILLISECONDS = 500;
 constexpr int LONGEST_WAIT_MILLISECONDS = 5000;
 //! A wait that would leave the last attempt less than this before the deadline is cut.
@@ -258,8 +265,10 @@ bool IsRetried(ManagedIdentityPlatform platform, int status) {
 
 class ManagedIdentitySource : public TokenSource {
 public:
-	ManagedIdentitySource(const AzureSecretInfo &secret, const Environment &environment, const TokenLog &log)
-		: secret_name_(secret.secret_name),
+	ManagedIdentitySource(const AzureSecretInfo &secret, SourceMode mode, const Environment &environment,
+						  const TokenLog &log)
+		: mode_(mode),
+		  secret_name_(secret.secret_name),
 		  id_key_(secret.identity_key),
 		  id_value_(secret.identity_value),
 		  hosts_(secret.identity_hosts),
@@ -280,7 +289,9 @@ public:
 			return TokenOutcome::Failed("Managed identity: mssql_azure_identity_hosts: " + ForMessage(error));
 		}
 		if (!endpoint.refusal.empty()) {
-			return TokenOutcome::Failed("Managed identity: " + endpoint.refusal);
+			const std::string reason = "Managed identity: " + endpoint.refusal;
+			return mode_ == SourceMode::Choosing && endpoint.nothing_here ? TokenOutcome::Unavailable(reason)
+																		  : TokenOutcome::Failed(reason);
 		}
 		const std::string whose = "Managed identity (" + endpoint.Origin() + ", " + Identity() + "): ";
 		Log("Azure AD token for secret '" + secret_name_ + "': asking " +
@@ -288,7 +299,8 @@ public:
 			endpoint.Origin() + ", " + Identity());
 		if (IsSet(environment_, "AZURE_CLIENT_ID")) {
 			Log("Azure AD token for secret '" + secret_name_ +
-				"': AZURE_CLIENT_ID is set and is not read for a managed identity; the secret's CLIENT_ID names one");
+				"': AZURE_CLIENT_ID is set and is not read for a managed identity; the CLIENT_ID of a PROVIDER "
+				"managed_identity secret names one");
 		}
 
 		const std::string path = Path(endpoint);
@@ -299,6 +311,8 @@ public:
 		bool no_answer = false;
 		int asked = 0;
 		int wait = FIRST_WAIT_MILLISECONDS;
+		// § D6: until the VM's address has answered as Azure's service, one request and no retry
+		bool probing = mode_ == SourceMode::Choosing && OnVm(endpoint);
 		while (true) {
 			if (call.Interrupted()) {
 				return TokenOutcome::Failed(whose + "interrupted");
@@ -311,9 +325,15 @@ public:
 			}
 			const auto attempt_ends =
 				std::min(call.deadline, std::chrono::steady_clock::now() + std::chrono::seconds(ATTEMPT_SECONDS));
-			const HttpResponse response = Ask(endpoint, path, headers, allowed, attempt_ends);
+			const HttpResponse response = Ask(endpoint, path, headers, allowed, attempt_ends, probing);
 			asked++;
 			no_answer = !response.error.empty();
+			if (probing && !AnswersAsAzure(response)) {
+				return TokenOutcome::Unavailable(
+					whose + (no_answer ? "no answer: " + response.error
+									   : "not an answer of Azure's metadata service (" + Refusal(response) + ")"));
+			}
+			probing = false;
 			if (response.too_large) {
 				return TokenOutcome::Failed(whose + response.error);
 			}
@@ -400,10 +420,12 @@ private:
 	//! only where the first took no connection: the header is sent once an attempt.
 	static HttpResponse Ask(const ManagedIdentityEndpoint &endpoint, const std::string &path,
 							std::map<std::string, std::string> headers, const IdentityHosts &allowed,
-							std::chrono::steady_clock::time_point ends) {
+							std::chrono::steady_clock::time_point ends, bool probing) {
 		if (endpoint.host != "localhost") {
-			return HttpGet(endpoint.host, endpoint.port, path, headers, allowed, ends);
+			return HttpGet(endpoint.host, endpoint.port, path, headers, allowed, ends,
+						   std::chrono::milliseconds(probing ? int(PROBE_CONNECT_MILLISECONDS) : 0));
 		}
+		// Never a probe: only an app's endpoint may be `localhost`, the VM's override takes an IP literal alone.
 		headers["Host"] = endpoint.Origin().substr(std::string("http://").size());
 		HttpResponse response = HttpGet("127.0.0.1", endpoint.port, path, headers, allowed, ends);
 		if (!response.not_connected) {
@@ -415,6 +437,16 @@ private:
 		}
 		response.error = "127.0.0.1: " + response.error + "; ::1: " + second.error;
 		return response;
+	}
+
+	//! Whether a probe's answer is Azure's own (M2): a token, or a refusal with its `error` field. Another cloud's
+	//! service at the same address has neither. A status that is retried says nothing either way, and is not waited
+	//! out.
+	static bool AnswersAsAzure(const HttpResponse &response) {
+		if (!response.error.empty() || IsRetried(ManagedIdentityPlatform::VirtualMachine, response.status)) {
+			return false;
+		}
+		return !JsonStringField(response.body, response.status == 200 ? "access_token" : "error").empty();
 	}
 
 	//! The JWT's own exp; the answer's fields only for a token that is not a JWT.
@@ -470,10 +502,11 @@ private:
 		// there are user-assigned ones (M5).
 		if (id_key_.empty() && response.status == 400 &&
 			Description(response) == "Unable to load the proper Managed Identity.") {
-			return TokenOutcome::Unavailable(whose +
-											 "this app has no system-assigned identity; a user-assigned one is named "
-											 "in the secret by CLIENT_ID, OBJECT_ID or RESOURCE_ID (" +
-											 Refusal(response) + ")");
+			return TokenOutcome::Unavailable(
+				whose +
+				"this app has no system-assigned identity; a user-assigned one is named "
+				"in a PROVIDER managed_identity secret by CLIENT_ID, OBJECT_ID or RESOURCE_ID (" +
+				Refusal(response) + ")");
 		}
 		return TokenOutcome::Failed(
 			whose + Refusal(response) +
@@ -515,6 +548,7 @@ private:
 		}
 	}
 
+	SourceMode mode_;
 	std::string secret_name_;
 	std::string id_key_;
 	std::string id_value_;
@@ -525,9 +559,9 @@ private:
 
 }  // namespace
 
-std::unique_ptr<TokenSource> MakeManagedIdentitySource(const AzureSecretInfo &secret, const Environment &environment,
-													   const TokenLog &log) {
-	return std::unique_ptr<TokenSource>(new ManagedIdentitySource(secret, environment, log));
+std::unique_ptr<TokenSource> MakeManagedIdentitySource(const AzureSecretInfo &secret, SourceMode mode,
+													   const Environment &environment, const TokenLog &log) {
+	return std::unique_ptr<TokenSource>(new ManagedIdentitySource(secret, mode, environment, log));
 }
 
 }  // namespace azure
