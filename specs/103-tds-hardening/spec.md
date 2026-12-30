@@ -266,8 +266,9 @@ reported, not hidden.
   - **Effect:** a server with Extended Protection `Required` accepts the client, and a relayed login is refused.
   - **A new refusal:** a client that sends bindings can be refused behind a proxy that terminates TLS, where it logs in
     today. The CHANGELOG and `Kerberos.md` say so.
-  - **Measured first:** before PR 7 is written, check that SQL Server on Linux (the compose stack) supports Extended
-    Protection `Required` at all (research R9).
+  - **Measured first:** SQL Server on Linux gives no way to turn Extended Protection on
+    ([T061](measured/channel_binding.md)), so the binding is measured on a SQL Server on Windows before PR 7 is
+    written. It may be `tls-unique`, and D14 then changes.
   - **Now, apart from PR 7:** `Kerberos.md:826-828` is corrected in a small docs PR. It says that
     `TrustServerCertificate=yes` "does not weaken Kerberos", and without channel bindings it does.
 
@@ -335,8 +336,8 @@ repository's standalone programs (`STANDALONE_TEST_SOURCES`, run by `make test-c
   the marker is never written.
 - **PR 6:** (each platform's CI) a test CA in `Disallowed`, one with the FILETIME property, and one whose EKU lacks
   server auth (Windows), or one set to Deny (a temporary macOS keychain), is not an anchor. The store is built once.
-- **PR 7:** (`test/kerberos/`) with Extended Protection `Required`, a krb5 login succeeds and a relayed one through a
-  TLS-terminating proxy is refused.
+- **PR 7:** (a SQL Server on Windows: T061) with Extended Protection `Required`, a krb5 login succeeds and a relayed
+  one through a TLS-terminating proxy is refused.
 
 ## Questions
 

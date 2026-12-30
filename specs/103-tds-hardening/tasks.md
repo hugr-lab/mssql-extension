@@ -249,17 +249,17 @@ per process (spec D13).
 
 **Goal**: an integrated login is bound to its TLS channel, so it cannot be relayed (spec D14).
 
-**Independent test**: the Kerberos compose stack's Extended Protection tests pass.
+**Independent test**: the Extended Protection tests pass against a SQL Server on Windows (T061: Linux has no way to turn it on).
 
-- [ ] T061 [US7] Measure research R9 on `test/kerberos/` and record it in `specs/103-tds-hardening/measured/channel_binding.md`. If the Linux server has no EPA, move PR 7's server test to a Windows SQL Server; amend spec D14 if the binding is not `tls-server-end-point`:
+- [x] T061 [US7] Measure research R9 on `test/kerberos/` and record it in `specs/103-tds-hardening/measured/channel_binding.md`. If the Linux server has no EPA, move PR 7's server test to a Windows SQL Server; amend spec D14 if the binding is not `tls-server-end-point`:
   - does SQL Server on Linux support Extended Protection `Required`?
   - if so, which binding does it check?
-- [ ] T062 [US7] Add to the stack a login under Extended Protection `Required` and a TLS-terminating relay proxy. The login must succeed and the relayed one be refused; on main the first fails
+- [ ] T062 [US7] Measure on a SQL Server on Windows which binding it checks (T061), and amend D14 and T063 if it is not `tls-server-end-point`. Add there a login under Extended Protection `Required` and a TLS-terminating relay proxy. The login must succeed and the relayed one be refused; on main the first fails
 - [ ] T063 [US7] In `src/tds/tls/tds_tls_impl.cpp`, expose the peer certificate's binding hash after the handshake (`SSL_get0_peer_certificate`, `X509_get_signature_info`; SHA-256 for MD5 / SHA-1)
 - [ ] T064 [US7] In `src/include/tds/auth/iauthenticator.hpp`, give `ChannelBindings` its data, and in `src/tds/tds_connection.cpp` call `SetChannelBinding` on every hop, after TLS and before `InitialBytes`
 - [ ] T065 [P] [US7] In `src/tds/auth/krb5_authenticator.cpp` (~534), pass a `gss_channel_bindings_struct` through the `gssapi_runtime` shim instead of `GSS_C_NO_CHANNEL_BINDINGS`
 - [ ] T066 [P] [US7] In `src/tds/auth/winsspi_authenticator.cpp` (~221), pass a `SEC_CHANNEL_BINDINGS` in a `SECBUFFER_CHANNEL_BINDINGS` buffer on every `InitializeSecurityContextW` call, the first included
-- [ ] T067 [US7] Run T062 on the stack and the SSPI case on Windows CI. In `Kerberos.md` and `CHANGELOG.md`, record that EPA is supported and that a login behind a TLS-terminating proxy may now be refused
+- [ ] T067 [US7] Run T062 on the Windows server and the SSPI case on Windows CI. In `Kerberos.md` and `CHANGELOG.md`, record that EPA is supported and that a login behind a TLS-terminating proxy may now be refused
 
 ---
 

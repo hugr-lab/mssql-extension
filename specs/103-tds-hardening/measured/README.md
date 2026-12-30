@@ -9,3 +9,4 @@ branched from, which is the "main" column of its file.
 - [PR 1](pr1.md): the type check of the per-value path, the width checks
 - [PR 2](pr2.md): the bounded token walk
 - [The fuzzer's follow-up](fuzz.md): the per-value reader after `fuzz_returning_parser`
+- [T061](channel_binding.md): channel bindings and Extended Protection on SQL Server on Linux
