@@ -256,8 +256,12 @@ public:
 	static std::vector<TdsPacket> SplitIntoPackets(const TdsPacket &message,
 												   size_t max_packet_size = TDS_DEFAULT_PACKET_SIZE);
 
-	// Parse DONE token to check for ATTENTION_ACK
-	static bool ParseDoneForAttentionAck(const std::vector<uint8_t> &data);
+	// A DONE / DONEPROC / DONEINPROC token: Token(1) + Status(2) + CurCmd(2) + DoneRowCount(8)
+	static constexpr size_t DONE_TOKEN_SIZE = 13;
+
+	// Whether a message whose last bytes are `tail` ends in the DONE that acknowledges an ATTENTION. Asks for the last
+	// DONE_TOKEN_SIZE bytes only: a DONE is every answer's last token.
+	static bool EndsInAttentionAck(const uint8_t *tail, size_t size);
 
 	// Parse general response to check for success/error
 	// Returns true if response indicates success (DONE without error)

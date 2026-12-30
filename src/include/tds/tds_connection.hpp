@@ -136,7 +136,7 @@ public:
 	// Full validation with ping for long-idle connections
 	bool ValidateWithPing();
 
-	// Close connection (FR-003)
+	// Close connection (FR-003). An Executing one is cancelled first; a failure of that does not leave Close.
 	void Close();
 
 	// Send ATTENTION signal for query cancellation

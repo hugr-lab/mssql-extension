@@ -312,11 +312,13 @@ std::shared_ptr<tds::TdsConnection> ConnectionProvider::GetConnection(ClientCont
 	}
 
 	std::vector<uint8_t> response;
-	if (!socket->ReceiveMessage(response, 5000)) {
-		MSSQL_CONN_LOG("GetConnection: ReceiveMessage failed: %s", socket->GetLastError().c_str());
+	if (!socket->ReceiveMessage(response, 5000, tds::TDS_CONTROL_MESSAGE_MAX)) {
+		// Closing changes the socket's error: the cause is read first.
+		const string cause = socket->GetLastError();
+		MSSQL_CONN_LOG("GetConnection: ReceiveMessage failed: %s", cause.c_str());
 		conn->Close();
 		pool.Release(conn);
-		throw IOException("MSSQL: Failed to receive BEGIN TRANSACTION response: " + socket->GetLastError());
+		throw IOException("MSSQL: Failed to receive BEGIN TRANSACTION response: " + cause);
 	}
 
 	// Parse the (untrusted) server response for the ENVCHANGE BEGIN_TRANS 8-byte

@@ -85,7 +85,9 @@ public:
 
 	// Receive all packets until EOM (End Of Message)
 	// Returns accumulated payload from all packets
-	bool ReceiveMessage(std::vector<uint8_t> &message, int timeout_ms);
+	// timeout_ms is each read's, not the message's. A message past max_bytes ends the connection: the server decides
+	// how long it is, and it is held whole.
+	bool ReceiveMessage(std::vector<uint8_t> &message, int timeout_ms, size_t max_bytes);
 
 	// Connection info
 	const std::string &GetHost() const {
