@@ -6,7 +6,7 @@
 // measured to (measured/M2.md, M4.md, M5.md, M8.md). The source reaches them through
 // AZURE_POD_IDENTITY_AUTHORITY_HOST and IDENTITY_ENDPOINT in the Environment it is
 // given; the process's own environment is not touched. What this does not cover:
-// the dial to 169.254.169.254 itself, and Arc's key file on Windows.
+// the dial to 169.254.169.254 itself, and Arc's key file on Windows (test_azure_arc.cpp).
 
 #ifdef _WIN32
 #include <cstdio>
@@ -1205,6 +1205,14 @@ static void TestArc() {
 		  "the agent's own address: " + guessed.Origin() + guessed.path);
 	Check(Has(Choose({}, "169.254.0.0/16").refusal, "Azure Arc's agent is on 'localhost', which the setting"),
 		  "the setting's hosts bind it too");
+	{
+		const std::map<std::string, std::string> neighbour = {{"IDENTITY_ENDPOINT", "http://169.254.1.2:40342/x"},
+															  {"IMDS_ENDPOINT", "http://169.254.1.2:40342"}};
+		const auto endpoint = Choose(neighbour);
+		Check(endpoint.platform == P::Arc && !endpoint.nothing_here &&
+				  Has(endpoint.refusal, "'169.254.1.2'; Azure Arc's agent listens on localhost alone"),
+			  "an address the setting allows, but not this machine's: " + endpoint.refusal);
+	}
 	{
 		// nothing listens at the agent's port here: a chain goes on at once, outright it is waited for
 		auto passed = AskInChain({});

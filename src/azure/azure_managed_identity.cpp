@@ -110,6 +110,11 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 		std::string url;
 		environment.Get("IDENTITY_ENDPOINT", url);
 		UseEndpoint(url, allowed, endpoint);
+		if (endpoint.refusal.empty() && !IdentityHosts::Loopback().AllowsHost(endpoint.host)) {
+			// Outside Azure a link-local address can be any neighbour's, and the request carries the agent's key.
+			endpoint.refusal = "IDENTITY_ENDPOINT is on '" + ForMessage(endpoint.host) +
+							   "'; Azure Arc's agent listens on localhost alone";
+		}
 	} else if (identity_endpoint) {
 		// A Linux function app with no identity looks so, MSI_ENDPOINT included (M5): before 5b.
 		endpoint.platform = ManagedIdentityPlatform::Unknown;
@@ -273,6 +278,8 @@ public:
 		int wait = FIRST_WAIT_MILLISECONDS;
 		// § D6: until the VM's address has answered as Azure's service, one request and no retry
 		bool probing = mode_ == SourceMode::Choosing && OnVm(endpoint);
+		// No variable named this endpoint: a chain asks it once, and passes over it for whatever is not a token.
+		const bool passing = mode_ == SourceMode::Choosing && endpoint.guessed;
 		while (true) {
 			if (call.Interrupted()) {
 				return TokenOutcome::Failed(whose + "interrupted");
@@ -294,8 +301,8 @@ public:
 				const ArcKeyResult read = ReadArcKey(response.challenge, environment_.arc_key_directory, key, error);
 				if (read != ArcKeyResult::Read) {
 					// Closed to this user, the server's identity is not this process's to use: a chain goes on.
-					return read == ArcKeyResult::NotAllowed ? TokenOutcome::Unavailable(whose + error)
-															: TokenOutcome::Failed(whose + error);
+					return read == ArcKeyResult::NotAllowed || passing ? TokenOutcome::Unavailable(whose + error)
+																	   : TokenOutcome::Failed(whose + error);
 				}
 				// to the address that sent the challenge, whatever name it was reached by
 				auto with_key = headers;
@@ -304,9 +311,7 @@ public:
 				response = HttpGet(address, endpoint.port, path, with_key, allowed, attempt_ends);
 			}
 			no_answer = !response.error.empty();
-			if (endpoint.guessed && mode_ == SourceMode::Choosing &&
-				(no_answer || IsRetried(endpoint.platform, response.status))) {
-				// as the VM's probe: no variable named this endpoint, so it is not waited for
+			if (passing && (no_answer || response.status != 200)) {
 				return TokenOutcome::Unavailable(whose +
 												 (no_answer ? "no answer: " + response.error : Refusal(response)));
 			}
@@ -328,7 +333,8 @@ public:
 			} else {
 				const std::string token = JsonStringField(response.body, "access_token");
 				if (!IsBearerToken(token)) {
-					return TokenOutcome::Failed(whose + "the answer holds no access token");
+					const std::string reason = whose + "the answer holds no access token";
+					return passing ? TokenOutcome::Unavailable(reason) : TokenOutcome::Failed(reason);
 				}
 				const auto expires_at = ExpiresAt(token, response.body);
 				const auto left =
@@ -339,6 +345,9 @@ public:
 				}
 				// The service hands out its cached token until that has expired, then a new one.
 				last = "it handed out a token with " + std::to_string(std::max<int64_t>(0, left)) + " s left";
+				if (passing) {
+					return TokenOutcome::Unavailable(whose + last);
+				}
 			}
 
 			const auto left =

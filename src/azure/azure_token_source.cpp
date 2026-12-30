@@ -78,8 +78,8 @@ Environment Environment::Process() {
 		value = found;
 		return true;
 	};
-	environment.arc_key_directory = ArcKeyDirectory(environment);
-	environment.arc_agent_program = ArcAgentProgram(environment);
+	environment.arc_key_directory = ArcKeyDirectory();
+	environment.arc_agent_program = ArcAgentProgram();
 	return environment;
 }
 

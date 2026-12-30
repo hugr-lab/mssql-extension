@@ -88,6 +88,15 @@ const IdentityHosts &IdentityHosts::VirtualMachine() {
 	return HOSTS;
 }
 
+const IdentityHosts &IdentityHosts::Loopback() {
+	static const IdentityHosts HOSTS = []() {
+		IdentityHosts hosts;
+		hosts.loopback_ = true;
+		return hosts;
+	}();
+	return HOSTS;
+}
+
 bool IdentityHosts::AllowsAddress(const std::string &address) const {
 	if (address == "::1") {
 		return loopback_;

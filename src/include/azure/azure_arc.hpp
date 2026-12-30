@@ -17,12 +17,10 @@ namespace duckdb {
 namespace mssql {
 namespace azure {
 
-struct Environment;
-
 //! Where the agent writes its keys, and its program, which says that a process that was not given the agent's
 //! variables (a login shell's, M8) runs on such a server. "" where the platform does not say.
-std::string ArcKeyDirectory(const Environment &environment);
-std::string ArcAgentProgram(const Environment &environment);
+std::string ArcKeyDirectory();
+std::string ArcAgentProgram();
 
 bool FileExists(const std::string &path);
 
@@ -34,7 +32,8 @@ enum class ArcKeyResult {
 
 //! Reads the key `challenge` (a WWW-Authenticate value, `Basic realm=<path>`) names: a regular file of at most 4096
 //! bytes, `<name>.key`, directly in `directory`. The path is built from `directory`, never taken from the challenge,
-//! and the file is checked on the handle that is read. `error` never holds the key.
+//! and the file is checked on the handle that is read; on Windows no directory above it may be a link either. `error`
+//! never holds the key.
 ArcKeyResult ReadArcKey(const std::string &challenge, const std::string &directory, std::string &key,
 						std::string &error);
 

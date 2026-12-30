@@ -454,6 +454,21 @@ jobs:
           ./test_azure_command_runner.exe
           if ($LASTEXITCODE -ne 0) { throw "test failed" }
 
+      # Spec 096 § D4: where Azure Arc's key file is and what is refused in its place. DuckDB-free too.
+      - name: Build + run the Azure Arc key file test (spec 096)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cl /std:c++17 /EHsc /nologo /MT /W3 `
+            /I src/include `
+            test/cpp/test_azure_arc.cpp `
+            src/azure/azure_arc.cpp src/azure/azure_url.cpp `
+            /Fe:test_azure_arc.exe `
+            /link shell32.lib ole32.lib uuid.lib
+          if ($LASTEXITCODE -ne 0) { throw "compile failed" }
+          ./test_azure_arc.exe
+          if ($LASTEXITCODE -ne 0) { throw "test failed" }
+
   # ============================================================================
   # Build Job - Build against DuckDB stable on representative platforms
   # (Manual trigger only via workflow_dispatch)

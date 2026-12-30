@@ -600,7 +600,9 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
   - **Service Fabric** is HTTPS to the host `IDENTITY_ENDPOINT` names, which is believed to be the
     node's address and not loopback; what is trusted there is the pinned certificate (above), so this
     rule does not bind it.
-  - **Arc's second request** goes to the origin that sent the 401, and nowhere else.
+  - **Arc** is held to loopback besides (the review of #997): its agent listens there alone, and outside
+    Azure a link-local address is any neighbour's. Its second request goes to the origin that sent the
+    401, and nowhere else.
   - **A redirect is never followed** (httplib's `follow_location` off, stated in the code and tested with
     a mock 302).
   - Any other host over plain HTTP is refused before a socket opens, naming the host and the setting.
@@ -647,7 +649,7 @@ relies on each.
 | 5b | `MSI_ENDPOINT` alone | Cloud Shell | POST `$MSI_ENDPOINT`, form body `resource=…`, header `Metadata: true` (M11) |
 | 6 | none of the above, `AZURE_FEDERATED_TOKEN_FILE` set and `AZURE_POD_IDENTITY_AUTHORITY_HOST` not set | an AKS pod with workload identity | refused by name: "this pod has a workload identity; use `workload_identity`" (the step, or the provider M1 finds) |
 | 6b | none of the above, `Fabric_ApplicationName` set and `AZURE_POD_IDENTITY_AUTHORITY_HOST` not set | a Service Fabric application with no identity of its own (M10) | refused by name: the identity that would answer is the node's |
-| 6c | none of the above, the Arc agent's program is installed (`/opt/azcmagent/bin/himds`, `%ProgramFiles%\AzureConnectedMachineAgent\himds.exe`) and `AZURE_POD_IDENTITY_AUTHORITY_HOST` not set | Azure Arc: a login shell has none of the agent's variables (M8) | rule 3's, at `http://localhost:40342/metadata/identity/oauth2/token`; a chain still choosing asks it once and passes over it where nothing answers, where the answer is a status that is retried, and where `mssql_azure_identity_hosts` does not allow it: no variable named it |
+| 6c | none of the above, the Arc agent's program is installed (`/opt/azcmagent/bin/himds`, `%ProgramFiles%\AzureConnectedMachineAgent\himds.exe`) and `AZURE_POD_IDENTITY_AUTHORITY_HOST` not set | Azure Arc: a login shell has none of the agent's variables (M8) | rule 3's, at `http://localhost:40342/metadata/identity/oauth2/token`; a chain still choosing asks it once and passes over it for anything but a token -- nothing answers, a refusal, a key that cannot be used, a host `mssql_azure_identity_hosts` does not allow --: no variable named it (the review of #997) |
 | 7 | no rule above matched (so also a token file beside the pod-identity override) | VM / VMSS | GET `http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=…`, header `Metadata: true` [doc] |
 
 - **An empty variable counts as not set,** as today's `env` code reads it (`azure_token.cpp:245`).
@@ -767,9 +769,12 @@ relies on each.
   not used as it came: the realm must be the key directory, one separator and a name of letters, digits,
   `-`, `_` and `.` that ends in `.key`, and what is opened is the directory the source was constructed with
   and that name. So nothing in the text can lead elsewhere and there is no path to resolve. The file is a
-  regular one, no symbolic link (`O_NOFOLLOW`; `FILE_FLAG_OPEN_REPARSE_POINT` on Windows), directly inside the key directory the source was constructed with
-  (`/var/opt/azcmagent/tokens`, `%ProgramData%\AzureConnectedMachineAgent\Tokens`), a `.key` file, no
-  larger than 4096 bytes. Reading it needs membership of the agent's local group (`himds` on Linux;
+  regular one, no symbolic link (`O_NOFOLLOW`; on Windows `FILE_FLAG_OPEN_REPARSE_POINT`, and the opened
+  file's final path must be the one asked for, so that no junction stands above it), directly inside the
+  key directory the source was constructed with (`/var/opt/azcmagent/tokens`,
+  `<ProgramData>\AzureConnectedMachineAgent\Tokens`), a `.key` file, no larger than 4096 bytes. On Windows
+  ProgramData and Program Files are what `SHGetKnownFolderPath` says, not the variables, which could name
+  a share (the review of #997). Reading it needs membership of the agent's local group (`himds` on Linux;
   `Hybrid Agent Extension Applications`, or an administrator, on Windows) [doc]; a permission failure
   says so. The file is checked on the handle that is then read, not on the path before it is opened,
   so nothing can be put in its place between the two. **A permission failure is `Unavailable`:** the
@@ -857,7 +862,7 @@ relies on each.
   |---|---|---|
   | `env` | neither `AZURE_CLIENT_SECRET` nor `AZURE_FEDERATED_TOKEN_FILE` is set, whatever else is: a host with a user-assigned identity often has `AZURE_CLIENT_ID` alone, which the Azure SDKs read to choose that identity, and the chain must get past it to `managed_identity` | `AZURE_CLIENT_SECRET` is set and the tenant or the client id is missing (today's error, `azure_token.cpp:264-289`); a complete form refused; with no client secret and the token file set (§ D5): the file cannot be read, the tenant or the client id is missing, the exchange is refused |
   | `workload_identity` | `AZURE_FEDERATED_TOKEN_FILE` is not set | the file cannot be read; the tenant or the client id is missing; the exchange is refused |
-  | `managed_identity` | no rule of § D2 but the VM's matches and its address does not answer the probe, or answers as something that is not Azure's metadata service (another cloud's: M3); the endpoint § D2 chose -- the VM's, App Service's, Arc's, Azure ML's, Cloud Shell's, Service Fabric's -- says there is no identity to give here when none was named (each platform's measurement fixes how that answer is told from others: M2, M5, M8, M10 to M12; until it has, that platform's answer is `Failed`); Arc's key is closed to this user (§ D4) | § D2's rules 6 and 6b; an endpoint whose variables cannot be used; a named identity refused; any other answer after the retries. (§ D2's other refusals, rule 4 and a platform not supported yet, are `Unavailable` in a chain still choosing: § D2) |
+  | `managed_identity` | no rule of § D2 but the VM's matches and its address does not answer the probe, or answers as something that is not Azure's metadata service (another cloud's: M3); the endpoint § D2 chose -- the VM's, App Service's, Arc's, Azure ML's, Cloud Shell's, Service Fabric's -- says there is no identity to give here when none was named (each platform's measurement fixes how that answer is told from others: M2, M5, M8, M10 to M12; until it has, that platform's answer is `Failed`); Arc's key is closed to this user (§ D4); Arc's agent, found by its program alone, gives no token (§ D2's rule 6c) | § D2's rules 6 and 6b; an endpoint whose variables cannot be used; a named identity refused; any other answer after the retries. (§ D2's other refusals, rule 4 and a platform not supported yet, are `Unavailable` in a chain still choosing: § D2) |
   | `cli` | `az` is not installed; `az` is installed and not logged in (M9 fixes how that is recognised) | `az` is logged in and the token is refused |
   | `interactive` | never | reached from a pool refill: today's refusal (`azure_token.cpp:477-486`), which from PR 1c names `mssql_azure_renew_token`; the device code refused or expired; interrupted |
 
@@ -1327,6 +1332,8 @@ None.
 
 **Twenty-fourth (this one).** With PR 6, what M8 left to it:
 - rule 6c: a process without the agent's variables finds it by its program (§ D2);
+- the review of #997: Arc held to loopback (§ D1), a guessed agent passed over for anything but a token
+  (§ D2), the Windows directories asked of Windows and no link above the key file (§ D4);
 - the key's path is built, not resolved; a key this user may not read is `Unavailable` (§ D4);
 - user-assigned identities exist on Arc now and stay refused (§ D3).
 

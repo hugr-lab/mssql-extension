@@ -322,7 +322,8 @@ On Linux root and the members of the group `himds` can; on Windows an elevated a
 `Hybrid Agent Extension Applications`. Anyone else gets an error that names the file. Every member of that group can sign
 in as the server, so give it to a service, not to a person: on Linux with `SupplementaryGroups=himds` in the systemd unit.
 The agent sets its variables for services only; in a login shell it is found by its program. In a `credential_chain` a
-process that may not read the key goes on to the next step. Windows was not tested.
+process that may not read the key goes on to the next step, and so does one that found the agent by its program and got
+no token. The endpoint must be on `localhost`. No server on Windows was tested.
 
 **The app's endpoint** is named by the platform in `IDENTITY_ENDPOINT`, and the request carries a secret header over
 plain HTTP. It is sent only to the hosts of the setting `mssql_azure_identity_hosts`: `localhost, 169.254.0.0/16` by
