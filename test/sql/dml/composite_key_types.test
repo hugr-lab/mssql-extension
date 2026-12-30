@@ -1,0 +1,70 @@
+# name: test/sql/dml/composite_key_types.test
+# description: Columns of every type beside a composite rowid, read a value at a time, are what the scan reads; UPDATE and DELETE by that rowid (spec 103)
+# group: [mssql]
+
+# A rowid of two key columns the query does not name: the scan adds them and reads the row a value at a time
+# (TypeConverter::ConvertValue), where a query without the rowid goes through the row stager. The two paths must give
+# the same values. Every type is one column of one table, so one comparison covers them all, and a difference is
+# reported as the column's name, the row and both values. (vector is SQL Server 2025's: types_2025/vector_read.test.)
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+SET mssql_remote_pushdown = false;
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS ckt (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('ckt', 'DROP TABLE IF EXISTS dbo.composite_key_types; CREATE TABLE dbo.composite_key_types (k1 int NOT NULL, k2 int NOT NULL, c_bit bit, c_tinyint tinyint, c_smallint smallint, c_int int, c_bigint bigint, c_real real, c_float float, c_smallmoney smallmoney, c_money money, c_decimal4 decimal(4,1), c_decimal18 decimal(18,2), c_decimal38 decimal(38,10), c_date date, c_time3 time(3), c_time7 time(7), c_smalldatetime smalldatetime, c_datetime datetime, c_datetime2_0 datetime2(0), c_datetime2_7 datetime2(7), c_datetimeoffset datetimeoffset(7), c_guid uniqueidentifier, c_char char(5), c_varchar varchar(20), c_varcharmax varchar(max), c_nchar nchar(5), c_nvarchar nvarchar(20), c_nvarcharmax nvarchar(max), c_binary binary(4), c_varbinary varbinary(20), c_varbinarymax varbinary(max), c_rowversion rowversion, c_xml xml, c_variant_int sql_variant, c_variant_text sql_variant, c_hierarchyid hierarchyid, c_geometry geometry, c_geography geography, note varchar(20), CONSTRAINT pk_composite_key_types PRIMARY KEY (k1, k2))');
+
+# Values, the types' edges, NULLs in every column. (A sql_variant is cast as one: VALUES would give its rows one type.)
+statement ok
+SELECT mssql_exec('ckt', 'INSERT INTO dbo.composite_key_types (k1, k2, c_bit, c_tinyint, c_smallint, c_int, c_bigint, c_real, c_float, c_smallmoney, c_money, c_decimal4, c_decimal18, c_decimal38, c_date, c_time3, c_time7, c_smalldatetime, c_datetime, c_datetime2_0, c_datetime2_7, c_datetimeoffset, c_guid, c_char, c_varchar, c_varcharmax, c_nchar, c_nvarchar, c_nvarcharmax, c_binary, c_varbinary, c_varbinarymax, c_xml, c_variant_int, c_variant_text, c_hierarchyid, c_geometry, c_geography) VALUES (1, 10, 1, 5, -7, 42, 5000000000, 1.5, -2.25, 12.34, -99.9999, 123.4, 1234567.89, 12345678901234567890.0123456789, ''2026-12-30'', ''12:34:56.789'', ''12:34:56.7891234'', ''2026-12-30 12:35'', ''2026-12-30 12:34:56.787'', ''2026-12-30 12:34:56'', ''2026-12-30 12:34:56.7891234'', ''2026-12-30 12:34:56.7891234 +05:30'', ''6F9619FF-8B86-D011-B42D-00C04FC964FF'', ''ab'', ''abc'', REPLICATE(CAST(''x'' AS varchar(max)), 9000), N''жз'', N''Привет'', REPLICATE(CAST(N''ж'' AS nvarchar(max)), 5000), 0x0102, 0x00FF10, CAST(REPLICATE(CAST(''y'' AS varchar(max)), 9000) AS varbinary(max)), ''<a b="1">t</a>'', CAST(CAST(17 AS int) AS sql_variant), CAST(CAST(N''вариант'' AS nvarchar(20)) AS sql_variant), ''/1/2.5/'', geometry::STGeomFromText(''POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))'', 0), geography::STGeomFromText(''POINT(13.4 52.5)'', 4326)), (2, 20, 0, 255, -32768, -2147483648, -9223372036854775808, -3.4e38, 1.7976931348623157e308, -214748.3648, 922337203685477.5807, -999.9, -9999999999999999.99, -9999999999999999999999999999.9999999999, ''0001-01-01'', ''00:00'', ''23:59:59.9999999'', ''1900-01-01'', ''1753-01-01'', ''0001-01-01'', ''9999-12-31 23:59:59.9999999'', ''0001-01-02 00:00 -14:00'', ''00000000-0000-0000-0000-000000000000'', '''', '''', '''', N'''', N'''', N'''', 0x, 0x, 0x, '''', CAST(1.5 AS decimal(5,2)), '''', ''/'', geometry::STGeomFromText(''POINT EMPTY'', 0), geography::STGeomFromText(''LINESTRING(0 0, 1 1)'', 4326)), (3, 30, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)');
+
+statement ok
+CREATE TEMP TABLE staged AS SELECT k1, CAST(COLUMNS(* EXCLUDE (k1, k2)) AS VARCHAR) FROM ckt.dbo.composite_key_types;
+
+statement ok
+CREATE TEMP TABLE by_value AS SELECT key.k1 AS k1, * EXCLUDE (key) FROM (SELECT rowid AS key, CAST(COLUMNS(* EXCLUDE (k1, k2)) AS VARCHAR) FROM ckt.dbo.composite_key_types);
+
+query I
+SELECT rowid FROM ckt.dbo.composite_key_types ORDER BY rowid;
+----
+{'k1': 1, 'k2': 10}
+{'k1': 2, 'k2': 20}
+{'k1': 3, 'k2': 30}
+
+# No row: every column reads the same both ways.
+query IIII
+SELECT s.name, s.k1, s.value AS staged, v.value AS by_value
+FROM (FROM staged UNPIVOT INCLUDE NULLS (value FOR name IN (COLUMNS(* EXCLUDE (k1))))) s
+JOIN (FROM by_value UNPIVOT INCLUDE NULLS (value FOR name IN (COLUMNS(* EXCLUDE (k1))))) v
+  USING (k1, name)
+WHERE s.value IS DISTINCT FROM v.value
+ORDER BY ALL;
+----
+
+# The comparison had something to compare: 38 columns of three rows, and of row 1 all but `note` hold a value.
+query II
+SELECT count(*), count(value) FILTER (WHERE k1 = 1) FROM staged UNPIVOT INCLUDE NULLS (value FOR name IN (COLUMNS(* EXCLUDE (k1))));
+----
+114	37
+
+# The rowid finds its rows: an UPDATE computed from columns of these types, and a DELETE filtered by one.
+statement ok
+UPDATE ckt.dbo.composite_key_types SET note = c_hierarchyid || ' ' || CAST(c_variant_int AS VARCHAR) || ' ' || year(c_datetime2_0) WHERE k1 < 3;
+
+statement ok
+DELETE FROM ckt.dbo.composite_key_types WHERE CAST(c_variant_int AS VARCHAR) = '1.50';
+
+query III
+SELECT k1, k2, note FROM ckt.dbo.composite_key_types ORDER BY k1;
+----
+1	10	/1/2.5/ 17 2026
+3	30	NULL
+
+statement ok
+SELECT mssql_exec('ckt', 'DROP TABLE dbo.composite_key_types');

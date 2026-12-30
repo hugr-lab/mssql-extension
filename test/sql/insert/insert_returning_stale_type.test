@@ -103,5 +103,40 @@ SELECT v, rowid FROM rst.dbo.rowid_stale ORDER BY v;
 200	{'a': 2, 'b': 20}
 300	{'a': 3, 'b': 30}
 
+# Behind a VARCHAR entry a varbinary is text, 0x..., as INSERT ... RETURNING gives it (the scan put its bytes into the
+# VARCHAR as they were, and they are no UTF-8). A sql_variant has no such text: a value of it is refused, and a chunk of
+# NULLs alone is NULL (the scan answered with whatever the vector's memory held).
 statement ok
-SELECT mssql_exec('rst_other', 'DROP TABLE dbo.returning_stale; DROP TABLE dbo.rowid_stale');
+SELECT mssql_exec('rst_other', 'CREATE TABLE dbo.text_stale (id int NOT NULL, a int NULL, b int NULL, c int NULL, d int NULL, bin varchar(10) NULL, var varchar(10) NULL)');
+
+query I
+SELECT count(*) FROM rst.dbo.text_stale;
+----
+0
+
+statement ok
+SELECT mssql_exec('rst_other', 'ALTER TABLE dbo.text_stale DROP COLUMN bin, var; ALTER TABLE dbo.text_stale ADD bin varbinary(10) NULL, var sql_variant NULL; INSERT INTO dbo.text_stale (id, bin) VALUES (1, 0xFFFE01), (2, NULL)');
+
+# Read by the catalog's scan: a statement sent whole is refused, its columns declared.
+statement ok
+SET mssql_remote_pushdown = false;
+
+query III
+SELECT id, bin, var FROM rst.dbo.text_stale ORDER BY id;
+----
+1	0xFFFE01	NULL
+2	NULL	NULL
+
+statement ok
+SELECT mssql_exec('rst_other', 'UPDATE dbo.text_stale SET var = CAST(7 AS int) WHERE id = 1');
+
+statement error
+SELECT id, var FROM rst.dbo.text_stale;
+----
+column 'var' arrives as TDS type 0x62, which this extension cannot decode
+
+statement ok
+RESET mssql_remote_pushdown;
+
+statement ok
+SELECT mssql_exec('rst_other', 'DROP TABLE dbo.returning_stale; DROP TABLE dbo.rowid_stale; DROP TABLE dbo.text_stale');

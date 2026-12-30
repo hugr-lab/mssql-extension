@@ -64,8 +64,7 @@ using AuthenticatorFactory = std::function<std::shared_ptr<IAuthenticator>(const
 class TdsConnection {
 public:
 	TdsConnection();
-	// noexcept (spec 047 T046k): body wraps Close() in try/catch — destructor
-	// throws during `~AttachedDatabase` unwind would invoke std::terminate.
+	// noexcept, as Close is: it runs during `~AttachedDatabase`'s unwind (spec 047 T046k).
 	~TdsConnection() noexcept;
 
 	// Non-copyable
@@ -137,7 +136,7 @@ public:
 	bool ValidateWithPing();
 
 	// Close connection (FR-003). An Executing one is cancelled first; a failure of that does not leave Close.
-	void Close();
+	void Close() noexcept;
 
 	// Send ATTENTION signal for query cancellation
 	bool SendAttention();

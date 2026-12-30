@@ -155,8 +155,17 @@ VARCHAR
 statement ok
 DETACH vecj;
 
+# Beside a composite rowid the row is read a value at a time (test/sql/dml/composite_key_types.test): the same values.
 statement ok
-SELECT mssql_exec('vec', 'DROP TABLE IF EXISTS dbo.vec_read; DROP TABLE IF EXISTS dbo.vec_big');
+SELECT mssql_exec('vec', 'DROP TABLE IF EXISTS dbo.vec_composite; CREATE TABLE dbo.vec_composite (k1 int NOT NULL, k2 int NOT NULL, v vector(3) NULL, h vector(3, float16) NULL, CONSTRAINT pk_vec_composite PRIMARY KEY (k1, k2)); INSERT INTO dbo.vec_composite SELECT id, id, v, h FROM dbo.vec_read');
+
+query IIIIII
+SELECT count(*), count(b.v), count(b.h), count(DISTINCT b.key), count(*) FILTER (WHERE a.v IS DISTINCT FROM b.v), count(*) FILTER (WHERE a.h IS DISTINCT FROM b.h) FROM vec.dbo.vec_read a JOIN (SELECT rowid AS key, v, h FROM vec.dbo.vec_composite) b ON a.id = b.key.k1;
+----
+4	3	3	4	0	0
+
+statement ok
+SELECT mssql_exec('vec', 'DROP TABLE IF EXISTS dbo.vec_read; DROP TABLE IF EXISTS dbo.vec_big; DROP TABLE dbo.vec_composite');
 
 statement ok
 DETACH vec;

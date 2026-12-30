@@ -44,8 +44,8 @@ struct ValueFraming {
 
 //! The per-value walks' framing of every TDS type, by type id. It was a ~30-case switch on the type in
 //! SkipValue and, arm for arm, in SkipValueNBC; the rows below are those arms. ReadValue and ReadValueNBC
-//! had the same switch less two things, which they keep: no reader for TEXT / NTEXT / IMAGE (LEGACY_LOB
-//! is refused there), and a ROW's UNIQUEIDENTIFIER read before the table is asked.
+//! had the same switch less one thing, which they keep: no reader for TEXT / NTEXT / IMAGE (LEGACY_LOB
+//! is refused there).
 //!
 //! Deliberately NOT ResolveSkipForm's switch, and not built from it: the fast walk is safe only while
 //! the two agree, and test_skip_form_equivalence holds that by comparing them as two independent
@@ -109,17 +109,15 @@ size_t ReadFixed(const uint8_t *data, size_t length, size_t width, std::vector<u
 }
 
 //! A 1-byte length, then that many bytes, read into `value`: the nullable fixed-length types, DECIMAL /
-//! NUMERIC, DATE, TIME, DATETIME2, DATETIMEOFFSET (each had a reader of its own, the same lines). With
-//! `zero_is_null` (a ROW) a length of 0 is NULL; without (an NBCROW's present value) it is an empty
-//! value. The length is taken as sent: a DATE of another length than 3 is the decoder's to refuse
-//! (datetime_codec.cpp).
-size_t ReadBytePrefixed(const uint8_t *data, size_t length, std::vector<uint8_t> &value, bool &is_null,
-						bool zero_is_null) {
+//! NUMERIC, DATE, TIME, DATETIME2, DATETIMEOFFSET, UNIQUEIDENTIFIER (each had a reader of its own, the same
+//! lines). A length of 0 is NULL, in an NBCROW's present column too, as the staged walk reads it. The length
+//! is taken as sent: a DATE of another length than 3 is the decoder's to refuse (datetime_codec.cpp).
+size_t ReadBytePrefixed(const uint8_t *data, size_t length, std::vector<uint8_t> &value, bool &is_null) {
 	if (length < 1) {
 		return 0;  // Need length byte
 	}
 	const uint8_t data_length = data[0];
-	if (data_length == 0 && zero_is_null) {
+	if (data_length == 0) {
 		is_null = true;
 		value.clear();
 		return 1;
@@ -355,8 +353,7 @@ bool RowReader::ReadNBCRow(const uint8_t *data, size_t length, size_t &bytes_con
 		// The bitmap says present; a value can still say NULL by itself, and that NULL is honoured
 		// whatever the bitmap said (spec 093 T0; review of #557): a sql_variant of length 0, a PLP
 		// value (xml, a UDT, a MAX string or binary) carrying PLP_NULL, a non-MAX string or binary of
-		// length 0xFFFF. Before T0 it was dropped, and such a value read as an empty one. The other
-		// types' NBC arms take no NULL form of their own.
+		// length 0xFFFF, a 1-byte length of 0. Before T0 it was dropped, and such a value read as an empty one.
 		if (is_null) {
 			row.null_mask[col_idx] = true;
 		}
@@ -440,17 +437,12 @@ size_t RowReader::ReadValue(const uint8_t *data, size_t length, size_t col_idx, 
 							bool &is_null) {
 	const ColumnMetadata &col = columns_[col_idx];
 	is_null = false;
-	// A ROW's UNIQUEIDENTIFIER is read as 16 bytes whatever its prefix says (ReadGuidType); every
-	// other type by its framing.
-	if (col.type_id == TDS_TYPE_UNIQUEIDENTIFIER) {
-		return ReadGuidType(data, length, value, is_null);
-	}
 	// The two forms most values have are read here, the 1-byte prefix (every nullable fixed type) first;
 	// the rest by ReadFramed. Through ReadFramed alone a 1-byte-prefixed value read 15-17% slower than
 	// the per-type switch before #648, and here no slower (an A/B of the two builds, interleaved).
 	const ValueFraming framing = LEGACY_FRAMINGS.Of(col.type_id);
 	if (framing.kind == FramingKind::BYTE_PREFIX) {
-		return ReadBytePrefixed(data, length, value, is_null, true);
+		return ReadBytePrefixed(data, length, value, is_null);
 	}
 	if (framing.kind == FramingKind::FIXED) {
 		return ReadFixed(data, length, framing.width, value);
@@ -459,8 +451,7 @@ size_t RowReader::ReadValue(const uint8_t *data, size_t length, size_t col_idx, 
 }
 
 //! One value by its type's framing, for a ROW or (`nbc`) for a column an NBCROW's bitmap says is
-//! present. The two differ in one thing: a 1-byte prefix of 0 is NULL in a ROW and an empty value in
-//! an NBCROW, where the bitmap alone says NULL. ReadValue / ReadValueNBC read the fixed and 1-byte
+//! present: read alike (`nbc` is for the message). ReadValue / ReadValueNBC read the fixed and 1-byte
 //! forms before calling this, through the same ReadFixed / ReadBytePrefixed; the arms stay here so
 //! this reads every form (and measured: without them the 2-byte form read 5% slower, by code layout).
 size_t RowReader::ReadFramed(const uint8_t *data, size_t length, const ColumnMetadata &col, std::vector<uint8_t> &value,
@@ -472,7 +463,7 @@ size_t RowReader::ReadFramed(const uint8_t *data, size_t length, const ColumnMet
 		return ReadFixed(data, length, framing.width, value);
 	}
 	if (framing.kind == FramingKind::BYTE_PREFIX) {
-		return ReadBytePrefixed(data, length, value, is_null, !nbc);
+		return ReadBytePrefixed(data, length, value, is_null);
 	}
 	if (framing.kind == FramingKind::SHORT_PREFIX) {
 		// Check for MAX types (PLP encoding)
@@ -513,28 +504,6 @@ size_t RowReader::ReadVariableLengthType(const uint8_t *data, size_t length, std
 
 	value.assign(data + 2, data + 2 + data_length);
 	return 2 + data_length;
-}
-
-size_t RowReader::ReadGuidType(const uint8_t *data, size_t length, std::vector<uint8_t> &value, bool &is_null) {
-	if (length < 1) {
-		return 0;
-	}
-
-	uint8_t data_length = data[0];
-
-	if (data_length == 0) {
-		is_null = true;
-		value.clear();
-		return 1;
-	}
-
-	// GUID is always 16 bytes
-	if (length < 1 + 16) {
-		return 0;
-	}
-
-	value.assign(data + 1, data + 1 + 16);
-	return 1 + 16;
 }
 
 // A sql_variant value: a u32 length, then the value (its header included). A length of 0 is NULL; past
@@ -747,7 +716,7 @@ size_t RowReader::ReadValueNBC(const uint8_t *data, size_t length, size_t col_id
 	const ColumnMetadata &col = columns_[col_idx];
 	const ValueFraming framing = LEGACY_FRAMINGS.Of(col.type_id);
 	if (framing.kind == FramingKind::BYTE_PREFIX) {
-		return ReadBytePrefixed(data, length, value, is_null, false);
+		return ReadBytePrefixed(data, length, value, is_null);
 	}
 	if (framing.kind == FramingKind::FIXED) {
 		return ReadFixed(data, length, framing.width, value);

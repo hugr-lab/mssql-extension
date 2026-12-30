@@ -99,12 +99,12 @@ one; no catalog decimal can invalidate the instance (spec D1, D2, D3, D9).
 - [ ] T017 [US1] In `src/tds/encoding/type_converter.cpp` `ConvertValue` (~382), add a `D_ASSERT` before `type.decode(…)` that the target's type is writable by the rule of T012; keep `GetDataMutableUnsafe` in the decoders (spec P4)
 - [ ] T018 [P] [US1] In `src/catalog/mssql_column_info.cpp`, for `decimal` / `numeric` rows only, check precision 1..38 and scale ≤ precision on the parsed integers before the `uint8_t` truncation, and throw `InvalidInputException` naming table and column. `MapDecimal` (~363) then asserts the range (T008 passes)
 - [ ] T019 [P] [US1] In `src/copy/target_resolver.cpp`, apply T018's check for `decimal` / `numeric` in `GetExistingTableColumnMetadata` / `BCPColumnMetadata::FromServerColumn` (~1188), before `LogicalType::DECIMAL` is built (T008's BCP cases pass)
-- [ ] T020 [P] [US1] Create `fuzz/fuzz_returning_parser.cc`: random COLMETADATA plus rows through `MSSQLReturningParser::TakeResult`, against BOOLEAN, UTINYINT, INTEGER, BIGINT, DOUBLE, DECIMAL(18,2), DECIMAL(38,0), VARCHAR, BLOB, UUID and TIMESTAMP targets.
+- [x] T020 [P] [US1] Create `fuzz/fuzz_returning_parser.cc`: random COLMETADATA plus rows through `MSSQLReturningParser::TakeResult`, against BOOLEAN, UTINYINT, INTEGER, BIGINT, DOUBLE, DECIMAL(18,2), DECIMAL(38,0), VARCHAR, BLOB, UUID and TIMESTAMP targets.
   - Build it in `fuzz/build.sh` as `fuzz_bcp_encode` is built (it links DuckDB), with seeds under `fuzz/corpus/returning_parser/`.
   - In `Makefile` `fuzz-encode-replay`, set `TARGETS="bcp_encode returning_parser"` and replay its corpus after `bcp_encode`'s.
-- [ ] T021 [P] [US1] Add seeds of every D2 width and its refused neighbours to `fuzz/corpus/` for `fuzz_row_stager` and `fuzz_tds_tokens`
-- [ ] T022 [US1] Create `test/sql/dml/composite_key_types.test` (integration server): a table with a composite key of two `int`s and geometry, sql_variant, `vector(3)`, hierarchyid and datetime2(7) columns, read through UPDATE / DELETE so that `pk_columns_added` takes the per-value path. Then run it, plus `test/sql/insert/insert_returning*.test` and `test/sql/rowid/*.test`, with `scripts/ci/test_db.sh`. A newly refused column is a bug in T012, fixed before merge
-- [ ] T023 [US1] Record the after numbers of T001's runs in `specs/103-tds-hardening/measured/pr1.md`. The staged cases must show no change above noise; report D3's per-value cost on the composite-rowid and RETURNING steps
+- [x] T021 [P] [US1] Add seeds of every D2 width and its refused neighbours to `fuzz/corpus/` for `fuzz_row_stager` and `fuzz_tds_tokens`
+- [x] T022 [US1] Create `test/sql/dml/composite_key_types.test` (integration server): a table with a composite key of two `int`s and geometry, sql_variant, `vector(3)`, hierarchyid and datetime2(7) columns, read through UPDATE / DELETE so that `pk_columns_added` takes the per-value path. Then run it, plus `test/sql/insert/insert_returning*.test` and `test/sql/rowid/*.test`, with `scripts/ci/test_db.sh`. A newly refused column is a bug in T012, fixed before merge
+- [x] T023 [US1] Record the after numbers of T001's runs in `specs/103-tds-hardening/measured/pr1.md`. The staged cases must show no change above noise; report D3's per-value cost on the composite-rowid and RETURNING steps
 - [ ] T024 [P] [US1] Update `DATAMODEL.md` (the codec layer: the per-value path's type rule, `RequireWritableTarget`) and `CHANGELOG.md` (US1's rows of contracts/behaviour.md, the empty-result change included)
 
 **Checkpoint**: US1 is mergeable; F1, F17, F14, F25, F15 and F16 are closed.
@@ -148,7 +148,7 @@ cancelled connection stays reusable (spec D4, D5, D6; constitution II, IV).
   In `src/copy/bcp_writer.cpp` (~389), keep the read of the batch's own answer as a `ReceiveMessage` (#982 words its error from it) and give it `TDS_CONTROL_MESSAGE_MAX`; only its `WaitForAttentionAck` after it becomes the drain.
 - [ ] T033 [P] [US2] Wrap the whole body of `MSSQLResultStream::~MSSQLResultStream` (`src/query/mssql_result_stream.cpp`, from its `Cancel()` at ~108) and of `MSSQLPreparedSession::~MSSQLPreparedSession` (`src/mssql_functions.cpp` ~130) in `try { … } catch (...) {}`. On a catch, drop the connection instead of pooling it (T028 passes)
 - [ ] T034 [US2] Run `make integration-test`; `test/sql/query/cancellation.test` must still reuse its connection
-- [ ] T035 [US2] Record the after numbers in `specs/103-tds-hardening/measured/pr2.md` (the wide scan at both packet sizes, ns/row)
+- [x] T035 [US2] Record the after numbers in `specs/103-tds-hardening/measured/pr2.md` (the wide scan at both packet sizes, ns/row)
 - [ ] T036 [P] [US2] Update `DATAMODEL.md` (the TDS layer: bounded reads, the drain, data-model.md § 4's two transitions into Disconnected) and `CHANGELOG.md`
 
 **Checkpoint**: US2 is mergeable; F4 and F5 are closed.

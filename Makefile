@@ -1610,32 +1610,33 @@ joern-scan:
 joern-shell:
 	$(PROJ_DIR)joern/shell.sh $(JOERN_SCOPE)
 
-# fuzz/fuzz_bcp_encode in REPLAY mode: the BCP/PLP WRITE path, replayed over its
-# stored corpus under ASan + UBSan. Seconds, and no fuzzing engine needed — which
-# is what makes it runnable here at all (Apple's toolchain ships no libFuzzer
-# runtime) and on any CI box that has already built DuckDB.
+# The harnesses that link libduckdb, in REPLAY mode, over their stored corpora: the BCP/PLP write path (bcp_encode), the
+# staged read path (row_stager) and INSERT ... RETURNING's (returning_parser). Seconds, and no fuzzing engine needed --
+# which is what makes them runnable here at all (Apple's toolchain ships no libFuzzer runtime) and on any CI box that
+# has already built DuckDB.
 #
-# Three oracles beyond the sanitizers: the frame must account for itself, the row
-# and columnar paths must agree byte for byte, and the payload must decode back
-# to a prefix of the source. See fuzz/README.md. This is a REGRESSION run over
-# what a campaign already found; discovery still belongs in fuzz/run.sh's AFL++
-# container. Needs a built libduckdb, so it depends on `release`.
+# Their oracles beyond the sanitizers are in fuzz/README.md. This is a REGRESSION run over what a campaign already
+# found; discovery is the workflow "Fuzz row_stager (manual)". Needs a built libduckdb, so it depends on `release`.
 #
 # FUZZ_REPLAY_SANITIZE=0 drops ASan/UBSan, for a host whose ASan cannot start a
 # process at all (the same escape hatch STAGING_TEST_SANITIZE carries above).
 FUZZ_REPLAY_SANITIZE ?= 1
 FUZZ_DUCKDB_LIB := build/release/src
 
+FUZZ_DUCKDB_TARGETS := bcp_encode row_stager returning_parser
+
 fuzz-encode-replay: release
-	@echo "Building fuzz_bcp_encode (replay mode, ASan+UBSan=$(FUZZ_REPLAY_SANITIZE))..."
 	REPLAY=1 SANITIZE=$(FUZZ_REPLAY_SANITIZE) \
 	    MSSQL_DUCKDB_INC=duckdb/src/include \
 	    MSSQL_DUCKDB_LIB=$(FUZZ_DUCKDB_LIB) \
-	    TARGETS=bcp_encode $(PROJ_DIR)fuzz/build.sh
-	@echo ""
-	@echo "Replaying the BCP/PLP encode corpus..."
-	DYLD_LIBRARY_PATH=$(FUZZ_DUCKDB_LIB) LD_LIBRARY_PATH=$(FUZZ_DUCKDB_LIB) \
-	    $(PROJ_DIR)fuzz/out/fuzz_bcp_encode $(PROJ_DIR)fuzz/corpus/bcp_encode
+	    TARGETS="$(FUZZ_DUCKDB_TARGETS)" $(PROJ_DIR)fuzz/build.sh
+	@for t in $(FUZZ_DUCKDB_TARGETS); do \
+	    dirs=$(PROJ_DIR)fuzz/corpus/$$t; \
+	    [ $$t = row_stager ] && dirs="$$dirs $(PROJ_DIR)fuzz/corpus/tds_tokens"; \
+	    echo "Replaying fuzz_$$t..."; \
+	    DYLD_LIBRARY_PATH=$(FUZZ_DUCKDB_LIB) LD_LIBRARY_PATH=$(FUZZ_DUCKDB_LIB) \
+	        $(PROJ_DIR)fuzz/out/fuzz_$$t $$dirs || exit 1; \
+	done
 # The backup reader's harnesses (spec 085 task 10) replayed over their stored corpora: DuckDB-free,
 # so no release build is needed. Discovery is fuzz/run.sh's; this is the regression run, and the
 # Linux leak-check lane replays the same corpora under ASan + LSan. The corpora are synthetic
@@ -1884,7 +1885,7 @@ help:
 	@echo "  make joern-cpg            - Build a Joern CPG of the TDS parsing surface (JOERN_SCOPE=all for src/)"
 	@echo "  make joern-scan           - Run the Joern query suite (JOERN_QUERY=q3 for one query)"
 	@echo "  make joern-shell          - Open the Joern REPL on the CPG"
-	@echo "  make fuzz-encode-replay   - Replay the BCP/PLP encode corpus under ASan+UBSan (fuzz/README.md)"
+	@echo "  make fuzz-encode-replay   - Replay the corpora of the fuzz harnesses that link DuckDB (fuzz/README.md)"
 	@echo "  make fuzz-backup-replay   - Replay the backup reader's corpora (mtf, container, xpress, page, catalog)"
 	@echo "  make test-backup-golden   - mssql_backup_info against the samples' golden RESTORE output"
 	@echo "  make bench-backup         - Speed of the backup reader (bench-backup-remote: over S3 behind a delay)"

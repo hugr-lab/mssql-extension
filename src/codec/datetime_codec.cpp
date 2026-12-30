@@ -770,10 +770,11 @@ static size_t FixedTemporalReadLen(const tds::ColumnMetadata &col) {
 // width. Found by the q2 query in joern/ ("byte-buffer method that indexes
 // without comparing anything"), which flagged every one of these kernels; the
 // siblings in the same fallback already validated (uuid on != 16, money and
-// float on != 4/8, DATETIMEN here), so datetime was the outlier.
+// float on != 4/8, DATETIMEN here), so datetime was the outlier. A longer value
+// is refused too, as the staged path refuses it (spec 103 D3).
 static void RequireTemporalWidth(size_t size, const tds::ColumnMetadata &col) {
 	const size_t need = FixedTemporalReadLen(col);
-	if (need != 0 && size < need) {
+	if (need != 0 && size != need) {
 		throw InvalidInputException(
 			"MSSQL: temporal column arrived with %zu bytes where %zu were required (TDS type "
 			"0x%02X). The TDS stream is malformed.",

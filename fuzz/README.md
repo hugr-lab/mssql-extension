@@ -29,8 +29,8 @@ Three modes:
   replay the corpus, **fail on any new crash**.
 - **Replay (anywhere, seconds):** `REPLAY=1` links `replay_main.cc` instead of a
   fuzzing engine, so a harness becomes an ordinary executable that replays a
-  corpus and fails on the first crash. This is how the two libduckdb-linked
-  harnesses run at all — ClusterFuzzLite cannot afford a sanitizer build of
+  corpus and fails on the first crash. This is how the libduckdb-linked
+  harnesses run outside a manual workflow — ClusterFuzzLite cannot afford a sanitizer build of
   DuckDB and the AFL++ container has no libduckdb — and it is the only way to
   build any harness with **Apple's toolchain, which ships no libFuzzer runtime**.
 
@@ -45,6 +45,7 @@ Three modes:
 | `fuzz_login_response` | `tds::TdsProtocol::ParseLoginResponse` | `src/tds/tds_protocol.cpp` (+ packet, types, utf16) | ✅ |
 | `fuzz_code_page` | `codec::code_page::DecodeToUtf8` / `DecodeToUtf16` / `DecodeValues` / `ExactUtf8Length` / `CopyAscii` / `DecodeToUtf8Block` (block by block, a lone lead carried: the whole input's bytes), each against the others | `src/codec/code_page/code_page.cpp` (+ the generated tables) | ✅ (simdutf for its UTF-8 / UTF-16 oracles) |
 | `fuzz_row_stager` | `codec::staging::RowStager::StageRow` / `StageNBCRow` | `src/codec/staging/row_stager.cpp` | ❌ links libduckdb |
+| `fuzz_returning_parser` | `INSERT … RETURNING`'s rows (spec 103 D1): `MSSQLReturningParser::TakeResult` over a COLMETADATA and rows, into the catalog types the input names -- the wire's own or any other. Two oracles: DuckDB's buffers are guarded and checked when they are freed, and the same rows through `RowStager` give the same values. Seeds: `gen_type_seeds.py` | `src/dml/insert/mssql_returning_parser.cpp`, `src/tds/encoding/type_converter.cpp` | ❌ links libduckdb |
 | `fuzz_bcp_encode` | `codec::string::PlanColumn` + `ScatterVarBlock` vs `EncodeToBcp` | `src/codec/string_codec.cpp` | ❌ links libduckdb |
 | `fuzz_backup_mtf` | `backup::WalkMtf` + `ReadBackupSet`, `WalkMtfTape` + `ReadMediaFields`, `WalkMtfDataSet`; spec 101: `WalkMtfSet` at positions 1-3 + `ReadBackupSet`, `LocateMtfSets` (the last block's filemark list, whatever it says) | `src/backup/` (spec 085, 101) | ✅ |
 | `fuzz_backup_container` | the MSSQLBAK container: header, `WalkChain` / `OpenChainFromTail` (spec 101: of the first set and of a second, `LocateFilemarks` by position), `ReadSeekIndex`, `ReadContainerTape`, `ContainerStream`, and its page index both ways (`BuildPageIndex`: the gallop through the walked chain and trust_layout's resync search), `ReadPage`, `AllocationMap` | `src/backup/` | ✅ (ZSTD blocks to a copying decoder: zstd is fuzzed upstream) |
@@ -89,23 +90,26 @@ c++ -std=c++17 -O1 -fsanitize=undefined -I src/include -I build/release/vcpkg_in
   -o /tmp/fuzz_code_page && /tmp/fuzz_code_page <corpus-dir>
 ```
 
-The last two are **not in the default `TARGETS`** and do not run in the per-PR
-ClusterFuzzLite job: they read and write `duckdb::Vector`, and a sanitizer build
-of DuckDB is far too heavy for a time-boxed lane. Build them against a libduckdb
+The three that link libduckdb are **not in the default `TARGETS`** and do not run in
+the per-PR ClusterFuzzLite job: they read and write `duckdb::Vector`, and a sanitizer
+build of DuckDB is far too heavy for a time-boxed lane. Build them against a libduckdb
 that already exists, and run them in replay mode:
 
 ```bash
 REPLAY=1 MSSQL_DUCKDB_INC=duckdb/src/include MSSQL_DUCKDB_LIB=build/release/src \
-  TARGETS=bcp_encode fuzz/build.sh
-DYLD_LIBRARY_PATH=build/release/src fuzz/out/fuzz_bcp_encode fuzz/corpus/bcp_encode
+  TARGETS="bcp_encode row_stager returning_parser" fuzz/build.sh
+DYLD_LIBRARY_PATH=build/release/src fuzz/out/fuzz_returning_parser fuzz/corpus/returning_parser
 # Linux: LD_LIBRARY_PATH instead of DYLD_LIBRARY_PATH
 ```
 
-`make fuzz-encode-replay` wraps exactly that.
+`make fuzz-encode-replay` does that for all three (`fuzz_row_stager` over `tds_tokens`' corpus
+too). They share one list of sources in `build.sh`. A libduckdb of a release build here holds this
+extension and would supply, uninstrumented, whatever the list lacks; so the build fails when a
+harness takes a symbol of ours from it. Discovery is the workflow "Fuzz row_stager (manual)",
+against a plain libduckdb.
 
-Both pick up the family codecs with a **non-recursive** glob, `src/codec/*.cpp`,
-in `build.sh`, plus `src/codec/code_page/*.cpp`, which `string_codec.cpp` and the
-stager call (spec 092).
+`gen_type_seeds.py` writes the seeds of every width a wire type has and of its refused neighbours;
+with `--matrix DIR`, every wire type into every catalog type (560 streams, not committed).
 
 The backup harnesses (`backup_*`) are **not in the default `TARGETS`**, so the
 per-PR ClusterFuzzLite budget stays the TDS layer's. Their corpora are written by `fuzz/gen_backup_seeds.cc`:

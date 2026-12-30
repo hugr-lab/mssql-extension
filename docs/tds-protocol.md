@@ -449,16 +449,15 @@ value by its framing:
 | Framing | Read by | Types |
 |---|---|---|
 | Fixed width | `ReadFixed` | TINYINT, BIT, SMALLINT, INT, BIGINT, REAL, FLOAT, MONEY, SMALLMONEY, DATETIME, SMALLDATETIME |
-| 1-byte length prefix | `ReadBytePrefixed` | INTN, BITN, FLOATN, MONEYN, DATETIMEN, DECIMAL, NUMERIC, DATE, TIME, DATETIME2, DATETIMEOFFSET, UNIQUEIDENTIFIER (in an NBCROW) |
-| 16 bytes after the prefix | `ReadGuidType` | UNIQUEIDENTIFIER in a ROW |
+| 1-byte length prefix | `ReadBytePrefixed` | INTN, BITN, FLOATN, MONEYN, DATETIMEN, DECIMAL, NUMERIC, DATE, TIME, DATETIME2, DATETIMEOFFSET, UNIQUEIDENTIFIER |
 | 2-byte length prefix | `ReadVariableLengthType` | CHAR, VARCHAR, NCHAR, NVARCHAR, BINARY, VARBINARY, VECTOR |
 | PLP chunk list | `ReadPLPType` | the MAX forms of those, XML, UDT |
 | 4-byte length | `ReadVariant` | SQL_VARIANT |
 
 A value in an NBCROW is framed as in a ROW, its length prefix included; the bitmap only leaves the NULL
-columns out. The two forms differ in one thing: a 1-byte length of 0 is NULL in a ROW and an empty
-value in an NBCROW. TEXT / NTEXT / IMAGE can be skipped and are not read by these readers (a catalog
-scan casts them on the server).
+columns out. A 1-byte length of 0 is NULL in both. A length that is not the type's is read as it says,
+and the value's decoder refuses it. TEXT / NTEXT / IMAGE can be skipped and are not read by these
+readers (a catalog scan casts them on the server).
 
 The fast skip walk (`SkipByForm`, by `ResolveSkipForm`) states the framing a second time, on purpose:
 `test_skip_form_equivalence` holds it to `SkipValue`, and `test_row_reader_values` holds the readers

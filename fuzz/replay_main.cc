@@ -2,10 +2,10 @@
 //
 // WHY THIS EXISTS
 //
-// The two libduckdb-linked harnesses (fuzz_row_stager, fuzz_bcp_encode) cannot
-// run in the ClusterFuzzLite job — a sanitizer build of DuckDB is far too heavy
-// for a per-PR lane — and `fuzz/run.sh`'s AFL++ container has no libduckdb
-// either. Without something like this they are discovery-only tools that run
+// The libduckdb-linked harnesses (fuzz_row_stager, fuzz_returning_parser,
+// fuzz_bcp_encode) cannot run in the ClusterFuzzLite job — a sanitizer build of
+// DuckDB is far too heavy for a per-PR lane — and `fuzz/run.sh`'s AFL++
+// container has no libduckdb either. Without something like this they are discovery-only tools that run
 // when a human remembers, which for fuzz_bcp_encode's oracles would be a waste:
 // a framing invariant that holds today is worth RE-checking on every change to
 // the encoders, and that is a regression test, not a fuzzing campaign.

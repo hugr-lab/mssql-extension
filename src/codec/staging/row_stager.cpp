@@ -712,7 +712,14 @@ void RowStager::FinalizeChunk(idx_t row_count) {
 	const bool measure_output = payload_budget_ > 0 && payload_budget_ < STAGING_CHUNK_PAYLOAD_BUDGET_BYTES &&
 								StagedBytesExceed(payload_budget_ / 2);
 	for (idx_t c = 0; c < ops_.size(); c++) {
-		if (ops_[c].arm >= AppendArm::Unsupported) {
+		if (ops_[c].arm == AppendArm::Unsupported) {
+			// A value of it is refused, so a chunk that got here holds NULLs alone (an NBC row's bitmap). Nothing was
+			// staged, and the vector is as DataChunk::Reset left it: valid rows over whatever its memory holds.
+			ConstantVector::SetNull(*targets_[c], count_t(row_count));
+			chunk_nulls_[c] = row_count;
+			continue;
+		}
+		if (ops_[c].arm == AppendArm::Skip) {
 			chunk_nulls_[c] = 0;
 			continue;
 		}

@@ -93,14 +93,7 @@ namespace tds {
 TdsSocket::TdsSocket() : fd_(-1), port_(0), connected_(false) {}
 
 TdsSocket::~TdsSocket() noexcept {
-	try {
-		Close();
-	} catch (const std::exception &e) {
-		// PR #118 review M1: debug-gated stderr surfaces the swallow.
-		MSSQL_SOCKET_DEBUG_LOG(1, "~TdsSocket: swallowed exception during Close: %s", e.what());
-	} catch (...) {
-		MSSQL_SOCKET_DEBUG_LOG(1, "~TdsSocket: swallowed unknown exception during Close");
-	}
+	Close();
 }
 
 TdsSocket::TdsSocket(TdsSocket &&other) noexcept
@@ -427,7 +420,7 @@ bool TdsSocket::Connect(const std::string &host, uint16_t port, int timeout_seco
 	return true;
 }
 
-void TdsSocket::Close() {
+void TdsSocket::Close() noexcept {
 	// Close TLS first if enabled
 	if (tls_context_) {
 		tls_context_->Close();

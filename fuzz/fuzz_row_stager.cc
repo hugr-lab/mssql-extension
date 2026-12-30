@@ -39,19 +39,6 @@
 #include <memory>
 #include <vector>
 
-namespace duckdb {
-namespace mssql {
-//! The family codecs call BCPRowEncoder::EncodeDecimal, which drags in
-//! bcp_row_encoder.cpp, which references this one method — and it is defined in
-//! target_resolver.cpp, a file that pulls the whole catalog layer in behind it.
-//! Nothing on the READ path can reach it, so it aborts rather than answering:
-//! a stub that returned a plausible value could hide a wrong turn.
-bool BCPColumnMetadata::IsVariableLengthUSHORT() const {
-	std::abort();
-}
-}  // namespace mssql
-}  // namespace duckdb
-
 namespace {
 
 //! Output vectors for one result set, kept alive for as long as the stager is

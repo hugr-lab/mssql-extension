@@ -20,7 +20,7 @@ namespace tds {
 class TdsSocket {
 public:
 	TdsSocket();
-	// noexcept (spec 047 T046k): destructor body wraps Close().
+	// noexcept, as Close is (spec 047 T046k).
 	~TdsSocket() noexcept;
 
 	// Non-copyable
@@ -33,7 +33,7 @@ public:
 
 	// Connection management
 	bool Connect(const std::string &host, uint16_t port, int timeout_seconds);
-	void Close();
+	void Close() noexcept;
 	bool IsConnected() const;
 	//! Whether anything waits to be read, not waiting for it: one poll() of the descriptor. On an idle connection,
 	//! to which the server sends nothing unasked, that is the server's close (FIN, RST, a TLS close_notify) or bytes

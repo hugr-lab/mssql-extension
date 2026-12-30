@@ -12,7 +12,7 @@ Read on main `5cbe38ab` (2026-12-29). Each entry gives a decision, why, and what
     it already refuses any size other than 16 (`uuid_codec.cpp:93`).
 - **Rationale:** `RowReader::ReadValue` reads the 1-byte-prefixed form before `ReadFramed`, because doing it through
   `ReadFramed` alone measured 15-17% slower (#648's A/B, `tds_row_reader.cpp:446-449`). DECIMAL, DATE, TIME and
-  DATETIME2 share that arm with prefixes that legitimately vary.
+  DATETIME2 share that arm with prefixes that vary from column to column, by precision or scale (never within one).
 - **Cost:** the switch moves to the declared width, and the size is compared as well. That is one compare per value,
   on the per-value path only; the staged path is untouched. PR 1 reports it in ns/row on the composite-rowid case.
 - **Alternatives:** the reader's `BYTE_PREFIX` arm (rejected: shared and measured); the checked `GetDataMutable<T>`
