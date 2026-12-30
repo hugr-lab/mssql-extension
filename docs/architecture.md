@@ -641,11 +641,12 @@ The `jwt_parser.cpp` module provides JWT validation for manually-provided access
 |--------|----------|-------------|
 | Service Principal | `service_principal` | Client credentials flow with client_id/client_secret |
 | Environment | `credential_chain` (chain=`env`) | Uses AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET env vars (Spec 032) |
+| Workload identity | `credential_chain` (chain=`workload_identity`, or `env` with no client secret) | An AKS pod's federated token, exchanged at Azure AD (Spec 096) |
 | Azure CLI | `credential_chain` (chain=`cli`) | Uses `az account get-access-token` |
 | Interactive | `credential_chain` (chain=`interactive`) | Device code flow with browser authentication |
 | Manual Token | `ACCESS_TOKEN` option | Pre-provided JWT token in ATTACH or MSSQL secret (Spec 032) |
 
-**A chain runs in the order written** (spec 096 PR 5): a step with nothing to try passes to the next, one that is refused ends the chain; no `CHAIN` is `env;managed_identity;cli`
+**A chain runs in the order written** (spec 096 PR 5): a step with nothing to try passes to the next, one that is refused ends the chain; no `CHAIN` is `env;workload_identity;managed_identity;cli`
 
 ### Token Sizes and Fragmentation
 

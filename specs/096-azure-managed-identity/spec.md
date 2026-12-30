@@ -675,7 +675,7 @@ relies on each.
   this, since its `env` step takes the pod's federated token first (§ D5); the two forms that name
   `managed_identity` do not have that cover. Someone who does want the node's identity from such a pod has to say so by
   unsetting the variable for the process; that is rare enough to be the exception that takes an effort.
-  Until workload identity ships, the refusal says it is not supported yet.
+  The refusal names the step to use.
 - **Rule 1 is first** because a Service Fabric application is believed to see rule 2's pair as well; and
   rules 5a and 5b are after rule 2 because App Service is believed to set `MSI_ENDPOINT` beside the new
   pair.
@@ -782,7 +782,7 @@ relies on each.
   `client_id`, `scope=https://database.windows.net//.default`,
   `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer` and
   `client_assertion=<the file's contents>` (the identity platform's client-credentials grant with an
-  assertion; the exact form is M6's to record).
+  assertion; M6 records the form).
 - **The file is read at every acquisition,** never kept: Kubernetes replaces the projected token in place
   before it expires [doc]. A file larger than 16 KiB is refused by name (derived: a projected token is
   a JWT of a few kilobytes, and the path comes from the environment).
@@ -790,7 +790,8 @@ relies on each.
   (`azure_token.hpp:34`). The variable holds a URL (`https://login.microsoftonline.com/`), where
   `HttpPost` takes a bare host today, so it is parsed: the scheme must be `https`; the host and an
   optional port are kept and passed on as the origin § D1 gives `HttpPost`; a trailing slash is dropped;
-  any other path, a query or user information is refused by name.
+  any other path, a query, user information or an IPv6 literal, which `HttpPost` does not take, is refused by
+  name. `env`'s client-secret form keeps `login.microsoftonline.com`, as before.
 - **Where it is reached from:**
   - a chain step `workload_identity` (§ D6), the name duckdb-azure is believed to use (M1);
   - a provider of its own only if M1 finds one in the azure extension's secret;
@@ -804,7 +805,13 @@ relies on each.
     that should use the federated token and nothing else of the environment.
 - **Tenant and client id:** the MSSQL-side `azure_tenant_id` wins for the tenant, as it does today. A
   value in the azure secret wins over the environment where M1 finds the secret can carry it; on a
-  `credential_chain` secret that may be neither, and then the environment's are the only ones.
+  `credential_chain` secret that may be neither, and then the environment's are the only ones (M1: neither).
+  The tenant becomes a part of the request's path, so anything but an id or a domain name is refused. `env`'s client-secret form still reads
+  `AZURE_TENANT_ID` alone, as before PR 4.
+- **A refusal** carries Azure AD's text. AADSTS70025 adds its two causes, which its code does not tell apart
+  (M6), and any refusal in a pod with `AZURE_KUBERNETES_TOKEN_PROXY` set says that identity bindings are
+  not supported. That variable refuses nothing by itself: what such a pod's exchange answers is not
+  measured.
 
 ### D6: `credential_chain` as a chain (R5)
 
@@ -824,8 +831,6 @@ relies on each.
   blanks around one are dropped, as before. An empty `CHAIN` counts as none.
 - **The last step of a chain is no choice,** nor is its only one: it is built `Outright`, since nothing
   would follow a probe cut short.
-- **`workload_identity` until PR 4** is `Unavailable` without `AZURE_FEDERATED_TOKEN_FILE` and otherwise
-  `Failed` as not supported yet, and so is `env` with that file and no client secret, as the table has it; the default chain is `env;managed_identity;cli` until then.
 - **Any other unknown step is an error at ATTACH** (when the secret is read, so under `lazy_validation` too) that lists the known ones. Today an unknown item beside
   a known one is ignored, so this refuses secrets that work now (Q1).
 - **`interactive` reached by fall-through stays allowed** (Q1: it is written in the chain). When it is
@@ -986,19 +991,16 @@ relies on each.
   pair is refused by name.
 - **§ D3 on the new endpoints:** an id in the secret is refused by name on Service Fabric and Cloud
   Shell; on Azure ML a client id is sent under the parameter M12 records and the other two are refused.
-- **`env` with a federated token** (§ D5; the source alone, with the request function stubbed): the
+- **`env` with a federated token** (§ D5; the source alone, against the loopback server below): the
   token file with tenant and client id and no client secret makes the exchange's request, the file read
   at each call; a client secret set beside it makes the client-secret request and the file is not read;
   the file set with the tenant missing is `Failed`; neither set is `Unavailable`.
 - **Workload identity.** The request is built by a function tested on its own (file read at each call,
   the form's fields); `AZURE_AUTHORITY_HOST` parsed (a trailing slash, a port, `http` refused, a path
-  refused). The HTTPS exchange is the live lane's, unless PR 4 can run it on a pull request: with the
-  origin § D1 gives `HttpPost`, a loopback TLS server of the kind `test/cpp/test_tls_verification.cpp`
-  already runs could answer it, if the test can hand the client its certificate authority. That test
-  hands its own over through `setenv("SSL_CERT_FILE")`, which the first rule above forbids here. So the
-  way is a CA-file argument on the internal `HttpPost` that only the test passes: no secret key, setting
-  or environment variable maps to it. If PR 4's review does not want that argument, the exchange stays
-  in the live lane.
+  refused). The HTTPS exchange runs on every pull request, in `test/cpp/test_azure_http.cpp`: its loopback
+  TLS server is named by `AZURE_AUTHORITY_HOST` in the `Environment` the source is given, and its certificate
+  is trusted because the test links its own `SystemCaBundle` in place of the library's. So `HttpPost` needs
+  no CA-file argument, and no variable of the process is set.
 - **The chain,** with stub sources: order as written; fall-through on `Unavailable`; stop on `Failed`;
   every row of § D6's table, `AZURE_CLIENT_ID` set alone among them (the chain reaches
   `managed_identity`); the error listing every step; `interactive` reached by fall-through logs one INFO
@@ -1317,7 +1319,13 @@ None.
 
 ## Revisions
 
-**Twenty-second (this one).** With PR 5, what M1, M7 and M9 left to it:
+**Twenty-third (this one).** With PR 4, what M1 and M6 left to it:
+- the default chain is Q1's, `workload_identity` in it (§ D6);
+- the authority's refused forms, the tenant's check, which tenant `env` reads in each form, and what a
+  refusal adds (§ D5);
+- the exchange is tested on every pull request without a CA-file argument (§ Tests).
+
+**Twenty-second.** With PR 5, what M1, M7 and M9 left to it:
 - PR 5 comes before PR 4, which M1 placed after it (§ PRs);
 - `default` in a list, a step written twice, case, blanks and an empty `CHAIN` (§ D6);
 - a chain's last step is asked outright, its only one too (§ D6);

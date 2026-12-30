@@ -8,16 +8,24 @@
 
 #include <cassert>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <string>
 #include <thread>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include "azure/azure_device_code.hpp"
 #include "azure/azure_http.hpp"
 #include "azure/azure_token_source.hpp"
+#include "azure/azure_workload_identity.hpp"
 
 using namespace duckdb::mssql::azure;
 
@@ -171,10 +179,10 @@ static void test_factory_lists_the_steps() {
 	ASSERT_EQ(Steps(Secret("credential_chain", "workload_identity;managed_identity")),
 			  std::string("workload_identity;managed_identity"));
 	// no CHAIN and `default`, alone or in a list; a step has its first place
-	ASSERT_EQ(Steps(Secret("credential_chain", "")), std::string("env;managed_identity;cli"));
-	ASSERT_EQ(Steps(Secret("credential_chain", "default")), std::string("env;managed_identity;cli"));
+	ASSERT_EQ(Steps(Secret("credential_chain", "")), std::string("env;workload_identity;managed_identity;cli"));
+	ASSERT_EQ(Steps(Secret("credential_chain", "default")), std::string("env;workload_identity;managed_identity;cli"));
 	ASSERT_EQ(Steps(Secret("credential_chain", "cli;default;interactive")),
-			  std::string("cli;env;managed_identity;interactive"));
+			  std::string("cli;env;workload_identity;managed_identity;interactive"));
 	ASSERT_EQ(Steps(Secret("credential_chain", "cli;env;cli")), std::string("cli;env"));
 	// a step no one knows, beside a known one too, and one in another case
 	ASSERT_TRUE(Contains(ChainRefusal("cli;bogus"), "unknown step 'bogus' in CHAIN; the steps are env, "));
@@ -207,16 +215,22 @@ static void test_chain_falls_through() {
 		RunOne(Secret("credential_chain", "env;cli"), MapEnvironment({{"AZURE_CLIENT_SECRET", "s"}}), StubRunner(stub));
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
 	ASSERT_TRUE(Contains(run.outcome.reason, "the credential chain ended at step 'env':\n  env: "));
-	run = RunOne(Secret("credential_chain", ""), MapEnvironment({{"AZURE_FEDERATED_TOKEN_FILE", "/f"}}),
-				 StubRunner(stub));
+	// so does a pod whose federated token cannot be exchanged, whichever step meets it first
+	const std::string pod = "AZURE_FEDERATED_TOKEN_FILE";
+	run = RunOne(Secret("credential_chain", ""), MapEnvironment({{pod, "/f"}}), StubRunner(stub));
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
 	ASSERT_EQ(run.step, std::string("env"));
-	ASSERT_TRUE(
-		Contains(run.outcome.reason, "a workload identity (AZURE_FEDERATED_TOKEN_FILE is set) is not supported yet"));
-	run = RunOne(Secret("credential_chain", "workload_identity;cli"),
-				 MapEnvironment({{"AZURE_FEDERATED_TOKEN_FILE", "/f"}}), StubRunner(stub));
+	ASSERT_TRUE(Contains(run.outcome.reason, "AZURE_TENANT_ID and AZURE_CLIENT_ID are not"));
+	run = RunOne(Secret("credential_chain", "workload_identity;cli"), MapEnvironment({{pod, "/f"}}), StubRunner(stub));
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
-	ASSERT_TRUE(Contains(run.outcome.reason, "not supported yet"));
+	ASSERT_EQ(run.step, std::string("workload_identity"));
+	run = RunOne(Secret("credential_chain", "managed_identity;cli"), MapEnvironment({{pod, "/f"}}), StubRunner(stub));
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
+	ASSERT_TRUE(Contains(run.outcome.reason, "CHAIN 'workload_identity'"));
+	// a client secret wins over the token file under env: the error is the secret's form's
+	run = RunOne(Secret("credential_chain", "env"), MapEnvironment({{pod, "/f"}, {"AZURE_CLIENT_SECRET", "s"}}),
+				 StubRunner(stub));
+	ASSERT_TRUE(Contains(run.outcome.reason, "all three are required"));
 	ASSERT_EQ(stub->calls, calls);
 
 	// a login that lapsed is a refusal of Azure AD's (M9): no sign-in after it
@@ -532,6 +546,67 @@ static void test_loop() {
 	std::cout << "  loop: token ends, failed ends, unavailable passes, none" << std::endl;
 }
 
+//! § D5: what makes the exchange's request impossible, each by name. The request itself is test_azure_http's.
+static void test_federated_request() {
+#ifdef _WIN32
+	const std::string path = "mssql_federated.tmp";
+#else
+	char path_template[] = "/tmp/mssql_federated_XXXXXX";
+	const int created = mkstemp(path_template);
+	ASSERT_TRUE(created >= 0);
+	close(created);
+	const std::string path = path_template;
+#endif
+	const auto build = [&path](const std::map<std::string, std::string> &more, FederatedTokenRequest &request) {
+		std::map<std::string, std::string> variables = {
+			{"AZURE_FEDERATED_TOKEN_FILE", path}, {"AZURE_CLIENT_ID", "c"}, {"AZURE_TENANT_ID", "t"}};
+		for (const auto &variable : more) {
+			variables[variable.first] = variable.second;
+		}
+		std::string error;
+		const bool built = BuildFederatedTokenRequest(MapEnvironment(variables), "", request, error);
+		ASSERT_EQ(built, error.empty());
+		return error;
+	};
+	FederatedTokenRequest request;
+	std::ofstream(path) << " token\r\n";
+	ASSERT_EQ(build({}, request), std::string());
+	ASSERT_EQ(request.host, std::string("login.microsoftonline.com"));
+	ASSERT_EQ(request.path, std::string("/t/oauth2/v2.0/token"));
+	ASSERT_EQ(request.params["client_assertion"], std::string("token"));
+
+	const std::string host = "AZURE_AUTHORITY_HOST";
+	ASSERT_EQ(build({{host, "https://login.microsoftonline.us/"}}, request), std::string());
+	ASSERT_EQ(request.host, std::string("login.microsoftonline.us"));
+	ASSERT_EQ(build({{host, "https://a.example:8443"}}, request), std::string());
+	ASSERT_EQ(request.host, std::string("a.example:8443"));
+	ASSERT_EQ(build({{host, "https://a.example:443/"}}, request), std::string());
+	ASSERT_EQ(request.host, std::string("a.example"));
+	for (const char *bad :
+		 {"http://a.example/", "a.example", "https://a.example/x", "https://a.example/?q", "https://u@a.example/",
+		  "https://a.example:0/", "https://[::1]/", "https:///", "https://a.example//"}) {
+		ASSERT_TRUE(Contains(build({{host, bad}}, request), "AZURE_AUTHORITY_HOST is not usable"));
+	}
+	ASSERT_TRUE(Contains(build({{"AZURE_TENANT_ID", ""}}, request), "AZURE_TENANT_ID is not"));
+	ASSERT_TRUE(Contains(build({{"AZURE_CLIENT_ID", ""}}, request), "AZURE_CLIENT_ID is not"));
+	for (const char *bad : {"t/../x", ".."}) {
+		ASSERT_TRUE(Contains(build({{"AZURE_TENANT_ID", bad}}, request), "neither an id nor a domain name"));
+	}
+
+	std::ofstream(path) << std::string(FEDERATED_TOKEN_MAX_BYTES, 'x');
+	ASSERT_EQ(build({}, request), std::string());
+	std::ofstream(path) << std::string(FEDERATED_TOKEN_MAX_BYTES + 1, 'x');
+	ASSERT_TRUE(Contains(build({}, request), "larger than 16 KiB"));
+	std::ofstream(path) << " \n";
+	ASSERT_TRUE(Contains(build({}, request), "is empty"));
+	std::remove(path.c_str());
+	ASSERT_TRUE(Contains(build({}, request), "cannot be opened"));
+#ifndef _WIN32
+	ASSERT_TRUE(Contains(build({{"AZURE_FEDERATED_TOKEN_FILE", "/tmp"}}, request), "is not a file"));
+#endif
+	std::cout << "  workload identity: the request, and what makes it impossible" << std::endl;
+}
+
 //! A sign-in reached by passing others over is announced before the prompt; one that comes first, or may not prompt, is
 //! not.
 static void test_sign_in_announced() {
@@ -740,6 +815,7 @@ int main() {
 	std::cout << "Spec 096 PR 0 / 1a: token sources" << std::endl;
 	test_factory_lists_the_steps();
 	test_chain_falls_through();
+	test_federated_request();
 	test_sign_in_announced();
 	test_factory_refusals_keep_today_s_messages();
 	test_access_token();

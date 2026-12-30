@@ -132,7 +132,8 @@ void RegisterAzureTestFunction(ExtensionLoader &loader) {
 		{{"secret", "tenant"},
 		 "Acquires an Azure AD access token with the named azure secret, without connecting to SQL Server, and "
 		 "returns the token abbreviated to its first and last characters and its length, or the error. tenant "
-		 "overrides the secret's tenant for interactive (device code) authentication.",
+		 "overrides the tenant of an interactive (device code) sign-in, a service principal and a pod's workload "
+		 "identity.",
 		 {"mssql_azure_auth_test('my_azure_secret')"},
 		 {"authentication"}});
 }

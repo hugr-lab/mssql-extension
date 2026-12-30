@@ -13,6 +13,7 @@
 #include "azure/azure_json.hpp"
 #include "azure/azure_managed_identity.hpp"
 #include "azure/azure_token.hpp"
+#include "azure/azure_workload_identity.hpp"
 #include "azure/jwt_parser.hpp"
 
 #include <algorithm>
@@ -87,21 +88,13 @@ static TokenOutcome FromTokenResult(const TokenResult &result) {
 }
 
 //===----------------------------------------------------------------------===//
-// The client-credentials request, shared by service_principal and env
+// The client-credentials request: service_principal's and env's, with a client secret, and the federated token's
 //===----------------------------------------------------------------------===//
 
-static TokenOutcome RequestClientCredentials(const std::string &tenant_id, const std::string &client_id,
-											 const std::string &client_secret,
-											 std::chrono::steady_clock::time_point deadline) {
-	std::string path = "/" + tenant_id + "/oauth2/v2.0/token";
-
-	std::map<std::string, std::string> params;
-	params["grant_type"] = "client_credentials";
-	params["client_id"] = client_id;
-	params["client_secret"] = client_secret;
-	params["scope"] = AZURE_SQL_SCOPE;
-
-	auto response = HttpPost(AZURE_AD_BASE_URL, path, params, deadline);
+static TokenOutcome RequestToken(const std::string &host, const std::string &path,
+								 const std::map<std::string, std::string> &params,
+								 std::chrono::steady_clock::time_point deadline) {
+	auto response = HttpPost(host, path, params, deadline);
 	if (!response.error.empty()) {
 		return TokenOutcome::Failed("HTTP request failed: " + response.error);
 	}
@@ -122,6 +115,50 @@ static TokenOutcome RequestClientCredentials(const std::string &tenant_id, const
 		expires_in = DEFAULT_TOKEN_LIFETIME_SECONDS;
 	}
 	return TokenOutcome::Token(access_token, std::chrono::system_clock::now() + std::chrono::seconds(expires_in));
+}
+
+static TokenOutcome RequestClientCredentials(const std::string &tenant_id, const std::string &client_id,
+											 const std::string &client_secret,
+											 std::chrono::steady_clock::time_point deadline) {
+	std::map<std::string, std::string> params;
+	params["grant_type"] = "client_credentials";
+	params["client_id"] = client_id;
+	params["client_secret"] = client_secret;
+	params["scope"] = AZURE_SQL_SCOPE;
+	return RequestToken(AZURE_AD_BASE_URL, "/" + tenant_id + "/oauth2/v2.0/token", params, deadline);
+}
+
+//! A log that cannot be written fails no login.
+static void WriteLog(const TokenLog &log, const std::string &message) {
+	try {
+		if (log) {
+			log(message);
+		}
+	} catch (...) {	 // NOLINT: see above
+	}
+}
+
+//! § D5: the pod's federated token for one of the identity it is federated with. The `workload_identity` step's
+//! request, and `env`'s where no client secret is set.
+static TokenOutcome RequestFederatedToken(const Environment &environment, const AzureSecretInfo &secret,
+										  const TokenLog &log, std::chrono::steady_clock::time_point deadline) {
+	FederatedTokenRequest request;
+	std::string error;
+	if (!BuildFederatedTokenRequest(environment, secret.tenant_id, request, error)) {
+		return TokenOutcome::Failed("Workload identity: " + error);
+	}
+	WriteLog(log, "Azure AD token for secret '" + secret.secret_name +
+					  "': exchanging the pod's federated token at https://" + request.host + request.path +
+					  " for client id " + request.params["client_id"]);
+	TokenOutcome outcome = RequestToken(request.host, request.path, request.params, deadline);
+	if (outcome.kind == TokenOutcomeKind::Token) {
+		return outcome;
+	}
+	if (outcome.reason.find(request.params["client_assertion"]) != std::string::npos) {
+		return TokenOutcome::Failed("Workload identity: refused (not shown: the answer holds the federated token)");
+	}
+	const std::string hint = FederatedRefusalHint(environment, outcome.reason);
+	return TokenOutcome::Failed("Workload identity: " + outcome.reason + (hint.empty() ? "" : " (" + hint + ")"));
 }
 
 //===----------------------------------------------------------------------===//
@@ -175,16 +212,14 @@ private:
 	std::string token_;
 };
 
-constexpr const char *WORKLOAD_IDENTITY_NOT_YET =
-	"a workload identity (AZURE_FEDERATED_TOKEN_FILE is set) is not supported yet";
-
 //! The chain's `env` step: AZURE_TENANT_ID / AZURE_CLIENT_ID /
-//! AZURE_CLIENT_SECRET, a client secret only. With no client secret set the
-//! step had nothing to try (§ D6); with one set and another variable missing
-//! it failed. The message is today's either way.
+//! AZURE_CLIENT_SECRET, or, with no client secret, a pod's federated token
+//! (§ D5). With neither set the step had nothing to try (§ D6); with a client
+//! secret set and another variable missing it failed.
 class EnvSource : public TokenSource {
 public:
-	explicit EnvSource(const Environment &environment) : environment_(environment) {}
+	EnvSource(const AzureSecretInfo &secret, const Environment &environment, const TokenLog &log)
+		: secret_(secret), environment_(environment), log_(log) {}
 	const char *Name() const override {
 		return "env";
 	}
@@ -199,6 +234,9 @@ public:
 			} else {
 				missing_vars.push_back(NAMES[i]);
 			}
+		}
+		if (values[2].empty() && HasFederatedToken(environment_)) {
+			return RequestFederatedToken(environment_, secret_, log_, call.deadline);
 		}
 		if (!missing_vars.empty()) {
 			std::string error_msg;
@@ -224,12 +262,6 @@ public:
 							" not set. " + set_str + " " + (set_vars.size() > 1 ? "are" : "is") +
 							" set but all three are required for credential_chain with 'env' provider.";
 			}
-			std::string token_file;
-			if (values[2].empty() && environment_.Get("AZURE_FEDERATED_TOKEN_FILE", token_file) &&
-				!token_file.empty()) {
-				// § D6: the pod has an identity to try, which § D5's exchange will; going on would be another's.
-				return TokenOutcome::Failed(WORKLOAD_IDENTITY_NOT_YET);
-			}
 			if (values[2].empty()) {
 				return TokenOutcome::Unavailable(error_msg);
 			}
@@ -239,7 +271,9 @@ public:
 	}
 
 private:
+	AzureSecretInfo secret_;
 	Environment environment_;
+	TokenLog log_;
 };
 
 //! The token in `az`'s output, empty when there is none: the last word that
@@ -360,24 +394,25 @@ private:
 	AzureSecretInfo secret_;
 };
 
-//! The chain's `workload_identity` step until § D5's exchange is built: nothing to try where the platform set no
-//! token file, a refusal by name where it did.
+//! The chain's `workload_identity` step (§ D5): nothing to try where the platform set no token file.
 class WorkloadIdentitySource : public TokenSource {
 public:
-	explicit WorkloadIdentitySource(const Environment &environment) : environment_(environment) {}
+	WorkloadIdentitySource(const AzureSecretInfo &secret, const Environment &environment, const TokenLog &log)
+		: secret_(secret), environment_(environment), log_(log) {}
 	const char *Name() const override {
 		return "workload_identity";
 	}
-	TokenOutcome Acquire(const SourceCall &) override {
-		std::string file;
-		if (!environment_.Get("AZURE_FEDERATED_TOKEN_FILE", file) || file.empty()) {
+	TokenOutcome Acquire(const SourceCall &call) override {
+		if (!HasFederatedToken(environment_)) {
 			return TokenOutcome::Unavailable("AZURE_FEDERATED_TOKEN_FILE is not set");
 		}
-		return TokenOutcome::Failed(WORKLOAD_IDENTITY_NOT_YET);
+		return RequestFederatedToken(environment_, secret_, log_, call.deadline);
 	}
 
 private:
+	AzureSecretInfo secret_;
 	Environment environment_;
+	TokenLog log_;
 };
 
 //! A secret no source serves: its refusal, every time.
@@ -426,7 +461,7 @@ bool ParseChain(const std::string &chain, std::vector<std::string> &steps, std::
 		}
 		item = item.substr(start, item.find_last_not_of(" \t\r\n") - start + 1);
 		if (item == "default") {
-			for (const char *step : {"env", "managed_identity", "cli"}) {
+			for (const char *step : {"env", "workload_identity", "managed_identity", "cli"}) {
 				AddStep(steps, step);
 			}
 		} else if (HasStep(KNOWN, item)) {
@@ -435,7 +470,7 @@ bool ParseChain(const std::string &chain, std::vector<std::string> &steps, std::
 			steps.clear();
 			error = "unknown step '" + item +
 					"' in CHAIN; the steps are env, workload_identity, managed_identity, cli, interactive and default "
-					"(env;managed_identity;cli)";
+					"(env;workload_identity;managed_identity;cli)";
 			return false;
 		}
 	}
@@ -463,9 +498,9 @@ TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, SourceMode mode,
 			// The last step, a chain's only one too, is no choice: nothing would follow a probe cut short.
 			const SourceMode step_mode = step == steps.back() ? SourceMode::Outright : mode;
 			if (step == "env") {
-				sources.emplace_back(new EnvSource(environment));
+				sources.emplace_back(new EnvSource(secret, environment, log));
 			} else if (step == "workload_identity") {
-				sources.emplace_back(new WorkloadIdentitySource(environment));
+				sources.emplace_back(new WorkloadIdentitySource(secret, environment, log));
 			} else if (step == "managed_identity") {
 				sources.emplace_back(MakeManagedIdentitySource(secret, step_mode, environment, log));
 			} else if (step == "cli") {
@@ -505,10 +540,7 @@ static void AnnounceSignIn(const TokenRun &run, const TokenLog &log) {
 	for (const auto &passed : run.passed) {
 		text += "; " + passed.step + ": " + passed.reason;
 	}
-	try {
-		log(text);
-	} catch (...) {	 // NOLINT: a log that cannot be written fails no login
-	}
+	WriteLog(log, text);
 }
 
 TokenRun RunTokenSources(const TokenSourceList &sources, const AcquireRequest &request, const TokenLog &log) {
