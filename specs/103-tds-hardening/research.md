@@ -116,7 +116,9 @@ Read on main `5cbe38ab` (2026-12-29). Each entry gives a decision, why, and what
 
 ## R9. Channel bindings for TDS (D14)
 
-- **Open, measured first.** On the Kerberos compose stack (`test/kerberos/`, SQL Server on Linux):
+- **Half answered** ([T061](measured/channel_binding.md)): SQL Server on Linux gives no way to turn Extended Protection
+  on, so question 2 is still open and needs a SQL Server on Windows. The questions, on the Kerberos compose stack
+  (`test/kerberos/`, SQL Server on Linux):
   1. Does SQL Server on Linux support Extended Protection `Required` at all?
   2. If so, which binding does it check: `tls-server-end-point` (RFC 5929 § 4, defined for TLS 1.3 too) or
      `tls-unique` (undefined in TLS 1.3)?
