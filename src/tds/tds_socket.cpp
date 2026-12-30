@@ -1343,5 +1343,18 @@ bool TdsSocket::WaitForReady(bool for_write, int timeout_ms) {
 	return true;
 }
 
+bool IsNumericAddress(const std::string &host) {
+	addrinfo hints = {};
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_flags = AI_NUMERICHOST;
+	addrinfo *found = nullptr;
+	if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0) {
+		return false;
+	}
+	freeaddrinfo(found);
+	return true;
+}
+
 }  // namespace tds
 }  // namespace duckdb

@@ -98,7 +98,7 @@ Read on main `5cbe38ab` (2026-12-29). Each entry gives a decision, why, and what
 
 ## R7. Forward-confirming a PTR name, and where the cache lives (D11)
 
-- **Decision:** `getaddrinfo(ptr_name)` must return the address that was looked up, or the IP is used as given. The
+- **Decision:** `getaddrinfo(ptr_name)` must return the address that was looked up, or the login is refused. The
   cache moves from a process-wide static map to the per-catalog strategy factory built in `mssql_catalog.cpp`'s pool
   factories. It is passed through `AuthStrategyFactory::Create`, `DeriveDefaultSpn` and the two
   `mssql_kerberos_auth_test*` functions.

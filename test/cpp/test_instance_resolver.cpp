@@ -327,7 +327,8 @@ void TestResolveHappyPath() {
 	EXPECT(r.ok, "Resolve returned ok");
 	if (r.ok) {
 		EXPECT_EQ(r.port, static_cast<uint16_t>(11433), "resolved port");
-		EXPECT_EQ(r.host, std::string("HOST"), "advertised host from SVR_RESP ServerName");
+		// Spec 103 D10: the reply names HOST; the host dialled stays the one asked.
+		EXPECT_EQ(r.host, std::string("127.0.0.1"), "the host asked for, not the advertised ServerName");
 	} else {
 		std::cerr << "    error: " << r.error.message << std::endl;
 	}

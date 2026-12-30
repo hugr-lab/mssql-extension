@@ -35,7 +35,7 @@ namespace mssql {
 //===----------------------------------------------------------------------===//
 
 struct BrowserInstance {
-	std::string server_name;	// "ServerName" - hostname the engine binds (often == query host)
+	std::string server_name;	// "ServerName" - as advertised (a NetBIOS name); never dialled
 	std::string instance_name;	// "InstanceName" - case-preserving as advertised
 	std::string version;		// "Version" - e.g. "15.0.4123.1"
 	uint16_t tcp_port;			// from "tcp;<port>"; 0 when tcp_enabled == false
@@ -67,16 +67,14 @@ struct ResolveError {
 // carries the typed error. Returned by InstanceResolver::Resolve.
 // C++11-clean (no std::variant / std::expected dependency).
 //
-// Note: `host` may differ from the host argument that was passed to
-// Resolve(). SQL Server Browser is allowed to advertise the engine on a
-// different hostname than the one running Browser itself (failover
-// cluster, two-hostname test layout, etc.). When the advertised
-// ServerName is empty the resolver falls back to the queried host.
+// Note: `host` is the host passed to Resolve(), with the legacy aliases
+// `(local)` and `.` turned into `localhost`. It is never the ServerName of
+// the reply, which is an unauthenticated datagram (spec 103 D10).
 //===----------------------------------------------------------------------===//
 
 struct ResolveResult {
 	bool ok;
-	std::string host;	 // valid when ok == true; advertised ServerName from SVR_RESP
+	std::string host;	 // valid when ok == true; the host to dial, as asked for
 	uint16_t port;		 // valid when ok == true
 	ResolveError error;	 // valid when ok == false
 
@@ -134,8 +132,10 @@ public:
 	// Default port for the SQL Server Browser UDP service.
 	static constexpr uint16_t BROWSER_PORT = 1434;
 
-	// Production entry point. Resolves `instance` on `host` via MC-SQLR.
-	static ResolveResult Resolve(const std::string &host, const std::string &instance, int timeout_seconds);
+	// Production entry point. Resolves `instance` on `host` via MC-SQLR. `browser_port` is the Browser's own but for
+	// a test of the caller (test_named_instance_host.cpp).
+	static ResolveResult Resolve(const std::string &host, const std::string &instance, int timeout_seconds,
+								 uint16_t browser_port = 1434);
 
 	// Test seam: same as Resolve, but lets the caller override the UDP port
 	// (so a unit test can spin a loopback listener on an ephemeral port).

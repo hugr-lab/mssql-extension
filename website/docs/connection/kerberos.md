@@ -304,6 +304,34 @@ ATTACH 'Server=sql-internal.local,1433;Database=db;Trusted_Connection=yes;servic
 Accepts either the canonical Kerberos principal form (`MSSQLSvc/host:port`) or
 the hostbased-service form (`MSSQLSvc@host`).
 
+**Connecting by IP address without the override.** Active Directory registers
+the server's name, not its address, so the address is looked up in reverse DNS,
+and the name found is used if this machine (`/etc/hosts` included) resolves it
+back to the same address:
+
+| Reverse DNS of the address | The login |
+|---|---|
+| A name that resolves back to the address | uses the SPN `MSSQLSvc/<that name>:<port>` |
+| A name that does not | is refused: the name is not trusted |
+| No record | is refused |
+| No answer (DNS is down) | is refused |
+
+A refused login is not remembered: the next one asks DNS again. The error names
+the reason and `service_principal_name`, which is the way in when the DNS records
+cannot be corrected.
+
+A confirmed name is kept until `DETACH`. The check stops a stale or planted
+reverse record, not somebody who can change your DNS answers on the way, or who
+answers for one-word names on the local network (LLMNR on Windows); connecting
+by name, or `service_principal_name`, needs no reverse DNS.
+
+`Server=.\instance` and `(local)\instance` connect to `localhost`, for which no
+SPN is registered: for Kerberos, name the server or set `service_principal_name`.
+
+A login the server redirects to an IP address is refused, before anything of it
+is sent there: the server would choose the service your ticket is for. Set
+`service_principal_name`.
+
 ## Using MSSQL Secrets
 
 Use a secret when you want to:

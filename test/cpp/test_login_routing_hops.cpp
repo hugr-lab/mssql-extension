@@ -695,11 +695,12 @@ bool PlainAuthenticate(TdsConnection &conn) {
 	return conn.Authenticate("sa", "pw", "TestDB");
 }
 
-bool PlainAuthenticateIntegrated(TdsConnection &conn, AuthenticatorFactory factory) {
+// The hops below go to 127.0.0.1, an address, so the SPN is said to be the user's (spec 103 D11) unless a test asks.
+bool PlainAuthenticateIntegrated(TdsConnection &conn, AuthenticatorFactory factory, bool explicit_spn = true) {
 	ConnectionSecurity security;
 	security.encrypt = EncryptMode::Off;
 	conn.SetSecurity(security);
-	return conn.AuthenticateIntegrated("TestDB", std::move(factory));
+	return conn.AuthenticateIntegrated("TestDB", std::move(factory), "", 0, explicit_spn);
 }
 
 struct AuthTrace {
@@ -1077,6 +1078,64 @@ void TestIntegratedAuthFactoryNullOnHopNamesRoutedHost() {
 	std::cout << "  [ok] a hop with no obtainable ticket names the routed host in the error" << std::endl;
 }
 
+// Spec 103 D11: with no service_principal_name, a login routed to an address is refused before an authenticator is
+// built for it and before a byte of a login is sent there. The address the user dialled is not refused.
+void TestIntegratedAuthRoutedToAddressIsRefused() {
+	// 127.0.0.1 three ways: each is dialled as an address, whatever a stricter parser makes of it.
+	for (const std::string &address : {"127.0.0.1", "127.0.0.01", "2130706433"}) {
+		if (address != "127.0.0.1" && !IsNumericAddress(address)) {
+			continue;  // this platform's dial does not take the spelling at all
+		}
+		FakeTdsServer target([](int) { return LoginAckStream(); });
+		const uint16_t target_port = target.GetPort();
+		FakeTdsServer gateway([target_port, address](int) { return RouteWithLoginAckStream(target_port, address); });
+
+		AuthTrace trace;
+		auto factory = [&trace](const std::string &host, uint16_t port) -> std::shared_ptr<IAuthenticator> {
+			trace.factory_calls.emplace_back(host, port);
+			return std::make_shared<StubAuthenticator>(&trace);
+		};
+
+		TdsConnection conn;
+		CHECK(conn.Connect("127.0.0.1", gateway.GetPort(), 5));
+		CHECK(PlainAuthenticateIntegrated(conn, factory, /*explicit_spn=*/false) == false);
+
+		CHECK(trace.factory_calls.size() == 1);	 // the gateway's alone
+		CHECK(trace.factory_calls[0].second == gateway.GetPort());
+		const std::string err = conn.GetLastError();
+		CHECK(err.find("routed to the IP address " + address + ":" + std::to_string(target_port)) != std::string::npos);
+		CHECK(err.find("service_principal_name") != std::string::npos);
+		CHECK(target.FirstPacketIds().empty());
+		CHECK(conn.GetState() == ConnectionState::Disconnected);
+		gateway.Stop();
+		target.Stop();
+	}
+	std::cout << "  [ok] integrated auth routed to an IP address without service_principal_name is refused"
+			  << std::endl;
+}
+
+// Spec 103 D11: a routed name is used as sent, with no service_principal_name asked for.
+void TestIntegratedAuthRoutedToNameIsFollowed() {
+	FakeTdsServer target([](int) { return LoginAckStream(); });
+	const uint16_t target_port = target.GetPort();
+	FakeTdsServer gateway([target_port](int) { return RouteWithLoginAckStream(target_port, "localhost"); });
+
+	AuthTrace trace;
+	auto factory = [&trace](const std::string &host, uint16_t port) -> std::shared_ptr<IAuthenticator> {
+		trace.factory_calls.emplace_back(host, port);
+		return std::make_shared<StubAuthenticator>(&trace);
+	};
+	TdsConnection conn;
+	CHECK(conn.Connect("127.0.0.1", gateway.GetPort(), 5));
+	CHECK(PlainAuthenticateIntegrated(conn, factory, /*explicit_spn=*/false));
+	CHECK(trace.factory_calls.size() == 2);
+	CHECK(trace.factory_calls[1].first == "localhost");
+	conn.Close();
+	gateway.Stop();
+	target.Stop();
+	std::cout << "  [ok] integrated auth routed to a name follows it" << std::endl;
+}
+
 // A first-attempt nullptr keeps the pre-068 wording, which users have in their
 // notes and issue reports.
 void TestIntegratedAuthNullFactoryFirstAttemptKeepsWording() {
@@ -1310,6 +1369,8 @@ int main() {
 	TestHopLimitAborts();
 	TestIntegratedAuthFactoryRebuiltPerHop();
 	TestIntegratedAuthFactoryNullOnHopNamesRoutedHost();
+	TestIntegratedAuthRoutedToAddressIsRefused();
+	TestIntegratedAuthRoutedToNameIsFollowed();
 	TestIntegratedAuthNullFactoryFirstAttemptKeepsWording();
 #if defined(ROUTING_TEST_STRICT)
 	TestStrictSingleHop();

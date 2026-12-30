@@ -34,6 +34,7 @@
 
 #include "tds/auth/auth_strategy_factory.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "mssql_storage.hpp"
 #include "tds/auth/integrated_auth_strategy.hpp"
 
@@ -46,7 +47,6 @@
 #endif
 
 #include <cstring>
-#include <map>
 #include <mutex>
 #include <string>
 
@@ -80,7 +80,7 @@ namespace {
 //   "MSSQLSvc/host:1433"           -> used verbatim, principal-name type
 //   "MSSQLSvc/host:1433@REALM"     -> realm trimmed, principal-name type
 //   "MSSQLSvc@host"                -> used verbatim, hostbased-service type
-static std::string DeriveSpn(const MSSQLConnectionInfo &info) {
+static std::string DeriveSpn(const MSSQLConnectionInfo &info, SpnHostResolver &hosts) {
 	if (!info.service_principal_name.empty()) {
 		const std::string &spn = info.service_principal_name;
 		auto slash = spn.find('/');
@@ -100,16 +100,16 @@ static std::string DeriveSpn(const MSSQLConnectionInfo &info) {
 	}
 	// No override: the canonical "MSSQLSvc/<fqdn>:<port>" form, shared with the
 	// diagnostic functions so they cannot disagree about it (issue #259).
-	return DeriveDefaultSpn(info.host, info.port);
+	return DeriveDefaultSpn(info.host, info.port, hosts);
 }
 
 }  // namespace
 
 #if defined(_WIN32)
-// inet_pton and getnameinfo are Winsock calls and need WSAStartup first.
+// getaddrinfo and getnameinfo are Winsock calls and need WSAStartup first.
 // TdsSocket does that inside Connect(), which has NOT run when
 // mssql_winsspi_auth_test() is the first thing a process does -- resolution
-// would then fail with WSANOTINITIALISED, or inet_pton would fail and the
+// would then fail with WSANOTINITIALISED, and the
 // address be treated as a name, which is the unmatchable SPN issue #259 is
 // about. So this path initialises Winsock itself.
 static std::once_flag spn_winsock_once;
@@ -123,140 +123,265 @@ static void EnsureWinsockForResolution() {
 }
 #endif
 
-std::string ResolveHostForSpn(const std::string &host) {
+namespace {
+
+//! An IP literal's address, an IPv4-mapped IPv6 one (::ffff:10.1.2.3) as the IPv4 address it is, so that it
+//! compares equal to an A record.
+struct IpAddress {
+	int family = AF_UNSPEC;
+	in_addr v4 = {};
+	in6_addr v6 = {};
+
+	void SetV6(const in6_addr &address) {
+		static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+		if (std::memcmp(&address, mapped, sizeof(mapped)) == 0) {
+			family = AF_INET;
+			std::memcpy(&v4, reinterpret_cast<const uint8_t *>(&address) + sizeof(mapped), sizeof(v4));
+			return;
+		}
+		family = AF_INET6;
+		v6 = address;
+	}
+
+	//! False: neither IPv4 nor IPv6.
+	bool Set(const addrinfo &entry) {
+		if (entry.ai_family == AF_INET) {
+			family = AF_INET;
+			v4 = reinterpret_cast<const sockaddr_in *>(entry.ai_addr)->sin_addr;
+			return true;
+		}
+		if (entry.ai_family == AF_INET6) {
+			SetV6(reinterpret_cast<const sockaddr_in6 *>(entry.ai_addr)->sin6_addr);
+			return true;
+		}
+		return false;
+	}
+
+	bool operator==(const IpAddress &other) const {
+		if (family != other.family) {
+			return false;
+		}
+		return family == AF_INET ? std::memcmp(&v4, &other.v4, sizeof(v4)) == 0
+								 : std::memcmp(&v6, &other.v6, sizeof(v6)) == 0;
+	}
+};
+
+//! False: not an address, so it is a name. getaddrinfo's own answer, as the dial and IsNumericAddress
+//! (tds_socket.hpp) have it: 010.1.2.3 and 167838211 are dialled as addresses, so they are looked up as ones.
+//!
+//! There is deliberately NO "does this look like an address anyway" heuristic
+//! here. One was tried, refusing any host made only of hex digits, dots and
+//! colons -- which is every short hostname a Windows shop uses: db01, dc01,
+//! ad01 all match, and integrated auth against them broke outright. The case it
+//! guarded against (Winsock never started) is handled by the readiness gate in
+//! SpnHostResolver::Resolve.
+bool ParseIp(const std::string &host, IpAddress &ip) {
+	addrinfo hints = {};
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_flags = AI_NUMERICHOST;
+	addrinfo *found = nullptr;
+	if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0) {
+		return false;
+	}
+	const bool is_ip = ip.Set(*found);
+	freeaddrinfo(found);
+	return is_ip;
+}
+
+//! Did a failed getnameinfo / getaddrinfo answer "there is no such record",
+//! rather than fail to ask? It words the refusal and nothing more: macOS says
+//! EAI_NONAME of a resolver it cannot reach too, so no refusal is held.
+bool IsNoSuchRecord(int rc) {
+#if defined(_WIN32)
+	// The two calls document "nonzero on failure", the code from
+	// WSAGetLastError. WSANO_DATA is "the name exists but has no record of this
+	// type".
+	(void)rc;
+	const int wsa_err = WSAGetLastError();
+	return wsa_err == WSAHOST_NOT_FOUND || wsa_err == WSANO_DATA;
+#else
+	// EAI_NODATA is deprecated/absent on some libcs, hence the guard.
+#if defined(EAI_NODATA)
+	if (rc == EAI_NODATA) {
+		return true;
+	}
+#endif
+	return rc == EAI_NONAME;
+#endif
+}
+
+//! What a failed getnameinfo / getaddrinfo says for itself.
+std::string LookupCause(int rc) {
+#if defined(_WIN32)
+	(void)rc;
+	return "Windows socket error " + std::to_string(WSAGetLastError());
+#else
+	return gai_strerror(rc);
+#endif
+}
+
+}  // namespace
+
+SpnHostResolver::Lookup SpnHostResolver::ReverseName(const std::string &host, std::string &name, std::string &cause) {
+	IpAddress ip;
+	if (!ParseIp(host, ip)) {
+		return Lookup::No;
+	}
+	sockaddr_in v4 = {};
+	sockaddr_in6 v6 = {};
+	const sockaddr *addr = nullptr;
+	socklen_t addr_len = 0;
+	if (ip.family == AF_INET) {
+		v4.sin_family = AF_INET;
+		v4.sin_addr = ip.v4;
+		addr = reinterpret_cast<const sockaddr *>(&v4);
+		addr_len = sizeof(v4);
+	} else {
+		v6.sin6_family = AF_INET6;
+		v6.sin6_addr = ip.v6;
+		addr = reinterpret_cast<const sockaddr *>(&v6);
+		addr_len = sizeof(v6);
+	}
+	char fqdn[NI_MAXHOST] = {0};
+	// NI_NAMEREQD: fail rather than hand back the numeric form, which is what
+	// getnameinfo does by default and would silently reproduce issue #259.
+	const int rc = getnameinfo(addr, addr_len, fqdn, sizeof(fqdn), nullptr, 0, NI_NAMEREQD);
+	if (rc != 0) {
+		if (IsNoSuchRecord(rc)) {
+			return Lookup::No;
+		}
+		cause = LookupCause(rc);
+		return Lookup::Unknown;
+	}
+	name = fqdn;
+	// A trailing dot is legal in DNS and not wanted in an SPN.
+	if (!name.empty() && name.back() == '.') {
+		name.pop_back();
+	}
+	return name.empty() ? Lookup::No : Lookup::Yes;
+}
+
+SpnHostResolver::Lookup SpnHostResolver::NameHasAddress(const std::string &name, const std::string &host,
+														std::string &cause) {
+	IpAddress ip;
+	if (!ParseIp(host, ip)) {
+		return Lookup::No;
+	}
+	// The name itself, not one the resolver makes of it: a search list would confirm `sql01` by the address of
+	// sql01.corp.example. So an answer counts only if the resolver says that this is the name it found; an alias
+	// (CNAME) says another too, and is asked again with the trailing dot, which keeps the search list out. In this
+	// order: a name of /etc/hosts alone is not found with the dot (glibc), and must not wait for a DNS that is down.
+	addrinfo hints = {};
+	hints.ai_family = ip.family;
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_flags = AI_CANONNAME;
+	Lookup result = Lookup::No;
+	for (const bool absolute : {false, true}) {
+		addrinfo *found = nullptr;
+		const int rc = getaddrinfo((absolute ? name + "." : name).c_str(), nullptr, &hints, &found);
+		if (rc != 0) {
+			if (!IsNoSuchRecord(rc)) {
+				cause = LookupCause(rc);
+				result = Lookup::Unknown;
+			}
+			continue;
+		}
+		bool same = absolute || (found->ai_canonname && StringUtil::CIEquals(found->ai_canonname, name));
+		bool has_address = false;
+		for (const addrinfo *entry = found; entry && !has_address; entry = entry->ai_next) {
+			IpAddress candidate;
+			has_address = candidate.Set(*entry) && candidate == ip;
+		}
+		freeaddrinfo(found);
+		if (same && has_address) {
+			return Lookup::Yes;
+		}
+	}
+	return result;
+}
+
+std::string SpnHostResolver::Resolve(const std::string &host, std::string &reason) {
+	reason.clear();
 	if (host.empty()) {
 		return host;
 	}
 #if defined(_WIN32)
 	std::call_once(spn_winsock_once, EnsureWinsockForResolution);
 	if (!spn_winsock_ready) {
-		// Without Winsock we cannot tell an address from a name. Returning
-		// empty would make DeriveDefaultSpn report every host -- including
-		// plain hostnames -- as "an IP address with no reverse DNS record",
-		// which is wrong about the input AND the cause. Pass the host through
-		// instead: a name then behaves exactly as it always has, and an IP gets
-		// the pre-issue-#259 SPN, which is no worse than before and academic
-		// anyway, since nothing can open a socket in this state either. Not
-		// cached -- WSAStartup failing is a property of the process right now,
-		// not of the host.
+		// Without Winsock an address cannot be told from a name. Answering
+		// empty would have DeriveDefaultSpn report every host -- plain names
+		// too -- as "an IP address with no reverse DNS record". The host as
+		// given: a name then behaves as always, and an IP gets the SPN of its
+		// own address, academic anyway, since nothing opens a socket in this
+		// state either.
 		return host;
 	}
 #endif
+	// Only IP literals need resolving. A name is already what AD registers
+	// against, and looking it up would risk turning a working SPN into a
+	// different one (a CNAME resolving to some other canonical name).
+	IpAddress ip;
+	if (!ParseIp(host, ip)) {
+		return host;
+	}
 
-	// Memoized because this sits on the pool-refill path: a fresh strategy is
-	// built per login attempt and again per routing hop, and getnameinfo is a
-	// blocking resolver call. Only DEFINITIVE answers are cached: a successful
-	// resolution, a name that needed no lookup, and EAI_NONAME ("this address
-	// has no PTR record"). A transient failure is retried, because a resolver
-	// that is down says nothing about the host. A PTR record changing
-	// mid-process needs a restart to be picked up, which is the right trade for
-	// a value fixed for the life of an ATTACH.
-	static std::mutex cache_mutex;
-	static std::map<std::string, std::string> cache;
+	// Held because this sits on the pool-refill path: a fresh strategy is built
+	// per login, and the two lookups block. Only a confirmed name is held: a
+	// refusal may be a resolver that is down -- routine while a container stack
+	// is coming up, which is what lazy_validation is for --, and the next login
+	// asks again.
 	{
-		std::lock_guard<std::mutex> guard(cache_mutex);
-		auto it = cache.find(host);
-		if (it != cache.end()) {
+		std::lock_guard<std::mutex> guard(mutex_);
+		auto it = held_.find(host);
+		if (it != held_.end()) {
 			return it->second;
 		}
 	}
 
-	// Only IP literals need resolving. A name is already what AD registers
-	// against, and looking it up would risk turning a working SPN into a
-	// different one (a CNAME resolving to some other canonical name).
-	sockaddr_in v4 = {};
-	sockaddr_in6 v6 = {};
-	const sockaddr *addr = nullptr;
-	socklen_t addr_len = 0;
-	if (inet_pton(AF_INET, host.c_str(), &v4.sin_addr) == 1) {
-		v4.sin_family = AF_INET;
-		addr = reinterpret_cast<const sockaddr *>(&v4);
-		addr_len = sizeof(v4);
-	} else if (inet_pton(AF_INET6, host.c_str(), &v6.sin6_addr) == 1) {
-		v6.sin6_family = AF_INET6;
-		addr = reinterpret_cast<const sockaddr *>(&v6);
-		addr_len = sizeof(v6);
+	std::string name;
+	std::string cause;
+	Lookup outcome = ReverseName(host, name, cause);
+	if (outcome == Lookup::No) {
+		reason = "no reverse DNS record was found for it";
+	} else if (outcome == Lookup::Unknown) {
+		reason = "its reverse DNS lookup failed (" + cause + ")";
 	} else {
-		// Not parseable as an address, so it is a name.
-		//
-		// There is deliberately NO "does this look like an address anyway"
-		// heuristic here. One was tried, refusing any host made only of hex
-		// digits, dots and colons -- which is every short hostname a Windows
-		// shop uses: db01, dc01, ad01 all match, and integrated auth against
-		// them broke outright. The case it guarded against (inet_pton failing
-		// because Winsock never started) is already handled by the readiness
-		// gate at the top of this function, which returns before we get here.
-		std::lock_guard<std::mutex> guard(cache_mutex);
-		cache[host] = host;	 // no lookup was performed
-		return host;
-	}
-
-	char fqdn[NI_MAXHOST] = {0};
-	// NI_NAMEREQD: fail rather than hand back the numeric form, which is what
-	// getnameinfo does by default and would silently reproduce the bug.
-	const int rc = getnameinfo(addr, addr_len, fqdn, sizeof(fqdn), nullptr, 0, NI_NAMEREQD);
-	if (rc != 0) {
-		// Cache ONLY a definitive "this address has no name". EAI_AGAIN is a
-		// resolver that is unreachable or timing out -- routine while a
-		// container stack is coming up, which is the situation lazy_validation
-		// exists for -- and caching it would keep failing every later ATTACH
-		// and every routing hop until the process restarts, long after DNS
-		// recovered. EAI_FAIL and anything else get the same treatment: retry.
-#if defined(_WIN32)
-		// getnameinfo on Windows documents only "nonzero on failure"; the code
-		// comes from WSAGetLastError. WSANO_DATA is "the name exists but has no
-		// record of this type", which for a PTR query is as definitive as
-		// WSAHOST_NOT_FOUND -- classifying only the latter would mean never
-		// caching a negative on Windows, and paying the full resolver timeout
-		// on every pool refill and every routing hop. Silent, and merely slow.
-		const int wsa_err = WSAGetLastError();
-		const bool definitive = (wsa_err == WSAHOST_NOT_FOUND || wsa_err == WSANO_DATA);
-#elif defined(EAI_NONAME)
-		// EAI_NODATA is deprecated/absent on some libcs, hence the guard.
-#if defined(EAI_NODATA)
-		const bool definitive = (rc == EAI_NONAME || rc == EAI_NODATA);
-#else
-		const bool definitive = (rc == EAI_NONAME);
-#endif
-#else
-		const bool definitive = false;
-#endif
-		if (definitive) {
-			std::lock_guard<std::mutex> guard(cache_mutex);
-			cache[host] = std::string();
+		outcome = NameHasAddress(name, host, cause);
+		if (outcome == Lookup::No) {
+			reason = "its reverse DNS name '" + name + "' does not resolve back to it";
+		} else if (outcome == Lookup::Unknown) {
+			reason = "the lookup that would confirm its reverse DNS name '" + name + "' failed (" + cause + ")";
 		}
-		return std::string();  // caller reports this; see the header
 	}
-	std::string resolved(fqdn);
-	// A trailing dot is legal in DNS and not wanted in an SPN.
-	if (!resolved.empty() && resolved.back() == '.') {
-		resolved.pop_back();
+	if (outcome != Lookup::Yes) {
+		return std::string();
 	}
-	{
-		std::lock_guard<std::mutex> guard(cache_mutex);
-		cache[host] = resolved;
-	}
-	return resolved;
+	std::lock_guard<std::mutex> guard(mutex_);
+	held_[host] = name;
+	return name;
 }
 
-std::string DeriveDefaultSpn(const std::string &host, uint16_t port) {
-	const std::string spn_host = ResolveHostForSpn(host);
+std::string DeriveDefaultSpn(const std::string &host, uint16_t port, SpnHostResolver &hosts) {
+	std::string reason;
+	const std::string spn_host = hosts.Resolve(host, reason);
 	if (spn_host.empty()) {
 		if (host.empty()) {
 			throw InvalidInputException("Cannot derive a Kerberos SPN: no host was supplied.");
 		}
 		throw InvalidInputException(
 			"Cannot derive a Kerberos SPN from the IP address '%s': Active Directory registers SQL Server SPNs "
-			"against the host's FQDN, and no reverse DNS record was found for it. Connect by name, add a PTR "
-			"record, or pass the SPN explicitly: service_principal_name=MSSQLSvc/<fqdn>:%d",
-			host, port);
+			"against the host's FQDN, and %s. Connect by name, correct the reverse DNS record, or pass the SPN "
+			"explicitly: service_principal_name=MSSQLSvc/<fqdn>:%d",
+			host, reason, port);
 	}
 	return std::string("MSSQLSvc/") + spn_host + ":" + std::to_string(port);
 }
 
-bool TryDeriveDefaultSpn(const std::string &host, uint16_t port, std::string &spn, std::string &error) {
+bool TryDeriveDefaultSpn(const std::string &host, uint16_t port, SpnHostResolver &hosts, std::string &spn,
+						 std::string &error) {
 	try {
-		spn = DeriveDefaultSpn(host, port);
+		spn = DeriveDefaultSpn(host, port, hosts);
 		return true;
 	} catch (const std::exception &e) {
 		error = ErrorData(e).RawMessage();
@@ -264,7 +389,7 @@ bool TryDeriveDefaultSpn(const std::string &host, uint16_t port, std::string &sp
 	}
 }
 
-AuthStrategyPtr AuthStrategyFactory::Create(const MSSQLConnectionInfo &conn_info) {
+AuthStrategyPtr AuthStrategyFactory::Create(const MSSQLConnectionInfo &conn_info, SpnHostResolver &hosts) {
 	// Spec 047 FR-014 / T065: single resolution point for LOGIN7 program_name.
 	// 128-char clamp + default fallback inside ResolveAppName; the resolved
 	// value is forwarded to every concrete strategy below so the wire format
@@ -276,7 +401,7 @@ AuthStrategyPtr AuthStrategyFactory::Create(const MSSQLConnectionInfo &conn_info
 	if (conn_info.auth_method == AuthMethod::KRB5) {
 #if defined(MSSQL_ENABLE_KRB5)
 		Krb5Config kc;
-		kc.spn = DeriveSpn(conn_info);
+		kc.spn = DeriveSpn(conn_info, hosts);
 		kc.configfile = conn_info.krb5_configfile;
 		kc.keytabfile = conn_info.krb5_keytabfile;
 		kc.credcachefile = conn_info.krb5_credcachefile;
@@ -302,7 +427,7 @@ AuthStrategyPtr AuthStrategyFactory::Create(const MSSQLConnectionInfo &conn_info
 	if (conn_info.auth_method == AuthMethod::WINSSPI) {
 #if defined(MSSQL_ENABLE_SSPI)
 		WinSspiConfig wc;
-		wc.spn = DeriveSpn(conn_info);
+		wc.spn = DeriveSpn(conn_info, hosts);
 		auto authn = std::make_shared<WinSspiAuthenticator>(std::move(wc));
 		return std::make_shared<IntegratedAuthStrategy>(std::move(authn), conn_info.database, "IntegratedAuth(winsspi)",
 														conn_info.UsesTls(), app_name);

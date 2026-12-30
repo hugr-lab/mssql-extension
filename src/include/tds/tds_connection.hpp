@@ -123,8 +123,13 @@ public:
 	//                   smaller values are a TEST hook to force the multi-packet
 	//                   path. A plain size_t keeps the TDS layer DuckDB-free; the
 	//                   value originates from the mssql_login7_max_packet setting.
+	//   explicit_spn - the user gave the SPN (service_principal_name), so the
+	//                   factory's ticket does not depend on the host. Without it
+	//                   a login routed to an IP address is refused (spec 103
+	//                   D11): the SPN would come from the reverse DNS name of an
+	//                   address the server chose, not one the user typed.
 	bool AuthenticateIntegrated(const std::string &database, AuthenticatorFactory authenticator_factory,
-								const std::string &app_name = "", size_t login7_max_packet = 0);
+								const std::string &app_name, size_t login7_max_packet, bool explicit_spn);
 
 	// Connection health check (FR-015)
 	// Quick state check - no I/O, just checks internal state

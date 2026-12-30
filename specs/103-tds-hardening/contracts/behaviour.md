@@ -19,7 +19,7 @@ function, option or setting. It changes some outcomes, listed here so that a rev
 | an identifier that is not valid UTF-8 | quoted, possibly broken out of | the statement fails: "identifier is not valid UTF-8"; nothing sent | 3 |
 | `host\instance`, Browser reply naming another host | dialled the advertised host | dials the named host at the advertised port (CHANGELOG line) | 4 |
 | integrated auth routed to an IP, no `service_principal_name` | SPN from the PTR answer | refused, naming `service_principal_name` | 4 |
-| user-typed IP whose PTR name does not resolve back | SPN from the PTR answer | SPN `MSSQLSvc/<ip>:<port>`, a WARNING naming `service_principal_name` | 4 |
+| user-typed IP whose PTR name does not resolve back | SPN from the PTR answer | refused, naming `service_principal_name` | 4 |
 | Windows, `az.cmd` in the working directory | it ran | `cmd.exe` runs from System32; the one on `PATH` runs | 5 |
 | a CA the platform distrusts for TLS | accepted as an anchor | not an anchor; the handshake fails with OpenSSL's reason | 6 |
 | Kerberos / SSPI against Extended Protection `Required` | refused by the server | accepted | 7 |

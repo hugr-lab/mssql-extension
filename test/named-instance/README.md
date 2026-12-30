@@ -72,17 +72,14 @@ cover every fault-injection mode in-process; the docker stack proves
 the same behaviour holds with real Linux UDP networking between
 containers.
 
-## Why two hostnames
+## The advertised name
 
-`browser.example.com` and `sql.example.com` are two separate Docker
-DNS entries on the same internal bridge network. The mock advertises
-`sql.example.com:11433` in its SVR_RESP payload; the resolver then
-opens a TCP socket to that hostname (not back to `browser.example.com`).
-
-This matches real-world Browser semantics — in failover-cluster setups
-Browser can run on a separate host from the engine and advertise the
-engine's hostname. Using a single alias would not exercise that path
-and would mask cluster-related bugs.
+`sql.example.com` answers for both: the mock Browser shares the SQL Server
+container's network. Its reply names another host, `advertised.invalid`,
+which does not exist. The resolver takes the port and keeps the host it was
+asked for: the reply is one unauthenticated datagram, so the name in it must
+not decide where a client connects (spec 103 D10). SqlClient and the ODBC
+driver take the port alone too.
 
 ## Why port 11433 (not 1433)
 
@@ -110,4 +107,4 @@ SQL-level ATTACH tests reading from `dbo.Probe`.
 
 - **`compose up` hangs on mock-browser**: check `docker compose logs mock-browser`. If it shows nothing, the bind on 1434/udp may have failed (port conflict — though that would be unusual since 1434 is exposed only inside the compose network).
 - **SQL Server healthcheck fails after `start_period`**: `docker compose logs sql` — first-boot Developer edition takes ~30s to initialise on slow hosts. Increase `start_period` if needed.
-- **resolver says `DNS lookup failed for 'browser.example.com'`**: networking issue — usually fixed by `docker compose down -v && docker compose up -d --build --wait` to rebuild the bridge network.
+- **resolver says `DNS lookup failed for 'sql.example.com'`**: networking issue — usually fixed by `docker compose down -v && docker compose up -d --build --wait` to rebuild the bridge network.
