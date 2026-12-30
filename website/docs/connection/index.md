@@ -414,8 +414,10 @@ included). The error is `certificate rejected`, or, for a root that only the pla
 unknown issuer (`unable to get local issuer certificate`): on Windows the `Disallowed` store and certificates disabled for server
 authentication or for what they issue after a date, on macOS "Never Trust" for SSL. A self-signed
 certificate that macOS trusts for one host name is trusted for that host only. Not read: Microsoft's
-automatic list of disallowed certificates, what Apple blocks inside macOS, and macOS settings for one
-application. With `TrustServerCertificate=true` or `ServerCertificate` none of this is checked.
+automatic list of disallowed certificates, what Apple blocks inside macOS, macOS settings for one
+application, and a Windows store that does not open. A rule is about one certificate: the same authority with a
+reissued certificate needs its own. On macOS "Never Trust" wins over any other setting of the same certificate.
+With `TrustServerCertificate=true` or `ServerCertificate` none of this is checked.
 
 The platform's store is read once per process, so restart the process after a change to it. The Azure AD
 token request on macOS does not check this distrust yet; on Windows the system itself checks its certificates.

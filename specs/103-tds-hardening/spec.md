@@ -267,7 +267,8 @@ reported, not hidden.
     (`tls_platform_trust`, a certificate verify callback): the root, the intermediates and the server's own certificate.
   - **Windows** refuses a certificate in `Disallowed`; one whose `CERT_ENHKEY_USAGE_PROP_ID` lacks server
     authentication; one disabled (`CERT_DISALLOWED_FILETIME_PROP_ID`, `CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID`), unless
-    for other usages alone, as Microsoft disables some roots for code signing; and what a root issued after
+    for other usages alone, as Microsoft disables some roots for code signing, and from its date on, also one that comes
+    while the process runs; and what a root issued after
     `CERT_NOT_BEFORE_FILETIME_PROP_ID`. A property that cannot be read counts against the certificate.
     A self-signed certificate that is only in `CA` is no root, as for Windows; `mssql_windows_roots_only = false`
     brings it back (owner, 2026-12-30).

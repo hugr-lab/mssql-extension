@@ -4,7 +4,7 @@
 // No server, no DuckDB, and nothing of this machine's trust settings is changed: the reading functions are given
 // stores and settings made in memory, and each verdict is that of a TLS handshake in memory. Only with
 // MSSQL_TEST_TRUST_STORE=1, set by ci.yml's Windows job, test CAs are put into the user's own CA and Disallowed stores,
-// and taken out after.
+// and taken out after; a run that crashes between leaves them there ("mssql-extension test CA, ...").
 
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
@@ -270,6 +270,17 @@ static void TestRules() {
 		CheckVerdict("issued until " + std::to_string(minutes) + " minutes", Verify(trust, peer),
 					 minutes > 0 ? "ok" : REJECTED);
 	}
+	// Denied from a date on, which comes while the process runs: the rule is the same, and still not dropped.
+	for (const int minutes : {-1, 60}) {
+		PlatformTrust trust;
+		Trust(trust, ca);
+		auto &rule = trust.rules[Key(ca)];
+		rule.denied_from_set = true;
+		rule.denied_from = std::time(nullptr) + minutes * 60;
+		DropDenied(trust);
+		CheckVerdict("denied from " + std::to_string(minutes) + " minutes", Verify(trust, peer),
+					 minutes > 0 ? "ok" : REJECTED);
+	}
 	// An anchor for some hosts, and one denied for some.
 	{
 		PlatformTrust trust;
@@ -419,6 +430,22 @@ static void TestJudging() {
 	CheckRoot("disabled", {{DISABLED_SINCE, Date(-1)}}, REJECTED);
 	CheckRoot("disabled with no date", {{DISABLED_SINCE, std::vector<BYTE>(sizeof(FILETIME))}}, REJECTED);
 	CheckRoot("to be disabled", {{DISABLED_SINCE, Date(1)}}, "ok");
+	// The date is kept, from each store, the earlier of the two.
+	{
+		Identity ca("a test CA", true);
+		PlatformTrust trust;
+		for (const int hours : {2, 1, 3}) {
+			HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
+			PCCERT_CONTEXT cert = AddTo(store, ca);
+			SetProperty(cert, DISABLED_SINCE, Date(hours));
+			CertFreeCertificateContext(cert);
+			ReadRootStore(store, trust);
+			CertCloseStore(store, 0);
+		}
+		const TrustRule &rule = trust.rules[Key(ca)];
+		const time_t left = rule.denied_from - std::time(nullptr);
+		Check(!rule.denied && rule.denied_from_set && left > 3500 && left <= 3600, "to be disabled: the date is kept");
+	}
 	CheckRoot("disabled for servers", {{DISABLED_USAGES, Usages({SERVER})}}, REJECTED);
 	CheckRoot("disabled for servers since", {{DISABLED_SINCE, Date(-1)}, {DISABLED_USAGES, Usages({SERVER})}},
 			  REJECTED);
