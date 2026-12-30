@@ -36,12 +36,14 @@ void LoadTransaction::Begin(std::shared_ptr<tds::TdsConnection> connection, bool
 		throw IOException("could not begin the load's transaction: %s", connection->GetLastError());
 	}
 	std::vector<uint8_t> response;
-	if (!socket->ReceiveMessage(response, 5000)) {
+	if (!socket->ReceiveMessage(response, 5000, tds::TDS_CONTROL_MESSAGE_MAX)) {
 		// Sent, not answered: the transaction may be open on the server. The
 		// connection is mid-response, so nothing can be sent to undo it; closing
 		// is what ends it.
+		// Closing changes the socket's error: the cause is read first.
+		const string cause = socket->GetLastError();
 		connection->Close();
-		throw IOException("could not begin the load's transaction: %s", socket->GetLastError());
+		throw IOException("could not begin the load's transaction: %s", cause);
 	}
 	uint8_t descriptor[8];
 	if (!tds::FindBeginTxnDescriptor(response.data(), response.size(), descriptor)) {

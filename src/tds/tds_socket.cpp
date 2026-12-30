@@ -1132,14 +1132,19 @@ bool TdsSocket::BufferedPacket(const uint8_t *&head, size_t &packet_length, bool
 	}
 	head = receive_buffer_.data() + receive_pos_;
 	const uint16_t expected_length = TdsPacket::GetPacketLength(head);
-	if (expected_length < TDS_HEADER_SIZE) {
+	// One compare for both bounds: a length below the header's wraps past the largest.
+	if (static_cast<uint16_t>(expected_length - TDS_HEADER_SIZE) > TDS_MAX_PACKET_SIZE - TDS_HEADER_SIZE) {
 		// A frame cannot be shorter than its own header. Rejected HERE
 		// rather than by the caller: `buffered >= expected_length` is
 		// trivially true for such a length, so returning it would advance
 		// the cursor by 0-7 bytes and park the socket on the same bytes
 		// forever, reporting a timeout instead of a malformed stream.
-		last_error_ =
-			"Invalid TDS packet length: " + std::to_string(expected_length) + " is shorter than the 8-byte header";
+		// Nor longer than the protocol's largest: TdsPacket::Parse throws for
+		// one, out of whatever is reading, a destructor's drain included.
+		last_error_ = "Invalid TDS packet length: " + std::to_string(expected_length) +
+					  (expected_length < TDS_HEADER_SIZE
+						   ? " is shorter than the 8-byte header"
+						   : " is longer than the largest packet, " + std::to_string(TDS_MAX_PACKET_SIZE) + " bytes");
 		// The stream cannot be resynchronised: the connection is done. Left
 		// "connected", a caller reading in slices came straight back to
 		// these same bytes, forever (issue #456).
@@ -1206,8 +1211,7 @@ bool TdsSocket::ReceivePacket(TdsPacket &packet, int timeout_ms) {
 	if (head == nullptr) {
 		return false;  // Timeout or error
 	}
-	// Parse validates the length and throws on a malformed header, which is the
-	// behaviour the pre-login callers rely on.
+	// Parse's own length check, which throws, cannot fail here: BufferedPacket has refused such a length.
 	return TdsPacket::Parse(head, packet_length, packet) > 0;
 }
 
@@ -1221,10 +1225,6 @@ bool TdsSocket::ReceivePayloadView(const uint8_t *&payload, size_t &payload_leng
 	size_t packet_length = 0;
 	const uint8_t *head = NextPacket(packet_length, timeout_ms);
 	if (head == nullptr) {
-		return false;
-	}
-	if (packet_length < TDS_HEADER_SIZE || packet_length > TDS_MAX_PACKET_SIZE) {
-		last_error_ = "Invalid TDS packet length";
 		return false;
 	}
 	payload = head + TDS_HEADER_SIZE;
@@ -1254,7 +1254,7 @@ bool TdsSocket::FillReceiveBuffer(int timeout_ms) {
 	return true;
 }
 
-bool TdsSocket::ReceiveMessage(std::vector<uint8_t> &message, int timeout_ms) {
+bool TdsSocket::ReceiveMessage(std::vector<uint8_t> &message, int timeout_ms, size_t max_bytes) {
 	message.clear();
 
 	while (true) {
@@ -1265,6 +1265,12 @@ bool TdsSocket::ReceiveMessage(std::vector<uint8_t> &message, int timeout_ms) {
 
 		// Append payload
 		const auto &payload = packet.GetPayload();
+		if (payload.size() > max_bytes - message.size()) {
+			last_error_ = "The server's answer is longer than " + std::to_string(max_bytes) + " bytes";
+			// What is left of it cannot be told from the next answer.
+			connected_ = false;
+			return false;
+		}
 		message.insert(message.end(), payload.begin(), payload.end());
 
 		// Check for end of message

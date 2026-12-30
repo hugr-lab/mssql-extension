@@ -1,4 +1,5 @@
 #include "tds/tds_connection.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -366,7 +367,7 @@ static std::string DescribePreloginRequest(const PreloginRequest &request) {
 // The server's PRELOGIN response into `response`. A server with Force Strict Encryption on closes a TDS 7.x
 // client here (measured, E2), so a close under a 7.x mode says so.
 bool TdsConnection::ReceivePreloginResponse(std::vector<uint8_t> &response) {
-	if (socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000)) {
+	if (socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000, TDS_CONTROL_MESSAGE_MAX)) {
 		return true;
 	}
 	last_error_ = "Failed to receive PRELOGIN response: " + socket_->GetLastError();
@@ -674,7 +675,7 @@ LoginAttemptOutcome TdsConnection::DoLogin7WithFedAuth(const std::string &databa
 
 	// Step 2: Receive response (should contain FEDAUTHINFO token)
 	std::vector<uint8_t> response;
-	if (!socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000)) {
+	if (!socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000, TDS_CONTROL_MESSAGE_MAX)) {
 		last_error_ = "Failed to receive LOGIN7 response: " + socket_->GetLastError();
 		MSSQL_CONN_DEBUG_LOG(1, "DoLogin7WithFedAuth: ReceiveMessage failed: %s", last_error_.c_str());
 		return LoginAttemptOutcome::Failure;
@@ -751,7 +752,7 @@ LoginAttemptOutcome TdsConnection::DoLogin7WithFedAuth(const std::string &databa
 
 		// Step 4: Receive final response (LOGINACK or ROUTING)
 		response.clear();
-		if (!socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000)) {
+		if (!socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000, TDS_CONTROL_MESSAGE_MAX)) {
 			last_error_ = "Failed to receive LOGINACK after FEDAUTH_TOKEN: " + socket_->GetLastError();
 			MSSQL_CONN_DEBUG_LOG(1, "DoLogin7WithFedAuth: ReceiveMessage after token failed: %s", last_error_.c_str());
 			return LoginAttemptOutcome::Failure;
@@ -943,7 +944,7 @@ bool TdsConnection::AuthenticateIntegrated(const std::string &database, Authenti
 		constexpr int MAX_SSPI_ROUNDS = 8;	// SPNEGO with cross-realm trust typically 2-3 rounds
 		for (int round = 0; round < MAX_SSPI_ROUNDS; round++) {
 			std::vector<uint8_t> response;
-			if (!socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000)) {
+			if (!socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000, TDS_CONTROL_MESSAGE_MAX)) {
 				last_error_ = "Failed to receive LOGIN7 response (integrated): " + socket_->GetLastError();
 				return LoginAttemptOutcome::Failure;
 			}
@@ -1081,7 +1082,7 @@ LoginAttemptOutcome TdsConnection::DoLogin7(const std::string &username, const s
 	}
 
 	std::vector<uint8_t> response;
-	if (!socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000)) {
+	if (!socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000, TDS_CONTROL_MESSAGE_MAX)) {
 		last_error_ = "Failed to receive LOGIN7 response: " + socket_->GetLastError();
 		return LoginAttemptOutcome::Failure;
 	}
@@ -1183,7 +1184,7 @@ bool TdsConnection::Ping(int timeout_ms) {
 	bool success = false;
 	if (socket_->SendPacket(ping)) {
 		std::vector<uint8_t> response;
-		if (socket_->ReceiveMessage(response, timeout_ms)) {
+		if (socket_->ReceiveMessage(response, timeout_ms, TDS_CONTROL_MESSAGE_MAX)) {
 			success = TdsProtocol::IsSuccessResponse(response);
 		}
 	}
@@ -1268,7 +1269,11 @@ bool TdsConnection::WaitForAttentionAck(int timeout_ms) {
 		return false;
 	}
 
-	std::vector<uint8_t> response;
+	// What the cancelled statement still had to send comes first, and can be large: it is read a packet at a time and
+	// not kept. The acknowledgement is a message's last token, so its last bytes are enough, whatever packets they came
+	// in.
+	uint8_t tail[TdsProtocol::DONE_TOKEN_SIZE];
+	size_t tail_size = 0;
 	auto start = std::chrono::steady_clock::now();
 
 	while (true) {
@@ -1283,18 +1288,28 @@ bool TdsConnection::WaitForAttentionAck(int timeout_ms) {
 		}
 
 		int remaining = timeout_ms - static_cast<int>(elapsed);
-		if (socket_->ReceiveMessage(response, remaining)) {
-			if (TdsProtocol::ParseDoneForAttentionAck(response)) {
-				state_.store(ConnectionState::Idle);
-				UpdateLastUsed();
-				return true;
-			}
-			response.clear();
-		} else {
+		TdsPacket packet;
+		if (!socket_->ReceivePacket(packet, remaining)) {
 			// Error receiving
+			last_error_ = "No ATTENTION acknowledgment: " + socket_->GetLastError();
 			state_.store(ConnectionState::Disconnected);
 			return false;
 		}
+		const auto &payload = packet.GetPayload();
+		const size_t taken = std::min(payload.size(), sizeof(tail));
+		const size_t kept = std::min(tail_size, sizeof(tail) - taken);
+		std::memmove(tail, tail + tail_size - kept, kept);
+		std::copy(payload.end() - static_cast<std::ptrdiff_t>(taken), payload.end(), tail + kept);
+		tail_size = kept + taken;
+		if (!packet.IsEndOfMessage()) {
+			continue;
+		}
+		if (TdsProtocol::EndsInAttentionAck(tail, tail_size)) {
+			state_.store(ConnectionState::Idle);
+			UpdateLastUsed();
+			return true;
+		}
+		tail_size = 0;
 	}
 }
 

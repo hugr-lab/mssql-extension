@@ -26,8 +26,11 @@
 #include <vector>
 
 #include "duckdb.hpp"
+#include "mssql_functions.hpp"
+#include "mssql_memory_hook.hpp"
 #include "query/mssql_result_stream.hpp"
 #include "tds/tds_connection.hpp"
+#include "tds/tds_connection_pool.hpp"
 #include "tds/tds_request.hpp"
 
 using namespace duckdb;
@@ -360,7 +363,146 @@ void TestTargetVectorTypes() {
 
 }  // namespace
 
+// Spec 103 D6. The socket's receive buffer comes from this hook, which refuses from `refusing` on: a read that has to
+// grow it throws, wherever it runs.
+struct RefusingMemory : public mssql::MemoryHook {
+	bool refusing = false;
+	int refused = 0;
+	void *Allocate(size_t bytes) override {
+		if (refusing) {
+			refused++;
+			throw std::bad_alloc();
+		}
+		return ::operator new(bytes);
+	}
+	void Free(void *memory, size_t) noexcept override {
+		::operator delete(memory);
+	}
+};
+
+// A pool of one connection whose reads throw once `memory->refusing` is set.
+struct RefusingPool {
+	Listener listener;
+	std::shared_ptr<RefusingMemory> memory = std::make_shared<RefusingMemory>();
+	std::thread server;
+	shared_ptr<tds::ConnectionPool> pool;
+
+	explicit RefusingPool(std::vector<uint8_t> response) {
+		// The response's packet, and the first half of one that follows it: the next read has to make room.
+		std::vector<uint8_t> wire = Packet(response, false);
+		std::vector<uint8_t> next = Packet(std::vector<uint8_t>(8000, 0), true);
+		wire.insert(wire.end(), next.begin(), next.begin() + 4000);
+		const int fd = listener.fd;
+		server = std::thread([fd, wire]() {
+			const int peer = accept(fd, nullptr, nullptr);
+			std::vector<uint8_t> packet;
+			if (peer >= 0 && ReadPacket(peer, packet)) {
+				SendAll(peer, wire);
+				while (ReadPacket(peer, packet)) {
+				}
+			}
+			close(peer);
+		});
+		tds::PoolConfiguration config;
+		config.connection_limit = 1;
+		const uint16_t port = listener.port;
+		auto hook = memory;
+		pool = make_shared_ptr<tds::ConnectionPool>("drain", config, [port, hook]() {
+			auto connection = std::make_shared<tds::TdsConnection>();
+			connection->SetMemory(hook);
+			if (!connection->Connect("127.0.0.1", port, 5) ||
+				!connection->TransitionState(tds::ConnectionState::Authenticating, tds::ConnectionState::Idle)) {
+				std::exit(2);
+			}
+			return connection;
+		});
+	}
+	// The connection threw, was not pooled, and its slot is free again.
+	void CheckDropped(const std::shared_ptr<tds::TdsConnection> &connection) {
+		CHECK(memory->refused > 0);
+		CHECK(connection->GetState() == tds::ConnectionState::Disconnected);
+		const auto stats = pool->GetStats();
+		CHECK(stats.active_connections == 0);
+		CHECK(stats.idle_connections == 0);
+		CHECK(stats.total_connections == 0);
+	}
+	~RefusingPool() {
+		pool.reset();
+		server.join();
+	}
+};
+
+void TestDestructorWhoseCancelThrows() {
+	Bytes w;
+	WriteColumns(w);
+	RefusingPool pool(w.b);
+	auto connection = pool.pool->Acquire();
+	{
+		MSSQLResultStream stream(connection, tds::Request("select v from t"), "ctx", true, tds::GeometryAs::Geometry,
+								 pool.pool);
+		CHECK(stream.Initialize());
+		pool.memory->refusing = true;
+		// Streaming: the destructor cancels, and the drain's first read throws.
+	}
+	pool.CheckDropped(connection);
+}
+
+void TestDestructorWhoseCloseThrows() {
+	Bytes w;
+	WriteColumns(w);
+	// A fatal ERROR: the stream is no longer Streaming, the connection still Executing.
+	w.U8(0xAA);
+	w.U16(4 + 1 + 1 + 2 + 2 + 1 + 1 + 4);
+	w.U32(823);
+	w.U8(1);
+	w.U8(24);
+	w.U16(1);
+	w.U16('x');
+	w.U8(0);
+	w.U8(0);
+	w.U32(1);
+	RefusingPool pool(w.b);
+	auto connection = pool.pool->Acquire();
+	std::string thrown;
+	{
+		MSSQLResultStream stream(connection, tds::Request("select v from t"), "ctx", true, tds::GeometryAs::Geometry,
+								 pool.pool);
+		CHECK(stream.Initialize());
+		DataChunk chunk;
+		chunk.Initialize(Allocator::DefaultAllocator(), stream.GetColumnTypes());
+		try {
+			stream.FillChunk(chunk);
+		} catch (const std::exception &e) {
+			thrown = e.what();
+		}
+		CHECK(connection->GetState() == tds::ConnectionState::Executing);
+		pool.memory->refusing = true;
+	}
+	CHECK(thrown.find("fatal error") != std::string::npos);
+	pool.CheckDropped(connection);
+}
+
+void TestPreparedSessionWhoseCloseThrows() {
+	Bytes w;
+	WriteColumns(w);
+	RefusingPool pool(w.b);
+	auto connection = pool.pool->Acquire();
+	{
+		MSSQLPreparedSession session;
+		session.connection = connection;
+		session.pool_handle = pool.pool;
+		CHECK(connection->ExecuteBatch("select 1"));
+		tds::TdsPacket packet;
+		CHECK(connection->GetSocket()->ReceivePacket(packet, 5000));
+		pool.memory->refusing = true;
+	}
+	pool.CheckDropped(connection);
+}
+
 int main() {
+	TestDestructorWhoseCancelThrows();
+	TestDestructorWhoseCloseThrows();
+	TestPreparedSessionWhoseCloseThrows();
 	TestTargetVectorTypes();
 	TestWellFormedVariantReads();
 	TestMalformedVariantLengthThenDestroy();

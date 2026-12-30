@@ -18,6 +18,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <csignal>
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -171,7 +172,73 @@ static void TestUnacknowledged() {
 	}
 }
 
+//! Spec 103 D5: an answer without an end is not held past 64 MB.
+static void TestAnswerPastItsCap() {
+	const int listener = socket(AF_INET, SOCK_STREAM, 0);
+	sockaddr_in addr = {};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t addr_size = sizeof(addr);
+	duckdb::tds::TdsConnection conn;
+	int peer = -1;
+	if (listener >= 0 && bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0 &&
+		listen(listener, 1) == 0 && getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &addr_size) == 0 &&
+		conn.Connect("127.0.0.1", ntohs(addr.sin_port), 5) &&
+		conn.TransitionState(duckdb::tds::ConnectionState::Authenticating, duckdb::tds::ConnectionState::Executing)) {
+		peer = accept(listener, nullptr, nullptr);
+	}
+	close(listener);
+	if (peer < 0) {
+		Check("an answer past its cap: no loopback connection", false);
+		return;
+	}
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	setsockopt(peer, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+	std::thread server([peer] {
+		std::vector<uint8_t> packet(32000);	 // no end of message
+		packet[0] = 0x04;
+		packet[2] = static_cast<uint8_t>(packet.size() >> 8);
+		packet[3] = static_cast<uint8_t>(packet.size());
+		for (size_t sent = 0; sent <= (size_t(65) << 20); sent += packet.size()) {
+			size_t at = 0;
+			while (at < packet.size()) {
+				const ssize_t n = send(peer, packet.data() + at, packet.size() - at, 0);
+				if (n <= 0) {
+					return;
+				}
+				at += static_cast<size_t>(n);
+			}
+		}
+		shutdown(peer, SHUT_WR);
+	});
+	std::string error = "nothing";
+	{
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		duckdb::mssql::BCPCopyTarget target;
+		BCPWriter writer(conn, target, {}, {}, duckdb::BufferManager::GetBufferManager(*con.context), 1 << 20,
+						 *con.context, 30);
+		try {
+			writer.Finalize();
+		} catch (const std::exception &ex) {
+			error = duckdb::ErrorData(ex).RawMessage();
+		}
+	}
+	server.join();
+	close(peer);
+	Check("an answer past its cap: " + error,
+		  error ==
+			  "MSSQL: BCP failed: the server's answer to the batch is longer than 64 MB; whether its rows were "
+			  "loaded is not known");
+	Check("an answer past its cap: the connection is not reusable",
+		  conn.GetState() == duckdb::tds::ConnectionState::Disconnected);
+}
+
 int main() {
+	signal(SIGPIPE, SIG_IGN);  // a peer that sends to a closed connection: an error, not the end of the test
+	TestAnswerPastItsCap();
 	constexpr uint16_t COUNT = 0x10, FAILED = 0x02, ATTN = 0x20;
 	{
 		std::vector<uint8_t> r;

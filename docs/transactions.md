@@ -234,7 +234,7 @@ MSSQLTransactionManager::CommitTransaction()
   ├─ Check: HasPinnedConnection() && IsSqlServerTransactionActive()
   │
   ├─ YES:
-  │   ├─ ExecuteAndDrain("COMMIT TRANSACTION")
+  │   ├─ MSSQLSimpleQuery::Execute("COMMIT TRANSACTION")
   │   ├─ On failure: return ErrorData (user must rollback)
   │   ├─ On success:
   │   │   ├─ Clear SQL Server transaction state
@@ -258,7 +258,7 @@ MSSQLTransactionManager::RollbackTransaction()
   ├─ Check: HasPinnedConnection() && IsSqlServerTransactionActive()
   │
   ├─ YES:
-  │   ├─ ExecuteAndDrain("ROLLBACK TRANSACTION")
+  │   ├─ MSSQLSimpleQuery::Execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
   │   ├─ Log errors as WARNING but continue cleanup
   │   ├─ Clear SQL Server transaction state
   │   ├─ conn->ClearTransactionDescriptor()
@@ -274,21 +274,9 @@ MSSQLTransactionManager::RollbackTransaction()
 
 **Key difference from COMMIT**: Rollback errors are logged but do not prevent cleanup. This ensures the connection always returns to the pool.
 
-### ExecuteAndDrain Helper
+### Reading the answer
 
-Used by both COMMIT and ROLLBACK to execute the transaction SQL and consume the complete response:
-
-```cpp
-bool ExecuteAndDrain(TdsConnection &conn, const string &sql, int timeout_ms = 5000) {
-    if (!conn.ExecuteBatch(sql)) return false;
-    auto *socket = conn.GetSocket();
-    if (!socket) return false;
-    vector<uint8_t> response;
-    if (!socket->ReceiveMessage(response, timeout_ms)) return false;
-    conn.TransitionState(ConnectionState::Executing, ConnectionState::Idle);
-    return true;
-}
-```
+COMMIT and ROLLBACK run through `MSSQLSimpleQuery::Execute`, which reads the whole answer and leaves the connection Idle. `BEGIN TRANSACTION` is read by `TdsSocket::ReceiveMessage`, whole and limited to 1 MiB (`TDS_CONTROL_MESSAGE_MAX`): the transaction descriptor is taken from it.
 
 ## SQL Server Isolation Behavior
 

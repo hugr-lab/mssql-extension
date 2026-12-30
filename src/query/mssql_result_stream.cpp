@@ -97,15 +97,37 @@ MSSQLResultStream::MSSQLResultStream(std::shared_ptr<tds::TdsConnection> connect
 }
 
 MSSQLResultStream::~MSSQLResultStream() {
-	// D4 (spec 054): close summary. fprintf only — must stay safe on a worker
-	// thread (see the connection-release comment below).
-	if (counters_enabled_) {
-		PrintDebugCounters();
-	}
+	// Spec 103 D6: nothing may leave a destructor. What the server sends decides what the cancel below reads, and a
+	// connection it threw at is closed, not reused.
+	try {
+		// D4 (spec 054): close summary. fprintf only — must stay safe on a worker
+		// thread (see the connection-release comment below).
+		if (counters_enabled_) {
+			PrintDebugCounters();
+		}
 
-	// If we're still in streaming state, try to cancel
-	if (state_ == MSSQLResultStreamState::Streaming) {
-		Cancel();
+		// If we're still in streaming state, try to cancel
+		if (state_ == MSSQLResultStreamState::Streaming) {
+			Cancel();
+		}
+
+		if (connection_ && batch_sent_ && connection_->GetState() != tds::ConnectionState::Idle) {
+			// Connection is in unexpected state - close it to prevent pool corruption.
+			// Only when this stream is the one that put it there: an Initialize
+			// refused because the pinned connection was busy must leave the
+			// connection to the stream that is using it (spec 075).
+			connection_->Close();
+		}
+	} catch (...) {
+		// The ATTENTION went out before anything was read, so this Close reads nothing. The pool, below, is still
+		// given the connection: it drops one that is not Idle, and its slot is free again.
+		try {
+			if (connection_ && batch_sent_ && connection_->GetState() != tds::ConnectionState::Idle) {
+				connection_->Close();
+			}
+		} catch (...) {
+			// ~TdsSocket closes what is left.
+		}
 	}
 
 	// Return connection to the pool.
@@ -120,16 +142,6 @@ MSSQLResultStream::~MSSQLResultStream() {
 	// degrades to dropping the connection — never a dangling dereference
 	// (PR #179 review).
 	if (connection_) {
-		auto conn_state = connection_->GetState();
-		if (batch_sent_ && conn_state != tds::ConnectionState::Idle &&
-			conn_state != tds::ConnectionState::Disconnected) {
-			// Connection is in unexpected state - close it to prevent pool corruption.
-			// Only when this stream is the one that put it there: an Initialize
-			// refused because the pinned connection was busy must leave the
-			// connection to the stream that is using it (spec 075).
-			connection_->Close();
-		}
-
 		if (transaction_pinned_) {
 			// The MSSQLTransaction owns the pin; just drop our reference.
 			connection_.reset();

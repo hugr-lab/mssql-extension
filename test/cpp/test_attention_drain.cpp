@@ -1,0 +1,381 @@
+// test/cpp/test_attention_drain.cpp
+// Spec 103 D5: TdsConnection::WaitForAttentionAck, what a cancelled statement still had to send being read and not
+// kept. Against a loopback peer, with no SQL Server.
+//
+// What is checked: the acknowledgement is found wherever the packets cut it; the connection is Idle after it, through
+// the simple query's cancel too, and TdsConnection::Close does not wait on; bytes that only look like it are not
+// taken for it; a remainder of 10 MB is never held; a frame of an impossible length ends the wait and the connection.
+
+#ifdef _WIN32
+#include <cstdio>
+int main() {
+	std::printf("test_attention_drain: not built on Windows (CI runs the standalone list on POSIX)\n");
+	return 0;
+}
+#else
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <new>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "copy/load_transaction.hpp"
+#include "duckdb.hpp"
+#include "query/mssql_simple_query.hpp"
+#include "tds/tds_connection.hpp"
+#include "tds/tds_protocol.hpp"
+#include "tds/tds_socket.hpp"
+
+// The largest single allocation of a thread that asks to be watched: a vector that held the remainder would have to
+// make one as large.
+static thread_local bool watched = false;
+static thread_local size_t largest_allocation = 0;
+
+static void *Allocate(size_t size) {
+	if (watched) {
+		largest_allocation = std::max(largest_allocation, size);
+	}
+	void *memory = std::malloc(size ? size : 1);
+	if (!memory) {
+		throw std::bad_alloc();
+	}
+	return memory;
+}
+void *operator new(size_t size) {
+	return Allocate(size);
+}
+void *operator new[](size_t size) {
+	return Allocate(size);
+}
+void operator delete(void *memory) noexcept {
+	std::free(memory);
+}
+void operator delete[](void *memory) noexcept {
+	std::free(memory);
+}
+void operator delete(void *memory, size_t) noexcept {
+	std::free(memory);
+}
+void operator delete[](void *memory, size_t) noexcept {
+	std::free(memory);
+}
+
+namespace {
+
+using duckdb::MSSQLSimpleQuery;
+using duckdb::tds::ConnectionState;
+using duckdb::tds::TdsConnection;
+using duckdb::tds::TdsProtocol;
+using Bytes = std::vector<uint8_t>;
+
+int failures = 0;
+
+void Check(bool ok, const std::string &what) {
+	std::cout << (ok ? "  ok   " : "  FAIL ") << what << std::endl;
+	if (!ok) {
+		failures++;
+	}
+}
+
+constexpr uint16_t DONE_FINAL = 0x0000, DONE_COUNT = 0x0010, DONE_ATTN = 0x0020;
+
+Bytes Done(uint16_t status, uint8_t token = 0xFD) {
+	return {token, static_cast<uint8_t>(status), static_cast<uint8_t>(status >> 8), 0xC1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+}
+
+Bytes Packet(const Bytes &payload, bool end_of_message) {
+	const size_t size = 8 + payload.size();
+	Bytes p = {0x04,
+			   static_cast<uint8_t>(end_of_message ? 1 : 0),
+			   static_cast<uint8_t>(size >> 8),
+			   static_cast<uint8_t>(size),
+			   0,
+			   0,
+			   1,
+			   0};
+	p.insert(p.end(), payload.begin(), payload.end());
+	return p;
+}
+
+void Add(Bytes &to, const Bytes &bytes) {
+	to.insert(to.end(), bytes.begin(), bytes.end());
+}
+
+//! `payload` as one message, cut into packets of the given payload sizes; the last size repeats.
+Bytes Message(const Bytes &payload, const std::vector<size_t> &sizes) {
+	Bytes out;
+	size_t at = 0, i = 0;
+	while (at < payload.size()) {
+		const size_t size = std::min(sizes[std::min(i++, sizes.size() - 1)], payload.size() - at);
+		const Bytes part(payload.begin() + static_cast<std::ptrdiff_t>(at),
+						 payload.begin() + static_cast<std::ptrdiff_t>(at + size));
+		at += size;
+		Add(out, Packet(part, at == payload.size()));
+	}
+	return out;
+}
+
+bool SendAll(int fd, const Bytes &bytes) {
+	size_t at = 0;
+	while (at < bytes.size()) {
+		const ssize_t n = send(fd, bytes.data() + at, bytes.size() - at, 0);
+		if (n <= 0) {
+			return false;
+		}
+		at += static_cast<size_t>(n);
+	}
+	return true;
+}
+
+//! Reads whole packets until one of `type` has come.
+bool AwaitPacket(int fd, uint8_t type) {
+	while (true) {
+		Bytes head(8);
+		if (recv(fd, head.data(), 8, MSG_WAITALL) != 8) {
+			return false;
+		}
+		Bytes rest((static_cast<size_t>(head[2]) << 8 | head[3]) - 8);
+		if (!rest.empty() && recv(fd, rest.data(), rest.size(), MSG_WAITALL) != static_cast<ssize_t>(rest.size())) {
+			return false;
+		}
+		if (head[0] == type && (head[1] & 1)) {
+			return true;
+		}
+	}
+}
+
+//! A connection to a peer that sends `at_request` when a SQL batch has come, and `at_attention` when an ATTENTION has.
+struct Peer {
+	std::shared_ptr<TdsConnection> connection = std::make_shared<TdsConnection>();
+	std::thread server;
+	int fd = -1;
+
+	Peer(Bytes at_request, Bytes at_attention) {
+		const int listener = socket(AF_INET, SOCK_STREAM, 0);
+		sockaddr_in addr = {};
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		socklen_t size = sizeof(addr);
+		if (listener < 0 || bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+			listen(listener, 1) != 0 || getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &size) != 0 ||
+			!connection->Connect("127.0.0.1", ntohs(addr.sin_port), 5) ||
+			!connection->TransitionState(ConnectionState::Authenticating, ConnectionState::Idle) ||
+			(fd = accept(listener, nullptr, nullptr)) < 0) {
+			std::cerr << "no loopback connection" << std::endl;
+			std::exit(2);
+		}
+		close(listener);
+#ifdef SO_NOSIGPIPE
+		int one = 1;
+		setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+		const int peer = fd;
+		server = std::thread([peer, at_request, at_attention] {
+			if (!at_request.empty() && (!AwaitPacket(peer, 0x01) || !SendAll(peer, at_request))) {
+				return;
+			}
+			if (AwaitPacket(peer, 0x06)) {
+				SendAll(peer, at_attention);
+			}
+		});
+	}
+	~Peer() {
+		connection.reset();	 // the peer's read ends, and with it the thread
+		shutdown(fd, SHUT_RDWR);
+		server.join();
+		close(fd);
+	}
+};
+
+//! Whether the wait finds the acknowledgement in `answer`; `state` is the connection's afterwards.
+bool Drained(const Bytes &answer, ConnectionState &state, int timeout_ms = 5000) {
+	Peer peer({}, answer);
+	peer.connection->TransitionState(ConnectionState::Idle, ConnectionState::Executing);
+	const bool sent = peer.connection->SendAttention();
+	const bool acknowledged = sent && peer.connection->WaitForAttentionAck(timeout_ms);
+	state = peer.connection->GetState();
+	return acknowledged;
+}
+
+void CheckDrained(const std::string &what, const Bytes &answer) {
+	ConnectionState state;
+	const bool acknowledged = Drained(answer, state);
+	Check(acknowledged && state == ConnectionState::Idle, what + ": acknowledged, the connection Idle");
+}
+
+//! Nothing that ends in an acknowledgement: the wait runs out, or the connection is lost.
+void CheckNotDrained(const std::string &what, const Bytes &answer) {
+	ConnectionState state;
+	const bool acknowledged = Drained(answer, state, 200);
+	Check(!acknowledged && state == ConnectionState::Disconnected, what + ": no acknowledgement, disconnected");
+}
+
+//! Rows cut short by the ATTENTION, as far as the drain is concerned: bytes, the look of an acknowledgement in them.
+Bytes Remainder(size_t size) {
+	Bytes out;
+	out.reserve(size + 16);
+	while (out.size() < size) {
+		Add(out, Done(DONE_ATTN));
+		out.push_back(0xD1);
+	}
+	out.resize(size);
+	return out;
+}
+
+void TestWhereThePacketsCut() {
+	std::cout << "The acknowledgement, wherever the packets cut it" << std::endl;
+	const Bytes ack = Done(DONE_ATTN);
+	CheckDrained("alone in its message", Message(ack, {13}));
+	CheckDrained("a DONEPROC", Message(Done(DONE_ATTN, 0xFE), {13}));
+	Bytes rows = Remainder(9000);
+	Add(rows, ack);
+	CheckDrained("inside the last packet", Message(rows, {4088}));
+	for (size_t cut = 1; cut < 13; cut++) {
+		CheckDrained("across the last two packets, cut after " + std::to_string(cut) + " bytes",
+					 Message(rows, {9000 + cut, 13 - cut}));
+	}
+	Bytes few = Remainder(40);
+	Add(few, ack);
+	CheckDrained("in packets of 1 byte", Message(few, {1}));
+	CheckDrained("in packets of 3 bytes", Message(few, {3}));
+	Bytes with_empty = Packet(ack, false);
+	Add(with_empty, Packet({}, true));
+	CheckDrained("before an empty last packet", with_empty);
+	Bytes two = Message(Done(DONE_COUNT), {13});
+	Add(two, Message(ack, {13}));
+	CheckDrained("in a message after the statement's own answer", two);
+}
+
+void TestWhatIsNone() {
+	std::cout << "What is no acknowledgement" << std::endl;
+	CheckNotDrained("a DONE without DONE_ATTN", Message(Done(DONE_FINAL), {13}));
+	Bytes behind = Done(DONE_ATTN);
+	behind.push_back(0);
+	CheckNotDrained("a DONE_ATTN that is not the message's end", Message(behind, {4088}));
+	Bytes short_message = Done(DONE_ATTN);
+	short_message.pop_back();
+	CheckNotDrained("a message of 12 bytes", Message(short_message, {12}));
+	const Bytes ack = Done(DONE_ATTN);
+	Bytes split = Packet(Bytes(ack.begin(), ack.begin() + 5), true);
+	Add(split, Packet(Bytes(ack.begin() + 5, ack.end()), true));
+	CheckNotDrained("one cut by the end of a message", split);
+	// The same bytes without a peer: above, a peer that is late would look like one whose answer was refused.
+	const auto ends = [](const Bytes &tail) { return TdsProtocol::EndsInAttentionAck(tail.data(), tail.size()); };
+	const Bytes second(ack.begin() + 5, ack.end());
+	Check(ends(ack) && !ends(Done(DONE_FINAL)) && !ends(Done(DONE_ATTN, 0xD1)) && !ends(behind) &&
+			  !ends(short_message) && !ends(second) && !TdsProtocol::EndsInAttentionAck(nullptr, 0),
+		  "EndsInAttentionAck says so of the bytes alone");
+
+	ConnectionState state;
+	Bytes frame = Packet(Remainder(100), false);
+	Add(frame, {0x04, 0x01, 0x80, 0x00, 0, 0, 1, 0});
+	const auto start = std::chrono::steady_clock::now();
+	const bool acknowledged = Drained(frame, state);
+	Check(!acknowledged && state == ConnectionState::Disconnected &&
+			  std::chrono::steady_clock::now() - start < std::chrono::seconds(3),
+		  "a frame of 32768 bytes ends the wait at once, the connection disconnected");
+}
+
+void TestLargeRemainder() {
+	std::cout << "A remainder of 10 MB" << std::endl;
+	Bytes payload = Remainder(10 << 20);
+	Add(payload, Done(DONE_ATTN));
+	const Bytes answer = Message(payload, {32759});
+	Peer peer({}, answer);
+	peer.connection->TransitionState(ConnectionState::Idle, ConnectionState::Executing);
+	peer.connection->SendAttention();
+	largest_allocation = 0;
+	watched = true;
+	const bool acknowledged = peer.connection->WaitForAttentionAck(5000);
+	watched = false;
+	Check(acknowledged && peer.connection->GetState() == ConnectionState::Idle,
+		  "is read to its end, the connection Idle");
+	Check(largest_allocation > 0 && largest_allocation <= 128 * 1024,
+		  "is not held: the largest allocation was " + std::to_string(largest_allocation) + " bytes");
+}
+
+void TestThroughTheCallers() {
+	std::cout << "Through its callers" << std::endl;
+	Bytes payload = Remainder(10 << 20);
+	Add(payload, Done(DONE_ATTN));
+	const Bytes answer = Message(payload, {32000});
+	{
+		Peer peer({}, answer);
+		peer.connection->TransitionState(ConnectionState::Idle, ConnectionState::Executing);
+		const auto start = std::chrono::steady_clock::now();
+		peer.connection->Close();
+		Check(peer.connection->GetState() == ConnectionState::Disconnected &&
+				  std::chrono::steady_clock::now() - start < std::chrono::seconds(4),
+			  "TdsConnection::Close of an executing connection does not wait for its timeout");
+	}
+	{
+		// One int column "a", a row, and no end of the message: the callback stops the query.
+		const Bytes first = {0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 1, 'a', 0, 0xD1, 42, 0, 0, 0};
+		Peer peer(Packet(first, false), answer);
+		int rows = 0;
+		MSSQLSimpleQuery::ExecuteWithCallback(*peer.connection, "select a from t",
+											  [&](const std::vector<std::string> &) {
+												  rows++;
+												  return false;
+											  });
+		Check(rows == 1 && peer.connection->GetState() == ConnectionState::Idle,
+			  "a simple query its callback stops leaves the connection Idle");
+	}
+	{
+		// No answer to the statement: its timeout cancels it.
+		Peer peer({}, answer);
+		const auto result = MSSQLSimpleQuery::Execute(*peer.connection, "waitfor delay '1:00'", 200);
+		Check(!result.success && peer.connection->GetState() == ConnectionState::Idle,
+			  "a simple query that timed out leaves the connection Idle");
+	}
+}
+
+void TestBeginNamesTheCause() {
+	std::cout << "BEGIN TRANSACTION" << std::endl;
+	const Bytes too_long = {0x04, 0x01, 0x80, 0x00, 0, 0, 1, 0};
+	Bytes endless;
+	for (int i = 0; i < 40; i++) {
+		Add(endless, Packet(Bytes(32000, 0xAB), false));
+	}
+	const std::pair<Bytes, std::string> cases[] = {{too_long, "Invalid TDS packet length: 32768"},
+												   {endless, "longer than 1048576 bytes"}};
+	for (const auto &c : cases) {
+		Peer peer(c.first, {});
+		std::string error = "nothing";
+		try {
+			duckdb::mssql::LoadTransaction transaction;
+			transaction.Begin(peer.connection, false);
+		} catch (const std::exception &e) {
+			error = duckdb::ErrorData(e).RawMessage();
+		}
+		Check(error.find(c.second) != std::string::npos && peer.connection->GetState() == ConnectionState::Disconnected,
+			  "names the cause: " + error);
+	}
+}
+
+}  // namespace
+
+int main() {
+	signal(SIGPIPE, SIG_IGN);  // a peer that sends to a closed connection: an error, not the end of the test
+	TestWhereThePacketsCut();
+	TestWhatIsNone();
+	TestLargeRemainder();
+	TestThroughTheCallers();
+	TestBeginNamesTheCause();
+	std::cout << (failures ? "FAILED: " + std::to_string(failures) : std::string("all passed")) << std::endl;
+	return failures ? 1 : 0;
+}
+#endif
