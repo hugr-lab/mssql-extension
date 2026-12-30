@@ -17,6 +17,7 @@
 #include "duckdb/parser/query_node/delete_query_node.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/query_node/merge_query_node.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/statement/delete_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
@@ -81,12 +82,17 @@ static std::vector<MSSQLColumnInfo> OtherColumns() {
 	return columns;
 }
 
-static bool WriteWith(const SQLWriterOptions &options, const std::string &sql, WrittenQuery &out, std::string &why) {
+//! `alias`, if any: the first result column's, set after the parse.
+static bool WriteWith(const SQLWriterOptions &options, const std::string &sql, WrittenQuery &out, std::string &why,
+					  const std::string &alias = "") {
 	static const auto columns = Columns();
 	static const auto other = OtherColumns();
 	auto parser = Parser::GetBuiltinParser();
 	parser.ParseQuery(sql);
 	auto &node = *parser.statements[0]->Cast<SelectStatement>().node;
+	if (!alias.empty()) {
+		node.Cast<SelectNode>().select_list[0]->SetAlias(Identifier(alias));
+	}
 	SQLWriter writer(options, [](const BaseTableRef &ref, WriterTable &table) {
 		const auto &name = ref.Table().GetIdentifierName();
 		if (name != "t" && name != "u") {
@@ -756,6 +762,17 @@ int main() {
 	ExpectVeto("SELECT id FROM t WHERE amount / id > 0.5 LIMIT 1");	 // a zero divisor would change the rows
 	ExpectVeto("SELECT CASE WHEN id / 2 > 1 THEN id END FROM t LIMIT 1");
 	ExpectVeto("SELECT name / 2 FROM t LIMIT 1");
+	// Spec 103 D8: an alias that is not valid UTF-8 cannot be sent; the statement is DuckDB's. DuckDB's parser takes no
+	// such text, so the alias is set on the parsed statement.
+	{
+		WrittenQuery out;
+		std::string why;
+		if (WriteWith(SQLWriterOptions(), "SELECT id FROM t LIMIT 1", out, why, "caf\xE9") ||
+			why != "MSSQL: identifier is not valid UTF-8: \"caf\\xE9\"") {
+			std::cerr << "FAIL: an alias that is not valid UTF-8: " << out.statement << " " << why << "\n";
+			failures++;
+		}
+	}
 
 	// Widening casts only.
 	ExpectSql("SELECT CAST(id AS BIGINT) AS b FROM t LIMIT 1",

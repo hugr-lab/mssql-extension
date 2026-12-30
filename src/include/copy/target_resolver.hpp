@@ -325,17 +325,20 @@ struct TargetResolver {
 	// Table Management
 	//===----------------------------------------------------------------------===//
 
-	// Create a new table based on source schema
-	// @param conn TDS connection for SQL execution
+	// The CREATE TABLE statement for a source schema. Throws for a column it cannot
+	// declare, so it is written before anything is dropped.
 	// @param target The target table
 	// @param source_types DuckDB types to map to SQL Server
 	// @param source_names Column names
 	// @param varchar_collation Collation for varchar columns with no collation of
 	//        their own; empty emits no COLLATE clause. Resolved by ValidateTarget.
-	static void CreateTable(tds::TdsConnection &conn, const BCPCopyTarget &target,
-							const vector<LogicalType> &source_types, const vector<string> &source_names,
-							const string &varchar_collation, const MSSQLTableOptions &table_options,
-							bool single_byte_text);
+	static string CreateTableSql(const BCPCopyTarget &target, const vector<LogicalType> &source_types,
+								 const vector<string> &source_names, const string &varchar_collation,
+								 const MSSQLTableOptions &table_options, bool single_byte_text);
+
+	// Create the table by a statement of CreateTableSql, then the index its options ask for
+	static void CreateTable(tds::TdsConnection &conn, const BCPCopyTarget &target, const string &create_sql,
+							const MSSQLTableOptions &table_options);
 
 	// Drop a table if it exists
 	// @param conn TDS connection for SQL execution

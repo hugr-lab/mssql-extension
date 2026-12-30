@@ -9,8 +9,8 @@
 //   - IOException (std::runtime_error) on field length > 128 UTF-16 code units
 //   - ASCII regression: variable-data region + ib*/cch* pairs match a frozen
 //     fixture (excludes ClientPID / ClientID / TDS-version environmental fields)
-//   - simdutf wrapper bitwise-equivalent to legacy Utf16LE* on valid input
-//   - simdutf wrapper falls back to legacy on invalid UTF-8 (no throw)
+//   - the simdutf fast path byte-identical to the replacing path on valid input
+//   - invalid UTF-8 takes the replacing path (no throw)
 //
 // Compile manually (no CI hook yet):
 //   c++ -std=c++17 -Isrc/include -Iduckdb/src/include \
@@ -22,9 +22,9 @@
 //       -lsimdutf \
 //       -o build/test/test_login7_encoding
 //
-// MSSQL_BENCH_BUILD exposes the private legacy hand-rolled converter via the
-// tds::encoding::testing::LegacyUtf16LE* re-export so the simdutf-vs-legacy
-// equivalence assertions can compare both implementations. The production
+// MSSQL_BENCH_BUILD exposes the private replacing converter via the
+// tds::encoding::testing::Utf16LE*Replacing re-export so the equivalence
+// assertions can compare both paths. The production
 // extension is built without this flag.
 //
 // Run:
@@ -337,7 +337,7 @@ void TestAsciiRegression() {
 }
 
 //===----------------------------------------------------------------------===//
-// Test 6: simdutf wrapper byte-equivalent to legacy on valid input
+// Test 6: simdutf wrapper byte-equivalent to the replacing path on valid input
 //===----------------------------------------------------------------------===//
 
 const std::vector<std::string> &SimdutfFixtures() {
@@ -377,26 +377,26 @@ const std::vector<std::string> &SimdutfFixtures() {
 }
 
 void TestSimdutfByteEquivalence() {
-	std::cout << "[6] simdutf wrapper byte-equivalent to legacy on " << SimdutfFixtures().size() << " fixtures..."
-			  << std::endl;
+	std::cout << "[6] simdutf wrapper byte-equivalent to the replacing path on " << SimdutfFixtures().size()
+			  << " fixtures..." << std::endl;
 	for (const auto &input : SimdutfFixtures()) {
 		// Encode direction. Post-spec-044 the public `Utf16LE*` symbols are
-		// simdutf-backed; the legacy hand-rolled implementation is reachable
-		// only via the test-only `encoding::testing::LegacyUtf16LE*` re-export
+		// simdutf-backed; the path for ill-formed input is reachable with valid
+		// input only via the `encoding::testing::Utf16LE*Replacing` re-export
 		// (gated by MSSQL_BENCH_BUILD at compile time).
-		const auto legacy = encoding::testing::LegacyUtf16LEEncode(input);
+		const auto legacy = encoding::testing::Utf16LEEncodeReplacing(input);
 		const auto simd = encoding::Utf16LEEncode(input);
 		CHECK_TRUE(legacy == simd, std::string("encode mismatch for input: ") + input);
 
 		// Byte-length helper
-		CHECK_EQ(encoding::testing::LegacyUtf16LEByteLength(input), encoding::Utf16LEByteLength(input),
+		CHECK_EQ(encoding::testing::Utf16LEByteLengthReplacing(input), encoding::Utf16LEByteLength(input),
 				 std::string("byte-length mismatch for input: ") + input);
 
 		// Direct-encode helper writes to caller buffer
 		std::vector<uint8_t> buf_legacy(input.size() * 4, 0);
 		std::vector<uint8_t> buf_simd(input.size() * 4, 0);
 		const size_t n_legacy =
-			encoding::testing::LegacyUtf16LEEncodeDirect(input.data(), input.size(), buf_legacy.data());
+			encoding::testing::Utf16LEEncodeDirectReplacing(input.data(), input.size(), buf_legacy.data());
 		const size_t n_simd = encoding::Utf16LEEncodeDirect(input.data(), input.size(), buf_simd.data());
 		CHECK_EQ(n_legacy, n_simd, std::string("direct-encode size mismatch for input: ") + input);
 		buf_legacy.resize(n_legacy);
@@ -414,11 +414,11 @@ void TestSimdutfByteEquivalence() {
 }
 
 //===----------------------------------------------------------------------===//
-// Test 7: simdutf wrapper does not throw on invalid UTF-8; falls back to legacy
+// Test 7: invalid UTF-8 does not throw; it takes the replacing path
 //===----------------------------------------------------------------------===//
 
 void TestSimdutfInvalidInputFallback() {
-	std::cout << "[7] simdutf invalid-UTF-8 fallback to legacy converter..." << std::endl;
+	std::cout << "[7] invalid UTF-8 takes the replacing path..." << std::endl;
 	// Invalid UTF-8 sequences (lone continuation, overlong, lone leading byte).
 	// Adjacent string literals are concatenated; this stops the \xNN escape
 	// from greedily consuming following hex letters.
@@ -440,10 +440,9 @@ void TestSimdutfInvalidInputFallback() {
 			threw = true;
 		}
 		CHECK_TRUE(!threw, "Utf16LEEncode does not throw on invalid UTF-8");
-		// Fallback: output must be bit-identical to the private legacy
-		// hand-rolled converter on the same invalid input.
-		const auto legacy = encoding::testing::LegacyUtf16LEEncode(s);
-		CHECK_TRUE(simd == legacy, "invalid-UTF-8 fallback matches legacy output");
+		// The replacements themselves: test_utf16_ill_formed.cpp.
+		const auto legacy = encoding::testing::Utf16LEEncodeReplacing(s);
+		CHECK_TRUE(simd == legacy, "invalid UTF-8 matches the replacing path's output");
 	}
 }
 

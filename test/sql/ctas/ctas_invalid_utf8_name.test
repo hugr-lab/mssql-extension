@@ -1,0 +1,59 @@
+# name: test/sql/ctas/ctas_invalid_utf8_name.test
+# description: a column name that is not valid UTF-8 is refused by name before its statement is sent (spec 103 D8)
+# group: [mssql]
+
+# test/data/invalid_utf8_name.parquet is DuckDB's own file of `SELECT 1 AS id, 'x' AS "ab_]c"`, uncompressed, with the
+# `_` of the name replaced by the byte E0 in its footer. DuckDB binds such a name and refuses the file only when it reads
+# the rows: by then the CREATE TABLE had been sent, the byte had taken the `]` behind it for its own, and the server had
+# made a column of another name.
+
+require mssql
+
+require parquet
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS db_utf8name (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('db_utf8name', 'DROP TABLE IF EXISTS dbo.ctas_invalid_utf8_name');
+
+statement error
+CREATE TABLE db_utf8name.dbo.ctas_invalid_utf8_name AS SELECT * FROM 'test/data/invalid_utf8_name.parquet';
+----
+Invalid Input Error: MSSQL: identifier is not valid UTF-8: "ab\xE0]c"
+
+query I
+SELECT n FROM mssql_scan('db_utf8name', 'SELECT COUNT(*) AS n FROM sys.tables WHERE name = ''ctas_invalid_utf8_name''');
+----
+0
+
+# OR REPLACE and COPY's REPLACE write the new table's statement before they drop the old one: it is still there. (For
+# the COPY it can be DuckDB's own error that is reported, of the rows it reads at the same time.)
+statement ok
+SELECT mssql_exec('db_utf8name', 'CREATE TABLE dbo.ctas_invalid_utf8_name (k INT); INSERT dbo.ctas_invalid_utf8_name VALUES (7)');
+
+statement ok
+SELECT mssql_refresh_cache('db_utf8name');
+
+statement error
+COPY (SELECT * FROM 'test/data/invalid_utf8_name.parquet') TO 'mssql://db_utf8name/dbo/ctas_invalid_utf8_name' (FORMAT 'bcp', REPLACE true);
+----
+<REGEX>:.*(not valid UTF-8|Invalid unicode).*
+
+statement error
+CREATE OR REPLACE TABLE db_utf8name.dbo.ctas_invalid_utf8_name AS SELECT * FROM 'test/data/invalid_utf8_name.parquet';
+----
+Invalid Input Error: MSSQL: identifier is not valid UTF-8: "ab\xE0]c"
+
+query I
+SELECT k FROM db_utf8name.dbo.ctas_invalid_utf8_name;
+----
+7
+
+statement ok
+DROP TABLE db_utf8name.dbo.ctas_invalid_utf8_name;
+
+statement ok
+DETACH db_utf8name;

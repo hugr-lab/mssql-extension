@@ -12,9 +12,12 @@
 
 #include <cassert>
 #include <cstring>
+#include <functional>
 #include <iostream>
 
 #include "catalog/mssql_ddl_translator.hpp"
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/parser/column_definition.hpp"
 #include "query/mssql_identifier.hpp"
@@ -409,6 +412,26 @@ void test_ddl_operation_to_string() {
 	std::cout << "PASSED!" << std::endl;
 }
 
+// Spec 103 D8: a name that is not valid UTF-8, the new one of a rename among them, is an InvalidInputException.
+void test_names_not_utf8() {
+	std::cout << "\n=== Test: names that are not valid UTF-8 ===" << std::endl;
+	const std::string bad = "caf\xE9";
+	const std::vector<std::function<std::string()>> statements = {
+		[&]() { return MSSQLDDLTranslator::TranslateCreateSchema(bad); },
+		[&]() { return MSSQLDDLTranslator::TranslateDropTable("dbo", bad); },
+		[&]() { return MSSQLDDLTranslator::TranslateRenameTable("dbo", "t", bad); },
+		[&]() { return MSSQLDDLTranslator::TranslateRenameColumn("dbo", "t", "c", bad); }};
+	for (const auto &statement : statements) {
+		std::string error;
+		try {
+			error = "wrote " + statement();
+		} catch (const InvalidInputException &ex) {
+			error = ErrorData(ex).RawMessage();
+		}
+		ASSERT_EQ(error, "MSSQL: identifier is not valid UTF-8: \"caf\\xE9\"");
+	}
+}
+
 //==============================================================================
 // Main
 //==============================================================================
@@ -435,6 +458,7 @@ int main() {
 		test_rename_table();
 		test_drop_column();
 		test_rename_column();
+		test_names_not_utf8();
 		test_alter_column_type();
 		test_alter_column_nullability();
 		test_column_declaration();

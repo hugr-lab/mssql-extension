@@ -790,6 +790,8 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_spn_host_resolution.cpp \
     test/cpp/test_insert_bulk_sql.cpp \
     test/cpp/test_bcp_response.cpp \
+    test/cpp/test_utf16_ill_formed.cpp \
+    test/cpp/test_identifier_utf8.cpp \
     test/cpp/test_bcp_column_metadata.cpp \
     test/cpp/test_vector_encodings.cpp \
     test/cpp/test_write_column_ops.cpp \
@@ -995,7 +997,7 @@ test-token-parser-security: debug
 bench-build:
 	EXTRA_EXTENSION_CONFIGS='$(PROJ_DIR)test/bench/bench_extension_config.cmake' $(MAKE) release
 
-# Spec 044: codec microbenchmark — simdutf vs legacy hand-rolled converter.
+# Spec 044: codec microbenchmark — the fast path vs the replacing fallback.
 # Manual target; NOT part of `make test` or any CI workflow.
 # Requires `make debug` first to populate build/debug/vcpkg_installed.
 BENCH_UTF16_VCPKG_INSTALLED := build/release/vcpkg_installed

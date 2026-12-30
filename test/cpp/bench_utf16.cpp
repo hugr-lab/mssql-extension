@@ -3,27 +3,23 @@
 // Codec microbenchmark for spec 044 (UTF-16 Codec Consolidation).
 //
 // Compares the simdutf-backed public Utf16LE* primitives against the
-// private hand-rolled LegacyUtf16LE* helpers (exposed via the
+// private Utf16LE*Replacing helpers, the path for input that is not
+// valid UTF-8 (spec 103 D7; hand-rolled before it), exposed via the
 // `tds::encoding::testing::` namespace when compiled with
-// MSSQL_BENCH_BUILD).
+// MSSQL_BENCH_BUILD.
 //
 // Asserts, per-fixture:
-//   1. Byte-identical output between simdutf and legacy (FR-022 / SC-005).
-//   2. simdutf wall-clock <= 1.20x legacy wall-clock (FR-023 / SC-004).
-//      The 1.20x slack covers (a) M-series measurement noise (~+/-15%
-//      across consecutive runs of the same fixture), and (b) the
-//      intrinsic 3-pass cost of the simdutf wrapper (validate + length
-//      + convert) vs the legacy hand-rolled ASCII fast path (single
-//      pass) on the ascii_64k fixture. Non-ASCII fixtures consistently
-//      see simdutf 10-25% faster than legacy. The floor is "not
-//      catastrophically slower", not a specific speedup target.
+//   1. Byte-identical output between simdutf and replacing (FR-022 / SC-005).
+//   2. simdutf wall-clock <= 1.20x the replacing path's (FR-023 / SC-004).
+//      The fixtures are valid, so both convert through simdutf and the
+//      floor is "not catastrophically slower", with slack for noise.
 //
 // Manual target only (FR-024 / FR-042): `make bench-utf16`. The benchmark
 // must NOT run as part of `make test` or any CI workflow.
 //
 // Output format:
-//   [bench_utf16] simdutf vs legacy UTF-16 codec equivalence + perf
-//   Fixture        Simdutf (ms)   Legacy (ms)   Ratio   Identical
+//   [bench_utf16] simdutf vs replacing UTF-16 codec equivalence + perf
+//   Fixture        Simdutf (ms)   Replac (ms)   Ratio   Identical
 //   ascii_16       0.012          0.018         0.67    PASS
 //   ...
 //   VERDICT: <count>/<total> fixtures byte-identical, <count>/<total>
@@ -45,9 +41,9 @@ using duckdb::tds::encoding::Utf16LEByteLength;
 using duckdb::tds::encoding::Utf16LEDecode;
 using duckdb::tds::encoding::Utf16LEEncode;
 using duckdb::tds::encoding::Utf16LEEncodeDirect;
-using duckdb::tds::encoding::testing::LegacyUtf16LEByteLength;
-using duckdb::tds::encoding::testing::LegacyUtf16LEEncode;
-using duckdb::tds::encoding::testing::LegacyUtf16LEEncodeDirect;
+using duckdb::tds::encoding::testing::Utf16LEByteLengthReplacing;
+using duckdb::tds::encoding::testing::Utf16LEEncodeDirectReplacing;
+using duckdb::tds::encoding::testing::Utf16LEEncodeReplacing;
 
 namespace {
 
@@ -64,7 +60,7 @@ struct FixtureSpec {
 // Repeat a small payload to reach the target byte size. Trims the result
 // to the last complete UTF-8 codepoint boundary so the fixture is always
 // valid UTF-8 (avoids mid-codepoint truncation that would route both
-// simdutf and legacy paths through the invalid-input fallback).
+// simdutf and replacing paths through the invalid-input fallback).
 std::string Repeat(const std::string &unit, size_t target_bytes) {
 	std::string out;
 	out.reserve(target_bytes + unit.size());
@@ -216,8 +212,8 @@ size_t IterationsFor(size_t input_size) {
 struct FixtureResult {
 	std::string name;
 	double simdutf_ms;
-	double legacy_ms;
-	double ratio;	 // simdutf / legacy
+	double replacing_ms;
+	double ratio;	 // simdutf / replacing
 	bool identical;	 // bit-identical output for all four operations
 };
 
@@ -229,64 +225,63 @@ FixtureResult RunFixture(const FixtureSpec &f) {
 
 	// === Byte-identity checks ===
 	const auto simd_encode = Utf16LEEncode(f.utf8);
-	const auto legacy_encode = LegacyUtf16LEEncode(f.utf8);
+	const auto replacing_encode = Utf16LEEncodeReplacing(f.utf8);
 
 	std::vector<uint8_t> simd_direct(f.utf8.size() * 4, 0);
-	std::vector<uint8_t> legacy_direct(f.utf8.size() * 4, 0);
+	std::vector<uint8_t> replacing_direct(f.utf8.size() * 4, 0);
 	const size_t simd_n = Utf16LEEncodeDirect(f.utf8.data(), f.utf8.size(), simd_direct.data());
-	const size_t legacy_n = LegacyUtf16LEEncodeDirect(f.utf8.data(), f.utf8.size(), legacy_direct.data());
+	const size_t replacing_n = Utf16LEEncodeDirectReplacing(f.utf8.data(), f.utf8.size(), replacing_direct.data());
 	simd_direct.resize(simd_n);
-	legacy_direct.resize(legacy_n);
+	replacing_direct.resize(replacing_n);
 
 	const auto simd_decode_back = Utf16LEDecode(simd_encode.data(), simd_encode.size());
 	// Spec 055 D2 deleted the hand-rolled decoder; decode both encodings
 	// with the shipped one (the fixtures here are valid UTF-16).
-	const auto legacy_decode_back = Utf16LEDecode(legacy_encode.data(), legacy_encode.size());
+	const auto replacing_decode_back = Utf16LEDecode(replacing_encode.data(), replacing_encode.size());
 
 	const size_t simd_byte_len = Utf16LEByteLength(f.utf8);
-	const size_t legacy_byte_len = LegacyUtf16LEByteLength(f.utf8);
+	const size_t replacing_byte_len = Utf16LEByteLengthReplacing(f.utf8);
 
 	// Equivalence requires byte-for-byte agreement across all four operations.
 	// (The decode-back-equals-input round trip is intentionally NOT asserted
 	// here — fixtures may be re-encoded through paths that change byte
-	// length, e.g. simdutf canonicalizes some invalid byte sequences
-	// differently than the hand-rolled converter. For valid UTF-8 fixtures
+	// length. For valid UTF-8 fixtures
 	// the encode/decode equivalence assertions above already cover correctness.)
-	r.identical = (simd_encode == legacy_encode) && (simd_direct == legacy_direct) &&
-				  (simd_decode_back == legacy_decode_back) && (simd_byte_len == legacy_byte_len);
+	r.identical = (simd_encode == replacing_encode) && (simd_direct == replacing_direct) &&
+				  (simd_decode_back == replacing_decode_back) && (simd_byte_len == replacing_byte_len);
 
 	// === Timing ===
 	// Use a volatile-global checksum sink to prevent the optimizer from
-	// dead-code-eliminating the timed body. Without this, the legacy call
+	// dead-code-eliminating the timed body. Without this, the replacing call
 	// (visible to the compiler within the same TU) was being eliminated
 	// while the simdutf call (external symbol) was not, producing
-	// nonsensical "legacy ~0 ms, simdutf ~ms" timings.
+	// nonsensical "replacing ~0 ms, simdutf ~ms" timings.
 	r.simdutf_ms = MedianMillis(
 		[&]() {
 			auto v = Utf16LEEncode(f.utf8);
 			ConsumeBytes(v);
 		},
 		iters);
-	r.legacy_ms = MedianMillis(
+	r.replacing_ms = MedianMillis(
 		[&]() {
-			auto v = LegacyUtf16LEEncode(f.utf8);
+			auto v = Utf16LEEncodeReplacing(f.utf8);
 			ConsumeBytes(v);
 		},
 		iters);
-	r.ratio = (r.legacy_ms > 0) ? (r.simdutf_ms / r.legacy_ms) : 0.0;
+	r.ratio = (r.replacing_ms > 0) ? (r.simdutf_ms / r.replacing_ms) : 0.0;
 	return r;
 }
 
 void PrintHeader() {
-	std::cout << "[bench_utf16] simdutf vs legacy UTF-16 codec equivalence + perf\n\n";
+	std::cout << "[bench_utf16] simdutf vs replacing UTF-16 codec equivalence + perf\n\n";
 	std::cout << std::left << std::setw(14) << "Fixture" << std::right << std::setw(14) << "Simdutf (ms)"
-			  << std::setw(14) << "Legacy (ms)" << std::setw(10) << "Ratio" << std::setw(12) << "Identical"
+			  << std::setw(14) << "Replac (ms)" << std::setw(10) << "Ratio" << std::setw(12) << "Identical"
 			  << "\n";
 }
 
 void PrintRow(const FixtureResult &r) {
 	std::cout << std::left << std::setw(14) << r.name << std::right << std::setw(14) << std::fixed
-			  << std::setprecision(4) << r.simdutf_ms << std::setw(14) << r.legacy_ms << std::setw(10)
+			  << std::setprecision(4) << r.simdutf_ms << std::setw(14) << r.replacing_ms << std::setw(10)
 			  << std::setprecision(2) << r.ratio << std::setw(12) << (r.identical ? "PASS" : "FAIL") << "\n";
 }
 

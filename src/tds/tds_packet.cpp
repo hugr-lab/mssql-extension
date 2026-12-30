@@ -60,7 +60,7 @@ void TdsPacket::AppendString(const std::string &str) {
 
 void TdsPacket::AppendUTF16LE(const std::string &str) {
 	// Spec 043: full UTF-8 -> UTF-16LE conversion via simdutf (validate +
-	// SIMD fast path) with legacy fallback on invalid UTF-8. Replaces the
+	// SIMD fast path), U+FFFD for each ill-formed sequence. Replaces the
 	// prior ASCII-only byte-by-byte loop which silently emitted garbage
 	// for any non-ASCII input.
 	//

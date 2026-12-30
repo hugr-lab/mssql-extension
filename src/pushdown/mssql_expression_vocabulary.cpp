@@ -15,6 +15,7 @@
 #include "duckdb/common/types/hugeint.hpp"
 #include "query/mssql_sql_params.hpp"
 #include "table_scan/function_mapping.hpp"
+#include "tds/encoding/utf16.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -111,16 +112,9 @@ bool IsExactIntegerForModulo(LogicalTypeId id) {
 	}
 }
 
-// UTF-16 code units of a UTF-8 string: one per lead byte, two for a 4-byte
-// sequence (a surrogate pair). This is nvarchar's unit.
+// UTF-16 code units of a UTF-8 string as it is sent: nvarchar's unit.
 size_t Utf16Units(const std::string &text) {
-	size_t units = 0;
-	for (unsigned char c : text) {
-		if ((c & 0xC0) != 0x80) {
-			units += (c >= 0xF0) ? 2 : 1;
-		}
-	}
-	return units;
+	return tds::encoding::Utf16LEByteLength(text) / 2;
 }
 
 // Width rank of the integer family, so a parameter is never narrower than

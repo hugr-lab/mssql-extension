@@ -1,11 +1,11 @@
 #include "copy/target_resolver.hpp"
 #include "catalog/mssql_column_info.hpp"
 #include "catalog/mssql_column_names.hpp"
+#include "catalog/mssql_ddl_translator.hpp"
 #include "codec/clr/spatial_codec.hpp"
 #include "codec/code_page/code_page.hpp"
 #include "codec/sql_vector/vector_codec.hpp"
 #include "codec/variant/variant_write.hpp"
-#include "query/mssql_identifier.hpp"
 #include "query/mssql_sql_params.hpp"
 
 #include "tds/encoding/bcp_row_encoder.hpp"
@@ -80,11 +80,11 @@ string BCPCopyTarget::GetFullyQualifiedName() const {
 }
 
 string BCPCopyTarget::GetBracketedSchema() const {
-	return mssql::QuoteIdentifier(schema_name);
+	return MSSQLDDLTranslator::QuoteName(schema_name);
 }
 
 string BCPCopyTarget::GetBracketedTable() const {
-	return mssql::QuoteIdentifier(table_name);
+	return MSSQLDDLTranslator::QuoteName(table_name);
 }
 
 //===----------------------------------------------------------------------===//
@@ -600,9 +600,11 @@ void TargetResolver::ValidateTarget(ClientContext &context, tds::TdsConnection &
 		if (config.overwrite) {
 			// Drop and recreate
 			DebugLog(1, "ValidateTarget: REPLACE=true, dropping and recreating table");
+			// The statement first: a column it refuses must not cost the table that is there.
+			const string create_sql = CreateTableSql(target, source_types, source_names, config.varchar_collation,
+													 config.table_options, config.text_type_varchar);
 			DropTable(conn, target);
-			CreateTable(conn, target, source_types, source_names, config.varchar_collation, config.table_options,
-						config.text_type_varchar);
+			CreateTable(conn, target, create_sql, config.table_options);
 			// After drop+create, this is effectively a new table
 			config.is_new_table = true;
 			config.target_shape = ShapeOfCreatedTable(config.table_options);
@@ -639,8 +641,10 @@ void TargetResolver::ValidateTarget(ClientContext &context, tds::TdsConnection &
 		// Table doesn't exist
 		if (config.create_table) {
 			DebugLog(1, "ValidateTarget: CREATE_TABLE=true, creating table");
-			CreateTable(conn, target, source_types, source_names, config.varchar_collation, config.table_options,
-						config.text_type_varchar);
+			CreateTable(conn, target,
+						CreateTableSql(target, source_types, source_names, config.varchar_collation,
+									   config.table_options, config.text_type_varchar),
+						config.table_options);
 			// Newly created table
 			config.is_new_table = true;
 			config.target_shape = ShapeOfCreatedTable(config.table_options);
@@ -657,10 +661,9 @@ void TargetResolver::ValidateTarget(ClientContext &context, tds::TdsConnection &
 // TargetResolver::CreateTable
 //===----------------------------------------------------------------------===//
 
-void TargetResolver::CreateTable(tds::TdsConnection &conn, const BCPCopyTarget &target,
-								 const vector<LogicalType> &source_types, const vector<string> &source_names,
-								 const string &varchar_collation, const MSSQLTableOptions &table_options,
-								 bool single_byte_text) {
+string TargetResolver::CreateTableSql(const BCPCopyTarget &target, const vector<LogicalType> &source_types,
+									  const vector<string> &source_names, const string &varchar_collation,
+									  const MSSQLTableOptions &table_options, bool single_byte_text) {
 	if (source_types.size() != source_names.size()) {
 		throw InvalidInputException("MSSQL COPY: Column types and names count mismatch");
 	}
@@ -672,16 +675,20 @@ void TargetResolver::CreateTable(tds::TdsConnection &conn, const BCPCopyTarget &
 		if (i > 0) {
 			sql += ",\n";
 		}
-		sql += "  " + mssql::QuoteIdentifier(source_names[i]) + " " +
+		sql += "  " + MSSQLDDLTranslator::QuoteName(source_names[i]) + " " +
 			   GetSQLServerTypeDeclaration(source_types[i], varchar_collation, single_byte_text) + " NULL";
 	}
 
 	sql += "\n)";
 	sql += table_options.CreateTableSuffix();
+	return sql;
+}
 
-	DebugLog(2, "CreateTable SQL: %s", sql.c_str());
+void TargetResolver::CreateTable(tds::TdsConnection &conn, const BCPCopyTarget &target, const string &create_sql,
+								 const MSSQLTableOptions &table_options) {
+	DebugLog(2, "CreateTable SQL: %s", create_sql.c_str());
 
-	auto result = MSSQLSimpleQuery::Execute(conn, sql);
+	auto result = MSSQLSimpleQuery::Execute(conn, create_sql);
 	if (!result.success) {
 		throw InvalidInputException("MSSQL COPY: Failed to create table '%s': %s", target.GetFullyQualifiedName(),
 									result.error_message);
@@ -701,8 +708,7 @@ void TargetResolver::CreateTable(tds::TdsConnection &conn, const BCPCopyTarget &
 		}
 	}
 
-	DebugLog(1, "CreateTable: created %s with %llu columns", target.GetFullyQualifiedName().c_str(),
-			 (unsigned long long)source_types.size());
+	DebugLog(1, "CreateTable: created %s", target.GetFullyQualifiedName().c_str());
 }
 
 //===----------------------------------------------------------------------===//

@@ -139,7 +139,7 @@ string MSSQLDDLTranslator::BuildColumnDefinition(const ColumnDefinition &column,
 	string result;
 
 	// Column name
-	result += mssql::QuoteIdentifier(column.GetName().GetIdentifierName());
+	result += QuoteName(column.GetName().GetIdentifierName());
 	result += " ";
 
 	// Column type
@@ -156,12 +156,20 @@ string MSSQLDDLTranslator::BuildColumnDefinition(const ColumnDefinition &column,
 // Schema Operations
 //===----------------------------------------------------------------------===//
 
+string MSSQLDDLTranslator::QuoteName(const string &name) {
+	try {
+		return mssql::QuoteIdentifier(name);
+	} catch (const std::invalid_argument &ex) {
+		throw InvalidInputException("%s", ex.what());
+	}
+}
+
 string MSSQLDDLTranslator::TranslateCreateSchema(const string &schema_name) {
-	return "CREATE SCHEMA " + mssql::QuoteIdentifier(schema_name) + ";";
+	return "CREATE SCHEMA " + QuoteName(schema_name) + ";";
 }
 
 string MSSQLDDLTranslator::TranslateDropSchema(const string &schema_name) {
-	return "DROP SCHEMA " + mssql::QuoteIdentifier(schema_name) + ";";
+	return "DROP SCHEMA " + QuoteName(schema_name) + ";";
 }
 
 //===----------------------------------------------------------------------===//
@@ -184,9 +192,9 @@ string MSSQLDDLTranslator::TranslateCreateTable(const string &schema_name, const
 	}
 
 	string result = "CREATE TABLE ";
-	result += mssql::QuoteIdentifier(schema_name);
+	result += QuoteName(schema_name);
 	result += ".";
-	result += mssql::QuoteIdentifier(table_name);
+	result += QuoteName(table_name);
 	result += " (";
 
 	bool first = true;
@@ -213,7 +221,7 @@ string MSSQLDDLTranslator::TranslateCreateTable(const string &schema_name, const
 						if (i > 0) {
 							result += ", ";
 						}
-						result += mssql::QuoteIdentifier(pk_columns[i].GetIdentifierName());
+						result += QuoteName(pk_columns[i].GetIdentifierName());
 					}
 				} else if (unique_constraint.HasIndex()) {
 					// Single column constraint by index
@@ -222,7 +230,7 @@ string MSSQLDDLTranslator::TranslateCreateTable(const string &schema_name, const
 					idx_t col_idx = 0;
 					for (auto &column : columns.Logical()) {
 						if (col_idx == idx.index) {
-							result += mssql::QuoteIdentifier(column.GetName().GetIdentifierName());
+							result += QuoteName(column.GetName().GetIdentifierName());
 							break;
 						}
 						col_idx++;
@@ -239,7 +247,7 @@ string MSSQLDDLTranslator::TranslateCreateTable(const string &schema_name, const
 }
 
 string MSSQLDDLTranslator::TranslateDropTable(const string &schema_name, const string &table_name) {
-	return "DROP TABLE " + mssql::QuoteIdentifier(schema_name) + "." + mssql::QuoteIdentifier(table_name) + ";";
+	return "DROP TABLE " + QuoteName(schema_name) + "." + QuoteName(table_name) + ";";
 }
 
 string MSSQLDDLTranslator::TranslateRenameTable(const string &schema_name, const string &old_name,
@@ -250,7 +258,8 @@ string MSSQLDDLTranslator::TranslateRenameTable(const string &schema_name, const
 	// dot or a bracket inside one would split it); the new name is taken
 	// literally -- brackets there would become part of the name -- and carries
 	// no schema.
-	string old_full_name = mssql::QuoteIdentifier(schema_name) + "." + mssql::QuoteIdentifier(old_name);
+	(void)QuoteName(new_name);	// refused as any other name is
+	string old_full_name = QuoteName(schema_name) + "." + QuoteName(old_name);
 	return "EXEC sp_rename N'" + EscapeStringLiteral(old_full_name) + "', N'" + EscapeStringLiteral(new_name) + "';";
 }
 
@@ -261,9 +270,9 @@ string MSSQLDDLTranslator::TranslateRenameTable(const string &schema_name, const
 string MSSQLDDLTranslator::TranslateAddColumn(const string &schema_name, const string &table_name,
 											  const ColumnDefinition &column) {
 	string result = "ALTER TABLE ";
-	result += mssql::QuoteIdentifier(schema_name);
+	result += QuoteName(schema_name);
 	result += ".";
-	result += mssql::QuoteIdentifier(table_name);
+	result += QuoteName(table_name);
 	result += " ADD ";
 	result += BuildColumnDefinition(column);
 	result += ";";
@@ -272,8 +281,8 @@ string MSSQLDDLTranslator::TranslateAddColumn(const string &schema_name, const s
 
 string MSSQLDDLTranslator::TranslateDropColumn(const string &schema_name, const string &table_name,
 											   const string &column_name) {
-	return "ALTER TABLE " + mssql::QuoteIdentifier(schema_name) + "." + mssql::QuoteIdentifier(table_name) +
-		   " DROP COLUMN " + mssql::QuoteIdentifier(column_name) + ";";
+	return "ALTER TABLE " + QuoteName(schema_name) + "." + QuoteName(table_name) + " DROP COLUMN " +
+		   QuoteName(column_name) + ";";
 }
 
 string MSSQLDDLTranslator::TranslateRenameColumn(const string &schema_name, const string &table_name,
@@ -281,8 +290,8 @@ string MSSQLDDLTranslator::TranslateRenameColumn(const string &schema_name, cons
 	// SQL Server uses sp_rename for renaming columns
 	// Syntax: EXEC sp_rename N'[schema].[table].[old_column]', N'new_column', N'COLUMN'
 	// Parts bracketed, new name literal -- see TranslateRenameTable.
-	string old_full_name = mssql::QuoteIdentifier(schema_name) + "." + mssql::QuoteIdentifier(table_name) + "." +
-						   mssql::QuoteIdentifier(old_name);
+	(void)QuoteName(new_name);	// refused as any other name is
+	string old_full_name = QuoteName(schema_name) + "." + QuoteName(table_name) + "." + QuoteName(old_name);
 	return "EXEC sp_rename N'" + EscapeStringLiteral(old_full_name) + "', N'" + EscapeStringLiteral(new_name) +
 		   "', N'COLUMN';";
 }
@@ -291,11 +300,11 @@ string MSSQLDDLTranslator::TranslateAlterColumnType(const string &schema_name, c
 													const string &column_name, const LogicalType &new_type,
 													bool is_nullable, const string &collation, bool sparse) {
 	string result = "ALTER TABLE ";
-	result += mssql::QuoteIdentifier(schema_name);
+	result += QuoteName(schema_name);
 	result += ".";
-	result += mssql::QuoteIdentifier(table_name);
+	result += QuoteName(table_name);
 	result += " ALTER COLUMN ";
-	result += mssql::QuoteIdentifier(column_name);
+	result += QuoteName(column_name);
 	result += " ";
 	const string declaration = MapTypeToSQLServer(new_type);
 	result += declaration;
@@ -317,11 +326,11 @@ string MSSQLDDLTranslator::TranslateAlterColumnNullability(const string &schema_
 														   bool set_not_null) {
 	// SQL Server requires specifying the full type when altering nullability: the column's own.
 	string result = "ALTER TABLE ";
-	result += mssql::QuoteIdentifier(schema_name);
+	result += QuoteName(schema_name);
 	result += ".";
-	result += mssql::QuoteIdentifier(table_name);
+	result += QuoteName(table_name);
 	result += " ALTER COLUMN ";
-	result += mssql::QuoteIdentifier(column_name);
+	result += QuoteName(column_name);
 	result += " ";
 	result += declaration;
 	result += set_not_null ? " NOT NULL" : " NULL";
@@ -339,7 +348,7 @@ string MSSQLDDLTranslator::ColumnDeclaration(const MSSQLServerColumnType &column
 	string result;
 	if (column.user_defined) {
 		// An alias type carries its own length; a user CLR type has none.
-		result = mssql::QuoteIdentifier(column.type_schema) + "." + mssql::QuoteIdentifier(column.type_name);
+		result = QuoteName(column.type_schema) + "." + QuoteName(column.type_name);
 	} else {
 		const string type = StringUtil::Lower(column.type_name);
 		result = type;
@@ -359,8 +368,7 @@ string MSSQLDDLTranslator::ColumnDeclaration(const MSSQLServerColumnType &column
 				"(" + std::to_string((column.max_length - 8) / (float16 ? 2 : 4)) + (float16 ? ", float16)" : ")");
 		} else if (type == "xml" && !column.xml_collection.empty()) {
 			result += string(column.xml_document ? "(DOCUMENT " : "(CONTENT ") +
-					  mssql::QuoteIdentifier(column.xml_collection_schema) + "." +
-					  mssql::QuoteIdentifier(column.xml_collection) + ")";
+					  QuoteName(column.xml_collection_schema) + "." + QuoteName(column.xml_collection) + ")";
 		}
 	}
 	// No COLLATE on an alias type (the server refuses it, error 452: the alias's column takes the
@@ -376,7 +384,7 @@ string MSSQLDDLTranslator::ColumnDeclaration(const MSSQLServerColumnType &column
 
 string MSSQLDDLTranslator::ServerColumnTypeQuery(const string &schema_name, const string &table_name,
 												 const string &column_name) {
-	const string object = mssql::QuoteIdentifier(schema_name) + "." + mssql::QuoteIdentifier(table_name);
+	const string object = QuoteName(schema_name) + "." + QuoteName(table_name);
 	return "SELECT TYPE_NAME(c.user_type_id), SCHEMA_NAME(t.schema_id), CAST(t.is_user_defined AS int), "
 		   "CAST(t.is_assembly_type AS int), TYPE_NAME(c.system_type_id), CAST(c.max_length AS int), "
 		   "CAST(c.precision AS int), CAST(c.scale AS int), c.collation_name, CAST(c.is_nullable AS int), "
@@ -477,9 +485,9 @@ string MSSQLDDLTranslator::TranslateCreateTableFromSchema(const string &schema_n
 	}
 
 	string result = "CREATE TABLE ";
-	result += mssql::QuoteIdentifier(schema_name);
+	result += QuoteName(schema_name);
 	result += ".";
-	result += mssql::QuoteIdentifier(table_name);
+	result += QuoteName(table_name);
 	result += " (";
 
 	bool first = true;
@@ -490,7 +498,7 @@ string MSSQLDDLTranslator::TranslateCreateTableFromSchema(const string &schema_n
 		first = false;
 
 		// Column name (bracket-escaped per FR-010)
-		result += mssql::QuoteIdentifier(column.name);
+		result += QuoteName(column.name);
 		result += " ";
 
 		// Column type (already resolved to SQL Server type)

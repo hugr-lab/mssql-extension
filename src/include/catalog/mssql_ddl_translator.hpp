@@ -70,6 +70,10 @@ public:
 	// Identifier Quoting
 	//===----------------------------------------------------------------------===//
 
+	//! mssql::QuoteIdentifier for a name the statement gives (that header knows no DuckDB): a name that is not valid
+	//! UTF-8 is an InvalidInputException.
+	static string QuoteName(const string &name);
+
 	//===----------------------------------------------------------------------===//
 	// Schema Operations
 	//===----------------------------------------------------------------------===//

@@ -9,10 +9,7 @@
 // src/tds/encoding/simdutf_wrappers.{hpp,cpp} back into the original
 // utf16.{hpp,cpp} file path. The public function names are unchanged from
 // the pre-spec-043 legacy converter; only the implementation behind them
-// is now simdutf-backed. The hand-rolled implementation that used to be
-// public survives here as private LegacyUtf16LE* helpers in an anonymous
-// namespace, invoked only by the public functions' invalid-input fallback
-// path (spec 043 Clarification Q1).
+// is now simdutf-backed.
 //
 // Invalid-input contract:
 //   1. Pre-validate via simdutf::validate_utf8 (encode direction) or
@@ -25,9 +22,11 @@
 //        converter here: it consumed the unit *following* an unpaired high
 //        surrogate before emitting its single replacement, and dropped a
 //        trailing high surrogate entirely — silent data loss, not replacement.
-//      - ENCODE (UTF-8 -> UTF-16LE): private LegacyUtf16LE* fallback, still
-//        preserving the pre-spec-043 "skip invalid bytes, continue" semantics
-//        bit-for-bit.
+//      - ENCODE (UTF-8 -> UTF-16LE): the same substitution, one U+FFFD per
+//        ill-formed sequence (Utf16LE*Replacing, spec 103 D7). A sequence ends
+//        at the first byte that cannot continue it, and that byte is read as
+//        itself. The converter before it took the 1-3 bytes behind a lead byte
+//        unchecked, so a `]` or a `'` among them was lost from the SQL text.
 //   4. Never throws on invalid input.
 //===----------------------------------------------------------------------===//
 
@@ -41,221 +40,128 @@ namespace duckdb {
 namespace tds {
 namespace encoding {
 
-//===----------------------------------------------------------------------===//
-// Private legacy hand-rolled converter (anonymous namespace).
-// Used only as the invalid-input fallback by the public simdutf-backed
-// functions below. Bit-identical to the pre-spec-043 implementation that
-// lived at this same file path.
-//===----------------------------------------------------------------------===//
-
 namespace {
 
-inline bool IsAsciiString(const char *data, size_t len) {
-	// `data` may come from a DuckDB string_t inline buffer that is only
-	// 4-byte aligned; a raw uint64_t cast is undefined behaviour. memcpy
-	// expresses the same SWAR fast path with defined alignment semantics
-	// — modern compilers fold it down to the identical load instruction.
-	const size_t chunks = len / 8;
-	for (size_t c = 0; c < chunks; c++) {
-		uint64_t chunk;
-		std::memcpy(&chunk, data + c * 8, 8);
-		if (chunk & 0x8080808080808080ULL) {
-			return false;
-		}
+constexpr uint32_t REPLACEMENT_CHARACTER = 0xFFFD;
+
+// Read one character of UTF-8 that may be ill-formed at `in` (len > 0) into
+// `cp`; returns the bytes it takes. An ill-formed sequence is one U+FFFD and as
+// long as Unicode's "maximal subpart" (ch. 3, 3.9): the lead byte and the bytes
+// that could continue it, by Table 3-7's range for each position. So an overlong
+// form, a surrogate and a value past U+10FFFF end at their first impossible
+// byte, and a byte that starts nothing is a sequence of its own.
+inline size_t NextScalar(const uint8_t *in, size_t len, uint32_t &cp) {
+	const uint8_t lead = in[0];
+	if (lead < 0x80) {
+		cp = lead;
+		return 1;
 	}
-	for (size_t i = chunks * 8; i < len; i++) {
-		if (static_cast<uint8_t>(data[i]) & 0x80) {
-			return false;
-		}
+	size_t size;
+	uint8_t low = 0x80;
+	uint8_t high = 0xBF;
+	if (lead >= 0xC2 && lead <= 0xDF) {
+		size = 2;
+		cp = lead & 0x1Fu;
+	} else if (lead >= 0xE0 && lead <= 0xEF) {
+		size = 3;
+		cp = lead & 0x0Fu;
+		low = lead == 0xE0 ? 0xA0 : low;
+		high = lead == 0xED ? 0x9F : high;
+	} else if (lead >= 0xF0 && lead <= 0xF4) {
+		size = 4;
+		cp = lead & 0x07u;
+		low = lead == 0xF0 ? 0x90 : low;
+		high = lead == 0xF4 ? 0x8F : high;
+	} else {
+		cp = REPLACEMENT_CHARACTER;
+		return 1;
 	}
-	return true;
+	for (size_t n = 1; n < size; n++) {
+		if (n == len || in[n] < low || in[n] > high) {
+			cp = REPLACEMENT_CHARACTER;
+			return n;
+		}
+		cp = (cp << 6) | (in[n] & 0x3Fu);
+		low = 0x80;
+		high = 0xBF;
+	}
+	return size;
 }
 
-inline void AsciiToUtf16LE(const char *input, size_t len, std::vector<uint8_t> &result) {
-	result.resize(len * 2);
-	uint8_t *out = result.data();
-	size_t i = 0;
-	for (; i + 4 <= len; i += 4) {
-		out[i * 2 + 0] = static_cast<uint8_t>(input[i + 0]);
-		out[i * 2 + 1] = 0;
-		out[i * 2 + 2] = static_cast<uint8_t>(input[i + 1]);
-		out[i * 2 + 3] = 0;
-		out[i * 2 + 4] = static_cast<uint8_t>(input[i + 2]);
-		out[i * 2 + 5] = 0;
-		out[i * 2 + 6] = static_cast<uint8_t>(input[i + 3]);
-		out[i * 2 + 7] = 0;
-	}
-	for (; i < len; i++) {
-		out[i * 2 + 0] = static_cast<uint8_t>(input[i]);
-		out[i * 2 + 1] = 0;
-	}
-}
+// Bytes in a row with nothing replaced, after which WalkUtf8 gives the text back
+// to simdutf.
+constexpr size_t WELL_FORMED_RUN = 32;
 
-void Utf8ToUtf16LEGeneral(const char *input, size_t input_len, std::vector<uint8_t> &result) {
-	result.reserve(input_len * 2);
-	size_t i = 0;
-	while (i < input_len) {
-		uint32_t codepoint = 0;
-		uint8_t byte = static_cast<uint8_t>(input[i]);
-		if ((byte & 0x80) == 0) {
-			codepoint = byte;
-			i += 1;
-		} else if ((byte & 0xE0) == 0xC0) {
-			if (i + 1 >= input_len)
-				break;
-			codepoint = ((byte & 0x1F) << 6) | (static_cast<uint8_t>(input[i + 1]) & 0x3F);
-			i += 2;
-		} else if ((byte & 0xF0) == 0xE0) {
-			if (i + 2 >= input_len)
-				break;
-			codepoint = ((byte & 0x0F) << 12) | ((static_cast<uint8_t>(input[i + 1]) & 0x3F) << 6) |
-						(static_cast<uint8_t>(input[i + 2]) & 0x3F);
-			i += 3;
-		} else if ((byte & 0xF8) == 0xF0) {
-			if (i + 3 >= input_len)
-				break;
-			codepoint = ((byte & 0x07) << 18) | ((static_cast<uint8_t>(input[i + 1]) & 0x3F) << 12) |
-						((static_cast<uint8_t>(input[i + 2]) & 0x3F) << 6) |
-						(static_cast<uint8_t>(input[i + 3]) & 0x3F);
-			i += 4;
-		} else {
-			i += 1;
-			continue;
+// Walk UTF-8 that may be ill-formed: `on_valid(data, size)` for a well-formed
+// run, `on_scalar(cp)` for a character read by itself, U+FFFD for each ill-formed
+// sequence. The length and the encoding both come from this walk, so they cannot
+// disagree. simdutf finds an ill-formed place, so a long text with one bad byte
+// costs about what a valid one does; but it reads its block again to do so, so
+// behind that place the text is read a character at a time, until
+// WELL_FORMED_RUN: in a Latin-1 text every other byte may be such a place.
+template <class ON_VALID, class ON_SCALAR>
+void WalkUtf8(const char *input, size_t len, ON_VALID &&on_valid, ON_SCALAR &&on_scalar) {
+	const uint8_t *in = reinterpret_cast<const uint8_t *>(input);
+	const uint8_t *const end = in + len;
+	while (in < end) {
+		const size_t left = static_cast<size_t>(end - in);
+		const simdutf::result r = simdutf::validate_utf8_with_errors(reinterpret_cast<const char *>(in), left);
+		if (r.error == simdutf::error_code::SUCCESS) {
+			on_valid(reinterpret_cast<const char *>(in), left);
+			return;
 		}
-		if (codepoint <= 0xFFFF) {
-			result.push_back(static_cast<uint8_t>(codepoint & 0xFF));
-			result.push_back(static_cast<uint8_t>((codepoint >> 8) & 0xFF));
-		} else if (codepoint <= 0x10FFFF) {
-			codepoint -= 0x10000;
-			uint16_t high_surrogate = 0xD800 + ((codepoint >> 10) & 0x3FF);
-			uint16_t low_surrogate = 0xDC00 + (codepoint & 0x3FF);
-			result.push_back(static_cast<uint8_t>(high_surrogate & 0xFF));
-			result.push_back(static_cast<uint8_t>((high_surrogate >> 8) & 0xFF));
-			result.push_back(static_cast<uint8_t>(low_surrogate & 0xFF));
-			result.push_back(static_cast<uint8_t>((low_surrogate >> 8) & 0xFF));
+		// End the run where a character starts, whatever byte of the ill-formed sequence simdutf's
+		// kernel names: on_valid's conversion trusts its run.
+		size_t valid = r.count;
+		while (valid > 0 && (in[valid] & 0xC0) == 0x80) {
+			valid--;
+		}
+		if (valid > 0) {
+			on_valid(reinterpret_cast<const char *>(in), valid);
+			in += valid;
+		}
+		for (size_t run = 0; in < end && run < WELL_FORMED_RUN;) {
+			uint32_t cp;
+			const size_t size = NextScalar(in, static_cast<size_t>(end - in), cp);
+			on_scalar(cp);
+			in += size;
+			run = cp == REPLACEMENT_CHARACTER ? 0 : run + size;
 		}
 	}
 }
 
-std::vector<uint8_t> LegacyUtf16LEEncode(const std::string &input) {
-	std::vector<uint8_t> result;
-	if (input.empty()) {
-		return result;
-	}
-	if (IsAsciiString(input.data(), input.size())) {
-		AsciiToUtf16LE(input.data(), input.size(), result);
-		return result;
-	}
-	Utf8ToUtf16LEGeneral(input.data(), input.size(), result);
+size_t Utf16LEByteLengthReplacing(const char *input, size_t input_len) {
+	size_t units = 0;
+	WalkUtf8(
+		input, input_len, [&](const char *run, size_t size) { units += simdutf::utf16_length_from_utf8(run, size); },
+		[&](uint32_t cp) { units += cp < 0x10000 ? 1 : 2; });
+	return units * 2;
+}
+
+// Any alignment of `output`; at most input_len * 2 bytes, as for valid input.
+size_t Utf16LEEncodeDirectReplacing(const char *input, size_t input_len, uint8_t *output) {
+	uint8_t *out = output;
+	const auto put = [&](uint32_t unit) {
+		*out++ = static_cast<uint8_t>(unit);
+		*out++ = static_cast<uint8_t>(unit >> 8);
+	};
+	WalkUtf8(
+		input, input_len, [&](const char *run, size_t size) { out += Utf16LEEncodeValidDirect(run, size, out); },
+		[&](uint32_t cp) {
+			if (cp < 0x10000) {
+				put(cp);
+				return;
+			}
+			put(0xD800 + ((cp - 0x10000) >> 10));
+			put(0xDC00 + ((cp - 0x10000) & 0x3FF));
+		});
+	return static_cast<size_t>(out - output);
+}
+
+std::vector<uint8_t> Utf16LEEncodeReplacing(const std::string &input) {
+	std::vector<uint8_t> result(Utf16LEByteLengthReplacing(input.data(), input.size()));
+	Utf16LEEncodeDirectReplacing(input.data(), input.size(), result.data());
 	return result;
-}
-
-size_t LegacyUtf16LEByteLength(const std::string &input) {
-	size_t byte_count = 0;
-	size_t i = 0;
-	while (i < input.size()) {
-		uint8_t byte = static_cast<uint8_t>(input[i]);
-		uint32_t codepoint = 0;
-		if ((byte & 0x80) == 0) {
-			codepoint = byte;
-			i += 1;
-		} else if ((byte & 0xE0) == 0xC0) {
-			if (i + 1 >= input.size())
-				break;
-			codepoint = ((byte & 0x1F) << 6) | (static_cast<uint8_t>(input[i + 1]) & 0x3F);
-			i += 2;
-		} else if ((byte & 0xF0) == 0xE0) {
-			if (i + 2 >= input.size())
-				break;
-			codepoint = ((byte & 0x0F) << 12) | ((static_cast<uint8_t>(input[i + 1]) & 0x3F) << 6) |
-						(static_cast<uint8_t>(input[i + 2]) & 0x3F);
-			i += 3;
-		} else if ((byte & 0xF8) == 0xF0) {
-			if (i + 3 >= input.size())
-				break;
-			codepoint = ((byte & 0x07) << 18) | ((static_cast<uint8_t>(input[i + 1]) & 0x3F) << 12) |
-						((static_cast<uint8_t>(input[i + 2]) & 0x3F) << 6) |
-						(static_cast<uint8_t>(input[i + 3]) & 0x3F);
-			i += 4;
-		} else {
-			i += 1;
-			continue;
-		}
-		if (codepoint <= 0xFFFF) {
-			byte_count += 2;
-		} else if (codepoint <= 0x10FFFF) {
-			byte_count += 4;
-		}
-	}
-	return byte_count;
-}
-
-size_t LegacyUtf16LEEncodeDirect(const char *input, size_t input_len, uint8_t *output) {
-	if (input_len == 0) {
-		return 0;
-	}
-	if (IsAsciiString(input, input_len)) {
-		size_t i = 0;
-		for (; i + 4 <= input_len; i += 4) {
-			output[i * 2 + 0] = static_cast<uint8_t>(input[i + 0]);
-			output[i * 2 + 1] = 0;
-			output[i * 2 + 2] = static_cast<uint8_t>(input[i + 1]);
-			output[i * 2 + 3] = 0;
-			output[i * 2 + 4] = static_cast<uint8_t>(input[i + 2]);
-			output[i * 2 + 5] = 0;
-			output[i * 2 + 6] = static_cast<uint8_t>(input[i + 3]);
-			output[i * 2 + 7] = 0;
-		}
-		for (; i < input_len; i++) {
-			output[i * 2 + 0] = static_cast<uint8_t>(input[i]);
-			output[i * 2 + 1] = 0;
-		}
-		return input_len * 2;
-	}
-	size_t out_pos = 0;
-	size_t i = 0;
-	while (i < input_len) {
-		uint32_t codepoint = 0;
-		uint8_t byte = static_cast<uint8_t>(input[i]);
-		if ((byte & 0x80) == 0) {
-			codepoint = byte;
-			i += 1;
-		} else if ((byte & 0xE0) == 0xC0) {
-			if (i + 1 >= input_len)
-				break;
-			codepoint = ((byte & 0x1F) << 6) | (static_cast<uint8_t>(input[i + 1]) & 0x3F);
-			i += 2;
-		} else if ((byte & 0xF0) == 0xE0) {
-			if (i + 2 >= input_len)
-				break;
-			codepoint = ((byte & 0x0F) << 12) | ((static_cast<uint8_t>(input[i + 1]) & 0x3F) << 6) |
-						(static_cast<uint8_t>(input[i + 2]) & 0x3F);
-			i += 3;
-		} else if ((byte & 0xF8) == 0xF0) {
-			if (i + 3 >= input_len)
-				break;
-			codepoint = ((byte & 0x07) << 18) | ((static_cast<uint8_t>(input[i + 1]) & 0x3F) << 12) |
-						((static_cast<uint8_t>(input[i + 2]) & 0x3F) << 6) |
-						(static_cast<uint8_t>(input[i + 3]) & 0x3F);
-			i += 4;
-		} else {
-			i += 1;
-			continue;
-		}
-		if (codepoint <= 0xFFFF) {
-			output[out_pos++] = static_cast<uint8_t>(codepoint & 0xFF);
-			output[out_pos++] = static_cast<uint8_t>((codepoint >> 8) & 0xFF);
-		} else if (codepoint <= 0x10FFFF) {
-			codepoint -= 0x10000;
-			uint16_t high = 0xD800 + ((codepoint >> 10) & 0x3FF);
-			uint16_t low = 0xDC00 + (codepoint & 0x3FF);
-			output[out_pos++] = static_cast<uint8_t>(high & 0xFF);
-			output[out_pos++] = static_cast<uint8_t>((high >> 8) & 0xFF);
-			output[out_pos++] = static_cast<uint8_t>(low & 0xFF);
-			output[out_pos++] = static_cast<uint8_t>((low >> 8) & 0xFF);
-		}
-	}
-	return out_pos;
 }
 
 // Retention cap for the reusable per-thread scratch buffer, in char16_t
@@ -353,7 +259,7 @@ std::string DecodeUtf16LeReplacing(const char16_t *src, size_t code_units) {
 // Public simdutf-backed UTF-16LE conversion primitives.
 //===----------------------------------------------------------------------===//
 
-// D4 (spec 054): per-thread count of legacy-fallback conversions — see the
+// D4 (spec 054): per-thread count of fallback conversions — see the
 // header comment on Utf16FallbackCount(). Incremented only on the fallback
 // (already-slow) path; never read on the fast path.
 static thread_local uint64_t utf16_fallback_count = 0;
@@ -372,7 +278,7 @@ std::vector<uint8_t> Utf16LEEncode(const std::string &input) {
 
 	if (!simdutf::validate_utf8(src, src_len)) {
 		utf16_fallback_count++;
-		return LegacyUtf16LEEncode(input);
+		return Utf16LEEncodeReplacing(input);
 	}
 
 	const size_t code_units = simdutf::utf16_length_from_utf8(src, src_len);
@@ -394,14 +300,12 @@ size_t Utf16LEEncodeDirect(const char *input, size_t input_len, uint8_t *output)
 
 	if (!simdutf::validate_utf8(input, input_len)) {
 		utf16_fallback_count++;
-		return LegacyUtf16LEEncodeDirect(input, input_len, output);
+		return Utf16LEEncodeDirectReplacing(input, input_len, output);
 	}
 
-	// Defensive guard against unaligned output buffers; in practice every
-	// known call site passes a 2-byte-aligned destination.
+	// An odd address: through a scratch buffer.
 	if ((reinterpret_cast<uintptr_t>(output) & 0x1u) != 0u) {
-		utf16_fallback_count++;
-		return LegacyUtf16LEEncodeDirect(input, input_len, output);
+		return Utf16LEEncodeValidDirect(input, input_len, output);
 	}
 
 	char16_t *out = reinterpret_cast<char16_t *>(output);
@@ -415,7 +319,7 @@ size_t Utf16LEByteLength(const std::string &input) {
 	}
 
 	if (!simdutf::validate_utf8(input.data(), input.size())) {
-		return LegacyUtf16LEByteLength(input);
+		return Utf16LEByteLengthReplacing(input.data(), input.size());
 	}
 
 	return simdutf::utf16_length_from_utf8(input.data(), input.size()) * 2;
@@ -430,7 +334,7 @@ size_t Utf16LEByteLengthView(const char *input, size_t input_len, bool &valid_ut
 	if (!valid_utf8) {
 		// NOT counted as a fallback here — the follow-up encode call counts
 		// it once (see the Utf16FallbackCount contract in the header).
-		return LegacyUtf16LEByteLength(std::string(input, input_len));
+		return Utf16LEByteLengthReplacing(input, input_len);
 	}
 	return simdutf::utf16_length_from_utf8(input, input_len) * 2;
 }
@@ -510,27 +414,25 @@ size_t Utf16LEDecodeValidInto(const uint8_t *data, size_t byte_length, char *out
 }
 
 //===----------------------------------------------------------------------===//
-// Test-only re-export of the private legacy hand-rolled converter.
-// Visible only when MSSQL_BENCH_BUILD is defined at compile time (the
-// microbenchmark target and the LOGIN7 unit test enable it). The production
-// extension is built without MSSQL_BENCH_BUILD, so these symbols are
-// unreachable from production code.
+// Test-only re-export of the private replacing converter: its output for valid
+// input must be the fast path's. Visible only when MSSQL_BENCH_BUILD is defined
+// (the microbenchmark and the LOGIN7 unit test), never in the extension.
 //===----------------------------------------------------------------------===//
 
 #ifdef MSSQL_BENCH_BUILD
 
 namespace testing {
 
-std::vector<uint8_t> LegacyUtf16LEEncode(const std::string &input) {
-	return ::duckdb::tds::encoding::LegacyUtf16LEEncode(input);
+std::vector<uint8_t> Utf16LEEncodeReplacing(const std::string &input) {
+	return ::duckdb::tds::encoding::Utf16LEEncodeReplacing(input);
 }
 
-size_t LegacyUtf16LEByteLength(const std::string &input) {
-	return ::duckdb::tds::encoding::LegacyUtf16LEByteLength(input);
+size_t Utf16LEByteLengthReplacing(const std::string &input) {
+	return ::duckdb::tds::encoding::Utf16LEByteLengthReplacing(input.data(), input.size());
 }
 
-size_t LegacyUtf16LEEncodeDirect(const char *input, size_t input_len, uint8_t *output) {
-	return ::duckdb::tds::encoding::LegacyUtf16LEEncodeDirect(input, input_len, output);
+size_t Utf16LEEncodeDirectReplacing(const char *input, size_t input_len, uint8_t *output) {
+	return ::duckdb::tds::encoding::Utf16LEEncodeDirectReplacing(input, input_len, output);
 }
 
 }  // namespace testing

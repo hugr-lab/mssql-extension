@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A bulk load that times out says what the server answered** also when the server does not acknowledge the cancellation: its own error, that the batch was cancelled, or that its rows were loaded. The message said that the server "may still load the batch" whatever the answer.
 - **`INSERT … RETURNING` and a composite `rowid` refuse a column whose type changed on the server** (spec 103 PR 1), as an ordinary scan does: a table altered outside this catalog, whose cached entry still has the old type. The error names the column, both types and `mssql_invalidate_cache()`, and the INSERT is rolled back. For RETURNING any column of the table counts, also one it does not name: the server sends them all.
 - **A declaration no server sends is an error that names the column** (spec 103 PR 1): a width its type does not have, or a `decimal` whose precision or scale is out of range.
+- **Text that is not valid UTF-8 no longer changes the characters after it** (spec 103 PR 3). In SQL text and in values sent as `nvarchar`, each ill-formed sequence becomes one U+FFFD and everything else is kept; it used to take up to three of the bytes behind it with it, or to be dropped. Such a value is cut to its column's length after the replacement.
+- **A schema, table or column name that is not valid UTF-8 is refused**, naming it, before its statement is sent (spec 103 PR 3): `MSSQL: identifier is not valid UTF-8`. A CREATE TABLE AS from a file with such a column name used to make a table with another name for the column.
+- **`COPY … (REPLACE true)` and `CREATE OR REPLACE TABLE` no longer drop the table when the new one cannot be declared**: its statement is written before the DROP is sent.
 
 ## [0.4.0-rc1] - 2026-12-29
 

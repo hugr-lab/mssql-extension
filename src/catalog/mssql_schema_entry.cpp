@@ -280,14 +280,9 @@ optional_ptr<CatalogEntry> MSSQLSchemaEntry::CreateTable(CatalogTransaction tran
 		}
 		break;
 
-	case OnCreateConflict::REPLACE_ON_CONFLICT: {
-		// OR REPLACE: drop existing table first
-		if (existing_entry) {
-			string drop_sql = MSSQLDDLTranslator::TranslateDropTable(name.GetIdentifierName(), table_name);
-			execute_ddl(drop_sql);
-		}
+	case OnCreateConflict::REPLACE_ON_CONFLICT:
+		// OR REPLACE: the existing table is dropped below, once the CREATE is written
 		break;
-	}
 
 	case OnCreateConflict::ERROR_ON_CONFLICT:
 	default:
@@ -343,10 +338,15 @@ optional_ptr<CatalogEntry> MSSQLSchemaEntry::CreateTable(CatalogTransaction tran
 		}
 	}
 
-	// Execute DDL on SQL Server
+	const string post_create = table_options.PostCreateStatement(name.GetIdentifierName(), table_name);
+
+	// Execute DDL on SQL Server. Every statement is written by now: a name or a type refused above has not cost
+	// the table OR REPLACE replaces.
+	if (existing_entry && base_info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+		execute_ddl(MSSQLDDLTranslator::TranslateDropTable(name.GetIdentifierName(), table_name));
+	}
 	execute_ddl(tsql);
 
-	const string post_create = table_options.PostCreateStatement(name.GetIdentifierName(), table_name);
 	if (!post_create.empty()) {
 		execute_ddl(post_create);
 	}

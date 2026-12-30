@@ -34,6 +34,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <string>
 
@@ -372,19 +373,17 @@ void TestPlanOneLength() {
 // by the server as the next column or the next token (a desync, the #323
 // class: "Unknown token type", or a hang).
 //
-// AppendNVarcharPlp's zero-guard tested the INPUT length, but only the encode
-// knows the PAYLOAD length -- and the legacy fallback that path exists for
-// emits nothing at all for an invalid or truncated lead byte. So a non-empty
-// value could reach the frame with no payload. Its two siblings always keyed on
-// the encoded length and were never wrong (EncodeBinaryPLP's
-// `if (chunk_len > 0)`, AppendNVarcharNonPlp's `resize(2 + utf16_len)`).
+// The converter for ill-formed UTF-8 used to emit nothing at all for an invalid
+// or truncated lead byte, so a non-empty value could reach the frame with no
+// payload. Since spec 103 D7 such a sequence is a U+FFFD, and an empty frame
+// means an empty value.
 //
 // The assertions below are on the WIRE BYTES, because that is what the bug was:
 // nothing about the value, the length or the type was observably wrong on the
 // client side.
 //===----------------------------------------------------------------------===//
 
-//! The bytes `value` occupies on the wire against an nvarchar(max) column.
+//! The bytes `value` occupies on the wire against an nvarchar column of `max_length` bytes.
 //!
 //! Driven through the VECTOR overload, not the Value one, and that is the whole
 //! point: `duckdb::Value(std::string)` VALIDATES, throwing "Invalid unicode
@@ -396,7 +395,7 @@ void TestPlanOneLength() {
 //! would cost the scan's hot path). That is what makes the cold path in
 //! EncodeNVarcharFromUtf8 reachable at all, and it is the path COPY / INSERT
 //! take.
-duckdb::mssql::HookedBuffer EncodeNVarcharMax(const std::string &value) {
+duckdb::mssql::HookedBuffer EncodeNVarchar(const std::string &value, uint16_t max_length) {
 	duckdb::Vector vec(LogicalType::VARCHAR, 1);
 	auto *slots = duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec);
 	slots[0] = duckdb::StringVector::AddString(vec, value.data(), value.size());
@@ -406,11 +405,15 @@ duckdb::mssql::HookedBuffer EncodeNVarcharMax(const std::string &value) {
 	duckdb::mssql::BCPColumnMetadata col;
 	col.name = "c0";
 	col.tds_type_token = duckdb::tds::TDS_TYPE_NVARCHAR;
-	col.max_length = 0xFFFF;  // the PLP sentinel: nvarchar(max)
+	col.max_length = max_length;
 	col.duckdb_type = LogicalType::VARCHAR;
 	duckdb::mssql::HookedBuffer buf;
 	duckdb::mssql::codec::string::EncodeToBcp(vec, fmt, 0, col, buf);
 	return buf;
+}
+
+duckdb::mssql::HookedBuffer EncodeNVarcharMax(const std::string &value) {
+	return EncodeNVarchar(value, 0xFFFF);  // the PLP sentinel: nvarchar(max)
 }
 
 uint32_t ChunkLengthAt8(const duckdb::mssql::HookedBuffer &buf) {
@@ -453,23 +456,18 @@ void TestPlpEmptyFrameIsTwelveBytes() {
 		CHECK_EQ(ChunkLengthAt8(ab), static_cast<uint32_t>(4));
 	}
 
-	// The regression. Each of these is NON-empty UTF-8 that the legacy encoder
-	// turns into zero UTF-16 bytes:
-	//   "\xFF"      an invalid lead byte      -> the loop's `else` arm, i += 1
-	//   "\xE0"      a 3-byte lead, truncated  -> `i + 2 >= input_len`, break
-	//   "\xE0\x28"  the same, still truncated -> break
-	// Before the fix every one of them produced a 16-byte frame declaring a
-	// zero-length chunk: four stray bytes on the wire.
-	const char *const names[] = {"single invalid lead 0xFF", "truncated 3-byte lead 0xE0", "0xE0 0x28"};
-	const std::string encodes_to_nothing[] = {std::string("\xFF", 1), std::string("\xE0", 1),
-											  std::string("\xE0\x28", 2)};
+	// Ill-formed UTF-8, which once encoded to nothing and made a 16-byte frame
+	// of a zero-length chunk: a U+FFFD for each ill-formed sequence, and the
+	// byte that ended it.
+	const std::string ill_formed[] = {std::string("\xFF", 1), std::string("\xE0", 1), std::string("\xE0\x28", 2)};
+	const std::string payloads[] = {std::string("\xFD\xFF", 2), std::string("\xFD\xFF", 2),
+									std::string("\xFD\xFF\x28\x00", 4)};
 	for (int i = 0; i < 3; i++) {
-		const auto buf = EncodeNVarcharMax(encodes_to_nothing[i]);
-		std::cout << "    " << names[i] << ": " << buf.size() << " bytes\n";
+		const auto buf = EncodeNVarcharMax(ill_formed[i]);
 		CHECK_TRUE(HasPlpHeader(buf));
-		// THE assertion. 16 before the fix.
-		CHECK_EQ(buf.size(), static_cast<size_t>(12));
-		CHECK_EQ(ChunkLengthAt8(buf), static_cast<uint32_t>(0));
+		CHECK_EQ(buf.size(), static_cast<size_t>(16) + payloads[i].size());
+		CHECK_EQ(ChunkLengthAt8(buf), static_cast<uint32_t>(payloads[i].size()));
+		CHECK_TRUE(std::memcmp(buf.data() + 12, payloads[i].data(), payloads[i].size()) == 0);
 	}
 
 	// And the invariant behind all of it, stated once: a frame whose chunk
@@ -486,12 +484,38 @@ void TestPlpEmptyFrameIsTwelveBytes() {
 	for (const auto &v : every) {
 		const auto buf = EncodeNVarcharMax(v);
 		CHECK_TRUE(buf.size() >= 12);
+		CHECK_EQ(ChunkLengthAt8(buf) == 0, v.empty());
 		if (ChunkLengthAt8(buf) == 0) {
 			CHECK_EQ(buf.size(), static_cast<size_t>(12));
 		} else {
 			// Otherwise: header + length + payload + terminator, exactly.
 			CHECK_EQ(buf.size(), static_cast<size_t>(16) + ChunkLengthAt8(buf));
 		}
+	}
+}
+
+// Spec 103 D7: a value that is not valid UTF-8 is cut to an nvarchar(n)'s bound in its UTF-16 form. Counted by its lead
+// bytes it came out longer than the column (each stray byte is a U+FFFD), or was read past its end.
+void TestIllFormedValueKeepsTheBound() {
+	std::cout << "Test: an ill-formed value cut to nvarchar(n)\n";
+	const std::string R = "\xFD\xFF";
+	const struct {
+		std::string value;
+		uint16_t max_length;
+		std::string payload;
+	} cases[] = {
+		{"\x80\x80\x80\x80\x80", 6, R + R + R},
+		{"\x80\x80\x80\xE0", 6, R + R + R},
+		{"\x80", 6, R},
+		{"\xFF\xF0\x9F\x98\x80", 6, R + "\x3D\xD8" + std::string("\x00\xDE", 2)},
+		{"\xFF\xFF\xF0\x9F\x98\x80", 6, R + R},	 // half of a surrogate pair does not fit
+	};
+	for (const auto &c : cases) {
+		const auto buf = EncodeNVarchar(c.value, c.max_length);
+		CHECK_EQ(buf.size(), static_cast<size_t>(2) + c.payload.size());
+		CHECK_EQ(static_cast<size_t>(buf[0] | (buf[1] << 8)), c.payload.size());
+		CHECK_TRUE(buf.size() == 2 + c.payload.size() &&
+				   std::memcmp(buf.data() + 2, c.payload.data(), c.payload.size()) == 0);
 	}
 }
 
@@ -506,6 +530,7 @@ int main() {
 	TestPlpWireByteBound();
 	TestPlanOneLength();
 	TestPlpEmptyFrameIsTwelveBytes();
+	TestIllFormedValueKeepsTheBound();
 
 	if (failures > 0) {
 		std::cerr << "\n" << failures << " assertion(s) failed.\n";

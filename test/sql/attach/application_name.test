@@ -109,6 +109,30 @@ SELECT app_len FROM mssql_scan('appn_clamp', 'SELECT LEN(APP_NAME()) AS app_len'
 statement ok
 DETACH appn_clamp;
 
+# A character of two UTF-16 units across the limit is left out whole, not cut in half.
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=master;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};Application Name=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA😀B;{MSSQL_TEST_TLS_ADO}' AS appn_pair (TYPE mssql);
+
+query I
+SELECT app = repeat('A', 127) FROM mssql_scan('appn_pair', 'SELECT APP_NAME() AS app');
+----
+true
+
+statement ok
+DETACH appn_pair;
+
+# Bytes that are not UTF-8 (a URI can carry them) count as the U+FFFD each is sent as: the login is not over its limit.
+statement ok
+ATTACH 'mssql://{MSSQL_TEST_USER}:{MSSQL_TEST_PASS}@{MSSQL_TEST_HOST}:{MSSQL_TEST_PORT}/master?applicationname=%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9%E9&{MSSQL_TEST_TLS_URI}' AS appn_bytes (TYPE mssql);
+
+query I
+SELECT app = repeat(chr(65533), 128) FROM mssql_scan('appn_bytes', 'SELECT APP_NAME() AS app');
+----
+true
+
+statement ok
+DETACH appn_bytes;
+
 #
 # Group 5 — Two simultaneous ATTACHes carry independent app_names.
 # Confirms the per-catalog plumbing: each catalog stores its own
