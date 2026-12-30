@@ -61,6 +61,8 @@ struct OwnedHandle {
 
 //! The handles a child of ours inherits, and no other: a second one started at the same moment would otherwise hold
 //! the first one's pipe open, and its end would not be seen until both had exited.
+//! A process that other code of the host starts in that moment, inheriting every handle, can still hold it, as with
+//! _popen.
 class InheritedHandles {
 public:
 	explicit InheritedHandles(std::vector<HANDLE> handles) : handles_(std::move(handles)) {
@@ -186,7 +188,14 @@ bool RunInSystemDirectory(const std::string &command, std::string &output, int &
 	DWORD status = 0;
 	const bool known = WaitForSingleObject(process.handle, INFINITE) == WAIT_OBJECT_0 &&
 					   GetExitCodeProcess(process.handle, &status) != 0;
-	exit_code = known ? static_cast<int>(status) : EXIT_CODE_UNKNOWN;
+	if (!known) {
+		exit_code = EXIT_CODE_UNKNOWN;
+	} else if (status == static_cast<DWORD>(EXIT_CODE_UNKNOWN)) {
+		// exit(-1) is a failure whose code is known: 255, as POSIX has it.
+		exit_code = 255;
+	} else {
+		exit_code = static_cast<int>(status);
+	}
 	return true;
 }
 
@@ -235,14 +244,18 @@ CommandRunner ProcessCommandRunner() {
 
 #endif
 
-bool AzureCliIsMissing(const CommandRunner &run_command) {
+bool AzureCliIsMissing(const CommandRunner &run_command, int exit_code) {
 #ifdef _WIN32
+	if (exit_code != 1 && exit_code != 9009) {
+		return false;
+	}
 	// 1 with no text: no such file. With one, it is cmd.exe's, which found no where.exe.
 	std::string output;
-	int exit_code = 0;
-	return run_command("where /q az 2>&1", output, exit_code) && exit_code == 1 && output.empty();
+	int where_code = 0;
+	return run_command("where /q az 2>&1", output, where_code) && where_code == 1 && output.empty();
 #else
 	(void)run_command;
+	(void)exit_code;
 	return false;
 #endif
 }
