@@ -55,6 +55,7 @@ int main() {
 #endif
 
 using duckdb::tds::TDS_8_ALPN;
+using duckdb::tds::TDS_CONTROL_MESSAGE_MAX;
 using duckdb::tds::TdsPacket;
 using duckdb::tds::TdsSocket;
 using duckdb::tds::TlsFraming;
@@ -378,7 +379,7 @@ void TestFraming() {
 		Bytes expected = m1;
 		expected.insert(expected.end(), m2.begin(), m2.end());
 		expected.insert(expected.end(), m3.begin(), m3.end());
-		Check(pair.socket.ReceiveMessage(message, 2000) && message == expected,
+		Check(pair.socket.ReceiveMessage(message, 2000, TDS_CONTROL_MESSAGE_MAX) && message == expected,
 			  "ReceiveMessage joins the payloads up to the end-of-message packet");
 		WriteAll(pair.peer, Packet(0x04, 0x01, m2));
 		const uint8_t *view = nullptr;
@@ -399,6 +400,69 @@ void TestFraming() {
 		Note("short packet", pair.socket.GetLastError());
 		Check(pair.socket.GetLastError() == "Invalid TDS packet length: 3 is shorter than the 8-byte header",
 			  "naming the length");
+	}
+	// Spec 103 D4: a length no packet can have ends the connection, whichever of the three readers meets it.
+	for (const int length : {0, 7, 0x8000, 0xFFFF}) {
+		for (int reader = 0; reader < 3; reader++) {
+			Pair pair;
+			// Behind a good packet, so that the reader is already inside the stream; 100 bytes of the bad one.
+			Bytes wire = Packet(0x04, 0x00, Pattern(20, 1));
+			const Bytes head = {0x04, 0x01, static_cast<uint8_t>(length >> 8), static_cast<uint8_t>(length), 0, 0,
+								1,	  0};
+			wire.insert(wire.end(), head.begin(), head.end());
+			wire.resize(wire.size() + 92);
+			WriteAll(pair.peer, wire);
+			bool read = true, threw = false;
+			try {
+				TdsPacket packet;
+				const uint8_t *view = nullptr;
+				size_t view_length = 0;
+				Bytes message;
+				if (reader == 0) {
+					read = !pair.socket.ReceivePacket(packet, 2000) || pair.socket.ReceivePacket(packet, 2000);
+				} else if (reader == 1) {
+					read = !pair.socket.ReceivePayloadView(view, view_length, 2000) ||
+						   pair.socket.ReceivePayloadView(view, view_length, 2000);
+				} else {
+					read = pair.socket.ReceiveMessage(message, 2000, TDS_CONTROL_MESSAGE_MAX);
+				}
+			} catch (...) {
+				threw = true;
+			}
+			const std::string error = pair.socket.GetLastError();
+			Check(!threw && !read && !pair.socket.IsConnected() &&
+					  error.find("Invalid TDS packet length: " + std::to_string(length) + " is ") == 0,
+				  "a packet length of " + std::to_string(length) + ", reader " + std::to_string(reader) + ": " + error);
+		}
+	}
+	{
+		// Spec 103 D5: a message up to its cap, and one byte past it, of which the end never comes.
+		Pair pair;
+		const Bytes a = Pattern(600, 1), b = Pattern(400, 2);
+		WriteAll(pair.peer, Packet(0x04, 0x00, a));
+		WriteAll(pair.peer, Packet(0x04, 0x01, b));
+		Bytes message;
+		Check(pair.socket.ReceiveMessage(message, 2000, 1000) && message.size() == 1000,
+			  "a message of exactly max_bytes is read whole");
+		WriteAll(pair.peer, Packet(0x04, 0x00, a));
+		WriteAll(pair.peer, Packet(0x04, 0x00, Pattern(401, 2)));
+		Check(!pair.socket.ReceiveMessage(message, 2000, 1000) && !pair.socket.IsConnected() && message.size() == 600,
+			  "one byte more is refused, and the connection done");
+		Check(pair.socket.GetLastError() == "The server's answer is longer than 1000 bytes", "naming the cap");
+	}
+	{
+		// The timeout is each read's: a message whose packets take longer together is read.
+		Pair pair;
+		std::thread writer([&]() {
+			for (int i = 0; i < 5; i++) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(150));
+				WriteAll(pair.peer, Packet(0x04, i == 4 ? 0x01 : 0x00, Pattern(10, 1)));
+			}
+		});
+		Bytes message;
+		const bool read = pair.socket.ReceiveMessage(message, 500, TDS_CONTROL_MESSAGE_MAX);
+		writer.join();
+		Check(read && message.size() == 50, "each packet of a message has the whole timeout");
 	}
 	{
 		// The peer closing in the middle of a packet.
@@ -1783,7 +1847,7 @@ void TestTheRest(const ServerIdentity &identity) {
 		WriteAll(pair.peer, Packet(0x04, 0x00, Pattern(10, 1)));
 		pair.ClosePeer();
 		Bytes message;
-		Check(!pair.socket.ReceiveMessage(message, 2000) && !pair.socket.IsConnected(),
+		Check(!pair.socket.ReceiveMessage(message, 2000, TDS_CONTROL_MESSAGE_MAX) && !pair.socket.IsConnected(),
 			  "a message whose last packet never comes is no message, the peer having closed");
 		const uint8_t *view = nullptr;
 		size_t view_length = 0;

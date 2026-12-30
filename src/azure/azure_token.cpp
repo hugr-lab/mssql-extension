@@ -44,9 +44,9 @@ TokenResult AcquireToken(ClientContext &context, const std::string &secret_name,
 		if (!tenant_id_override.empty()) {
 			info.tenant_id = tenant_id_override;
 		}
-		TokenRun run = RunTokenSources(
-			MakeTokenSources(info, [&context](const std::string &message) { DUCKDB_LOG_INFO(context, "%s", message); }),
-			request);
+		const TokenLog log = [&context](const std::string &message) { DUCKDB_LOG_INFO(context, "%s", message); };
+		// As an ATTACH of the secret would: no catalog, so no step it is bound to.
+		TokenRun run = RunTokenSources(MakeTokenSources(info, SourceMode::Choosing, log), request, log);
 		if (run.outcome.kind != TokenOutcomeKind::Token) {
 			return TokenResult::Failure(run.outcome.reason);
 		}

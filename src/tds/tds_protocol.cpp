@@ -1488,45 +1488,18 @@ TdsPacket TdsProtocol::BuildAttention() {
 	return packet;
 }
 
-bool TdsProtocol::ParseDoneForAttentionAck(const std::vector<uint8_t> &data) {
-	// Look for DONE token with DONE_ATTN flag
-	const uint8_t *ptr = data.data();
-	const uint8_t *end = ptr + data.size();
-
-	while (ptr < end) {
-		uint8_t token = *ptr++;
-
-		if (token == static_cast<uint8_t>(TokenType::DONE) || token == static_cast<uint8_t>(TokenType::DONEPROC) ||
-			token == static_cast<uint8_t>(TokenType::DONEINPROC)) {
-			// Status(2) + CurCmd(2) + DoneRowCount(8): 12 bytes in TDS 7.2+
-			// (same layout note as ParseLoginResponse).
-			if (Fits(ptr, end, 12)) {
-				// Status (2 bytes, LE)
-				uint16_t status = ptr[0] | (static_cast<uint16_t>(ptr[1]) << 8);
-				if (status & static_cast<uint16_t>(DoneStatus::DONE_ATTN)) {
-					return true;
-				}
-				ptr += 12;
-			} else {
-				break;
-			}
-		} else {
-			// Skip other tokens
-			if (Fits(ptr, end, 2)) {
-				uint16_t len = ptr[0] | (static_cast<uint16_t>(ptr[1]) << 8);
-				ptr += 2;
-				if (Fits(ptr, end, len)) {
-					ptr += len;
-				} else {
-					break;
-				}
-			} else {
-				break;
-			}
-		}
+bool TdsProtocol::EndsInAttentionAck(const uint8_t *tail, size_t size) {
+	if (size < DONE_TOKEN_SIZE) {
+		return false;
 	}
-
-	return false;
+	// Token(1) + Status(2) + CurCmd(2) + DoneRowCount(8): the row count is 8 bytes since TDS 7.2.
+	const uint8_t *done = tail + size - DONE_TOKEN_SIZE;
+	if (done[0] != static_cast<uint8_t>(TokenType::DONE) && done[0] != static_cast<uint8_t>(TokenType::DONEPROC) &&
+		done[0] != static_cast<uint8_t>(TokenType::DONEINPROC)) {
+		return false;
+	}
+	const uint16_t status = static_cast<uint16_t>(done[1] | (done[2] << 8));
+	return (status & static_cast<uint16_t>(DoneStatus::DONE_ATTN)) != 0;
 }
 
 bool TdsProtocol::IsSuccessResponse(const std::vector<uint8_t> &data) {

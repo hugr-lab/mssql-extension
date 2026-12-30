@@ -22,12 +22,13 @@ namespace mssql {
 namespace azure {
 
 CatalogToken::CatalogToken(std::string secret_name, SourcesFor sources, TokenWarning warn, TokenClock now,
-						   std::string catalog_name)
+						   std::string catalog_name, TokenLog log)
 	: secret_name_(std::move(secret_name)),
 	  sources_(std::move(sources)),
 	  warn_(std::move(warn)),
 	  now_(std::move(now)),
-	  catalog_name_(std::move(catalog_name)) {}
+	  catalog_name_(std::move(catalog_name)),
+	  log_(std::move(log)) {}
 
 CatalogToken::~CatalogToken() {
 	WipeLocked();
@@ -41,11 +42,15 @@ bool CatalogToken::HasTokenLocked(std::chrono::system_clock::time_point now, int
 	return !token_.empty() && expires_at_ - now > std::chrono::seconds(more_than_seconds);
 }
 
-void CatalogToken::WipeLocked() {
-	if (!token_.empty()) {
-		OPENSSL_cleanse(&token_[0], token_.size());
+static void Wipe(std::string &token) {
+	if (!token.empty()) {
+		OPENSSL_cleanse(&token[0], token.size());
 	}
-	token_.clear();
+	token.clear();
+}
+
+void CatalogToken::WipeLocked() {
+	Wipe(token_);
 }
 
 void CatalogToken::NameRenewal(Attempt &attempt) const {
@@ -69,6 +74,15 @@ void CatalogToken::Warn(const std::string &message) const {
 	}
 }
 
+void CatalogToken::LogBinding(const Attempt &attempt) const {
+	try {
+		if (log_ && !attempt.bound.empty()) {
+			log_(attempt.bound);
+		}
+	} catch (...) {	 // NOLINT: as Warn
+	}
+}
+
 bool CatalogToken::IsBound() const {
 	std::lock_guard<std::mutex> lock(mutex_);
 	return binding_.bound;
@@ -86,21 +100,29 @@ CatalogToken::Attempt CatalogToken::Run(const AcquireRequest &request, const Bin
 	Attempt attempt;
 	attempt.result = TokenResult::Failure("");
 	try {
-		TokenSourceList sources = sources_();
+		TokenSourceList sources = sources_(binding.bound ? SourceMode::Outright : SourceMode::Choosing);
 		if (binding.bound) {
-			// § D6, PR 1b: the list has one entry until PR 5; it must still be the
-			// step the catalog is bound to, or the secret changed under it.
-			const std::string now_step = sources.size() == 1 ? sources[0]->Name() : std::string();
-			if (now_step != binding.step) {
+			// § D6: the bound step alone, and it must still be in the list, or the secret changed under the catalog.
+			std::string now_steps;
+			TokenSourceList bound_step;
+			for (auto &source : sources) {
+				now_steps += (now_steps.empty() ? "" : ";") + std::string(source->Name());
+				if (bound_step.empty() && source->Name() == binding.step) {
+					bound_step.push_back(std::move(source));
+				}
+			}
+			if (bound_step.empty()) {
 				attempt.absorbable = false;
 				attempt.result =
 					TokenResult::Failure("the secret changed: the catalog's token came from step '" + binding.step +
-										 "', the secret now gives '" + now_step + "'; DETACH and ATTACH");
+										 "', the secret now gives '" + now_steps + "'; DETACH and ATTACH");
 				return attempt;
 			}
+			sources = std::move(bound_step);
 		}
-		TokenRun run = RunTokenSources(sources, request);
+		TokenRun run = RunTokenSources(sources, request, log_);
 		attempt.step = run.step;
+		attempt.passed = std::move(run.passed);
 		if (run.outcome.kind != TokenOutcomeKind::Token) {
 			attempt.result = TokenResult::Failure(run.outcome.reason);
 			return attempt;
@@ -115,6 +137,7 @@ CatalogToken::Attempt CatalogToken::Run(const AcquireRequest &request, const Bin
 				std::chrono::system_clock::from_time_t(static_cast<time_t>(std::min<int64_t>(claims.exp, MAX_EXP)));
 		}
 		attempt.result = TokenResult::Success(run.outcome.access_token, expires_at);
+		Wipe(run.outcome.access_token);
 		CheckPrincipal(attempt, binding);
 	} catch (const std::exception &e) {
 		std::string message = e.what();
@@ -141,6 +164,7 @@ void CatalogToken::CheckPrincipal(Attempt &attempt, const Binding &binding) {
 	}
 	if (changed) {
 		attempt.absorbable = false;
+		Wipe(attempt.result.access_token);
 		attempt.result = TokenResult::Failure(
 			std::string("step '") + binding.step + "' returned a token for another principal (its '" + changed +
 			"' claim differs from the catalog's first token); the token is not used -- DETACH and ATTACH to "
@@ -152,10 +176,13 @@ void CatalogToken::StoreRefilledLocked(Attempt &attempt, const Binding &checked)
 	if (!checked.bound && binding_.bound) {
 		// Started before the catalog's first token, which another login's acquisition got meanwhile.
 		if (attempt.result.success && attempt.step != binding_.step) {
-			attempt.absorbable = false;
+			// Two first logins of a chain chose apart (a probe that missed, an `az` slower than the wait). This one's
+			// token is dropped; the held one, of the step the catalog is bound to, serves.
+			attempt.superseded = true;
+			Wipe(attempt.result.access_token);
 			attempt.result =
-				TokenResult::Failure("the secret changed: the catalog's token came from step '" + binding_.step +
-									 "', this one from '" + attempt.step + "'; DETACH and ATTACH");
+				TokenResult::Failure("another login got the catalog's first token meanwhile, from step '" +
+									 binding_.step + "'; the one from step '" + attempt.step + "' is not used");
 		}
 		CheckPrincipal(attempt, binding_);
 	}
@@ -163,25 +190,35 @@ void CatalogToken::StoreRefilledLocked(Attempt &attempt, const Binding &checked)
 	// newer one.
 	if (attempt.result.success && (token_.empty() || attempt.result.expires_at > expires_at_)) {
 		StoreLocked(attempt);
+	} else if (attempt.result.success) {
+		Wipe(attempt.result.access_token);	// both callers hand out the held one
 	}
 }
 
-void CatalogToken::StoreLocked(const Attempt &attempt) {
-	WipeLocked();
-	token_ = attempt.result.access_token;
-	expires_at_ = attempt.result.expires_at;
+void CatalogToken::StoreLocked(Attempt &attempt) {
+	// The binding first: whatever throws on the way, no token is held by a catalog that is not bound.
 	if (!binding_.bound) {
 		Binding binding;
 		binding.bound = true;
 		binding.step = attempt.step;
-		JwtClaims claims = ParseJwtClaims(token_);
+		JwtClaims claims = ParseJwtClaims(attempt.result.access_token);
 		binding.has_principal = claims.valid;
 		if (claims.valid) {
 			binding.oid = claims.oid;
 			binding.tid = claims.tid;
 		}
+		attempt.bound = "Azure AD token for secret '" + secret_name_ + "'" +
+						(catalog_name_.empty() ? "" : ", catalog '" + catalog_name_ + "'") + ": step '" + binding.step +
+						"' answered" + (binding.oid.empty() ? "" : ", oid " + binding.oid) +
+						(binding.tid.empty() ? "" : ", tid " + binding.tid) + "; the catalog keeps to it";
+		for (const auto &passed : attempt.passed) {
+			attempt.bound += "; passed over " + passed.step + ": " + passed.reason;
+		}
 		binding_ = std::move(binding);
 	}
+	WipeLocked();
+	token_ = attempt.result.access_token;
+	expires_at_ = attempt.result.expires_at;
 	refill_done_.notify_all();	// a login waiting for a refill goes on with this token
 }
 
@@ -200,9 +237,12 @@ TokenResult CatalogToken::Acquire(const AcquireRequest &request) {
 	}
 	Attempt attempt = Run(request, binding);
 	if (attempt.result.success) {
-		std::lock_guard<std::mutex> lock(mutex_);
-		StoreLocked(attempt);
-		PauseIfInsideMarginLocked();
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			StoreLocked(attempt);
+			PauseIfInsideMarginLocked();
+		}
+		LogBinding(attempt);
 	}
 	return attempt.result;
 }
@@ -292,10 +332,16 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 
 	if (attempt.result.success) {
 		PauseIfInsideMarginLocked();
-		return TokenResult::Success(token_, expires_at_);
+		const TokenResult held = TokenResult::Success(token_, expires_at_);
+		lock.unlock();
+		LogBinding(attempt);
+		return held;
 	}
 	// Judged by the table again at the moment the refill ends (§ D0b).
 	now = Now();
+	if (attempt.superseded && HasTokenLocked(now, LAST_MINUTE_SECONDS)) {
+		return TokenResult::Success(token_, expires_at_);
+	}
 	if (attempt.absorbable && HasTokenLocked(now, LAST_MINUTE_SECONDS)) {
 		paused_until_ = now + std::chrono::seconds(PAUSE_SECONDS);
 		const std::string token = token_;
@@ -334,6 +380,12 @@ TokenResult CatalogToken::GetOutsideLane(std::unique_lock<std::mutex> &lock, std
 	StoreRefilledLocked(attempt, binding);
 	if (attempt.result.success) {
 		// This one, or one stored meanwhile that lives as long or longer.
+		const TokenResult held = TokenResult::Success(token_, expires_at_);
+		lock.unlock();
+		LogBinding(attempt);
+		return held;
+	}
+	if (attempt.superseded && HasTokenLocked(Now(), LAST_MINUTE_SECONDS)) {
 		return TokenResult::Success(token_, expires_at_);
 	}
 	if (attempt.absorbable && HasTokenLocked(Now(), LAST_MINUTE_SECONDS)) {
@@ -449,12 +501,12 @@ CatalogToken::Held CatalogToken::HeldNow() const {
 
 SourcesFor SecretSources(DatabaseInstance &db, const std::string &secret_name, const std::string &tenant_override) {
 	DatabaseInstance *instance = &db;
-	return [instance, secret_name, tenant_override]() {
+	return [instance, secret_name, tenant_override](SourceMode mode) {
 		AzureSecretInfo info = ReadAzureSecret(*instance, secret_name);
 		if (!tenant_override.empty()) {
 			info.tenant_id = tenant_override;
 		}
-		return MakeTokenSources(info,
+		return MakeTokenSources(info, mode,
 								[instance](const std::string &message) { DUCKDB_LOG_INFO(*instance, "%s", message); });
 	};
 }
@@ -463,12 +515,10 @@ bool SecretCanPrompt(const AzureSecretInfo &secret) {
 	if (secret.provider != "credential_chain") {
 		return false;
 	}
-	for (const auto &step : ParseChain(secret.chain)) {
-		if (step == "interactive") {
-			return true;
-		}
-	}
-	return false;
+	std::vector<std::string> steps;
+	std::string error;
+	return ParseChain(secret.chain, steps, error) &&
+		   std::find(steps.begin(), steps.end(), "interactive") != steps.end();
 }
 
 }  // namespace azure

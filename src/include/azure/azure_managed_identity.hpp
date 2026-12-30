@@ -39,6 +39,10 @@ struct ManagedIdentityEndpoint {
 	ManagedIdentityPlatform platform = ManagedIdentityPlatform::VirtualMachine;
 	//! Not empty: no request is made, and this is why.
 	std::string refusal;
+	//! With a refusal: this source has nothing to ask here (rule 4, and a platform not supported yet), so a chain
+	//! still choosing goes on to its next step. Not where the refusal is the point (rules 6 and 6b) or the platform's
+	//! endpoint is there and its variables cannot be used.
+	bool nothing_here = false;
 	//! The VM's metadata service: 169.254.169.254, or AZURE_POD_IDENTITY_AUTHORITY_HOST.
 	//! App Service: IDENTITY_ENDPOINT's, where `localhost` may stand.
 	std::string host;
@@ -61,9 +65,10 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 bool ChooseIdentityId(const std::vector<std::pair<std::string, std::string>> &given, std::string &key,
 					  std::string &value, std::string &error);
 
-//! PROVIDER managed_identity.
-std::unique_ptr<TokenSource> MakeManagedIdentitySource(const AzureSecretInfo &secret, const Environment &environment,
-													   const TokenLog &log);
+//! PROVIDER managed_identity, and the chain's `managed_identity` step, whose secret names no identity. `Choosing`:
+//! the VM's service is asked once, its connect cut at 1 s (M7), and is passed over unless it answers as Azure's.
+std::unique_ptr<TokenSource> MakeManagedIdentitySource(const AzureSecretInfo &secret, SourceMode mode,
+													   const Environment &environment, const TokenLog &log);
 
 }  // namespace azure
 }  // namespace mssql

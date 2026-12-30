@@ -234,6 +234,9 @@ constexpr size_t TDS_HEADER_SIZE = 8;
 constexpr size_t TDS_MIN_PACKET_SIZE = 512;
 constexpr size_t TDS_DEFAULT_PACKET_SIZE = 4096;
 constexpr size_t TDS_MAX_PACKET_SIZE = 32767;
+// The most a control answer may hold: PRELOGIN, LOGIN7, FEDAUTH, BEGIN, Ping. They are tens of bytes to a
+// few KB; only a logon trigger's PRINTs make one longer (spec 103 D5).
+constexpr size_t TDS_CONTROL_MESSAGE_MAX = size_t(1) << 20;
 
 // Frame size the extension asks for at login (spec 055). Distinct from
 // TDS_DEFAULT_PACKET_SIZE, which stays 4096: that is the pre-negotiation framing

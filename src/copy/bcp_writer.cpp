@@ -266,6 +266,10 @@ void BCPWriter::WriteDone(idx_t row_count) {
 //! How long the server has to acknowledge an ATTENTION, as elsewhere (mssql::ExecuteDmlBatch).
 static constexpr int ATTENTION_WAIT_MS = 5000;
 
+//! The most a batch's own answer may hold (spec 103 D5): a DONE, but under FIRE_TRIGGERS what the triggers PRINT or
+//! select too, so far more than a control answer's TDS_CONTROL_MESSAGE_MAX.
+static constexpr size_t BATCH_ANSWER_MAX = size_t(64) << 20;
+
 BCPWriter::BatchResponse BCPWriter::ParseBatchResponse(const std::vector<uint8_t> &response) {
 	BatchResponse result;
 	size_t pos = 0;
@@ -387,7 +391,15 @@ void BCPWriter::ReceiveResponse(std::vector<uint8_t> &response) {
 			bool stopped = false;
 			bool loaded = false;
 			std::vector<uint8_t> answer;
-			if (conn_.SendAttention() && socket->ReceiveMessage(answer, ATTENTION_WAIT_MS)) {
+			string cause;
+			if (!conn_.SendAttention()) {
+				cause = conn_.GetLastError();
+			} else if (!socket->ReceiveMessage(answer, ATTENTION_WAIT_MS, BATCH_ANSWER_MAX - response.size())) {
+				// Still connected: no answer came in time, which the message says.
+				if (!socket->IsConnected()) {
+					cause = socket->GetLastError();
+				}
+			} else {
 				response.insert(response.end(), answer.begin(), answer.end());
 				const BatchResponse batch = ParseBatchResponse(response);
 				// The acknowledgement comes with the batch's own answer or in a message after it.
@@ -427,11 +439,12 @@ void BCPWriter::ReceiveResponse(std::vector<uint8_t> &response) {
 			if (interrupted) {
 				throw InterruptException();
 			}
-			throw IOException("MSSQL: BCP failed: no response within mssql_query_timeout (%d s); %s", timeout_seconds_,
-							  stopped ? "the batch was cancelled"
-							  : loaded
-								  ? "the server had loaded the batch, whose rows stay unless a transaction undoes them"
-								  : "the server did not confirm the cancellation and may still load the batch");
+			throw IOException(
+				"MSSQL: BCP failed: no response within mssql_query_timeout (%d s); %s%s", timeout_seconds_,
+				stopped	 ? "the batch was cancelled"
+				: loaded ? "the server had loaded the batch, whose rows stay unless a transaction undoes them"
+						 : "the server did not confirm the cancellation and may still load the batch",
+				cause.empty() ? string() : " (" + cause + ")");
 		}
 
 		tds::TdsPacket packet;
@@ -445,6 +458,13 @@ void BCPWriter::ReceiveResponse(std::vector<uint8_t> &response) {
 			throw IOException("MSSQL: Failed to receive BCP response: " + cause);
 		}
 		const auto &payload = packet.GetPayload();
+		if (payload.size() > BATCH_ANSWER_MAX - response.size()) {
+			conn_.Close();
+			throw IOException(
+				"MSSQL: BCP failed: the server's answer to the batch is longer than %llu MB; whether its "
+				"rows were loaded is not known",
+				(unsigned long long)(BATCH_ANSWER_MAX >> 20));
+		}
 		response.insert(response.end(), payload.begin(), payload.end());
 		if (packet.IsEndOfMessage()) {
 			return;

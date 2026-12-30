@@ -311,8 +311,8 @@ Learning, Cloud Shell or Service Fabric the ATTACH says at once that the platfor
 a pod with a workload identity: the identity that would answer there is the node's. An app with **no** identity
 assigned mostly cannot be told from a virtual machine: the metadata service is asked, and where none answers the
 ATTACH fails once its time is up. A Service Fabric application with no identity is refused at once, as the pod is. To
-sign in as the node on purpose, set `AZURE_POD_IDENTITY_AUTHORITY_HOST=http://169.254.169.254`. A `managed_identity`
-step of a `credential_chain` is not supported yet: use the provider.
+sign in as the node on purpose, set `AZURE_POD_IDENTITY_AUTHORITY_HOST=http://169.254.169.254`. In a
+`credential_chain` the step `managed_identity` names no identity; see [Chain Priority](#chain-priority).
 
 **The app's endpoint** is named by the platform in `IDENTITY_ENDPOINT`, and the request carries a secret header over
 plain HTTP. It is sent only to the hosts of the setting `mssql_azure_identity_hosts`: `localhost, 169.254.0.0/16` by
@@ -414,7 +414,7 @@ ATTACH '' AS mydb (TYPE mssql, SECRET mssql_token);
 | `Azure secret 'xyz' not found` | Secret doesn't exist | Check `SELECT * FROM duckdb_secrets();` |
 | `AADSTS7000215: Invalid client secret` | Wrong or expired secret | Generate new secret in Azure Portal |
 | `AADSTS700016: Application not found` | Wrong client ID | Verify Application (client) ID in Azure AD |
-| `Azure CLI credentials expired` | `az` is not logged in | Run `az login` |
+| `Azure CLI is not logged in` | No account is logged in with `az` | Run `az login` |
 | `Azure CLI not found` | `az` is not installed, or not on the `PATH` of the process DuckDB runs in | Install it, or fix the `PATH` |
 | `Azure CLI error: ... AADSTS...` | `az` is logged in and Azure AD refused the token (for example multi-factor authentication or consent) | Follow the reason; often `az login` with the `--scope` it names |
 | `Secret provider "managed_identity" not found for type "azure"` | The azure extension is not loaded, and DuckDB does not load it by itself for this provider | `LOAD azure;` first (`INSTALL azure;` once) |
@@ -613,13 +613,31 @@ temp target it creates.
 
 ### Chain Priority
 
-When using multiple providers (e.g., `CHAIN 'env;cli'`), they're tried in order:
+The steps of a `CHAIN` are tried **in the order written**, from left to right:
 
-1. `env` — Environment variables
-2. `cli` — Azure CLI credentials
-3. `interactive` — Device code flow
+| Step | Passed over when | Ends the chain with an error when |
+|---|---|---|
+| `env` | `AZURE_CLIENT_SECRET` is not set | it is set and the tenant or the client id is missing, or Azure AD refuses them; it is not set in a pod with a workload identity |
+| `managed_identity` | nothing answers at the metadata address, or not Azure's service, or it is busy at that moment; the machine or the app has no identity; the platform is not supported yet. As the last step it is asked again for as long as the login may wait | an app's own endpoint keeps failing, the machine has several identities and none of its own, or this is a pod with a workload identity |
+| `cli` | `az` is not installed or not logged in | `az` is logged in and the token is refused, an expired login (`AADSTS...`) too |
+| `interactive` | never | the sign-in is refused, expires or is interrupted |
 
-This matches Azure SDK's `DefaultAzureCredential` behavior.
+- **No `CHAIN`, or `CHAIN 'default'`,** is `env;managed_identity;cli`. It never prompts.
+- **A step that had something to try and was refused ends the chain.** Going on would sign in as someone else than the
+  configuration says. The error lists every step that was tried, with its reason.
+- **The catalog keeps to the step that answered first.** Later tokens come from that step alone: when it stops
+  answering, new connections fail by name and do not become another identity. An INFO line in DuckDB's log
+  (`CALL enable_logging(level = 'info')`) says which step and identity a catalog got, and why the others were passed over.
+- **`interactive` after another step can surprise an unattended job.** With `CHAIN 'cli;interactive'` a job on a
+  machine where `az` is not logged in waits at a device code, up to 15 minutes. Leave `interactive` out there. A login
+  that has expired ends the chain instead.
+- **A service should name its provider** (`managed_identity`, `service_principal`) and not rely on the default chain:
+  on a virtual machine whose metadata service is busy or does not answer at that moment the chain goes on to `cli`,
+  and the catalog keeps to it.
+- **`managed_identity` in a chain** names no identity: it is the system-assigned one, or, on a virtual machine that
+  has none, its only user-assigned one. To name one, use `PROVIDER managed_identity`.
+- **`workload_identity`** is known and not supported yet: it is passed over outside a pod that has one, and an error in it.
+- Any other step, and a name not in lower case, is refused at ATTACH.
 
 ### Token Sizes
 

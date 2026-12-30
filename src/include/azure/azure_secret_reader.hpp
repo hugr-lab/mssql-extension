@@ -24,13 +24,14 @@ struct AzureSecretInfo {
 	std::string tenant_id;		// Required for service_principal, optional for others
 	std::string client_id;		// Required for service_principal
 	std::string client_secret;	// Required for service_principal only
-	std::string chain;			// For credential_chain: cli, env, managed_identity, interactive
+	std::string chain;			// For credential_chain, as written; ParseChain reads it
 	std::string access_token;	// For access_token provider: pre-provided JWT token (Issue #57)
 	//! For managed_identity: how the secret names the identity -- "client_id", "object_id"
 	//! or "resource_id", or "" when it names none -- and that id (spec 096 § D3)
 	std::string identity_key;
 	std::string identity_value;
-	//! Not the secret's: mssql_azure_identity_hosts as the secret was read, for managed_identity.
+	//! Not the secret's: mssql_azure_identity_hosts as the secret was read, for managed_identity and a
+	//! chain's step of that name.
 	//! Empty, no host is allowed: a reader that forgets it sends the header nowhere.
 	std::string identity_hosts;
 };
