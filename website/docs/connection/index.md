@@ -393,7 +393,7 @@ CREATE SECRET internal (TYPE mssql, host 'internal-sql-07', port 1433, database 
 
 #### Where the trusted roots come from
 
-The platform's store, the same one the Azure AD token request uses: on Windows
+The platform's store, as for the Azure AD token request: on Windows
 the `ROOT` and `CA` system stores; on macOS the keychain trust settings plus
 OpenSSL's default paths; on Linux OpenSSL's default paths (`/etc/ssl/certs`,
 package `ca-certificates`) and the distribution's CA bundle file, the first of
@@ -404,6 +404,16 @@ those Go reads (`/etc/ssl/certs/ca-certificates.crt`,
 hashed links there, verify too. `SSL_CERT_FILE` / `SSL_CERT_DIR` override the
 paths on every platform (no bundle is looked for then). A private CA goes into the platform store or into
 `SSL_CERT_FILE`; there is no per-connection CA-file option.
+
+What the platform distrusts is refused with `certificate rejected`, wherever the certificate comes from (the
+server and `SSL_CERT_FILE` included): on Windows the `Disallowed` store and certificates disabled for server
+authentication or for what they issue after a date, on macOS "Never Trust" for SSL. A self-signed
+certificate that macOS trusts for one host name is trusted for that host only. Not read: Microsoft's
+automatic list of disallowed certificates, what Apple blocks inside macOS, and macOS settings for one
+application. With `TrustServerCertificate=true` or `ServerCertificate` none of this is checked.
+
+The platform's store is read once per process, so restart the process after a change to it. The Azure AD
+token request on macOS does not check this distrust yet; on Windows the system itself checks its certificates.
 
 > **Changed in spec 074**: `TrustServerCertificate` used to be an alias of
 > `Encrypt` and nothing verified the server certificate. It is now its own

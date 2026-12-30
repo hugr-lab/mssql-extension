@@ -64,6 +64,9 @@ to (`hostname mismatch`).
   Debian, Ubuntu, Azure Linux, the RHEL family, openSUSE and Alpine), or point
   `SSL_CERT_FILE` at a bundle; a private CA goes into the platform store or
   `SSL_CERT_FILE`
+- `certificate rejected`: Windows or macOS distrusts a certificate of the chain, or,
+  on macOS, trusts it for another host name only. Look in the `Untrusted Certificates`
+  store or in Keychain Access, change it there if it is wrong, and restart the process
 
 ### TLS Handshake Failed
 
