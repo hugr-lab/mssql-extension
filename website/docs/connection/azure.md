@@ -298,8 +298,10 @@ step of a `credential_chain` is not supported yet: use the provider.
 
 **The app's endpoint** is named by the platform in `IDENTITY_ENDPOINT`, and the request carries a secret header over
 plain HTTP. It is sent only to the hosts of the setting `mssql_azure_identity_hosts`: `localhost, 169.254.0.0/16` by
-default, which covers what these platforms use. An endpoint elsewhere is refused by name; an administrator can allow it
-with `SET GLOBAL`.
+default, which covers what these platforms use. That is the whole link-local range, because on some of them the
+address changes from one start to the next. An endpoint elsewhere is refused by name; an administrator can allow it, or
+allow less, with `SET GLOBAL`. While the endpoint does not answer, or answers that it is busy or failing (408, 429,
+500, 502, 503, 504), the request is repeated for as long as the token may take, 30 s by default.
 
 **At boot, on a virtual machine.** The service may not answer for a moment after the machine starts, and it pauses while it is updated. A
 request is repeated for as long as the token may take: `mssql_connection_timeout` (30 s by default; at ATTACH

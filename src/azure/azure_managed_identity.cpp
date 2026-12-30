@@ -247,11 +247,11 @@ bool IsBearerToken(const std::string &token) {
 								 "-._~+/=") == std::string::npos;
 }
 
-//! The statuses Microsoft documents for a retry of the VM's service. None is
-//! known for App Service's: there a request is repeated only for want of an answer.
+//! The statuses Microsoft documents for a retry of the VM's service; for App
+//! Service's, those its own library retries (MSAL for Go, `retryStatusCodes`).
 bool IsRetried(ManagedIdentityPlatform platform, int status) {
 	if (platform != ManagedIdentityPlatform::VirtualMachine) {
-		return false;
+		return status == 408 || status == 429 || status == 500 || (status >= 502 && status <= 504);
 	}
 	return status == 404 || status == 410 || status == 429 || (status >= 500 && status < 600);
 }
@@ -396,7 +396,8 @@ private:
 		return "client_id";
 	}
 
-	//! One attempt. `localhost` is dialled as its two addresses, IPv4 first, and keeps its name in Host.
+	//! One attempt. `localhost` is dialled as its two addresses, IPv4 first, and keeps its name in Host. The second
+	//! only where the first took no connection: the header is sent once an attempt.
 	static HttpResponse Ask(const ManagedIdentityEndpoint &endpoint, const std::string &path,
 							std::map<std::string, std::string> headers, const IdentityHosts &allowed,
 							std::chrono::steady_clock::time_point ends) {
@@ -405,7 +406,7 @@ private:
 		}
 		headers["Host"] = endpoint.Origin().substr(std::string("http://").size());
 		HttpResponse response = HttpGet("127.0.0.1", endpoint.port, path, headers, allowed, ends);
-		if (response.error.empty() || response.too_large) {
+		if (!response.not_connected) {
 			return response;
 		}
 		const HttpResponse second = HttpGet("::1", endpoint.port, path, headers, allowed, ends);

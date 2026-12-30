@@ -59,7 +59,9 @@ cd "$(dirname "$0")/../.." || exit 1
 # MSSQL_TEST_STRICT, MSSQL_TEST_SERVER_CERT, SSL_CERT_FILE: the strict lane (ci.yml's integration-test-strict) sets them for
 # attach_server_certificate_live.test: the server's own certificate and its CA exist only on a server
 # scripts/ci/strict_server.sh prepared.
-OPT_IN='^(AZURE_|MSSQL_COUNTERS$|MSSQL_TEST_CLR$|MSSQL_KERBEROS_TEST$|MSSQL_WINSSPI_TEST$|MSSQL_NAMED_INSTANCE_HOST$|MSSQL_TEST_SQLSERVER_2025$|MSSQL_TEST_SERVER_CERT$|SSL_CERT_FILE$|MSSQL_TEST_STRICT$)'
+# IDENTITY_ENDPOINT, IDENTITY_HEADER: an App Service app's own; the azure lanes (`make azure-test`, ci.yml's azure-test)
+# give them to azure_identity_hosts_applied.test alone, run by itself: every other test would become an app's.
+OPT_IN='^(AZURE_|IDENTITY_ENDPOINT$|IDENTITY_HEADER$|MSSQL_COUNTERS$|MSSQL_TEST_CLR$|MSSQL_KERBEROS_TEST$|MSSQL_WINSSPI_TEST$|MSSQL_NAMED_INSTANCE_HOST$|MSSQL_TEST_SQLSERVER_2025$|MSSQL_TEST_SERVER_CERT$|SSL_CERT_FILE$|MSSQL_TEST_STRICT$)'
 
 # The OTHER lane that runs this suite. `make integration-test` is not what CI
 # uses; this is (.github/workflows/ci.yml, "Run integration tests").

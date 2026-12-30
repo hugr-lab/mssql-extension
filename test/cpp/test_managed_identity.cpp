@@ -23,6 +23,7 @@ int main() {
 #include <csignal>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -831,11 +832,19 @@ static void TestAppService() {
 			  "no system-assigned identity: " + asked.outcome.reason);
 	}
 	{
-		// no status is known for a busy endpoint here: only a request with no answer is repeated
-		MetadataService service({Refuse(500), Token(Jwt(3600))});
-		auto asked = Ask(AppVariables(service.Url() + "/msi/token"));
-		Check(asked.outcome.kind == TokenOutcomeKind::Failed && service.Requests().size() == 1,
-			  "a 500 is final: " + asked.outcome.reason);
+		for (int status : {408, 429, 500, 502, 503, 504}) {
+			MetadataService service({Refuse(status), Token(Jwt(3600))});
+			auto asked = Ask(AppVariables(service.Url() + "/msi/token"));
+			Check(asked.outcome.kind == TokenOutcomeKind::Token && service.Requests().size() == 2,
+				  std::to_string(status) + " is asked again: " + asked.outcome.reason);
+		}
+		// the VM's service is asked again after these, App Service's is not
+		for (int status : {404, 410, 501}) {
+			MetadataService service({Refuse(status), Token(Jwt(3600))});
+			auto asked = Ask(AppVariables(service.Url() + "/msi/token"));
+			Check(asked.outcome.kind == TokenOutcomeKind::Failed && service.Requests().size() == 1,
+				  std::to_string(status) + " is final: " + asked.outcome.reason);
+		}
 	}
 	{
 		MetadataService service({Token(Jwt(30)), Token(Jwt(3600))});
@@ -882,14 +891,43 @@ static void TestLocalhostAndTheSetting() {
 		}
 	}
 	{
-		int port;
-		{
-			MetadataService gone({Token("x")});
-			port = gone.Port();
-		}
+		// a connection taken and not answered: the header is not sent a second time, to ::1
+		Answer never;
+		never.never = true;
+		MetadataService silent({never});
+		asked = Ask(AppVariables("http://localhost:" + std::to_string(silent.Port())), "", "", std::chrono::seconds(2));
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed && Has(asked.outcome.reason, "no answer: ") &&
+				  !Has(asked.outcome.reason, "::1"),
+			  "::1 is not asked after a connection to 127.0.0.1: " + asked.outcome.reason);
+	}
+	{
+		// ports held and not listened on, so that no other process answers there
+		const int held = socket(AF_INET, SOCK_STREAM, 0);
+		sockaddr_in addr;
+		std::memset(&addr, 0, sizeof(addr));
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		socklen_t length = sizeof(addr);
+		Check(bind(held, reinterpret_cast<sockaddr *>(&addr), length) == 0 &&
+				  getsockname(held, reinterpret_cast<sockaddr *>(&addr), &length) == 0,
+			  "a port is held");
+		const int port = ntohs(addr.sin_port);
+		const int held_six = socket(AF_INET6, SOCK_STREAM, 0);
+		sockaddr_in6 six;
+		std::memset(&six, 0, sizeof(six));
+		six.sin6_family = AF_INET6;
+		six.sin6_addr = in6addr_loopback;
+		six.sin6_port = addr.sin_port;
+		// a machine with no ::1 has nobody to answer there either; a port another process has there may answer
+		const bool taken = bind(held_six, reinterpret_cast<sockaddr *>(&six), sizeof(six)) != 0 && errno == EADDRINUSE;
 		asked = Ask(AppVariables("http://localhost:" + std::to_string(port)), "", "", std::chrono::seconds(2));
-		Check(asked.outcome.kind == TokenOutcomeKind::Failed && Has(asked.outcome.reason, "no answer: 127.0.0.1: ") &&
-				  Has(asked.outcome.reason, "; ::1: ") && !Has(asked.outcome.reason, "only a virtual machine"),
+		close(held);
+		if (held_six >= 0) {
+			close(held_six);
+		}
+		Check(taken || (asked.outcome.kind == TokenOutcomeKind::Failed &&
+						Has(asked.outcome.reason, "no answer: 127.0.0.1: ") && Has(asked.outcome.reason, "; ::1: ") &&
+						!Has(asked.outcome.reason, "only a virtual machine")),
 			  "nobody on either address, both named: " + asked.outcome.reason);
 	}
 

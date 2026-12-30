@@ -200,7 +200,10 @@ HttpResponse HttpGet(const std::string &address, int port, const std::string &pa
 		return response;
 	}
 	if (!res) {
-		return NoAnswer(res.error(), deadline);
+		HttpResponse none = NoAnswer(res.error(), deadline);
+		none.not_connected =
+			res.error() == httplib::Error::Connection || res.error() == httplib::Error::ConnectionTimeout;
+		return none;
 	}
 
 	response.status = res->status;

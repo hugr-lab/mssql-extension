@@ -594,8 +594,8 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
     2026-12-23: App Service and Functions on Linux have a link-local endpoint whose address changes from
     one start to the next, M5). Its values are `localhost`, IPv4 addresses and IPv4 subnets; any other
     name is refused. The host of `IDENTITY_ENDPOINT` is an IP literal on the list, or the name
-    `localhost`, which is dialled as `127.0.0.1`, then `::1`: the address that was checked is the
-    address connected to, and no DNS answer decides trust.
+    `localhost`, which is dialled as `127.0.0.1`, then, where that took no connection, `::1`: the
+    address that was checked is the address connected to, and no DNS answer decides trust.
   - **Cloud Shell and Azure ML:** the same rule on the host of `MSI_ENDPOINT` (M11 and M12).
   - **Service Fabric** is HTTPS to the host `IDENTITY_ENDPOINT` names, which is believed to be the
     node's address and not loopback; what is trusted there is the pinned certificate (above), so this
@@ -625,6 +625,8 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
     `mssql_connection_timeout`.
   - They come in PR 2 with `HttpGet`. Another endpoint's statuses are that endpoint's measurement's
     to record, and until then only a request with no answer is retried there.
+  - **App Service's** (PR 3, the review of #987): 408, 429, 500, 502, 503 and 504, which Microsoft's
+    MSAL for Go retries at every endpoint but the VM's (`retryStatusCodes`); M5 met none of them.
   - A POST to Azure AD -- a service principal's, `env`'s, the workload-identity exchange -- is sent
     once, as today: retrying those would be a change of behaviour no PR here lists.
 
@@ -1303,7 +1305,8 @@ None.
 ## Revisions
 
 **Twenty-first (this one).** With PR 3: the owner's decision of 2026-12-23 on § D1's open point, the
-setting `mssql_azure_identity_hosts` in place of "loopback only" (§ D1, § Tests).
+setting `mssql_azure_identity_hosts` in place of "loopback only" (§ D1, § Tests); App Service's retried
+statuses (§ D1).
 
 **Twentieth.** VGSML's texts for #890 and #891 (#886, 2026-12-29), describing the code as
 pushed there (f99adc0b, a14f14bc).

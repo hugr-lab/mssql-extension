@@ -2017,6 +2017,14 @@ jobs:
               sleep 20
             done
           fi
+          # As an App Service app, which is what these two variables make of a process: by itself, not to change what
+          # the other tests see. Asks nothing of the network.
+          IDENTITY_ENDPOINT=http://localhost:9/msi/token IDENTITY_HEADER=any \
+            ./test/unittest test/sql/azure/azure_identity_hosts_applied.test \
+            --autoloading available --force-reload 2>&1 | tee azure-app-test.out
+          grep -q '(4 assertions' azure-app-test.out ||
+            { echo "azure-test: azure_identity_hosts_applied.test did not run" >&2; exit 1; }
+
           ./test/unittest "[azure],[fabric]" --autoloading available --force-reload 2>&1 | tee azure-tests.out
 
           asserts=$(grep -oE '[0-9]+ assertions?' azure-tests.out | tail -1 | grep -oE '^[0-9]+' || true)
