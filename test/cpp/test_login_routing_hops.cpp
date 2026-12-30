@@ -1078,13 +1078,31 @@ void TestIntegratedAuthFactoryNullOnHopNamesRoutedHost() {
 	std::cout << "  [ok] a hop with no obtainable ticket names the routed host in the error" << std::endl;
 }
 
+// Does this platform dial `address` as 127.0.0.1? AI_NUMERICHOST taking a spelling does not say so: on Windows a
+// routed login to one of the spellings below failed with another error than the refusal, apparently the dial's.
+bool DialsAsLoopback(const std::string &address) {
+	FakeTdsServer listener([](int) { return LoginAckStream(); });
+	TdsSocket socket;
+	const bool connected = socket.Connect(address, listener.GetPort(), 5);
+	if (!connected) {
+		std::cout << "  (" << address << " is not dialled here: " << socket.GetLastError() << ")" << std::endl;
+	}
+	socket.Close();
+	listener.Stop();
+	return connected;
+}
+
 // Spec 103 D11: with no service_principal_name, a login routed to an address is refused before an authenticator is
 // built for it and before a byte of a login is sent there. The address the user dialled is not refused.
 void TestIntegratedAuthRoutedToAddressIsRefused() {
-	// 127.0.0.1 three ways: each is dialled as an address, whatever a stricter parser makes of it.
+	// 127.0.0.1 three ways, whatever a stricter parser makes of them. Windows may not dial them all: such a one is
+	// skipped there, and only there.
 	for (const std::string &address : {"127.0.0.1", "127.0.0.01", "2130706433"}) {
-		if (address != "127.0.0.1" && !IsNumericAddress(address)) {
-			continue;  // this platform's dial does not take the spelling at all
+		if (address != "127.0.0.1" && !DialsAsLoopback(address)) {
+#ifndef _WIN32
+			CHECK(!"every spelling is dialled on Linux and macOS");
+#endif
+			continue;  // no login can be routed there
 		}
 		FakeTdsServer target([](int) { return LoginAckStream(); });
 		const uint16_t target_port = target.GetPort();
@@ -1103,7 +1121,11 @@ void TestIntegratedAuthRoutedToAddressIsRefused() {
 		CHECK(trace.factory_calls.size() == 1);	 // the gateway's alone
 		CHECK(trace.factory_calls[0].second == gateway.GetPort());
 		const std::string err = conn.GetLastError();
-		CHECK(err.find("routed to the IP address " + address + ":" + std::to_string(target_port)) != std::string::npos);
+		const std::string refusal = "routed to the IP address " + address + ":" + std::to_string(target_port);
+		if (err.find(refusal) == std::string::npos) {
+			std::cerr << "expected \"" << refusal << "\", got \"" << err << "\"" << std::endl;
+		}
+		CHECK(err.find(refusal) != std::string::npos);
 		CHECK(err.find("service_principal_name") != std::string::npos);
 		CHECK(target.FirstPacketIds().empty());
 		CHECK(conn.GetState() == ConnectionState::Disconnected);
