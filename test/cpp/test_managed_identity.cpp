@@ -276,20 +276,25 @@ static Asked Ask(MetadataService &service, const std::string &id_key = "", const
 }
 
 //! The `managed_identity` step of CHAIN 'managed_identity;cli', built for `mode`.
-static Asked AskInChain(const std::map<std::string, std::string> &variables, SourceMode mode = SourceMode::Choosing) {
+static Asked AskInChain(const std::map<std::string, std::string> &variables, SourceMode mode = SourceMode::Choosing,
+						const std::string &chain = "managed_identity;cli") {
 	Asked asked;
 	AzureSecretInfo secret;
 	secret.secret_name = "chain";
 	secret.provider = "credential_chain";
-	secret.chain = "managed_identity;cli";
+	secret.chain = chain;
 	secret.identity_hosts = DEFAULT_IDENTITY_HOSTS;
 	auto sources = MakeTokenSources(secret, mode, MapEnvironment(variables), nullptr);
-	Check(sources.size() == 2, "two steps");
+	size_t step = 0;
+	while (step < sources.size() && sources[step]->Name() != std::string("managed_identity")) {
+		step++;
+	}
+	Check(step < sources.size(), "the step is in the chain");
 	SourceCall call;
 	const auto start = std::chrono::steady_clock::now();
 	call.deadline = start + std::chrono::seconds(20);
 	call.allow_interactive = false;
-	asked.outcome = sources[0]->Acquire(call);
+	asked.outcome = sources[step]->Acquire(call);
 	asked.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 	return asked;
 }
@@ -686,6 +691,13 @@ static void TestProbe() {
 		auto asked = AskInChain(At(service));
 		Check(asked.outcome.kind == TokenOutcomeKind::Token, "a token: " + asked.outcome.reason);
 	}
+	for (const std::string chain : {"cli;managed_identity", "managed_identity"}) {
+		// the last step is no choice: a service that is busy is waited for
+		MetadataService service({Refuse(503), Token(Jwt(3600))});
+		auto asked = AskInChain(At(service), SourceMode::Choosing, chain);
+		Check(asked.outcome.kind == TokenOutcomeKind::Token && service.Requests().size() == 2,
+			  "last in '" + chain + "': " + asked.outcome.reason);
+	}
 	{
 		// Azure's own answers: no identity passes, several are a refusal
 		MetadataService none({Refuse(400, "Identity not found")});
@@ -755,6 +767,7 @@ static void TestRulesInChain() {
 	const std::vector<std::map<std::string, std::string>> refused = {
 		{{"AZURE_FEDERATED_TOKEN_FILE", "/f"}},
 		{{"Fabric_ApplicationName", "a"}},
+		{{"IDENTITY_SERVER_THUMBPRINT", "t"}},
 		{{"IDENTITY_ENDPOINT", "http://10.0.0.1/x"}, {"IDENTITY_HEADER", "h"}},
 		{{"AZURE_POD_IDENTITY_AUTHORITY_HOST", "http://10.0.0.1"}}};
 	for (const auto &variables : nothing) {

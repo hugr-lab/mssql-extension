@@ -116,7 +116,7 @@ bool ParseChain(const std::string &chain, std::vector<std::string> &steps, std::
 
 //! What a list is built for (§ D6). `Choosing`: a chain that has not settled on a step, where `managed_identity`
 //! probes the metadata address briefly and passes when it is not Azure's. `Outright`: a provider asked for by name,
-//! a chain of one step, or the step a catalog is bound to, with the whole budget and the retries.
+//! a chain's last step, or the step a catalog is bound to, with the whole budget and the retries.
 enum class SourceMode { Choosing, Outright };
 
 //! The ordered list for a secret. A plain provider gives one entry; a

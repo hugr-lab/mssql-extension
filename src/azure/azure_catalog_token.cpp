@@ -42,11 +42,15 @@ bool CatalogToken::HasTokenLocked(std::chrono::system_clock::time_point now, int
 	return !token_.empty() && expires_at_ - now > std::chrono::seconds(more_than_seconds);
 }
 
-void CatalogToken::WipeLocked() {
-	if (!token_.empty()) {
-		OPENSSL_cleanse(&token_[0], token_.size());
+static void Wipe(std::string &token) {
+	if (!token.empty()) {
+		OPENSSL_cleanse(&token[0], token.size());
 	}
-	token_.clear();
+	token.clear();
+}
+
+void CatalogToken::WipeLocked() {
+	Wipe(token_);
 }
 
 void CatalogToken::NameRenewal(Attempt &attempt) const {
@@ -133,6 +137,7 @@ CatalogToken::Attempt CatalogToken::Run(const AcquireRequest &request, const Bin
 				std::chrono::system_clock::from_time_t(static_cast<time_t>(std::min<int64_t>(claims.exp, MAX_EXP)));
 		}
 		attempt.result = TokenResult::Success(run.outcome.access_token, expires_at);
+		Wipe(run.outcome.access_token);
 		CheckPrincipal(attempt, binding);
 	} catch (const std::exception &e) {
 		std::string message = e.what();
@@ -159,6 +164,7 @@ void CatalogToken::CheckPrincipal(Attempt &attempt, const Binding &binding) {
 	}
 	if (changed) {
 		attempt.absorbable = false;
+		Wipe(attempt.result.access_token);
 		attempt.result = TokenResult::Failure(
 			std::string("step '") + binding.step + "' returned a token for another principal (its '" + changed +
 			"' claim differs from the catalog's first token); the token is not used -- DETACH and ATTACH to "
@@ -171,7 +177,9 @@ void CatalogToken::StoreRefilledLocked(Attempt &attempt, const Binding &checked)
 		// Started before the catalog's first token, which another login's acquisition got meanwhile.
 		if (attempt.result.success && attempt.step != binding_.step) {
 			// Two first logins of a chain chose apart (a probe that missed, an `az` slower than the wait). This one's
-			// token is dropped; the held one, of the step the catalog is bound to, is as good as after any failure.
+			// token is dropped; the held one, of the step the catalog is bound to, serves.
+			attempt.superseded = true;
+			Wipe(attempt.result.access_token);
 			attempt.result =
 				TokenResult::Failure("another login got the catalog's first token meanwhile, from step '" +
 									 binding_.step + "'; the one from step '" + attempt.step + "' is not used");
@@ -182,6 +190,8 @@ void CatalogToken::StoreRefilledLocked(Attempt &attempt, const Binding &checked)
 	// newer one.
 	if (attempt.result.success && (token_.empty() || attempt.result.expires_at > expires_at_)) {
 		StoreLocked(attempt);
+	} else if (attempt.result.success) {
+		Wipe(attempt.result.access_token);	// both callers hand out the held one
 	}
 }
 
@@ -329,6 +339,9 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 	}
 	// Judged by the table again at the moment the refill ends (§ D0b).
 	now = Now();
+	if (attempt.superseded && HasTokenLocked(now, LAST_MINUTE_SECONDS)) {
+		return TokenResult::Success(token_, expires_at_);
+	}
 	if (attempt.absorbable && HasTokenLocked(now, LAST_MINUTE_SECONDS)) {
 		paused_until_ = now + std::chrono::seconds(PAUSE_SECONDS);
 		const std::string token = token_;
@@ -371,6 +384,9 @@ TokenResult CatalogToken::GetOutsideLane(std::unique_lock<std::mutex> &lock, std
 		lock.unlock();
 		LogBinding(attempt);
 		return held;
+	}
+	if (attempt.superseded && HasTokenLocked(Now(), LAST_MINUTE_SECONDS)) {
+		return TokenResult::Success(token_, expires_at_);
 	}
 	if (attempt.absorbable && HasTokenLocked(Now(), LAST_MINUTE_SECONDS)) {
 		// Stored meanwhile. The pause is the lane's and is left alone.

@@ -410,7 +410,7 @@ ATTACH '' AS mydb (TYPE mssql, SECRET mssql_token);
 | `Azure secret 'xyz' not found` | Secret doesn't exist | Check `SELECT * FROM duckdb_secrets();` |
 | `AADSTS7000215: Invalid client secret` | Wrong or expired secret | Generate new secret in Azure Portal |
 | `AADSTS700016: Application not found` | Wrong client ID | Verify Application (client) ID in Azure AD |
-| `Azure CLI credentials expired` | `az` is not logged in | Run `az login` |
+| `Azure CLI is not logged in` | No account is logged in with `az` | Run `az login` |
 | `Azure CLI not found` | `az` is not installed, or not on the `PATH` of the process DuckDB runs in | Install it, or fix the `PATH` |
 | `Azure CLI error: ... AADSTS...` | `az` is logged in and Azure AD refused the token (for example multi-factor authentication or consent) | Follow the reason; often `az login` with the `--scope` it names |
 | `Secret provider "managed_identity" not found for type "azure"` | The azure extension is not loaded, and DuckDB does not load it by itself for this provider | `LOAD azure;` first (`INSTALL azure;` once) |
@@ -614,8 +614,8 @@ The steps of a `CHAIN` are tried **in the order written**, from left to right:
 | Step | Passed over when | Ends the chain with an error when |
 |---|---|---|
 | `env` | `AZURE_CLIENT_SECRET` is not set | it is set and the tenant or the client id is missing, or Azure AD refuses them; it is not set in a pod with a workload identity |
-| `managed_identity` | nothing answers at the metadata address, or not Azure's service, or it is busy at that moment; the machine or the app has no identity; the platform is not supported yet | an app's own endpoint keeps failing, the machine has several identities and none of its own, or this is a pod with a workload identity |
-| `cli` | `az` is not installed or not logged in | `az` is logged in and the token is refused |
+| `managed_identity` | nothing answers at the metadata address, or not Azure's service, or it is busy at that moment; the machine or the app has no identity; the platform is not supported yet. As the last step it is asked again for as long as the login may wait | an app's own endpoint keeps failing, the machine has several identities and none of its own, or this is a pod with a workload identity |
+| `cli` | `az` is not installed or not logged in | `az` is logged in and the token is refused, an expired login (`AADSTS...`) too |
 | `interactive` | never | the sign-in is refused, expires or is interrupted |
 
 - **No `CHAIN`, or `CHAIN 'default'`,** is `env;managed_identity;cli`. It never prompts.
@@ -624,8 +624,9 @@ The steps of a `CHAIN` are tried **in the order written**, from left to right:
 - **The catalog keeps to the step that answered first.** Later tokens come from that step alone: when it stops
   answering, new connections fail by name and do not become another identity. An INFO line in DuckDB's log
   (`CALL enable_logging(level = 'info')`) says which step and identity a catalog got, and why the others were passed over.
-- **`interactive` after another step can surprise an unattended job.** With `CHAIN 'cli;interactive'` a job whose
-  `az login` has lapsed waits at a device code, up to 15 minutes. Leave `interactive` out there.
+- **`interactive` after another step can surprise an unattended job.** With `CHAIN 'cli;interactive'` a job on a
+  machine where `az` is not logged in waits at a device code, up to 15 minutes. Leave `interactive` out there. A login
+  that has expired ends the chain instead.
 - **A service should name its provider** (`managed_identity`, `service_principal`) and not rely on the default chain:
   on a virtual machine whose metadata service is busy or does not answer at that moment the chain goes on to `cli`,
   and the catalog keeps to it.

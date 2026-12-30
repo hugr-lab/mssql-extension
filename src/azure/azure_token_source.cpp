@@ -367,7 +367,7 @@ public:
 				"Azure CLI not found: install it, or add az to the PATH of this process (" + result + ")");
 		}
 		if (Has(result, "az login") && !Has(result, "AADSTS")) {
-			return TokenOutcome::Unavailable("Azure CLI credentials expired. Run 'az login' to refresh.");
+			return TokenOutcome::Unavailable("Azure CLI is not logged in. Run 'az login'.");
 		}
 		return TokenOutcome::Failed("Azure CLI error: " + result);
 	}
@@ -470,11 +470,11 @@ bool ParseChain(const std::string &chain, std::vector<std::string> &steps, std::
 	std::istringstream items(chain.empty() ? "default" : chain);
 	std::string item;
 	while (std::getline(items, item, ';')) {
-		const size_t start = item.find_first_not_of(" \t");
+		const size_t start = item.find_first_not_of(" \t\r\n");
 		if (start == std::string::npos) {
 			continue;
 		}
-		item = item.substr(start, item.find_last_not_of(" \t") - start + 1);
+		item = item.substr(start, item.find_last_not_of(" \t\r\n") - start + 1);
 		if (item == "default") {
 			for (const char *step : {"env", "managed_identity", "cli"}) {
 				AddStep(steps, step);
@@ -509,9 +509,9 @@ TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, SourceMode mode,
 		if (!ParseChain(secret.chain, steps, error)) {
 			sources.emplace_back(new RefusalSource("credential_chain", error));
 		}
-		// One step is not a choice: nothing would follow a probe cut short.
-		const SourceMode step_mode = steps.size() == 1 ? SourceMode::Outright : mode;
 		for (const auto &step : steps) {
+			// The last step, a chain's only one too, is no choice: nothing would follow a probe cut short.
+			const SourceMode step_mode = step == steps.back() ? SourceMode::Outright : mode;
 			if (step == "env") {
 				sources.emplace_back(new EnvSource(environment));
 			} else if (step == "workload_identity") {

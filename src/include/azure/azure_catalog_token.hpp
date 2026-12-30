@@ -117,6 +117,8 @@ private:
 		//! false for a changed secret or principal: the held token is then the
 		//! wrong one to go on with, so the failure is never absorbed
 		bool absorbable = true;
+		//! another login bound the catalog to another step meanwhile: no failure to report or to pause for
+		bool superseded = false;
 	};
 
 	//! One refill, held by its leader and its waiters. Not its token: that is

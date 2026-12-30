@@ -822,8 +822,8 @@ relies on each.
 - **`default` inside a list** is expanded in place, since duckdb-azure takes it there (M1), and a step
   written twice has its first place. Names are matched in lower case, as duckdb-azure matches them, and
   blanks around one are dropped, as before. An empty `CHAIN` counts as none.
-- **A chain of one step is not choosing:** its step is built `Outright`, since a probe cut short would
-  save time for nothing.
+- **The last step of a chain is no choice,** nor is its only one: it is built `Outright`, since nothing
+  would follow a probe cut short.
 - **`workload_identity` until PR 4** is `Unavailable` without `AZURE_FEDERATED_TOKEN_FILE` and otherwise
   `Failed` as not supported yet, and so is `env` with that file and no client secret, as the table has it; the default chain is `env;managed_identity;cli` until then.
 - **Any other unknown step is an error at ATTACH** (when the secret is read, so under `lazy_validation` too) that lists the known ones. Today an unknown item beside
@@ -846,7 +846,7 @@ relies on each.
   |---|---|---|
   | `env` | neither `AZURE_CLIENT_SECRET` nor `AZURE_FEDERATED_TOKEN_FILE` is set, whatever else is: a host with a user-assigned identity often has `AZURE_CLIENT_ID` alone, which the Azure SDKs read to choose that identity, and the chain must get past it to `managed_identity` | `AZURE_CLIENT_SECRET` is set and the tenant or the client id is missing (today's error, `azure_token.cpp:264-289`); a complete form refused; with no client secret and the token file set (§ D5): the file cannot be read, the tenant or the client id is missing, the exchange is refused |
   | `workload_identity` | `AZURE_FEDERATED_TOKEN_FILE` is not set | the file cannot be read; the tenant or the client id is missing; the exchange is refused |
-  | `managed_identity` | no rule of § D2 but the VM's matches and its address does not answer the probe, or answers as something that is not Azure's metadata service (another cloud's: M3); the endpoint § D2 chose -- the VM's, App Service's, Arc's, Azure ML's, Cloud Shell's, Service Fabric's -- says there is no identity to give here when none was named (each platform's measurement fixes how that answer is told from others: M2, M5, M8, M10 to M12; until it has, that platform's answer is `Failed`) | § D2's rule 6; a named identity refused; any other answer after the retries. (§ D2's other refusals are `Unavailable` in a chain still choosing: § D2) |
+  | `managed_identity` | no rule of § D2 but the VM's matches and its address does not answer the probe, or answers as something that is not Azure's metadata service (another cloud's: M3); the endpoint § D2 chose -- the VM's, App Service's, Arc's, Azure ML's, Cloud Shell's, Service Fabric's -- says there is no identity to give here when none was named (each platform's measurement fixes how that answer is told from others: M2, M5, M8, M10 to M12; until it has, that platform's answer is `Failed`) | § D2's rules 6 and 6b; an endpoint whose variables cannot be used; a named identity refused; any other answer after the retries. (§ D2's other refusals, rule 4 and a platform not supported yet, are `Unavailable` in a chain still choosing: § D2) |
   | `cli` | `az` is not installed; `az` is installed and not logged in (M9 fixes how that is recognised) | `az` is logged in and the token is refused |
   | `interactive` | never | reached from a pool refill: today's refusal (`azure_token.cpp:477-486`), which from PR 1c names `mssql_azure_renew_token`; the device code refused or expired; interrupted |
 
@@ -1236,8 +1236,8 @@ Each answer is recorded here and built into the section named.
   - an unknown step is refused at ATTACH (today it is ignored beside a known one; `default` is mapped if
     M1 finds it in use);
   - **an unattended job can end at a sign-in prompt.** `CHAIN 'cli;interactive'` runs `cli` alone today
-    and its failure is final. With fall-through, an `az` that is installed and no longer logged in is
-    `Unavailable`, so a cron or CI job whose login lapsed prints a device code and waits up to 900 s
+    and its failure is final. With fall-through, an `az` that is installed and not logged in is
+    `Unavailable`, so a cron or CI job with no login prints a device code and waits up to 900 s
     where it failed at once with "run az login". The same for `env;interactive` with no client secret;
   - **a chain can change principal.** `CHAIN 'managed_identity;cli'` runs `cli` today, because
     `managed_identity` is ignored. On an Azure VM with an identity it would log in as the VM's identity:
@@ -1320,7 +1320,7 @@ None.
 **Twenty-second (this one).** With PR 5, what M1, M7 and M9 left to it:
 - PR 5 comes before PR 4, which M1 placed after it (§ PRs);
 - `default` in a list, a step written twice, case, blanks and an empty `CHAIN` (§ D6);
-- a chain of one step is asked outright (§ D6);
+- a chain's last step is asked outright, its only one too (§ D6);
 - two first logins of a chain can choose different steps: the later one's token is dropped and it takes the
   bound step's (§ D6);
 - the probe's 1 s bounds the connect, not the answer; what counts as Azure's answer (§ D6, § Tests);

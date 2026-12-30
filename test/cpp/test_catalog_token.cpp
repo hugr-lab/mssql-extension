@@ -877,6 +877,7 @@ static void test_first_logins_that_choose_apart() {
 	ASSERT_TRUE(late.success);
 	ASSERT_EQ(late.access_token, second.access_token);
 	ASSERT_EQ(token->HeldNow().oid, std::string("vm"));
+	ASSERT_TRUE(w.warnings.empty());  // nothing failed
 	std::cout << "  binding: of two first logins that chose apart, the later takes the bound step's token" << std::endl;
 }
 

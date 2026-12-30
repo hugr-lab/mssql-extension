@@ -172,7 +172,7 @@ static void test_factory_lists_the_steps() {
 	ASSERT_EQ(Steps(Secret("managed_identity")), std::string("managed_identity"));
 	// the order written, blanks dropped, an empty item no item
 	ASSERT_EQ(Steps(Secret("credential_chain", "interactive;cli;env")), std::string("interactive;cli;env"));
-	ASSERT_EQ(Steps(Secret("credential_chain", " cli ;; \tenv;")), std::string("cli;env"));
+	ASSERT_EQ(Steps(Secret("credential_chain", " cli ;;\r\n \tenv;\n")), std::string("cli;env"));
 	ASSERT_EQ(Steps(Secret("credential_chain", "workload_identity;managed_identity")),
 			  std::string("workload_identity;managed_identity"));
 	// no CHAIN and `default`, alone or in a list; a step has its first place
@@ -224,13 +224,22 @@ static void test_chain_falls_through() {
 	ASSERT_TRUE(Contains(run.outcome.reason, "not supported yet"));
 	ASSERT_EQ(stub->calls, calls);
 
+	// a login that lapsed is a refusal of Azure AD's (M9): no sign-in after it
+	stub->output =
+		"ERROR: AADSTS700082: The refresh token has expired. Interactive authentication is needed. "
+		"Please run:\naz login --tenant t";
+	stub->exit_code = 1;
+	run = RunOne(Secret("credential_chain", "cli;interactive"), MapEnvironment({}), StubRunner(stub), true);
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
+	ASSERT_EQ(run.step, std::string("cli"));
+
 	// nothing found: every step with its reason, a line each
 	stub->output = "ERROR: Please run 'az login' to setup account.";
 	stub->exit_code = 1;
 	run = RunOne(Secret("credential_chain", "env;cli"), MapEnvironment({}), StubRunner(stub));
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Unavailable);
 	ASSERT_TRUE(Contains(run.outcome.reason, "no step of the credential chain could give a token:\n  env: "));
-	ASSERT_TRUE(Contains(run.outcome.reason, "\n  cli: Azure CLI credentials expired"));
+	ASSERT_TRUE(Contains(run.outcome.reason, "\n  cli: Azure CLI is not logged in"));
 	std::cout << "  chain: as written; unavailable passes, failed ends, every step named" << std::endl;
 }
 
@@ -393,7 +402,7 @@ static void test_cli() {
 	stub->output = "ERROR: Please run 'az login' to setup account.";
 	run = RunOne(secret, MapEnvironment({}), runner);
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Unavailable);
-	ASSERT_EQ(run.outcome.reason, std::string("Azure CLI credentials expired. Run 'az login' to refresh."));
+	ASSERT_EQ(run.outcome.reason, std::string("Azure CLI is not logged in. Run 'az login'."));
 
 	// the same when the exit status is not known
 	stub->exit_code = EXIT_CODE_UNKNOWN;

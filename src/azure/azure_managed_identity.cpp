@@ -156,8 +156,8 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 	if (IsSet(environment, "IDENTITY_SERVER_THUMBPRINT")) {
 		// First: a Service Fabric application has rule 2's pair as well (M10).
 		endpoint.platform = ManagedIdentityPlatform::ServiceFabric;
-		endpoint.nothing_here = true;
-		endpoint.refusal = identity_endpoint && identity_header
+		endpoint.nothing_here = identity_endpoint && identity_header;
+		endpoint.refusal = endpoint.nothing_here
 							   ? NotYet("Service Fabric")
 							   : "IDENTITY_SERVER_THUMBPRINT is set without IDENTITY_ENDPOINT and IDENTITY_HEADER, "
 								 "which Service Fabric sets beside it (set: " +
@@ -425,6 +425,7 @@ private:
 			return HttpGet(endpoint.host, endpoint.port, path, headers, allowed, ends,
 						   std::chrono::milliseconds(probing ? int(PROBE_CONNECT_MILLISECONDS) : 0));
 		}
+		// Never a probe: only an app's endpoint may be `localhost`, the VM's override takes an IP literal alone.
 		headers["Host"] = endpoint.Origin().substr(std::string("http://").size());
 		HttpResponse response = HttpGet("127.0.0.1", endpoint.port, path, headers, allowed, ends);
 		if (!response.not_connected) {
