@@ -7,14 +7,28 @@
 // success crosses the ATTENTION, is the server's timing. Taking the acknowledgement for the batch's answer reports
 // rows that are in as cancelled, or as none.
 //
+// And of BCPWriter::Finalize against a server that answers an ATTENTION and never acknowledges it, on a loopback
+// socket: a batch that answered with a failure has ended, whatever became of the acknowledgement.
+//
 // Links against the built extension archive; run with `make test-cpp`.
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "copy/bcp_writer.hpp"
+#include "copy/target_resolver.hpp"
+#include "duckdb.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
+#include "tds/tds_connection.hpp"
 
 using duckdb::mssql::BCPWriter;
 
@@ -43,6 +57,118 @@ static void AddError(std::vector<uint8_t> &out, const std::string &text) {
 	out.push_back(static_cast<uint8_t>(body.size()));
 	out.push_back(0);
 	out.insert(out.end(), body.begin(), body.end());
+}
+
+static bool ReadExactly(int fd, uint8_t *out, size_t size) {
+	while (size > 0) {
+		const ssize_t got = recv(fd, out, size, 0);
+		if (got <= 0) {
+			return false;
+		}
+		out += got;
+		size -= static_cast<size_t>(got);
+	}
+	return true;
+}
+
+//! What Finalize throws when the server answers its ATTENTION with `answer` and nothing after it. `closed` says whether
+//! the client closed the socket while the connection object was still there.
+static std::string FinalizeUnacknowledged(const std::vector<uint8_t> &answer, bool &closed) {
+	closed = false;
+	const int listener = socket(AF_INET, SOCK_STREAM, 0);
+	sockaddr_in addr = {};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t addr_size = sizeof(addr);
+	if (listener < 0 || bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+		listen(listener, 1) != 0 || getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &addr_size) != 0) {
+		close(listener);
+		return "no loopback listener";
+	}
+	duckdb::tds::TdsConnection conn;
+	if (!conn.Connect("127.0.0.1", ntohs(addr.sin_port), 5) ||
+		!conn.TransitionState(duckdb::tds::ConnectionState::Authenticating, duckdb::tds::ConnectionState::Executing)) {
+		close(listener);
+		return "no connection";
+	}
+	const int peer = accept(listener, nullptr, nullptr);
+	close(listener);
+	if (peer < 0) {
+		return "no peer";
+	}
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	// Past the client's own waits (1 s, then 5 s), so a client that leaves the socket open ends the thread too.
+	timeval wait = {};
+	wait.tv_sec = 15;
+	setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+	std::thread server([&] {
+		uint8_t attention[9];  // the header and the one byte the client sends behind it
+		if (!ReadExactly(peer, attention, sizeof(attention)) || attention[0] != 0x06) {
+			return;
+		}
+		const size_t size = 8 + answer.size();
+		std::vector<uint8_t> packet = {0x04, 0x01, static_cast<uint8_t>(size >> 8), static_cast<uint8_t>(size), 0, 0,
+									   1,	 0};
+		packet.insert(packet.end(), answer.begin(), answer.end());
+		if (send(peer, packet.data(), packet.size(), 0) != static_cast<ssize_t>(packet.size())) {
+			return;
+		}
+		uint8_t next;
+		closed = recv(peer, &next, 1, 0) == 0;
+	});
+	std::string error = "nothing";
+	{
+		duckdb::mssql::BCPCopyTarget target;
+		BCPWriter writer(conn, target, {}, {}, duckdb::BufferManager::GetBufferManager(*con.context), 1 << 20,
+						 *con.context, 1);
+		try {
+			writer.Finalize();
+		} catch (const std::exception &ex) {
+			error = duckdb::ErrorData(ex).RawMessage();
+		}
+	}
+	server.join();
+	close(peer);
+	return error;
+}
+
+static void TestUnacknowledged() {
+	constexpr uint16_t COUNT = 0x10, FAILED = 0x02;
+	const std::string timeout = "MSSQL: BCP failed: no response within mssql_query_timeout (1 s); ";
+	struct Case {
+		std::string what;
+		std::vector<uint8_t> answer;
+		std::string expected;
+		std::string error;
+		bool closed;
+	};
+	std::vector<Case> cases(4);
+	cases[0].what = "the server's own error, no acknowledgement";
+	AddError(cases[0].answer, "Violation of PRIMARY KEY");
+	AddDone(cases[0].answer, FAILED, 0);
+	cases[0].expected = "MSSQL: BCP failed: Violation of PRIMARY KEY";
+	cases[1].what = "a cancelled batch, no acknowledgement";
+	AddDone(cases[1].answer, FAILED, 0);
+	cases[1].expected = timeout + "the batch was cancelled";
+	cases[2].what = "a loaded batch, no acknowledgement";
+	AddDone(cases[2].answer, COUNT, 10);
+	cases[2].expected = timeout + "the server had loaded the batch, whose rows stay unless a transaction undoes them";
+	cases[3].what = "neither an answer of the batch nor an acknowledgement";
+	cases[3].answer = {0xAB, 0, 0};	 // an empty INFO
+	cases[3].expected = timeout + "the server did not confirm the cancellation and may still load the batch";
+	// Each waits out the timeout and the acknowledgement's 5 s: together.
+	std::vector<std::thread> threads;
+	for (auto &c : cases) {
+		threads.emplace_back([&c] { c.error = FinalizeUnacknowledged(c.answer, c.closed); });
+	}
+	for (auto &t : threads) {
+		t.join();
+	}
+	for (auto &c : cases) {
+		Check(c.what + ": " + c.error, c.error == c.expected);
+		Check(c.what + ": the socket is closed", c.closed);
+	}
 }
 
 int main() {
@@ -86,6 +212,7 @@ int main() {
 		r.resize(r.size() - 1);
 		Check("a DONE cut short is none", !BCPWriter::ParseBatchResponse(r).found_done);
 	}
+	TestUnacknowledged();
 	std::cout << (g_failures ? "FAILED\n" : "All tests passed\n");
 	return g_failures ? 1 : 0;
 }

@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`credential_chain` with `CHAIN 'cli'` no longer puts a token in its error, nor refuses a good one** (spec 096 PR 0). An `az account get-access-token` that succeeded was taken for a failure, and its output, the token, quoted in the message, when the token held the letters `ERROR` or when the host process ignores `SIGCHLD`. Both tokens are used now, and an output that may hold one is never shown. A warning `az` prints beside the token no longer becomes part of it. An account Azure AD refuses (multi-factor authentication, consent, an unknown resource) gets Azure AD's reason instead of "Azure CLI credentials expired", and an `az` that is not installed is named as such. The five Azure AD token sources moved behind one interface, with no other change of behaviour.
+- **A bulk load that times out says what the server answered** also when the server does not acknowledge the cancellation: its own error, that the batch was cancelled, or that its rows were loaded. The message said that the server "may still load the batch" whatever the answer.
 
 ## [0.4.0-rc1] - 2026-12-29
 
