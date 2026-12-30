@@ -88,12 +88,16 @@ static void TestAz() {
 
 	// The test can fail: a shell started here, as _popen starts one, runs the planted script.
 	_putenv_s("PATH", (installed + ";" + path).c_str());
-	FILE *pipe = _popen("az", "r");
-	Check("_popen", pipe != nullptr);
-	if (pipe) {
-		_pclose(pipe);
+	if (std::getenv("NoDefaultCurrentDirectoryInExePath")) {
+		std::cout << "SKIPPED: _popen's az.cmd (NoDefaultCurrentDirectoryInExePath is set)" << std::endl;
+	} else {
+		FILE *pipe = _popen("az", "r");
+		Check("_popen", pipe != nullptr);
+		if (pipe) {
+			_pclose(pipe);
+		}
+		Check("_popen runs the planted az.cmd", Exists(marker));
 	}
-	Check("_popen runs the planted az.cmd", Exists(marker));
 	DeleteFileA(marker.c_str());
 	Check("the marker is gone", !Exists(marker));
 
@@ -104,7 +108,7 @@ static void TestAz() {
 		  Contains(run.output, "installed account get-access-token --query accessToken") &&
 			  Contains(run.output, "its error"),
 		  run.output);
-	Check("az is not missing", !AzureCliIsMissing(ProcessCommandRunner()));
+	Check("az is not missing", !AzureCliIsMissing(ProcessCommandRunner(), 1));
 	Check("the planted az.cmd did not run", !Exists(marker) && !Contains(run.output, "planted"), run.output);
 	wchar_t system_directory[MAX_PATH + 1];
 	GetSystemDirectoryW(system_directory, MAX_PATH);
@@ -127,14 +131,20 @@ static void TestAz() {
 	// None on PATH: the planted one is not taken, and the answer does not depend on cmd.exe's text.
 	_putenv_s("PATH", (expected + ";" + root).c_str());
 	run = RunCommand(AZ);
-	Check("no az on PATH", run.started && run.exit_code != 0 && !run.output.empty(), run.Text());
+	Check("no az on PATH", run.started && (run.exit_code == 1 || run.exit_code == 9009) && !run.output.empty(),
+		  run.Text());
 	Check("the planted az.cmd did not run either", !Exists(marker));
-	Check("az is missing", AzureCliIsMissing(ProcessCommandRunner()));
-	Check("no where.exe either: not known", !AzureCliIsMissing([](const std::string &, std::string &output, int &code) {
-			  output = "'where' is not recognized";
-			  code = 1;
-			  return true;
-		  }));
+	Check("az is missing", AzureCliIsMissing(ProcessCommandRunner(), run.exit_code));
+	Check("both codes of cmd.exe",
+		  AzureCliIsMissing(ProcessCommandRunner(), 1) && AzureCliIsMissing(ProcessCommandRunner(), 9009));
+	Check("another code is az's own", !AzureCliIsMissing(ProcessCommandRunner(), 3));
+	Check("no where.exe either: not known", !AzureCliIsMissing(
+												[](const std::string &, std::string &output, int &code) {
+													output = "'where' is not recognized";
+													code = 1;
+													return true;
+												},
+												1));
 	_putenv_s("PATH", path.c_str());
 
 	SetCurrentDirectoryA(buffer);
@@ -151,6 +161,8 @@ static void TestRunner() {
 	Check("echo", run.started && run.exit_code == 0 && run.output == "out\n", run.Text());
 	run = RunCommand("exit 3");
 	Check("an exit code", run.started && run.exit_code == 3 && run.output.empty(), run.Text());
+	run = RunCommand("exit -1");
+	Check("exit(-1) is a failure, not an unknown end", run.started && run.exit_code == 255, run.Text());
 	run = RunCommand("echo \"a b\" & echo hidden 1>&2");
 	Check("quotes are kept, stderr is not read", run.exit_code == 0 && run.output == "\"a b\" \n", run.Text());
 	run = RunCommand("for /l %i in (1,1,5000) do @echo 0123456789");
@@ -214,7 +226,7 @@ int main() {
 	sigaction(SIGALRM, &before, nullptr);
 	Check("an interrupted read", run.exit_code == 0 && run.output == "AAAABBBB", run.Text());
 
-	Check("a missing az is told by 127", !AzureCliIsMissing(ProcessCommandRunner()));
+	Check("a missing az is told by 127", !AzureCliIsMissing(ProcessCommandRunner(), 1));
 	std::cout << (g_failures ? "FAILED" : "All tests passed") << std::endl;
 	return g_failures ? 1 : 0;
 }

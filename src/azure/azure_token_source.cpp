@@ -312,7 +312,7 @@ public:
 		}
 
 		// az failed, and what it printed is its error, not a token.
-		if (not_found || (!reads_as_error && AzureCliIsMissing(run_command_))) {
+		if (not_found || (!reads_as_error && AzureCliIsMissing(run_command_, exit_code))) {
 			return TokenOutcome::Unavailable(
 				"Azure CLI not found: install it, or add az to the PATH of this process (" + result + ")");
 		}
