@@ -499,7 +499,32 @@ void TestPreparedSessionWhoseCloseThrows() {
 	pool.CheckDropped(connection);
 }
 
+// The pool closes what it is given Executing, and at its own end what was not given back: neither may throw.
+void TestPoolWhoseCloseThrows(bool released) {
+	Bytes w;
+	WriteColumns(w);
+	RefusingPool pool(w.b);
+	auto connection = pool.pool->Acquire();
+	CHECK(connection->ExecuteBatch("select 1"));
+	tds::TdsPacket packet;
+	CHECK(connection->GetSocket()->ReceivePacket(packet, 5000));
+	CHECK(connection->GetState() == tds::ConnectionState::Executing);
+	pool.memory->refusing = true;
+	if (released) {
+		pool.pool->Release(connection);
+	} else {
+		try {
+			pool.pool->Shutdown();
+		} catch (const InternalException &) {
+			// A build with D_ASSERT says here, all closed, that a connection was not given back.
+		}
+	}
+	pool.CheckDropped(connection);
+}
+
 int main() {
+	TestPoolWhoseCloseThrows(true);
+	TestPoolWhoseCloseThrows(false);
 	TestDestructorWhoseCancelThrows();
 	TestDestructorWhoseCloseThrows();
 	TestPreparedSessionWhoseCloseThrows();

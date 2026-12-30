@@ -119,14 +119,10 @@ MSSQLResultStream::~MSSQLResultStream() {
 			connection_->Close();
 		}
 	} catch (...) {
-		// The ATTENTION went out before anything was read, so this Close reads nothing. The pool, below, is still
-		// given the connection: it drops one that is not Idle, and its slot is free again.
-		try {
-			if (connection_ && batch_sent_ && connection_->GetState() != tds::ConnectionState::Idle) {
-				connection_->Close();
-			}
-		} catch (...) {
-			// ~TdsSocket closes what is left.
+		// Cancel threw: its ATTENTION is out, and this Close reads nothing more. (Were it the counters, Close cancels.)
+		// The pool, below, is still given the connection: it drops one that is not Idle, and its slot is free again.
+		if (connection_ && batch_sent_ && connection_->GetState() != tds::ConnectionState::Idle) {
+			connection_->Close();
 		}
 	}
 

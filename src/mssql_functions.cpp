@@ -136,11 +136,7 @@ MSSQLPreparedSession::~MSSQLPreparedSession() {
 	// ClientContext -- bind data can die on a worker thread.
 	auto conn_state = connection->GetState();
 	if (conn_state != tds::ConnectionState::Idle && conn_state != tds::ConnectionState::Disconnected) {
-		try {
-			connection->Close();
-		} catch (...) {
-			// Spec 103 D6: nothing may leave a destructor. The pool, below, closes a connection that is not Idle.
-		}
+		connection->Close();
 	}
 	if (auto pool = pool_handle.lock()) {
 		try {

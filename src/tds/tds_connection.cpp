@@ -1222,8 +1222,13 @@ void TdsConnection::Close() {
 
 	// If executing, try to cancel first
 	if (current == ConnectionState::Executing) {
-		SendAttention();
-		WaitForAttentionAck(CANCELLATION_TIMEOUT * 1000);
+		try {
+			SendAttention();
+			WaitForAttentionAck(CANCELLATION_TIMEOUT * 1000);
+		} catch (...) {
+			// No memory to read the answer. A connection being closed needs none, and what closes it -- a destructor,
+			// the pool under its lock -- must go on (spec 103 D6).
+		}
 	}
 
 	if (socket_) {

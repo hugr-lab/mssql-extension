@@ -172,8 +172,9 @@ static void TestUnacknowledged() {
 	}
 }
 
-//! Spec 103 D5: an answer without an end is not held past 64 MB.
-static void TestAnswerPastItsCap() {
+//! Spec 103 D5: an answer without an end is not held past 64 MB, whether it comes in time or once the timeout's
+//! ATTENTION is out.
+static void TestAnswerPastItsCap(bool after_attention) {
 	const int listener = socket(AF_INET, SOCK_STREAM, 0);
 	sockaddr_in addr = {};
 	addr.sin_family = AF_INET;
@@ -196,7 +197,18 @@ static void TestAnswerPastItsCap() {
 	int one = 1;
 	setsockopt(peer, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-	std::thread server([peer] {
+	std::thread server([peer, after_attention] {
+		uint8_t header[8] = {};
+		while (after_attention && header[0] != 0x06) {
+			if (recv(peer, header, sizeof(header), MSG_WAITALL) != static_cast<ssize_t>(sizeof(header))) {
+				return;
+			}
+			std::vector<uint8_t> body(static_cast<size_t>(header[2]) * 256 + header[3] - sizeof(header));
+			if (!body.empty() &&
+				recv(peer, body.data(), body.size(), MSG_WAITALL) != static_cast<ssize_t>(body.size())) {
+				return;
+			}
+		}
 		std::vector<uint8_t> packet(32000);	 // no end of message
 		packet[0] = 0x04;
 		packet[2] = static_cast<uint8_t>(packet.size() >> 8);
@@ -219,7 +231,7 @@ static void TestAnswerPastItsCap() {
 		duckdb::Connection con(db);
 		duckdb::mssql::BCPCopyTarget target;
 		BCPWriter writer(conn, target, {}, {}, duckdb::BufferManager::GetBufferManager(*con.context), 1 << 20,
-						 *con.context, 30);
+						 *con.context, after_attention ? 1 : 30);
 		try {
 			writer.Finalize();
 		} catch (const std::exception &ex) {
@@ -229,16 +241,20 @@ static void TestAnswerPastItsCap() {
 	server.join();
 	close(peer);
 	Check("an answer past its cap: " + error,
-		  error ==
-			  "MSSQL: BCP failed: the server's answer to the batch is longer than 64 MB; whether its rows were "
-			  "loaded is not known");
+		  error == (after_attention
+						? "MSSQL: BCP failed: no response within mssql_query_timeout (1 s); the server did not confirm "
+						  "the cancellation and may still load the batch (The server's answer is longer than 67108864 "
+						  "bytes)"
+						: "MSSQL: BCP failed: the server's answer to the batch is longer than 64 MB; whether its rows "
+						  "were loaded is not known"));
 	Check("an answer past its cap: the connection is not reusable",
 		  conn.GetState() == duckdb::tds::ConnectionState::Disconnected);
 }
 
 int main() {
 	signal(SIGPIPE, SIG_IGN);  // a peer that sends to a closed connection: an error, not the end of the test
-	TestAnswerPastItsCap();
+	TestAnswerPastItsCap(false);
+	TestAnswerPastItsCap(true);
 	constexpr uint16_t COUNT = 0x10, FAILED = 0x02, ATTN = 0x20;
 	{
 		std::vector<uint8_t> r;
