@@ -122,8 +122,12 @@ reported, not hidden.
     width) and refuse a value of any other size, naming the column.
   - **The other two families need nothing:** the boolean decoder writes a `bool` whatever the size
     (`boolean_codec.cpp:33`), and the uuid decoder already refuses any size other than 16 (`uuid_codec.cpp:93`).
-  - **The row reader is not touched:** its 1-byte-prefix arm was measured (#648), and DECIMAL, DATE, TIME and
-    DATETIME2 share it with prefixes that legitimately vary (research R1).
+  - **The check is not in the row reader:** its 1-byte-prefix arm was measured (#648), and DECIMAL, DATE, TIME and
+    DATETIME2 share it with prefixes that vary from column to column, by precision or scale (research R1).
+  - **What the fuzzer added** (`fuzz_returning_parser`, T020), where the two paths read one stream differently: a ROW's
+    UNIQUEIDENTIFIER is read by its prefix, not as 16 bytes; a 1-byte length of 0 is NULL in an NBCROW too; a temporal
+    value longer than its column's is refused, not only a shorter one. In the staged path: a varbinary behind a
+    VARCHAR catalog column is rendered as text, and a column it has no decoder for is NULL where the bitmap says so.
   - **Not free:** the switch moves to the declared width, and the size is compared as well. That is a compare per
     value on the per-value path only (P4), and PR 1's numbers show it.
   - With D1 and D2 this closes F17: the vector is the type `GetDuckDBType(column)` gives for `max_length`, and the

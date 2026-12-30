@@ -1,9 +1,11 @@
 name: Fuzz row_stager (manual)
-# The one harness that links libduckdb — deliberately outside the default
-# TARGETS and outside ClusterFuzzLite, which can't build the library. It is
-# also the only harness that compiles the codec/staging/encoder sources, so a
-# branch that rewrites them (spec 069) wants a real campaign here before
-# merge. Dispatch-only: building libduckdb costs most of the job.
+# The read-path harnesses that link libduckdb: row_stager (the scan) and
+# returning_parser (INSERT ... RETURNING, held to the scan's answer) —
+# deliberately outside the default TARGETS and outside ClusterFuzzLite, which
+# can't build the library. A branch that rewrites the codec / staging / encoder
+# sources (spec 069) wants a real campaign here before merge. The libduckdb is
+# a plain one, so a source missing in fuzz/build.sh's list fails the link.
+# Dispatch-only: building libduckdb costs most of the job.
 on:
   workflow_dispatch:
     inputs:
@@ -50,30 +52,41 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           ninja -C build-duckdb duckdb
 
-      - name: Build fuzz_row_stager (ASan + libFuzzer)
+      - name: Build the harnesses (ASan + libFuzzer)
         run: |
           CXX=clang++ \
           MSSQL_DUCKDB_INC=duckdb/src/include \
           MSSQL_DUCKDB_LIB=build-duckdb/src \
-          TARGETS=row_stager fuzz/build.sh
+          TARGETS="row_stager returning_parser bcp_encode" fuzz/build.sh
 
-      - name: Replay the tds_tokens seed corpus
-        # Same input format as fuzz_tds_tokens (raw post-header token stream),
-        # so its corpus doubles as the seed set — a COLMETADATA-first seed is
-        # what makes the walk reachable at all.
+      - name: Replay the seed corpora
+        # fuzz_row_stager's input is fuzz_tds_tokens' (raw post-header token
+        # stream), so that corpus doubles as its seed set — a COLMETADATA-first
+        # seed is what makes the walk reachable at all.
         run: |
           export LD_LIBRARY_PATH="$PWD/build-duckdb/src"
-          fuzz/out/fuzz_row_stager -runs=0 fuzz/corpus/tds_tokens fuzz/corpus/row_stager
+          fuzz/out/fuzz_row_stager -runs=0 fuzz/corpus/row_stager fuzz/corpus/tds_tokens
+          fuzz/out/fuzz_returning_parser -runs=0 fuzz/corpus/returning_parser
+          fuzz/out/fuzz_bcp_encode -runs=0 fuzz/corpus/bcp_encode
 
       - name: Fuzz
+        # Side by side: the runner has the cores, and one's finding does not
+        # hide the other's.
         run: |
           export LD_LIBRARY_PATH="$PWD/build-duckdb/src"
           mkdir -p fuzz-findings
-          fuzz/out/fuzz_row_stager \
-            -max_total_time=${{ inputs.fuzz_seconds || 900 }} \
-            -timeout=10 -rss_limit_mb=4096 \
-            -artifact_prefix=fuzz-findings/ \
-            fuzz/corpus/row_stager fuzz/corpus/tds_tokens
+          fuzz() {
+            t="$1"; shift
+            "fuzz/out/fuzz_$t" -max_total_time=${{ inputs.fuzz_seconds || 900 }} \
+              -timeout=10 -rss_limit_mb=4096 -artifact_prefix="fuzz-findings/${t}_" "$@" > "fuzz-findings/$t.log" 2>&1
+          }
+          fuzz row_stager fuzz/corpus/row_stager fuzz/corpus/tds_tokens & a=$!
+          fuzz returning_parser fuzz/corpus/returning_parser & b=$!
+          failed=0
+          wait "$a" || { failed=1; grep -v '^#[0-9]' fuzz-findings/row_stager.log; }
+          wait "$b" || { failed=1; grep -v '^#[0-9]' fuzz-findings/returning_parser.log; }
+          tail -n 3 fuzz-findings/*.log
+          exit "$failed"
 
       - name: Upload crash artifacts
         if: failure()

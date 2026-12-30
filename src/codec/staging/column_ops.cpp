@@ -227,8 +227,9 @@ bool IsSupportedRetarget(const tds::ColumnMetadata &column, const LogicalType &t
 	case tds::TDS_TYPE_BIGBINARY:
 	case tds::TDS_TYPE_BIGVARBINARY:
 		// Raw bytes into any string_t-backed target: a raw scan's `.STAsBinary()`
-		// read into the GEOMETRY its column_types name, say.
-		return target_type.InternalType() == PhysicalType::VARCHAR;
+		// read into the GEOMETRY its column_types name, say. Not into a VARCHAR, whose bytes must be UTF-8: a stale
+		// catalog's column is rendered as text (0x...), as RETURNING and every other diverging type is.
+		return target_type.InternalType() == PhysicalType::VARCHAR && target_type.id() != LogicalTypeId::VARCHAR;
 	case tds::TDS_TYPE_UDT:
 		// geometry / geography (spec 093 T5) into a GEOMETRY of either label: the
 		// CRS is a name on the same WKB (a geography read as a plain GEOMETRY by

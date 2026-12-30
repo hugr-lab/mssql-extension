@@ -7,9 +7,8 @@
 //
 //   * a well-formed value is READ in exactly the bytes it is SKIPPED in, for every TDS type the reader
 //     takes, in both row forms, and the bytes read are the value's;
-//   * a 1-byte length of 0 is NULL in a ROW and an empty value in an NBCROW, where the bitmap alone
-//     says NULL;
-//   * a ROW's UNIQUEIDENTIFIER is its prefix and 16 bytes; an NBCROW's is read by its prefix;
+//   * a 1-byte length of 0 is NULL in both, and a length that is not the type's is read by the prefix
+//     (spec 103: a ROW's UNIQUEIDENTIFIER was read as 16 bytes, an NBCROW's length of 0 as an empty value);
 //   * a legacy LOB (TEXT / NTEXT / IMAGE) can be skipped and not read, an unknown type neither, and
 //     each refusal names the row form and the type;
 //   * a value that has not all arrived answers 0 and -- a PLP value excepted, which is assembled in
@@ -277,9 +276,9 @@ void TestEveryType() {
 	}
 }
 
-// [2] A 1-byte length of 0: NULL in a ROW, an empty value in an NBCROW.
+// [2] A 1-byte length of 0 is NULL, in a ROW and in an NBCROW's present column: the staged walk's rule.
 void TestZeroLengthPrefix() {
-	std::cout << "[2] a 1-byte length of 0 is NULL in a ROW and an empty value in an NBCROW..." << std::endl;
+	std::cout << "[2] a 1-byte length of 0 is NULL..." << std::endl;
 	const Bytes zero = {0x00};
 	const Bytes before = {0xAA, 0xBB};
 	for (const auto &t : KnownTypes()) {
@@ -287,48 +286,32 @@ void TestZeroLengthPrefix() {
 			continue;
 		}
 		const ColumnMetadata col = MakeCol(t.type_id, 40);
-		const Read row = ReadOne(col, zero, 1, false, before);
-		Check(!row.threw && row.consumed == 1 && row.is_null && row.value.empty(),
-			  Label(col, false) + ": a length of 0 is NULL, one byte, no value");
-		const Read nbc = ReadOne(col, zero, 1, true, before);
-		Check(!nbc.threw && nbc.consumed == 1 && !nbc.is_null && nbc.value.empty(),
-			  Label(col, true) + ": a length of 0 is an empty value, one byte, not NULL");
-		Check(SkipOne(col, zero, false) == 1 && SkipOne(col, zero, true) == 1,
-			  HexByte(t.type_id) + ": a length of 0 is skipped as one byte");
+		for (int nbc = 0; nbc < 2; nbc++) {
+			const Read r = ReadOne(col, zero, 1, nbc != 0, before);
+			Check(!r.threw && r.consumed == 1 && r.is_null && r.value.empty(),
+				  Label(col, nbc != 0) + ": a length of 0 is NULL, one byte, no value");
+			Check(SkipOne(col, zero, nbc != 0) == 1, Label(col, nbc != 0) + ": a length of 0 is skipped as one byte");
+		}
 	}
 }
 
-// [3] UNIQUEIDENTIFIER: a ROW's is its prefix and 16 bytes; an NBCROW's is read by its prefix.
-void TestGuid() {
-	std::cout << "[3] UNIQUEIDENTIFIER: 17 bytes in a ROW; by its prefix in an NBCROW..." << std::endl;
-	const ColumnMetadata col = MakeCol(tds::TDS_TYPE_UNIQUEIDENTIFIER, 16);
-	Bytes payload;
-	const Bytes wire = WireValue(col, payload);
-	Check(wire.size() == 17 && wire[0] == 16, "the fixture is a prefix of 16 and 16 bytes");
-	for (int nbc = 0; nbc < 2; nbc++) {
-		const Read r = ReadOne(col, wire, wire.size(), nbc != 0);
-		Check(!r.threw && r.consumed == 17 && r.value == payload && !r.is_null,
-			  Label(col, nbc != 0) + ": a GUID with prefix 16 is read as 17 bytes");
-		Check(SkipOne(col, wire, nbc != 0) == 17,
-			  Label(col, nbc != 0) + ": a GUID with prefix 16 is skipped as 17 bytes");
+// [3] A length that is not the type's (spec 103 D3): read and skipped by the prefix, so the walks stay in step; the
+//     decoder refuses the width. A ROW's UNIQUEIDENTIFIER used to be read as 16 bytes whatever its prefix said.
+void TestOddPrefix() {
+	std::cout << "[3] a length that is not the type's is read by the prefix..." << std::endl;
+	const Bytes four = {4, 1, 2, 3, 4, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE};
+	for (const auto &t : KnownTypes()) {
+		if (t.framing != Framing::BYTE_PREFIX) {
+			continue;
+		}
+		const ColumnMetadata col = MakeCol(t.type_id, 40);
+		for (int nbc = 0; nbc < 2; nbc++) {
+			const Read r = ReadOne(col, four, four.size(), nbc != 0);
+			Check(!r.threw && r.consumed == 5 && r.value == Bytes({1, 2, 3, 4}) && !r.is_null,
+				  Label(col, nbc != 0) + ": a prefix of 4 is read as 4 bytes");
+			Check(SkipOne(col, four, nbc != 0) == 5, Label(col, nbc != 0) + ": a prefix of 4 is skipped as 4 bytes");
+		}
 	}
-	// The ROW reader takes 16 bytes whatever the prefix says, so 16 of the 17 bytes are not a value yet.
-	const Read cut = ReadOne(col, wire, 16, false, {0xAA});
-	Check(!cut.threw && cut.consumed == 0 && cut.value == Bytes({0xAA}), "ROW: a GUID one byte short needs more data");
-	// ...and a prefix that is not 16 still reads 16: the ROW reader's rule as it stands, and where it
-	// parts from the skip walk, which goes by the prefix (5 bytes here). No server sends such a GUID;
-	// this records the reader's behaviour so a change to it is a decision, not an accident.
-	Bytes odd = {4};
-	const Bytes sixteen = Payload(16);
-	odd.insert(odd.end(), sixteen.begin(), sixteen.end());
-	const Read row_odd = ReadOne(col, odd, odd.size(), false);
-	Check(!row_odd.threw && row_odd.consumed == 17 && row_odd.value == sixteen,
-		  "ROW: a GUID is 16 bytes whatever its prefix says");
-	Check(SkipOne(col, odd, false) == 5, "ROW: the skip walk goes by the GUID's prefix");
-	// An NBCROW's is read by its prefix: 4 bytes are a whole value of 4.
-	const Bytes four = {4, 1, 2, 3, 4};
-	const Read nbc = ReadOne(col, four, four.size(), true);
-	Check(!nbc.threw && nbc.consumed == 5 && nbc.value == Bytes({1, 2, 3, 4}), "NBCROW: a GUID is read by its prefix");
 }
 
 // [4] A value that has not all arrived: 0, and `value` as it was (a PLP value excepted).
@@ -373,7 +356,7 @@ int main() {
 	try {
 		TestEveryType();
 		TestZeroLengthPrefix();
-		TestGuid();
+		TestOddPrefix();
 		TestNeedsMoreData();
 	} catch (const std::exception &e) {
 		std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << std::endl;

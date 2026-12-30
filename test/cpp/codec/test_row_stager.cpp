@@ -1394,6 +1394,57 @@ void TestImpossibleDeclaredWidth() {
 	}
 }
 
+//! Spec 103: a sql_variant, or a CLR type, behind a catalog entry of another type. Its NULL reads as NULL in either row
+//! form, which the server picks; a value is refused, by name.
+void TestNullOfAnotherCatalogType() {
+	std::cout << "[14b] a sql_variant and a CLR type behind a cached VARCHAR..." << std::endl;
+	ColumnMetadata clr = Meta(duckdb::tds::TDS_TYPE_UDT, 0xFFFF);
+	clr.udt_schema = "sys";
+	clr.udt_type_name = "geometry";
+	struct Case {
+		ColumnMetadata meta;
+		Wire null;
+		Wire value;
+	};
+	const Case cases[] = {
+		// An int of 1: the length, base type 0x38, no property bytes, the value.
+		{Meta(duckdb::tds::TDS_TYPE_SQL_VARIANT, 8009), Bare({0, 0, 0, 0}), Bare({6, 0, 0, 0, 0x38, 0, 1, 0, 0, 0})},
+		{clr, PlpNull(), Plp({Bare({1, 2, 3})})},
+	};
+	const Wire seven = Bare({7});
+	for (const Case &c : cases) {
+		Fixture f;
+		f.AddDiverging(c.meta, LogicalType(LogicalTypeId::VARCHAR));
+		f.Add(Meta(duckdb::tds::TDS_TYPE_TINYINT, 1));
+		f.Configure();
+		f.BeginChunk();
+		const Wire row = Cat(c.null, seven);
+		CHECK_EQ(f.StageRow(row, 0), row.size(), "the ROW walk passes the NULL");
+		f.StageNBCRow(Cat(NullBitmap({true, false}), seven), 1);
+		f.StageNBCRow(Cat(NullBitmap({false, false}), row), 2);
+		f.FinalizeChunk(3);
+		for (idx_t r = 0; r < 3; r++) {
+			CHECK_EQ(f.ValueAt(0, r), std::string("NULL"), "the NULL");
+			CHECK_EQ(f.ValueAt(1, r), std::string("7"), "the column behind it");
+		}
+		for (const bool nbc : {false, true}) {
+			f.BeginChunk();
+			std::string message;
+			try {
+				const Wire value = Cat(c.value, seven);
+				if (nbc) {
+					f.StageNBCRow(Cat(NullBitmap({false, false}), value), 0);
+				} else {
+					f.StageRow(value, 0);
+				}
+			} catch (const duckdb::InvalidInputException &e) {
+				message = e.what();
+			}
+			CHECK_TRUE(message.find("cannot decode") != std::string::npos, "a value is refused");
+		}
+	}
+}
+
 void TestTemporalScaleIsBounded() {
 	std::cout << "[15] a fractional-second scale outside 0..7..." << std::endl;
 
@@ -1565,6 +1616,7 @@ int main() {
 	TestDivergingColumnRendersAsText();
 	TestDatetimeDayRange();
 	TestImpossibleDeclaredWidth();
+	TestNullOfAnotherCatalogType();
 	TestTemporalScaleIsBounded();
 	TestConstantEmission();
 	TestConstantAllNullAndReuse();

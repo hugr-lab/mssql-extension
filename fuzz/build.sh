@@ -63,13 +63,20 @@ echo ">> engine: ${FUZZ_ENGINE}"
 # --- simdutf (only external dep; used by the TDS/utf16 decoders) -------------
 # Fetched lazily as a pinned single-header amalgamation and compiled with the
 # same sanitizer flags. The browser_response PoC does NOT need it, so a clean
-# offline checkout can still build/run that harness.
+# offline checkout can still build/run that harness. SIMDUTF_PREFIX names an
+# installed one instead (include/, lib/libsimdutf.a), as ci.yml has from vcpkg:
+# nothing is fetched then, and it is not instrumented.
 SIMDUTF_VER="${SIMDUTF_VER:-5.6.0}"
 SIMDUTF_DIR="${WORK}/simdutf-${SIMDUTF_VER}"
 SIMDUTF_OBJ="${WORK}/simdutf.o"
 SIMDUTF_INC=""
 ensure_simdutf() {
 	[[ -n "${SIMDUTF_INC}" ]] && return 0
+	if [[ -n "${SIMDUTF_PREFIX:-}" ]]; then
+		SIMDUTF_INC="-I${SIMDUTF_PREFIX}/include"
+		SIMDUTF_OBJ="${SIMDUTF_PREFIX}/lib/libsimdutf.a"
+		return 0
+	fi
 	if [[ ! -f "${SIMDUTF_DIR}/simdutf.cpp" ]]; then
 		mkdir -p "${SIMDUTF_DIR}"
 		echo ">> fetching simdutf v${SIMDUTF_VER} singleheader"
@@ -94,15 +101,24 @@ TDS_DECODE_SRCS=(
 	"${TDS}/encoding/utf16.cpp"
 )
 
+# Each source is one compile, independent of the others: FUZZ_JOBS at a time (bash 3.2, macOS's, has no `wait -n`, so
+# in batches). A failed one fails the build.
+FUZZ_JOBS="${FUZZ_JOBS:-$(n=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); [[ "$n" -gt 8 ]] && n=8; echo "$n")}"
 compile_objs() {  # $1=tag, rest=sources ; echoes object paths
 	local tag="$1"; shift
-	local objs=()
+	local objs=() pids=()
+	local s o pid
 	for s in "$@"; do
-		local o
 		o="${WORK}/${tag}_$(basename "${s%.cpp}").o"
-		"${CXX}" ${CXXFLAGS} ${INC} ${SIMDUTF_INC} -c "${s}" -o "${o}"
+		"${CXX}" ${CXXFLAGS} ${INC} ${SIMDUTF_INC} -c "${s}" -o "${o}" &
+		pids+=("$!")
 		objs+=("${o}")
+		if [[ "${#pids[@]}" -ge "${FUZZ_JOBS}" ]]; then
+			for pid in "${pids[@]}"; do wait "${pid}" || exit 1; done
+			pids=()
+		fi
 	done
+	for pid in ${pids[@]+"${pids[@]}"}; do wait "${pid}" || exit 1; done
 	echo "${objs[@]}"
 }
 
@@ -184,7 +200,7 @@ TARGETS="${TARGETS:-browser_response tds_tokens utf16 envchange_txn login_respon
 # whole space-separated words, so a stray separator or a typo would otherwise build fewer harnesses
 # than asked, green.
 TARGETS="$(printf '%s %s' "${TARGETS}" "${TARGETS_EXTRA:-}" | tr ',\n\r\t' '    ')"
-KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_deflate backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_versions backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container backup_in_memory variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml "
+KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager returning_parser backup_mtf backup_container backup_xpress backup_deflate backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_versions backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container backup_in_memory variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml "
 for t in ${TARGETS}; do
 	if [[ "${KNOWN_TARGETS}" != *" ${t} "* ]]; then
 		echo "ERROR: unknown fuzz target '${t}' in TARGETS / TARGETS_EXTRA (known:${KNOWN_TARGETS})" >&2
@@ -440,22 +456,22 @@ want backup_page_ci && build_harness fuzz_backup_page_ci fuzz_backup_page_ci.cc 
 # A row's versions under accelerated database recovery: VersionResolver::Resolve and PageHolds.
 want backup_versions && build_harness fuzz_backup_versions fuzz_backup_versions.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS}
 
-# 6. The STAGED read path (spec 059 D4): parser in raw-row mode feeding
-#    codec::staging::RowStager. Deliberately NOT in the default TARGETS — it is
-#    the only harness here that links libduckdb, because the stager writes into
-#    duckdb::Vector, and a sanitizer build of DuckDB is far too heavy for the
-#    per-PR ClusterFuzzLite run. Build it where a libduckdb already exists:
+# 6. The harnesses that link libduckdb: they read and write duckdb::Vector. Deliberately NOT in the default TARGETS --
+#    a sanitizer build of DuckDB is far too heavy for the per-PR ClusterFuzzLite run. Build them where a libduckdb
+#    already exists (any or all of the three):
 #
 #      MSSQL_DUCKDB_INC=duckdb/src/include MSSQL_DUCKDB_LIB=build/release/src \
-#      TARGETS=row_stager fuzz/build.sh
+#      TARGETS="row_stager returning_parser bcp_encode" fuzz/build.sh
 #
-#    Then run it like any other libFuzzer target; see fuzz/README.md.
-# The two libduckdb-linked harnesses share this setup. Appends the DuckDB
-# include paths to INC exactly once, so asking for both targets in one
-# invocation does not duplicate them.
-DUCKDB_INC_READY=""
-ensure_duckdb_inc() {  # $1 = target name, for the error message
-	[[ -n "${DUCKDB_INC_READY}" ]] && return 0
+#    row_stager        the staged read path (spec 059 D4): the parser's raw-row mode feeding RowStager
+#    returning_parser  INSERT ... RETURNING, the path that reads a value at a time (spec 103 D1)
+#    bcp_encode        the BCP/PLP write path, with three oracles of its own
+#
+#    One list of sources, compiled once. It has to be complete: a libduckdb of a release build here holds this
+#    extension and quietly supplies whatever the list lacks, uninstrumented, where a plain one (the manual workflow's)
+#    does not link. Hence the check below.
+ensure_duckdb_objs() {  # $1 = target name, for the error message
+	[[ -n "${DUCKDB_OBJS:-}" ]] && return 0
 	if [[ -z "${MSSQL_DUCKDB_INC:-}" || -z "${MSSQL_DUCKDB_LIB:-}" ]]; then
 		echo "ERROR: $1 needs MSSQL_DUCKDB_INC and MSSQL_DUCKDB_LIB (a built libduckdb)." >&2
 		exit 1
@@ -470,14 +486,11 @@ ensure_duckdb_inc() {  # $1 = target name, for the error message
 		echo "       Set MSSQL_DUCKDB_FMT_INC to <duckdb>/third_party/fmt/include." >&2
 		exit 1
 	fi
-	INC="${INC} -I${MSSQL_DUCKDB_INC} -I${MSSQL_DUCKDB_FMT_INC}"
-	DUCKDB_INC_READY=1
-}
-
-if want row_stager; then
-	ensure_duckdb_inc row_stager
 	ensure_simdutf
-	STAGER_SRCS=(
+	ensure_fast_float  # src/codec/sql_vector (spec 093 T3)
+	INC="${INC} -I${MSSQL_DUCKDB_INC} -I${MSSQL_DUCKDB_FMT_INC} -I${MSSQL_DUCKDB_FMT_INC}/../../utf8proc/include ${FAST_FLOAT_INC}"
+	local srcs=(
+		"${HERE}/duckdb_stubs.cc"
 		"${REPO}/src/codec/staging/row_stager.cpp"
 		"${REPO}/src/codec/staging/column_staging.cpp"
 		"${REPO}/src/codec/staging/column_ops.cpp"
@@ -491,69 +504,43 @@ if want row_stager; then
 		"${TDS}/encoding/guid_encoding.cpp"
 		"${TDS}/encoding/bcp_row_encoder.cpp"
 		"${TDS}/encoding/type_converter.cpp"
+		"${REPO}/src/backup/backup_xpress.cpp"  # codec/xml/xml_compressed
+		"${REPO}/src/dml/insert/mssql_returning_parser.cpp"
 		"${REPO}/src/dml/insert/mssql_value_serializer.cpp"
 	)
-	# The family codecs supply the finalize kernels, the code-page module one of them.
-	for f in "${REPO}"/src/codec/*.cpp "${REPO}"/src/codec/code_page/*.cpp "${REPO}"/src/codec/variant/*.cpp \
-		"${REPO}"/src/codec/sql_vector/*.cpp; do
-		STAGER_SRCS+=("${f}")
+	# The family codecs: string_codec is bcp_encode's target, the others supply the stager's finalize kernels.
+	local dir f
+	for dir in . code_page variant sql_vector clr json xml; do
+		for f in "${REPO}/src/codec/${dir}"/*.cpp; do
+			srcs+=("${f}")
+		done
 	done
-	ensure_fast_float  # src/codec/sql_vector (spec 093 T3)
-	INC="${INC} ${FAST_FLOAT_INC}"
-	STAGER_OBJS="$(compile_objs stager "${STAGER_SRCS[@]}")"
-	echo ">> linking fuzz_row_stager"
-	"${CXX}" ${CXXFLAGS} ${INC} ${SIMDUTF_INC} \
-		"${HERE}/fuzz_row_stager.cc" ${STAGER_OBJS} "${SIMDUTF_OBJ}" \
-		-L"${MSSQL_DUCKDB_LIB}" -lduckdb ${FUZZ_ENGINE} -o "${OUT}/fuzz_row_stager"
-fi
+	DUCKDB_OBJS="$(compile_objs duckdb "${srcs[@]}")"
+}
 
-# 7. The BCP/PLP WRITE path — the first harness here pointed outbound. Drives
-#    codec::string::PlanColumn + ScatterVarBlock (the columnar path COPY / CTAS /
-#    INSERT-via-BCP take) against the per-row EncodeToBcp / EncodeToBcpUtf8, with
-#    three oracles of its own: the frame must account for itself, the two paths
-#    must agree byte for byte, and the payload must decode back to a prefix of
-#    the source. See the header of fuzz_bcp_encode.cc for why ASan alone is not
-#    an oracle on this side.
-#
-#    Links libduckdb for the same reason row_stager does (the encoders read
-#    duckdb::Vector), so it is likewise NOT in the default TARGETS:
-#
-#      MSSQL_DUCKDB_INC=duckdb/src/include MSSQL_DUCKDB_LIB=build/release/src \
-#      TARGETS=bcp_encode fuzz/build.sh
-if want bcp_encode; then
-	ensure_duckdb_inc bcp_encode
-	ensure_simdutf
-	ENCODE_SRCS=(
-		"${TDS}/encoding/utf16.cpp"
-		"${TDS}/encoding/datetime_encoding.cpp"
-		"${TDS}/encoding/decimal_encoding.cpp"
-		"${TDS}/encoding/guid_encoding.cpp"
-		"${TDS}/encoding/bcp_row_encoder.cpp"
-		"${TDS}/encoding/type_converter.cpp"
-		"${TDS}/tds_types.cpp"
-		"${TDS}/tds_column_metadata.cpp"
-		"${REPO}/src/codec/staging/column_staging.cpp"
-		"${REPO}/src/codec/staging/column_ops.cpp"
-		"${REPO}/src/dml/insert/mssql_value_serializer.cpp"
-	)
-	# The family codecs: string_codec.cpp is the target, and the dispatchers
-	# beside it (literal_format, type_family) are what it links against, and it
-	# calls the code-page module.
-	for f in "${REPO}"/src/codec/*.cpp "${REPO}"/src/codec/code_page/*.cpp "${REPO}"/src/codec/variant/*.cpp \
-		"${REPO}"/src/codec/sql_vector/*.cpp; do
-		ENCODE_SRCS+=("${f}")
-	done
-	ensure_fast_float  # src/codec/sql_vector (spec 093 T3)
-	INC="${INC} ${FAST_FLOAT_INC}"
-	ENCODE_OBJS="$(compile_objs encode "${ENCODE_SRCS[@]}")"
-	echo ">> linking fuzz_bcp_encode"
+build_duckdb_harness() {  # $1 = target
+	ensure_duckdb_objs "$1"
+	echo ">> linking fuzz_$1"
 	"${CXX}" ${CXXFLAGS} ${INC} ${SIMDUTF_INC} \
-		"${HERE}/fuzz_bcp_encode.cc" ${ENCODE_OBJS} "${SIMDUTF_OBJ}" \
-		-L"${MSSQL_DUCKDB_LIB}" -lduckdb ${FUZZ_ENGINE} -o "${OUT}/fuzz_bcp_encode"
-fi
+		"${HERE}/fuzz_$1.cc" ${DUCKDB_OBJS} "${SIMDUTF_OBJ}" \
+		-L"${MSSQL_DUCKDB_LIB}" -lduckdb ${FUZZ_ENGINE} -o "${OUT}/fuzz_$1"
+	# What this extension defines must come from the list above, not from the library.
+	local undefined missing
+	undefined="$(nm -uC "${OUT}/fuzz_$1")"
+	missing="$(grep -E 'duckdb::(mssql|tds)::|duckdb::MSSQL' <<<"${undefined}" || true)"
+	if [[ -n "${missing}" ]]; then
+		echo "ERROR: fuzz_$1 takes these from libduckdb; add their sources to ensure_duckdb_objs:" >&2
+		echo "${missing}" >&2
+		exit 1
+	fi
+}
+
+for t in row_stager returning_parser bcp_encode; do
+	want "${t}" && build_duckdb_harness "${t}"
+done
 
 # --- seed corpora + dictionary (OSS-Fuzz packages these next to the binary) ---
-for t in browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode \
+for t in browser_response tds_tokens utf16 envchange_txn login_response code_page row_stager returning_parser bcp_encode \
 	backup_mtf backup_container backup_xpress backup_deflate backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_versions \
 	backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container backup_in_memory variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml; do
 	# Only the corpora of the targets this build makes: OSS-Fuzz pairs a zip with its binary.
@@ -565,7 +552,7 @@ done
 # tds.dict guides every TDS token-stream harness. Mirror fuzz/run.sh, which
 # applies it to all non-browser_response targets, so CFLite fuzzers get the same
 # guidance as the local AFL++ campaign.
-for t in tds_tokens utf16 envchange_txn login_response row_stager; do
+for t in tds_tokens utf16 envchange_txn login_response row_stager returning_parser; do
 	cp -f "${HERE}/tds.dict" "${OUT}/fuzz_${t}.dict" 2>/dev/null || true
 done
 

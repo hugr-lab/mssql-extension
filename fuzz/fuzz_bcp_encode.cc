@@ -102,20 +102,6 @@
 #include <string>
 #include <vector>
 
-namespace duckdb {
-namespace mssql {
-//! string_codec.cpp does not call this, but the family codecs it is compiled
-//! beside drag in bcp_row_encoder.cpp, which references it — and the definition
-//! lives in target_resolver.cpp, a file that pulls the whole catalog layer in
-//! behind it. Nothing this harness drives can reach it, so it aborts rather
-//! than answering: a stub returning a plausible value could hide a wrong turn.
-//! Same reasoning, same stub, as fuzz_row_stager.cc.
-bool BCPColumnMetadata::IsVariableLengthUSHORT() const {
-	std::abort();
-}
-}  // namespace mssql
-}  // namespace duckdb
-
 namespace {
 
 //! An oracle failing is a BUG REPORT, not a rejected input, so it must not be

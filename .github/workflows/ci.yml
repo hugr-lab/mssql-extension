@@ -871,6 +871,22 @@ jobs:
             "$PREFIX" test/cpp/codec/test_row_stager_framing.cpp build/release
           echo "::endgroup::"
 
+          # The corpora of the fuzz harnesses that link libduckdb, replayed by
+          # their own oracles (no fuzzing, no sanitizers): RETURNING against
+          # the scan's read path, the staged walks, the BCP encoders. Once is
+          # enough: Linux. The sanitized campaign is fuzz-row-stager.yml's.
+          if [ "${{ matrix.platform.os }}" = linux ]; then
+            echo "::group::replay the libduckdb fuzz corpora (spec 103)"
+            REPLAY=1 SANITIZE=0 CXX="${CXX:-c++}" SIMDUTF_PREFIX="$PREFIX" \
+              MSSQL_DUCKDB_INC=duckdb/src/include MSSQL_DUCKDB_LIB=build/release/src \
+              TARGETS="bcp_encode row_stager returning_parser" fuzz/build.sh
+            export LD_LIBRARY_PATH=build/release/src
+            fuzz/out/fuzz_bcp_encode fuzz/corpus/bcp_encode
+            fuzz/out/fuzz_row_stager fuzz/corpus/row_stager fuzz/corpus/tds_tokens
+            fuzz/out/fuzz_returning_parser fuzz/corpus/returning_parser
+            echo "::endgroup::"
+          fi
+
       # Spec 053 (#161): the shipped Linux extension must NOT hard-link the
       # Kerberos runtime, or it fails to LOAD on images without it. GSSAPI/krb5
       # are dlopen'd lazily, so they must be absent from DT_NEEDED.

@@ -87,8 +87,6 @@ private:
 
 	size_t ReadVariableLengthType(const uint8_t *data, size_t length, std::vector<uint8_t> &value, bool &is_null);
 
-	size_t ReadGuidType(const uint8_t *data, size_t length, std::vector<uint8_t> &value, bool &is_null);
-
 	// PLP (Partially Length-Prefixed) type reader for MAX types
 	// MAX types use: 8-byte total length + chunks (4-byte length + data) + terminator (4-byte 0)
 	size_t ReadPLPType(const uint8_t *data, size_t length, std::vector<uint8_t> &value, bool &is_null);
