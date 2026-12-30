@@ -146,11 +146,6 @@ public:
 		return errors_;
 	}
 
-	// Get accumulated info messages
-	const std::vector<tds::TdsInfo> &GetInfoMessages() const {
-		return info_messages_;
-	}
-
 	// Get total rows read
 	uint64_t GetRowsRead() const {
 		return rows_read_;
@@ -361,11 +356,14 @@ private:
 
 	// Accumulated messages
 	std::vector<tds::TdsError> errors_;
-	std::vector<tds::TdsInfo> info_messages_;
+	std::vector<tds::TdsInfo> info_messages_;  // since SurfaceWarnings last logged them
+	//! What both hold, at most TDS_HELD_ANSWER_MAX (spec 103 D15); a message past it is counted, not kept.
+	size_t message_bytes_ = 0;
+	size_t messages_dropped_ = 0;
+	bool KeepMessage(size_t bytes);
+	void KeepInfo();
 
-	// SurfaceWarnings bookkeeping: how many info_messages_ have been logged
-	// already, and whether the one-shot column warnings have been emitted.
-	size_t info_surfaced_ = 0;
+	// Whether the one-shot column warnings have been emitted.
 	bool collations_warned_ = false;
 	//! Spec 093 D8: per column, 1 once a datetime2 value of it was read as NULL (not fitting
 	//! TIMESTAMP_NS), 2 once that was logged; and whether any is still to be logged. Never reset: a

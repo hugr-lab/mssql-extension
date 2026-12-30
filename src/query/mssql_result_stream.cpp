@@ -212,7 +212,7 @@ bool MSSQLResultStream::ConsumeInitialToken(tds::ParsedTokenType token) {
 		return false;
 
 	case tds::ParsedTokenType::Info:
-		info_messages_.push_back(parser_.GetInfo());
+		KeepInfo();
 		return false;
 
 	case tds::ParsedTokenType::Done: {
@@ -285,9 +285,37 @@ void MSSQLResultStream::AdoptColumnMetadata() {
 	}
 }
 
+//! What an INFO or ERROR holds.
+template <class MESSAGE>
+static size_t MessageBytes(const MESSAGE &message) {
+	return sizeof(message) + message.message.size() + message.server_name.size() + message.proc_name.size();
+}
+
+bool MSSQLResultStream::KeepMessage(size_t bytes) {
+	if (bytes > tds::TDS_HELD_ANSWER_MAX - message_bytes_) {
+		return false;
+	}
+	message_bytes_ += bytes;
+	return true;
+}
+
+void MSSQLResultStream::KeepInfo() {
+	const auto &info = parser_.GetInfo();
+	if (KeepMessage(MessageBytes(info))) {
+		info_messages_.push_back(info);
+	} else {
+		messages_dropped_++;
+	}
+	warnings_pending_ = true;  // logged with the next chunk, so what is held stays small
+}
+
 void MSSQLResultStream::NoteServerError() {
 	auto error = parser_.GetError();
-	errors_.push_back(error);
+	if (errors_.empty() || KeepMessage(MessageBytes(error))) {
+		errors_.push_back(error);
+	} else {
+		messages_dropped_++;
+	}
 	// Fatal errors (severity >= 20) throw immediately
 	if (error.IsFatal()) {
 		state_ = MSSQLResultStreamState::Error;
@@ -519,7 +547,7 @@ bool MSSQLResultStream::ConsumeStreamToken(tds::ParsedTokenType token, idx_t row
 		return false;
 
 	case tds::ParsedTokenType::Info:
-		info_messages_.push_back(parser_.GetInfo());
+		KeepInfo();
 		return false;
 
 	case tds::ParsedTokenType::NeedMoreData:
@@ -1281,10 +1309,16 @@ void MSSQLResultStream::SurfaceWarnings(ClientContext &context) {
 	// parser was written and this function dropped every one of them on the
 	// floor -- the comment claimed DuckDB had no warning API, which was true
 	// when it was written and is not now.
-	// Resume where the last call stopped: a stream is visited at least twice and
-	// these accumulate as the batch runs.
-	for (; info_surfaced_ < info_messages_.size(); info_surfaced_++) {
-		LogTdsInfo(context, info_messages_[info_surfaced_]);
+	// Logged and let go: a stream is visited at least twice and more come as the batch runs.
+	for (const auto &info : info_messages_) {
+		LogTdsInfo(context, info);
+		message_bytes_ -= MessageBytes(info);
+	}
+	info_messages_.clear();
+	if (messages_dropped_ > 0) {
+		DUCKDB_LOG_WARNING(context, "mssql: %llu more messages of the server were not kept",
+						   (unsigned long long)messages_dropped_);
+		messages_dropped_ = 0;
 	}
 
 	// Spec 093 D8: a datetime2 column read as TIMESTAMP_NS whose values outside 1677-2262 were read

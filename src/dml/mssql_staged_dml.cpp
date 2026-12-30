@@ -522,6 +522,9 @@ void MSSQLStagedDml::ReadReturned(ClientContext &context) {
 			if (count == 0) {
 				break;
 			}
+			if (stream.HasPendingWarnings()) {
+				stream.SurfaceWarnings(context);  // the messages: what is held of them is bounded
+			}
 			const idx_t ncols = target_.table_types.size();
 			for (idx_t i = 0; i < ncols; i++) {
 				out.data[i].Reference(read.data[i]);
@@ -573,8 +576,8 @@ idx_t MSSQLStagedDml::Finalize(ClientContext &context) {
 		auto pinned_lock = stage_.LockPinned(context);
 		stage_.CloseFill(context);
 		if (target_.returning) {
-			auto created =
-				MSSQLSimpleQuery::Execute(connection, CreateOutSql(target_, out_name_), QueryTimeoutMs(target_));
+			auto created = MSSQLSimpleQuery::ExecuteForCount(connection, CreateOutSql(target_, out_name_),
+															 QueryTimeoutMs(target_));
 			if (!created.success) {
 				stage_.FailAndThrow(
 					context, StringUtil::Format("MSSQL %s on '%s.%s': creating the RETURNING table failed: %s", verb,
@@ -584,7 +587,7 @@ idx_t MSSQLStagedDml::Finalize(ClientContext &context) {
 		const auto sql = mssql::WithMaxdop(
 			JoinStatementSql(target_, stage_name_, target_.returning ? out_name_ : string()),
 			Catalog::GetCatalog(context, Identifier(target_.catalog_name)).Cast<MSSQLCatalog>().Maxdop(context));
-		auto result = MSSQLSimpleQuery::Execute(connection, sql, QueryTimeoutMs(target_));
+		auto result = MSSQLSimpleQuery::ExecuteForCount(connection, sql, QueryTimeoutMs(target_));
 		if (!result.success) {
 			stage_.FailAndThrow(context, StringUtil::Format("MSSQL %s on '%s.%s' failed: %s", verb, target_.schema_name,
 															target_.table_name, result.error_message));
@@ -596,7 +599,7 @@ idx_t MSSQLStagedDml::Finalize(ClientContext &context) {
 			ReadReturned(context);
 			drop += "; DROP TABLE " + mssql::QuoteIdentifier(out_name_);
 		}
-		auto dropped = MSSQLSimpleQuery::Execute(connection, drop, QueryTimeoutMs(target_));
+		auto dropped = MSSQLSimpleQuery::ExecuteForCount(connection, drop, QueryTimeoutMs(target_));
 		if (!dropped.success) {
 			stage_.FailAndThrow(context,
 								StringUtil::Format("MSSQL %s on '%s.%s': dropping the stage failed: %s", verb,

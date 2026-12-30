@@ -480,7 +480,7 @@ void CTASExecutionState::AttemptCleanupNoContext() noexcept {
 			cleanup_error = "no connection available for cleanup DROP: " + why;
 			return;
 		}
-		auto result = MSSQLSimpleQuery::Execute(*conn, drop_sql);
+		auto result = MSSQLSimpleQuery::ExecuteForCount(*conn, drop_sql);
 		if (result.success) {
 			DebugLog(1, "Cleanup DROP TABLE succeeded");
 		} else {

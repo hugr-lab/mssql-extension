@@ -36,7 +36,7 @@ void MSSQLSessionStage::Open(ClientContext &context, const char *operation, cons
 	{
 		auto pinned_lock = stmt_conn_.LockPinned(context, catalog_);
 		MSSQLStatementConnection::RequireIdle(*connection_, operation);
-		auto result = MSSQLSimpleQuery::Execute(*connection_, create_sql, timeout_ms);
+		auto result = MSSQLSimpleQuery::ExecuteForCount(*connection_, create_sql, timeout_ms);
 		if (!result.success) {
 			FailAndThrow(context, label_ + ": creating the stage failed: " + result.error_message);
 		}

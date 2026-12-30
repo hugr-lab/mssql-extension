@@ -92,11 +92,23 @@ public:
 	//! PRINT output, RAISERROR below severity 11, a procedure's progress notices.
 	using InfoCallback = std::function<void(const tds::TdsInfo &info)>;
 
-	//! For rows_affected alone (mssql_exec): rows are passed over, no result set is kept, and each INFO goes to
-	//! `on_info` as it comes. What it still holds, a row that has not ended, is `memory`'s, which must outlive the
-	//! call.
-	static SimpleQueryResult ExecuteForCount(tds::TdsConnection &connection, const tds::Request &sql, int timeout_ms,
-											 InfoCallback on_info, mssql::MemoryHook *memory);
+	//! What mssql_exec gives ExecuteForCount beside the statement.
+	struct CountOptions {
+		int timeout_ms = 30000;
+		//! Given each INFO as it comes.
+		InfoCallback on_info;
+		//! Called with every packet and at least once a second between them. What it throws cancels the statement.
+		std::function<void()> on_wait;
+		//! What holds a row that has not ended, bounded by it alone; it outlives the call. Null: TDS_HELD_ANSWER_MAX.
+		mssql::MemoryHook *memory = nullptr;
+	};
+
+	//! For a statement whose rows nobody reads (mssql_exec, DDL, the staged DML): rows_affected and the error. The rows
+	//! a SELECT or a trigger returns are passed over, no result set is kept.
+	static SimpleQueryResult ExecuteForCount(tds::TdsConnection &connection, const tds::Request &sql,
+											 const CountOptions &options);
+	static SimpleQueryResult ExecuteForCount(tds::TdsConnection &connection, const tds::Request &sql,
+											 int timeout_ms = 30000);
 
 	// Execute a query with row callback (for large results)
 	static SimpleQueryResult ExecuteWithCallback(tds::TdsConnection &connection, const tds::Request &sql,
@@ -114,15 +126,12 @@ public:
 	static std::string ExecuteScalar(tds::TdsConnection &connection, const tds::Request &sql, int timeout_ms = 30000);
 
 private:
-	struct Options {
-		int timeout_ms = 30000;
+	struct Options : CountOptions {
 		//! Bytes of the whole answer, whatever is kept of it.
 		size_t answer_max = static_cast<size_t>(-1);
 		//! Rows go to `on_row`; without it they are kept in the result, or passed over under `count_only`.
 		RowSetCallback on_row;
 		bool count_only = false;
-		InfoCallback on_info;
-		mssql::MemoryHook *memory = nullptr;
 	};
 	static SimpleQueryResult Run(tds::TdsConnection &connection, const tds::Request &sql, const Options &options);
 	static void ReadAnswer(tds::TdsConnection &connection, const Options &options, SimpleQueryResult &result);

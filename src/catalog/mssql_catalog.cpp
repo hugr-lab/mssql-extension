@@ -1493,7 +1493,11 @@ void MSSQLCatalog::CheckWriteAccess(const char *operation_name) const {
 //===----------------------------------------------------------------------===//
 
 SimpleQueryResult MSSQLCatalog::RunOnDDLConnection(ClientContext &context, const string &tsql,
-												   bool on_transaction_connection) {
+												   bool on_transaction_connection, bool keep_rows) {
+	const auto run = [&](tds::TdsConnection &connection) {
+		return keep_rows ? MSSQLSimpleQuery::Execute(connection, tsql)
+						 : MSSQLSimpleQuery::ExecuteForCount(connection, tsql);
+	};
 	if (!connection_pool_) {
 		throw IOException("MSSQL connection pool not initialized - cannot execute DDL");
 	}
@@ -1513,7 +1517,7 @@ SimpleQueryResult MSSQLCatalog::RunOnDDLConnection(ClientContext &context, const
 		}
 		SimpleQueryResult result;
 		try {
-			result = MSSQLSimpleQuery::Execute(*connection, tsql);
+			result = run(*connection);
 		} catch (...) {
 			ConnectionProvider::ReleaseConnection(context, *this, connection);
 			throw;
@@ -1531,7 +1535,7 @@ SimpleQueryResult MSSQLCatalog::RunOnDDLConnection(ClientContext &context, const
 
 	SimpleQueryResult result;
 	try {
-		result = MSSQLSimpleQuery::Execute(*connection, tsql);
+		result = run(*connection);
 	} catch (...) {
 		connection_pool_->Release(std::move(connection));
 		throw;
@@ -1541,14 +1545,14 @@ SimpleQueryResult MSSQLCatalog::RunOnDDLConnection(ClientContext &context, const
 }
 
 void MSSQLCatalog::ExecuteDDL(ClientContext &context, const string &tsql, bool on_transaction_connection) {
-	auto result = RunOnDDLConnection(context, tsql, on_transaction_connection);
+	auto result = RunOnDDLConnection(context, tsql, on_transaction_connection, false);
 	if (!result.success) {
 		throw CatalogException("MSSQL DDL error: %s", result.DescribeError());
 	}
 }
 
 SimpleQueryResult MSSQLCatalog::ExecuteCatalogQuery(ClientContext &context, const string &tsql) {
-	auto result = RunOnDDLConnection(context, tsql, false);
+	auto result = RunOnDDLConnection(context, tsql, false, true);
 	if (!result.success) {
 		throw CatalogException("MSSQL catalog query error: %s", result.DescribeError());
 	}

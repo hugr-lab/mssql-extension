@@ -11,6 +11,8 @@
 // fires after 2 s; a watchdog releases the hold after 30 s, so a regression fails here
 // instead of hanging the job.
 //
+// mssql_exec waits on the statement itself, with no limit at mssql_query_timeout = 0: case [3].
+//
 // Skips (exit 0) when MSSQL_TEST_PASS is unset, like the other live C++ tests.
 
 #include <chrono>
@@ -70,8 +72,8 @@ std::string Dsn() {
 		   ";Password=" + getenv_or("MSSQL_TEST_PASS", "") + ";TrustServerCertificate=yes";
 }
 
-//! The listing under the hold, interrupted after 2 s. `label` names the case.
-void InterruptedListing(Connection &conn, Connection &hold, const std::string &catalog, const std::string &label) {
+//! `sql`, interrupted after 2 s. `label` names the case.
+void Interrupted(Connection &conn, Connection &hold, const std::string &sql, const std::string &label) {
 	std::mutex m;
 	std::condition_variable cv;
 	bool finished = false;
@@ -90,7 +92,7 @@ void InterruptedListing(Connection &conn, Connection &hold, const std::string &c
 		}
 	});
 	const auto started = std::chrono::steady_clock::now();
-	auto result = conn.Query("SELECT count(*) FROM duckdb_tables() WHERE database_name = '" + catalog + "'");
+	auto result = conn.Query(sql);
 	const double seconds =
 		std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count() /
 		1000.0;
@@ -102,13 +104,18 @@ void InterruptedListing(Connection &conn, Connection &hold, const std::string &c
 	interrupter.join();
 	watchdog.join();
 
-	Check(result->HasError(), label + ": the listing fails");
+	Check(result->HasError(), label + ": it fails");
 	Check(result->HasError() && result->GetError().find("Interrupt") != std::string::npos, label + ": as interrupted");
 	Check(!watchdog_fired && seconds < 10,
 		  label + ": soon after the interrupt, not when the hold ends (" + std::to_string(seconds) + " s)");
 	if (result->HasError()) {
 		std::cout << "       " << result->GetError().substr(0, 160) << std::endl;
 	}
+}
+
+//! The listing under the hold.
+void InterruptedListing(Connection &conn, Connection &hold, const std::string &catalog, const std::string &label) {
+	Interrupted(conn, hold, "SELECT count(*) FROM duckdb_tables() WHERE database_name = '" + catalog + "'", label);
 }
 
 }  // namespace
@@ -144,6 +151,12 @@ int main() {
 	Run(conn, "SELECT * FROM mssql_scan('mi_tx', 'SELECT 1 AS one')");
 	InterruptedListing(conn, hold, "mi_tx", "transaction");
 	Check(Run(conn, "ROLLBACK"), "transaction: ROLLBACK after the interrupt");
+
+	std::cout << "[3] mssql_exec with no timeout" << std::endl;
+	Run(conn, "SET mssql_query_timeout = 0");
+	Interrupted(conn, hold, "SELECT mssql_exec('mi_tx', 'WAITFOR DELAY ''00:00:40''')", "mssql_exec");
+	Check(Scalar(conn, "SELECT mssql_exec('mi_tx', 'SELECT 1 AS one')") >= 0, "mssql_exec: the next one runs");
+	Run(conn, "RESET mssql_query_timeout");
 
 	Run(hold, "ROLLBACK");
 	Run(conn, "RESET mssql_metadata_timeout");

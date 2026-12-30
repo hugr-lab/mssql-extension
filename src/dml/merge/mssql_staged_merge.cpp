@@ -82,7 +82,7 @@ idx_t MSSQLStagedMerge::Finalize(ClientContext &context) {
 												   target_.table_name, response.DescribeError(), executed));
 		}
 		rows = response.rows_affected;
-		auto dropped = MSSQLSimpleQuery::Execute(
+		auto dropped = MSSQLSimpleQuery::ExecuteForCount(
 			stage_.GetConnection(), "DROP TABLE " + mssql::QuoteIdentifier(target_.src_name), QueryTimeoutMs(target_));
 		if (!dropped.success) {
 			stage_.FailAndThrow(context,
