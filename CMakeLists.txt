@@ -436,6 +436,8 @@ set(EXTENSION_SOURCES
     src/azure/azure_json.cpp
     src/azure/azure_identity_hosts.cpp
     src/azure/azure_managed_identity.cpp
+    src/azure/azure_workload_identity.cpp
+    src/azure/azure_url.cpp
     src/azure/azure_secret_reader.cpp
     src/azure/azure_token.cpp
     src/azure/azure_token_source.cpp

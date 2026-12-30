@@ -13,6 +13,7 @@
 #include "azure/azure_http.hpp"
 #include "azure/azure_json.hpp"
 #include "azure/azure_token.hpp"
+#include "azure/azure_url.hpp"
 #include "azure/jwt_parser.hpp"
 
 #include <algorithm>
@@ -37,31 +38,6 @@ std::string ManagedIdentityEndpoint::Origin() const {
 	return "http://" + name + (port == 80 ? "" : ":" + std::to_string(port));
 }
 
-static constexpr size_t LONGEST_DESCRIPTION = 500;
-
-//! Text of the endpoint's or the environment's for a message: only printable
-//! ASCII, and not all of a long one.
-static std::string ForMessage(std::string text) {
-	if (text.size() > LONGEST_DESCRIPTION) {
-		text.resize(LONGEST_DESCRIPTION);
-	}
-	for (char &c : text) {
-		if (c < 0x20 || c > 0x7e) {
-			c = '?';
-		}
-	}
-	return text;
-}
-
-static bool IsVisibleAscii(const std::string &text) {
-	for (char c : text) {
-		if (c <= 0x20 || c > 0x7e) {
-			return false;
-		}
-	}
-	return true;
-}
-
 static bool IsSet(const Environment &environment, const char *name) {
 	std::string value;
 	return environment.Get(name, value) && !value.empty();
@@ -83,52 +59,6 @@ static std::string NotYet(const std::string &platform) {
 	return "managed identity on " + platform + " is not supported yet";
 }
 
-//! http://<host>[:port][/path], the scheme in lower case; an IPv6 host in brackets. No query, no fragment, and
-//! nothing but visible ASCII. Whether the host may be asked is the caller's to check.
-static bool ParseUrl(const std::string &value, std::string &host, int &port, std::string &path) {
-	static const std::string SCHEME = "http://";
-	if (value.compare(0, SCHEME.size(), SCHEME) != 0 || !IsVisibleAscii(value) ||
-		value.find_first_of("?#") != std::string::npos) {
-		return false;
-	}
-	std::string rest = value.substr(SCHEME.size());
-	const size_t slash = rest.find('/');
-	path = slash == std::string::npos ? "" : rest.substr(slash);
-	rest = rest.substr(0, slash);
-	std::string port_text;
-	bool has_port = false;
-	if (!rest.empty() && rest[0] == '[') {
-		const size_t close = rest.find(']');
-		if (close == std::string::npos) {
-			return false;
-		}
-		host = rest.substr(1, close - 1);
-		rest = rest.substr(close + 1);
-		if (host.find(':') == std::string::npos || (!rest.empty() && rest[0] != ':')) {
-			return false;
-		}
-		has_port = !rest.empty();
-		port_text = has_port ? rest.substr(1) : "";
-	} else {
-		const size_t colon = rest.find(':');
-		has_port = colon != std::string::npos;
-		host = rest.substr(0, colon);
-		port_text = has_port ? rest.substr(colon + 1) : "";
-	}
-	port = 80;
-	if (has_port) {
-		if (port_text.empty() || port_text.size() > 5 ||
-			port_text.find_first_not_of("0123456789") != std::string::npos) {
-			return false;
-		}
-		port = std::stoi(port_text);
-		if (port < 1 || port > 65535) {
-			return false;
-		}
-	}
-	return !host.empty();
-}
-
 //! § D2's rule 2: the endpoint and the header the platform gave this process.
 static void ChooseAppService(const Environment &environment, const IdentityHosts &allowed,
 							 ManagedIdentityEndpoint &endpoint) {
@@ -136,7 +66,7 @@ static void ChooseAppService(const Environment &environment, const IdentityHosts
 	std::string url;
 	environment.Get("IDENTITY_ENDPOINT", url);
 	environment.Get("IDENTITY_HEADER", endpoint.header);
-	if (!ParseUrl(url, endpoint.host, endpoint.port, endpoint.path)) {
+	if (!ParseUrl(url, "http://", 80, endpoint.host, endpoint.port, endpoint.path)) {
 		endpoint.refusal = "IDENTITY_ENDPOINT is not usable: it must be http:// with a host, a port and a path at most";
 	} else if (!allowed.AllowsHost(endpoint.host)) {
 		endpoint.refusal = "IDENTITY_ENDPOINT is on '" + ForMessage(endpoint.host) +
@@ -185,8 +115,8 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 		// The pod reaches its node's metadata service, which would answer as the node (M6).
 		endpoint.platform = ManagedIdentityPlatform::WorkloadIdentity;
 		endpoint.refusal =
-			"this pod has a workload identity (AZURE_FEDERATED_TOKEN_FILE is set), which is not supported yet; the "
-			"managed identity that would answer here is the node's, not the pod's";
+			"this pod has a workload identity (AZURE_FEDERATED_TOKEN_FILE is set): use PROVIDER credential_chain with "
+			"CHAIN 'workload_identity'; the managed identity that would answer here is the node's, not the pod's";
 	} else if (IsSet(environment, "Fabric_ApplicationName") && !has_override) {
 		// The same on Service Fabric: an application without an identity reaches its node's service (M10).
 		endpoint.platform = ManagedIdentityPlatform::ServiceFabric;
@@ -196,8 +126,8 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 	} else {
 		endpoint.host = VM_METADATA_HOST;
 		std::string path;
-		if (has_override && (!ParseUrl(override_url, endpoint.host, endpoint.port, path) || path.size() > 1 ||
-							 !IdentityHosts::VirtualMachine().AllowsAddress(endpoint.host))) {
+		if (has_override && (!ParseUrl(override_url, "http://", 80, endpoint.host, endpoint.port, path) ||
+							 path.size() > 1 || !IdentityHosts::VirtualMachine().AllowsAddress(endpoint.host))) {
 			endpoint.refusal = std::string(VM_OVERRIDE_VARIABLE) +
 							   " is not usable: it must be http:// (in lower case) with a loopback address or " +
 							   VM_METADATA_HOST + ", and a port at most";

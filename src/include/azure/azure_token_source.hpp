@@ -99,8 +99,9 @@ using TokenLog = std::function<void(const std::string &message)>;
 constexpr const char *INTERACTIVE_POOL_REFUSAL_TAIL = "; DETACH and ATTACH to authenticate again";
 
 //! The chain's steps in the order written (§ D6), each once, at its first place. No CHAIN, and the item `default`
-//! wherever it stands, are `env;managed_identity;cli`. False with `error` for a step no one knows, or a CHAIN that
-//! names none. The names are matched as duckdb-azure matches them, in lower case; blanks around one are dropped.
+//! wherever it stands, are `env;workload_identity;managed_identity;cli`. False with `error` for a step no one knows, or
+//! a CHAIN that names none. The names are matched as duckdb-azure matches them, in lower case; blanks around one are
+//! dropped.
 bool ParseChain(const std::string &chain, std::vector<std::string> &steps, std::string &error);
 
 //! What a list is built for (§ D6). `Choosing`: a chain that has not settled on a step, where `managed_identity`

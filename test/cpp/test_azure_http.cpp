@@ -4,6 +4,9 @@
 // loopback, with a certificate made now, answers at once, never, or a little at
 // a time. It has to be TLS: a request that timed out used to wait once more in
 // the TLS shutdown, which a plain server does not show.
+//
+// PR 4 (§ D5): a pod's federated token exchanged with that server as Azure AD, through
+// the token source and the AZURE_AUTHORITY_HOST of the Environment it is given.
 
 #ifdef _WIN32
 #include <cstdio>
@@ -37,6 +40,8 @@ int main() {
 #include <vector>
 
 #include "azure/azure_http.hpp"
+#include "azure/azure_secret_reader.hpp"
+#include "azure/azure_token_source.hpp"
 #include "tds/tls/tls_ca_bundle.hpp"
 
 using namespace duckdb::mssql::azure;
@@ -134,7 +139,7 @@ struct ServerIdentity {
 	}
 };
 
-enum class Answer { AtOnce, Never, SmallRecords, Endless };
+enum class Answer { AtOnce, Never, SmallRecords, Endless, Reply };
 
 //! Serves one connection, then ends. It holds the connection until the client
 //! is done, so that nothing but the client's own clock ends the request.
@@ -143,6 +148,8 @@ struct Server {
 	int port = 0;
 	SSL_CTX *ctx = nullptr;
 	std::atomic<bool> client_done{false};
+	std::string reply;	  // Serve(Answer::Reply): the whole answer
+	std::string request;  // what was asked for it; read after the thread has ended
 
 	bool Start(const ServerIdentity &id) {
 		ctx = SSL_CTX_new(TLS_server_method());
@@ -170,8 +177,13 @@ struct Server {
 		}
 		SSL *ssl = SSL_new(ctx);
 		SSL_set_fd(ssl, fd);
-		char request[4096];
-		if (SSL_accept(ssl) == 1 && SSL_read(ssl, request, sizeof(request)) > 0) {
+		char buffer[4096];
+		if (answer == Answer::Reply) {
+			if (SSL_accept(ssl) == 1) {
+				ReadRequest(ssl);
+				SSL_write(ssl, reply.data(), static_cast<int>(reply.size()));
+			}
+		} else if (SSL_accept(ssl) == 1 && SSL_read(ssl, buffer, sizeof(buffer)) > 0) {
 			std::string head = "HTTP/1.1 200 OK\r\nContent-Length: 60\r\nConnection: close\r\n\r\n";
 			if (answer == Answer::Endless) {
 				head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
@@ -197,6 +209,35 @@ struct Server {
 		}
 		SSL_free(ssl);
 		close(fd);
+	}
+
+	void ReadRequest(SSL *ssl) {
+		char buffer[4096];
+		int count;
+		while ((count = SSL_read(ssl, buffer, sizeof(buffer))) > 0) {
+			request.append(buffer, static_cast<size_t>(count));
+			const size_t end = request.find("\r\n\r\n");
+			const size_t length = request.find("Content-Length: ");
+			if (end != std::string::npos && length != std::string::npos &&
+				request.size() >= end + 4 + static_cast<size_t>(std::atoi(request.c_str() + length + 16))) {
+				return;
+			}
+		}
+	}
+
+	//! A request that never connected leaves the server in accept(): this ends it.
+	void Finish(std::thread &serving) {
+		client_done = true;
+		shutdown(listen_fd, SHUT_RDWR);
+		int wake = socket(AF_INET, SOCK_STREAM, 0);
+		sockaddr_in addr;
+		std::memset(&addr, 0, sizeof(addr));
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		addr.sin_port = htons(static_cast<uint16_t>(port));
+		(void)connect(wake, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+		close(wake);
+		serving.join();
 	}
 
 	~Server() {
@@ -230,19 +271,119 @@ static Timed Request(const ServerIdentity &id, Answer answer, std::chrono::milli
 		timed.response = HttpPost(host, "/token", "k=v", "text/plain", start + budget);
 	}
 	timed.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-	server.client_done = true;
-	// a request that never connected leaves the server in accept()
-	shutdown(server.listen_fd, SHUT_RDWR);
-	int wake = socket(AF_INET, SOCK_STREAM, 0);
-	sockaddr_in addr;
-	std::memset(&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	addr.sin_port = htons(static_cast<uint16_t>(server.port));
-	(void)connect(wake, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
-	close(wake);
-	serving.join();
+	server.Finish(serving);
 	return timed;
+}
+
+//! One exchange of `chain`'s one step: the pod's variables, `more` over them, and the server's answer.
+struct Exchange {
+	TokenOutcome outcome;
+	std::string request;
+	std::vector<std::string> log;
+};
+
+static Exchange RunExchange(const ServerIdentity &id, const std::string &chain, const std::string &token_file,
+							const std::string &status, const std::string &body,
+							const std::map<std::string, std::string> &more = {}, const std::string &tenant = "") {
+	Exchange exchange;
+	Server server;
+	if (!server.Start(id)) {
+		Check(false, "the test server starts");
+		return exchange;
+	}
+	server.reply = "HTTP/1.1 " + status + "\r\nContent-Length: " + std::to_string(body.size()) +
+				   "\r\nConnection: close\r\n\r\n" + body;
+	std::map<std::string, std::string> variables = {
+		{"AZURE_FEDERATED_TOKEN_FILE", token_file},
+		{"AZURE_CLIENT_ID", "client-1"},
+		{"AZURE_TENANT_ID", "tenant-1"},
+		{"AZURE_AUTHORITY_HOST", "https://127.0.0.1:" + std::to_string(server.port) + "/"}};
+	for (const auto &variable : more) {
+		variables[variable.first] = variable.second;
+	}
+	Environment environment;
+	environment.lookup = [&variables](const std::string &name, std::string &value) {
+		const auto found = variables.find(name);
+		if (found == variables.end()) {
+			return false;
+		}
+		value = found->second;
+		return true;
+	};
+	AzureSecretInfo secret;
+	secret.secret_name = "pod";
+	secret.provider = "credential_chain";
+	secret.chain = chain;
+	secret.tenant_id = tenant;
+	std::thread serving([&server]() { server.Serve(Answer::Reply); });
+	auto sources = MakeTokenSources(secret, SourceMode::Choosing, environment, nullptr,
+									[&exchange](const std::string &message) { exchange.log.push_back(message); });
+	SourceCall call;
+	call.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+	call.allow_interactive = false;
+	exchange.outcome = sources[0]->Acquire(call);
+	server.Finish(serving);
+	exchange.request = server.request;
+	return exchange;
+}
+
+static bool Has(const std::string &text, const std::string &part) {
+	return text.find(part) != std::string::npos;
+}
+
+static void WriteFile(const std::string &path, const std::string &text) {
+	FILE *f = fopen(path.c_str(), "w");
+	fwrite(text.data(), 1, text.size(), f);
+	fclose(f);
+}
+
+static void TestFederatedToken(const ServerIdentity &id) {
+	const std::string path = id.pem_path + ".token";
+	const std::string granted = "{\"token_type\":\"Bearer\",\"expires_in\":3599,\"access_token\":\"granted\"}";
+	for (const std::string chain : {"workload_identity", "env"}) {
+		WriteFile(path, "first.pod+token\n");
+		auto exchange = RunExchange(id, chain, path, "200 OK", granted);
+		Check(exchange.outcome.kind == TokenOutcomeKind::Token && exchange.outcome.access_token == "granted",
+			  chain + " exchanges the token: " + exchange.outcome.reason);
+		Check(exchange.request.compare(0, 41, "POST /tenant-1/oauth2/v2.0/token HTTP/1.1") == 0, chain + ": the path");
+		for (const std::string field :
+			 {"grant_type=client_credentials", "client_id=client-1", "client_assertion=first.pod%2Btoken",
+			  "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+			  "scope=https://database.windows.net//.default"}) {
+			Check(Has(exchange.request, field), chain + " sends " + field + ": " + exchange.request);
+		}
+		Check(!Has(exchange.request, "token%0A") && !Has(exchange.request, "client_secret"),
+			  chain + ": the token alone, no secret");
+		Check(exchange.log.size() == 1 && Has(exchange.log[0], "client id client-1") && !Has(exchange.log[0], "first"),
+			  chain + ": one line in the log, without the token");
+
+		// Kubernetes replaces the file: it is read at every acquisition. The MSSQL side's tenant wins.
+		WriteFile(path, "second");
+		exchange = RunExchange(id, chain, path, "200 OK", granted, {}, "tenant-2");
+		Check(Has(exchange.request, "client_assertion=second") && Has(exchange.request, "POST /tenant-2/"),
+			  chain + ": the file as it is now, the tenant given: " + exchange.request);
+	}
+
+	const std::string refusal =
+		"{\"error\":\"invalid_client\",\"error_description\":\"AADSTS70025: The client 'x' has no configured "
+		"federated identity credentials.\"}";
+	auto refused = RunExchange(id, "workload_identity", path, "401 Unauthorized", refusal);
+	Check(refused.outcome.kind == TokenOutcomeKind::Failed && Has(refused.outcome.reason, "AADSTS70025") &&
+			  Has(refused.outcome.reason, "no federated credential, or there is no such identity"),
+		  "a refusal is passed on with its causes: " + refused.outcome.reason);
+	refused = RunExchange(id, "workload_identity", path, "401 Unauthorized",
+						  "{\"error\":\"invalid_client\",\"error_description\":\"AADSTS700212: audience\"}",
+						  {{"AZURE_KUBERNETES_TOKEN_PROXY", "https://proxy"}});
+	Check(Has(refused.outcome.reason, "AADSTS700212") && Has(refused.outcome.reason, "identity bindings"),
+		  "identity bindings are named: " + refused.outcome.reason);
+	refused = RunExchange(id, "env", path, "400 Bad Request", "{\"error_description\":\"bad assertion second\"}");
+	Check(Has(refused.outcome.reason, "not shown") && !Has(refused.outcome.reason, "second"),
+		  "an answer that repeats the token is not shown: " + refused.outcome.reason);
+	WriteFile(path, "head.claims.signature-of-the-pod");
+	refused = RunExchange(id, "env", path, "400 Bad Request", "{\"error_description\":\"...signature-of-the-pod\"}");
+	Check(Has(refused.outcome.reason, "not shown") && !Has(refused.outcome.reason, "of-the-pod"),
+		  "nor one that repeats its signature: " + refused.outcome.reason);
+	unlink(path.c_str());
 }
 
 int main() {
@@ -279,6 +420,8 @@ int main() {
 			std::cout << "  " << what << ": " << timed.seconds << " s, " << timed.response.error << std::endl;
 		}
 	}
+
+	TestFederatedToken(id);
 
 	if (g_failures) {
 		std::cerr << g_failures << " check(s) failed" << std::endl;

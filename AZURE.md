@@ -13,6 +13,7 @@ Connect to Azure SQL Database and Microsoft Fabric using Azure Active Directory 
   - [Manual Access Token](#5-manual-access-token)
   - [Reusable Access Token](#6-reusable-access-token-via-azure-secret)
   - [Managed Identity](#7-managed-identity-azure-vm-app-service-functions-container-apps)
+  - [Workload Identity](#8-workload-identity-aks)
 - [Connection Examples](#connection-examples)
 - [Using MSSQL Secrets](#using-mssql-secrets)
 - [Troubleshooting](#troubleshooting)
@@ -307,8 +308,9 @@ ALTER ROLE db_datareader ADD MEMBER [my-vm-name];
 ```
 
 **Where it works.** Virtual machines, App Service, Functions and Container Apps, so far. On Azure Arc, Azure Machine
-Learning, Cloud Shell or Service Fabric the ATTACH says at once that the platform is not supported yet. So does it in
-a pod with a workload identity: the identity that would answer there is the node's. An app with **no** identity
+Learning, Cloud Shell or Service Fabric the ATTACH says at once that the platform is not supported yet. A pod with a
+workload identity is refused as well, because the identity that would answer there is the node's: use
+`CHAIN 'workload_identity'`. An app with **no** identity
 assigned mostly cannot be told from a virtual machine: the metadata service is asked, and where none answers the
 ATTACH fails once its time is up. A Service Fabric application with no identity is refused at once, as the pod is. To
 sign in as the node on purpose, set `AZURE_POD_IDENTITY_AUTHORITY_HOST=http://169.254.169.254`. In a
@@ -329,6 +331,43 @@ attach through one, or attach with `lazy_validation true`.
 **After an identity is replaced** the service can go on handing out the old one's token for a while (seen after four
 minutes; how long at most is not known). A catalog attached then keeps to that identity and refuses the next token by
 name: DETACH and ATTACH.
+
+---
+
+### 8. Workload Identity (AKS)
+
+A pod whose service account is federated with an identity ([Microsoft Entra Workload ID](https://learn.microsoft.com/en-us/azure/aks/workload-identity-overview))
+signs in as that identity. No secret is stored: Kubernetes gives the pod a token in a file, and Azure AD exchanges it.
+
+```sql
+CREATE SECRET azure_pod (
+    TYPE azure,
+    PROVIDER credential_chain,
+    CHAIN 'workload_identity'
+);
+
+ATTACH 'Server=myserver.database.windows.net;Database=mydb' AS db (
+    TYPE mssql,
+    AZURE_SECRET 'azure_pod'
+);
+```
+
+**What the pod needs.** The label `azure.workload.identity/use: "true"` and a service account that names the identity's
+client id. The platform then sets `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and
+`AZURE_AUTHORITY_HOST`, which are what is read here. `azure_tenant_id` of the ATTACH or the MSSQL secret wins over
+`AZURE_TENANT_ID`. The file is read again for every token, because Kubernetes replaces it.
+
+**In a longer chain.** `CHAIN 'env'` makes the same exchange when `AZURE_CLIENT_SECRET` is not set, so a secret with no
+`CHAIN` signs in as the pod too. The Azure SDKs' own environment credential does not do that. With a client secret set,
+`env` uses the secret, and takes the tenant from `AZURE_TENANT_ID` alone. With no `CHAIN` the exchange is made by `env`, the
+first step, so that is the step `mssql_azure_renew_token` reports in a pod.
+
+**Azure setup:** give the identity a user in the database, by the identity's name, as for a
+[managed identity](#7-managed-identity-azure-vm-app-service-functions-container-apps).
+
+**Not supported:** AKS identity bindings (`AZURE_KUBERNETES_TOKEN_PROXY` is set in the pod), and databases outside the
+public Azure cloud: the token is always asked for `https://database.windows.net/`, and an `AZURE_AUTHORITY_HOST` other than
+`https://login.microsoftonline.com/` is refused, so that the pod's token goes nowhere else.
 
 ---
 
@@ -423,6 +462,9 @@ ATTACH '' AS mydb (TYPE mssql, SECRET mssql_token);
 | `Managed identity (...): this app has no system-assigned identity...` | The app has none, or user-assigned ones only | Name a user-assigned identity in the secret: `CLIENT_ID`, `OBJECT_ID` or `RESOURCE_ID` |
 | `Managed identity: IDENTITY_ENDPOINT is on '...', which the setting mssql_azure_identity_hosts does not allow` | The platform's identity endpoint has another host than those allowed | If the host is the platform's, add it: `SET GLOBAL mssql_azure_identity_hosts = 'localhost, 169.254.0.0/16, <address>'` |
 | `Managed identity (...): HTTP 400: Multiple user assigned identities exist...` | Several identities, none named | Name one: `CLIENT_ID`, `OBJECT_ID` or `RESOURCE_ID` |
+| `Workload identity: Azure AD error: AADSTS70025...` | The identity has no federated credential, or `AZURE_CLIENT_ID` names no identity | Add a federated credential for the pod's service account to the identity, or correct the client id in the service account's annotation |
+| `Workload identity: AZURE_AUTHORITY_HOST names '...'` | The pod is set up for another Azure cloud, or something replaced the variable | Only the public Azure cloud is supported |
+| `Workload identity: ... identity bindings...` | The cluster uses AKS identity bindings | Not supported: use a workload identity without them |
 | `Connection reset by peer` | Token too large (older versions) | Update to v0.1.11+ |
 | `Invalid access token format` | Malformed JWT | Verify token format |
 | `Access token audience` | Wrong token audience | Token must be for `https://database.windows.net/` |
@@ -617,12 +659,14 @@ The steps of a `CHAIN` are tried **in the order written**, from left to right:
 
 | Step | Passed over when | Ends the chain with an error when |
 |---|---|---|
-| `env` | `AZURE_CLIENT_SECRET` is not set | it is set and the tenant or the client id is missing, or Azure AD refuses them; it is not set in a pod with a workload identity |
+| `env` | neither `AZURE_CLIENT_SECRET` nor `AZURE_FEDERATED_TOKEN_FILE` is set | one is set and the tenant or the client id is missing, or Azure AD refuses them |
+| `workload_identity` | `AZURE_FEDERATED_TOKEN_FILE` is not set | the file cannot be read, the tenant or the client id is missing, or Azure AD refuses them |
 | `managed_identity` | nothing answers at the metadata address, or not Azure's service, or it is busy at that moment; the machine or the app has no identity; the platform is not supported yet. As the last step it is asked again for as long as the login may wait | an app's own endpoint keeps failing, the machine has several identities and none of its own, or this is a pod with a workload identity |
 | `cli` | `az` is not installed or not logged in | `az` is logged in and the token is refused, an expired login (`AADSTS...`) too |
 | `interactive` | never | the sign-in is refused, expires or is interrupted |
 
-- **No `CHAIN`, or `CHAIN 'default'`,** is `env;managed_identity;cli`. It never prompts.
+- **No `CHAIN`, or `CHAIN 'default'`,** is `env;workload_identity;managed_identity;cli`. It never
+  prompts.
 - **A step that had something to try and was refused ends the chain.** Going on would sign in as someone else than the
   configuration says. The error lists every step that was tried, with its reason.
 - **The catalog keeps to the step that answered first.** Later tokens come from that step alone: when it stops
@@ -636,7 +680,6 @@ The steps of a `CHAIN` are tried **in the order written**, from left to right:
   and the catalog keeps to it.
 - **`managed_identity` in a chain** names no identity: it is the system-assigned one, or, on a virtual machine that
   has none, its only user-assigned one. To name one, use `PROVIDER managed_identity`.
-- **`workload_identity`** is known and not supported yet: it is passed over outside a pod that has one, and an error in it.
 - Any other step, and a name not in lower case, is refused at ATTACH.
 
 ### Token Sizes
