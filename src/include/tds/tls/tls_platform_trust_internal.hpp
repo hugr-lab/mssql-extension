@@ -28,6 +28,10 @@ namespace duckdb {
 namespace tds {
 namespace tls {
 
+//! Takes the denied out of the anchors, once every store is read: one could hide a trusted certificate of its name and
+//! key, in a chain or in the store.
+void DropDenied(PlatformTrust &trust);
+
 #ifdef _WIN32
 //! Every certificate of a store of distrust (Disallowed) is denied.
 void ReadDisallowedStore(HCERTSTORE store, PlatformTrust &trust);

@@ -43,9 +43,10 @@ std::string TrustKey(const X509 *cert) {
 	long length = 0;
 	int tag = 0;
 	int tag_class = 0;
-	if (!(ASN1_get_object(&signed_part, &length, &tag, &tag_class, size) & 0x80)) {
+	// Exactly "constructed": not an error (0x80), nor BER's indefinite length (0x01), which gives none to hash.
+	if (ASN1_get_object(&signed_part, &length, &tag, &tag_class, size) == V_ASN1_CONSTRUCTED) {
 		const unsigned char *content = signed_part;
-		if (!(ASN1_get_object(&content, &length, &tag, &tag_class, length) & 0x80)) {
+		if (ASN1_get_object(&content, &length, &tag, &tag_class, length) == V_ASN1_CONSTRUCTED) {
 			unsigned char digest[EVP_MAX_MD_SIZE];
 			unsigned int digest_size = 0;
 			if (EVP_Digest(signed_part, static_cast<size_t>(content + length - signed_part), digest, &digest_size,
@@ -157,6 +158,21 @@ void UsePlatformTrust(SSL_CTX *ssl_ctx, const PlatformTrust &trust, bool roots_o
 	ERR_clear_error();
 	if (!trust.rules.empty()) {
 		SSL_CTX_set_cert_verify_callback(ssl_ctx, VerifyChain, const_cast<PlatformTrust *>(&trust));
+	}
+}
+
+void DropDenied(PlatformTrust &trust) {
+	for (auto *list : {&trust.anchors, &trust.intermediate_self_signed}) {
+		size_t kept = 0;
+		for (X509 *cert : *list) {
+			const auto rule = trust.rules.find(TrustKey(cert));
+			if (rule != trust.rules.end() && rule->second.denied) {
+				X509_free(cert);
+			} else {
+				(*list)[kept++] = cert;
+			}
+		}
+		list->resize(kept);
 	}
 }
 
@@ -312,10 +328,7 @@ static void ReadTrustedStore(HCERTSTORE store, bool intermediate, PlatformTrust 
 				kept.issued_until = rule.issued_until;
 			}
 		}
-		if (rule.denied) {
-			// No anchor: it could hide a trusted one of its name and key.
-			X509_free(x509);
-		} else if (intermediate && X509_self_signed(x509, 0) == 1) {
+		if (intermediate && X509_self_signed(x509, 0) == 1) {
 			trust.intermediate_self_signed.push_back(x509);
 		} else {
 			// One that is not self-signed ends no chain: OpenSSL goes on to its root.
@@ -559,6 +572,7 @@ const PlatformTrust &ReadPlatformTrust() {
 	std::call_once(once, []() {
 		auto *read = new PlatformTrust();
 		ReadPlatform(*read);
+		DropDenied(*read);
 		trust = read;
 	});
 	return *trust;

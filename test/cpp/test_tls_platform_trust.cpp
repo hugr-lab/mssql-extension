@@ -229,6 +229,21 @@ static void TestRules() {
 		CheckVerdict("a denied intermediate, the server sends the renewed one", Verify(trust, {server, {&renewed}, {}}),
 					 "ok");
 	}
+	// The denied one is in a store of trust as well (Windows: in Disallowed and still in CA).
+	{
+		Identity renewed("an intermediate", true, &ca, &middle);
+		PlatformTrust trust;
+		Trust(trust, middle);
+		Trust(trust, ca);
+		trust.intermediate_self_signed.push_back(X509_dup(other_ca.cert));
+		trust.rules[Key(middle)].denied = true;
+		trust.rules[Key(other_ca)].denied = true;
+		CheckVerdict("before it is dropped", Verify(trust, {server, {&renewed}, {}}), REJECTED);
+		DropDenied(trust);
+		Check(trust.anchors.size() == 1 && trust.intermediate_self_signed.empty(), "the denied are dropped");
+		CheckVerdict("a denied intermediate of the store, renewed", Verify(trust, {server, {&renewed}, {}}), "ok");
+		CheckVerdict("a denied intermediate of the store, sent", Verify(trust, peer), REJECTED);
+	}
 	// Denied, and sent with its signature rewritten.
 	{
 		Identity stolen(HOST, false, &middle);
@@ -388,6 +403,7 @@ static void CheckRoot(const std::string &what, const std::vector<Property> &prop
 	CertFreeCertificateContext(cert);
 	PlatformTrust trust;
 	ReadRootStore(store, trust);
+	DropDenied(trust);
 	CheckVerdict(what, Verify(trust, {leaf, {}, {}}),
 				 expected == REJECTED && trust.anchors.empty() ? NOT_AN_ANCHOR : expected);
 	CheckVerdict(what + ", and in OpenSSL's paths", Verify(trust, {leaf, {}, {&ca}}), expected);
@@ -433,6 +449,28 @@ static void TestJudging() {
 		CheckVerdict("in Disallowed", Verify(trust, {leaf, {&middle}, {}}), REJECTED);
 		CertCloseStore(root, 0);
 		CertCloseStore(disallowed, 0);
+	}
+
+	// In Disallowed and still in CA, read in ReadPlatform's order; the server sends the renewed one.
+	{
+		Identity renewed("an intermediate", true, &ca, &middle);
+		Identity server(HOST, false, &renewed);
+		HCERTSTORE disallowed = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
+		HCERTSTORE root = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
+		HCERTSTORE old = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
+		CertFreeCertificateContext(AddTo(disallowed, middle));
+		CertFreeCertificateContext(AddTo(root, ca));
+		CertFreeCertificateContext(AddTo(old, middle));
+		PlatformTrust trust;
+		ReadDisallowedStore(disallowed, trust);
+		ReadRootStore(root, trust);
+		ReadIntermediateStore(old, trust);
+		DropDenied(trust);
+		CheckVerdict("in Disallowed and in CA, renewed", Verify(trust, {server, {&renewed}, {}}), "ok");
+		CheckVerdict("in Disallowed and in CA, sent", Verify(trust, {server, {&middle}, {}}), REJECTED);
+		CertCloseStore(disallowed, 0);
+		CertCloseStore(root, 0);
+		CertCloseStore(old, 0);
 	}
 
 	// The CA store: a self-signed certificate is no root, one with an issuer completes a chain.

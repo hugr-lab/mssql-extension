@@ -348,8 +348,8 @@ repository's standalone programs (`STANDALONE_TEST_SOURCES`, run by `make test-c
     share no cache entry; a routed IP target under krb5 with no SPN is refused.
 - **PR 5:** (Windows CI) with an `az.cmd` that writes a marker file in the working directory, the `cli` source runs and
   the marker is never written.
-- **PR 6:** (each platform's CI) a test CA in `Disallowed`, one with the FILETIME property, and one whose EKU lacks
-  server auth (Windows), or one set to Deny (a temporary macOS keychain), is not an anchor. The store is built once.
+- **PR 6:** (`test_tls_platform_trust`) a server under a test CA in `Disallowed`, one with a restricting property (Windows,
+  stores in memory), or one denied by trust settings (macOS, made in memory) is refused. The store is read once.
 - **PR 7:** (a SQL Server on Windows: T061) with Extended Protection `Required`, a krb5 login succeeds and a relayed
   one through a TLS-terminating proxy is refused.
 

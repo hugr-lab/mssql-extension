@@ -409,8 +409,9 @@ On Windows a self-signed certificate that is only in the `CA` store (intermediat
 as for Windows itself. Move it to `ROOT`, or bring back the earlier behaviour with
 `SET GLOBAL mssql_windows_roots_only = false` before `ATTACH`.
 
-What the platform distrusts is refused with `certificate rejected`, wherever the certificate comes from (the
-server and `SSL_CERT_FILE` included): on Windows the `Disallowed` store and certificates disabled for server
+What the platform distrusts is refused, wherever the certificate comes from (the server and `SSL_CERT_FILE`
+included). The error is `certificate rejected`, or, for a root that only the platform's store has, that of an
+unknown issuer (`unable to get local issuer certificate`): on Windows the `Disallowed` store and certificates disabled for server
 authentication or for what they issue after a date, on macOS "Never Trust" for SSL. A self-signed
 certificate that macOS trusts for one host name is trusted for that host only. Not read: Microsoft's
 automatic list of disallowed certificates, what Apple blocks inside macOS, and macOS settings for one

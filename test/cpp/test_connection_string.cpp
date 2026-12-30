@@ -143,6 +143,13 @@ void TestTrustServerCertificate() {
 				  BASE + ";Encrypt=Strict;HostNameInCertificate=sql.example.com", false)
 				  .empty(),
 		  "Encrypt=Strict with TrustServerCertificate=no, or with HostNameInCertificate, is taken");
+	{
+		// Spec 103: mssql_windows_roots_only, which ATTACH puts here.
+		auto info = Parse(BASE);
+		const bool by_default = info->GetTlsOptions().windows_roots_only;
+		info->windows_roots_only = false;
+		Check(by_default && !info->GetSecurity().tls.windows_roots_only, "windows_roots_only reaches the TLS options");
+	}
 	// Spec 098 D6: TlsKeyExchange, beside the Encrypt it is given with.
 	Check(Parse(BASE + ";Encrypt=Strict;TlsKeyExchange=pq")->tls_key_exchange == "pq" &&
 			  Parse(BASE + ";Encrypt=Strict;TlsKeyExchange=pq")->GetTlsOptions().require_tls13 &&
