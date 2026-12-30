@@ -28,7 +28,8 @@ namespace azure {
 
 //! The list of sources for one acquisition: it reads the secret as it is now
 //! and calls MakeTokenSources. A test passes one returning stubs.
-using SourcesFor = std::function<TokenSourceList()>;
+//! Asked for `Choosing` until the catalog is bound to a step, for `Outright` from then on (§ D6).
+using SourcesFor = std::function<TokenSourceList(SourceMode mode)>;
 //! The wall clock a token's expiry is read against; a test passes its own.
 using TokenClock = std::function<std::chrono::system_clock::time_point()>;
 //! Where a refresh failure absorbed beside a working token is reported.
@@ -60,8 +61,10 @@ public:
 
 	//! `catalog_name` names the catalog in the refusal a pool login of an
 	//! `interactive` catalog meets (mssql_azure_renew_token('<catalog>')).
+	//! `log` is told once which step and principal the catalog is bound to, and why
+	//! the steps before it were passed over.
 	CatalogToken(std::string secret_name, SourcesFor sources, TokenWarning warn = nullptr, TokenClock now = nullptr,
-				 std::string catalog_name = "");
+				 std::string catalog_name = "", TokenLog log = nullptr);
 	~CatalogToken();
 
 	CatalogToken(const CatalogToken &) = delete;
@@ -109,6 +112,8 @@ private:
 	struct Attempt {
 		TokenResult result;
 		std::string step;
+		std::vector<PassedStep> passed;	 //! on the way to `step`, by a chain still choosing
+		std::string bound;				 //! set by the acquisition that bound the catalog: what `log` is told
 		//! false for a changed secret or principal: the held token is then the
 		//! wrong one to go on with, so the failure is never absorbed
 		bool absorbable = true;
@@ -148,7 +153,7 @@ private:
 	static void CheckPrincipal(Attempt &attempt, const Binding &binding);
 	//! With the mutex held: keeps the token (wiping the one it replaces),
 	//! binds the catalog if it is not yet and wakes the waiters it serves.
-	void StoreLocked(const Attempt &attempt);
+	void StoreLocked(Attempt &attempt);
 	//! With the mutex held: a pool login's acquisition, run against `checked`,
 	//! is over. Checked again if the catalog was bound meanwhile; its token is
 	//! kept only if it expires later than the held one.
@@ -166,12 +171,15 @@ private:
 	void WipeLocked();
 	//! With the mutex released: a log that cannot be written fails no login that has its token.
 	void Warn(const std::string &message) const;
+	//! The same for the binding's line, when `attempt` set the binding.
+	void LogBinding(const Attempt &attempt) const;
 
 	const std::string secret_name_;
 	const SourcesFor sources_;
 	const TokenWarning warn_;
 	const TokenClock now_;
 	const std::string catalog_name_;
+	const TokenLog log_;
 
 	mutable std::mutex mutex_;
 	std::condition_variable refill_done_;

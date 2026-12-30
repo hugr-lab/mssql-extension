@@ -136,42 +136,108 @@ static AcquireRequest Request(bool allow_interactive, std::chrono::milliseconds 
 
 static TokenRun RunOne(const AzureSecretInfo &secret, const Environment &environment, const CommandRunner &runner,
 					   bool allow_interactive = true) {
-	return RunTokenSources(MakeTokenSources(secret, environment, runner), Request(allow_interactive));
+	return RunTokenSources(MakeTokenSources(secret, SourceMode::Choosing, environment, runner),
+						   Request(allow_interactive));
 }
 
 //==============================================================================
-// The factory: one entry, today's fixed priority for a chain
+// The factory: a plain provider's one entry, a chain's steps as written (PR 5, § D6)
 //==============================================================================
 
-static std::string PickedStep(const AzureSecretInfo &secret) {
-	auto sources = MakeTokenSources(secret, MapEnvironment({}), StubRunner(std::make_shared<StubRun>()));
-	ASSERT_EQ(sources.size(), static_cast<size_t>(1));
-	return sources[0]->Name();
+static std::string Steps(const AzureSecretInfo &secret) {
+	auto sources =
+		MakeTokenSources(secret, SourceMode::Choosing, MapEnvironment({}), StubRunner(std::make_shared<StubRun>()));
+	std::string steps;
+	for (const auto &source : sources) {
+		steps += (steps.empty() ? "" : ";") + std::string(source->Name());
+	}
+	return steps;
 }
 
-static void test_factory_picks_today_s_source() {
-	ASSERT_EQ(PickedStep(Secret("access_token")), std::string("access_token"));
-	ASSERT_EQ(PickedStep(Secret("service_principal")), std::string("service_principal"));
-	// env > cli > interactive, whatever the order written
-	ASSERT_EQ(PickedStep(Secret("credential_chain", "interactive;cli;env")), std::string("env"));
-	ASSERT_EQ(PickedStep(Secret("credential_chain", "interactive;cli")), std::string("cli"));
-	ASSERT_EQ(PickedStep(Secret("credential_chain", "interactive")), std::string("interactive"));
-	// no CHAIN: the default list holds env, which is the one run
-	ASSERT_EQ(PickedStep(Secret("credential_chain", "")), std::string("env"));
-	// an unknown item beside a known one is ignored, as today
-	ASSERT_EQ(PickedStep(Secret("credential_chain", " bogus ; cli ")), std::string("cli"));
-	std::cout << "  factory: today's source picked" << std::endl;
+static std::string ChainRefusal(const std::string &chain) {
+	std::vector<std::string> steps;
+	std::string error;
+	ASSERT_TRUE(!ParseChain(chain, steps, error));
+	ASSERT_TRUE(steps.empty());
+	// a list built all the same is the refusal alone
+	auto run = RunOne(Secret("credential_chain", chain), MapEnvironment({}), StubRunner(std::make_shared<StubRun>()));
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
+	ASSERT_EQ(run.outcome.reason, error);
+	return error;
+}
+
+static void test_factory_lists_the_steps() {
+	ASSERT_EQ(Steps(Secret("access_token")), std::string("access_token"));
+	ASSERT_EQ(Steps(Secret("service_principal")), std::string("service_principal"));
+	ASSERT_EQ(Steps(Secret("managed_identity")), std::string("managed_identity"));
+	// the order written, blanks dropped, an empty item no item
+	ASSERT_EQ(Steps(Secret("credential_chain", "interactive;cli;env")), std::string("interactive;cli;env"));
+	ASSERT_EQ(Steps(Secret("credential_chain", " cli ;; \tenv;")), std::string("cli;env"));
+	ASSERT_EQ(Steps(Secret("credential_chain", "workload_identity;managed_identity")),
+			  std::string("workload_identity;managed_identity"));
+	// no CHAIN and `default`, alone or in a list; a step has its first place
+	ASSERT_EQ(Steps(Secret("credential_chain", "")), std::string("env;managed_identity;cli"));
+	ASSERT_EQ(Steps(Secret("credential_chain", "default")), std::string("env;managed_identity;cli"));
+	ASSERT_EQ(Steps(Secret("credential_chain", "cli;default;interactive")),
+			  std::string("cli;env;managed_identity;interactive"));
+	ASSERT_EQ(Steps(Secret("credential_chain", "cli;env;cli")), std::string("cli;env"));
+	// a step no one knows, beside a known one too, and one in another case
+	ASSERT_TRUE(Contains(ChainRefusal("cli;bogus"), "unknown step 'bogus' in CHAIN; the steps are env, "));
+	ASSERT_TRUE(Contains(ChainRefusal("CLI"), "unknown step 'CLI'"));
+	ASSERT_EQ(ChainRefusal(" ; "), std::string("CHAIN names no step"));
+	std::cout << "  factory: a chain's steps as written, unknown ones refused" << std::endl;
+}
+
+static void test_chain_falls_through() {
+	auto stub = std::make_shared<StubRun>();
+	stub->output = MakeJwt(Now() + 3600);
+	// env has no client secret (AZURE_CLIENT_ID alone is a host with a managed identity): the next step answers
+	auto run = RunOne(Secret("credential_chain", "env;workload_identity;cli"),
+					  MapEnvironment({{"AZURE_CLIENT_ID", "c"}}), StubRunner(stub));
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Token);
+	ASSERT_EQ(run.step, std::string("cli"));
+	ASSERT_EQ(run.passed.size(), static_cast<size_t>(2));
+	ASSERT_EQ(run.passed[0].step, std::string("env"));
+	ASSERT_EQ(run.passed[1].reason, std::string("AZURE_FEDERATED_TOKEN_FILE is not set"));
+
+	// the order is the one written: cli first, env not asked
+	run =
+		RunOne(Secret("credential_chain", "cli;env"), MapEnvironment({{"AZURE_CLIENT_SECRET", "s"}}), StubRunner(stub));
+	ASSERT_EQ(run.step, std::string("cli"));
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Token);
+
+	// a step that failed ends the chain: a client secret without its tenant, a pod's token file
+	const int calls = stub->calls;
+	run =
+		RunOne(Secret("credential_chain", "env;cli"), MapEnvironment({{"AZURE_CLIENT_SECRET", "s"}}), StubRunner(stub));
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
+	ASSERT_TRUE(Contains(run.outcome.reason, "the credential chain ended at step 'env':\n  env: "));
+	run = RunOne(Secret("credential_chain", ""), MapEnvironment({{"AZURE_FEDERATED_TOKEN_FILE", "/f"}}),
+				 StubRunner(stub));
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
+	ASSERT_EQ(run.step, std::string("env"));
+	ASSERT_TRUE(
+		Contains(run.outcome.reason, "a workload identity (AZURE_FEDERATED_TOKEN_FILE is set) is not supported yet"));
+	run = RunOne(Secret("credential_chain", "workload_identity;cli"),
+				 MapEnvironment({{"AZURE_FEDERATED_TOKEN_FILE", "/f"}}), StubRunner(stub));
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
+	ASSERT_TRUE(Contains(run.outcome.reason, "not supported yet"));
+	ASSERT_EQ(stub->calls, calls);
+
+	// nothing found: every step with its reason, a line each
+	stub->output = "ERROR: Please run 'az login' to setup account.";
+	stub->exit_code = 1;
+	run = RunOne(Secret("credential_chain", "env;cli"), MapEnvironment({}), StubRunner(stub));
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Unavailable);
+	ASSERT_TRUE(Contains(run.outcome.reason, "no step of the credential chain could give a token:\n  env: "));
+	ASSERT_TRUE(Contains(run.outcome.reason, "\n  cli: Azure CLI credentials expired"));
+	std::cout << "  chain: as written; unavailable passes, failed ends, every step named" << std::endl;
 }
 
 static void test_factory_refusals_keep_today_s_messages() {
 	auto none = StubRunner(std::make_shared<StubRun>());
-	auto run = RunOne(Secret("credential_chain", "managed_identity"), MapEnvironment({}), none);
-	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
-	ASSERT_EQ(run.outcome.reason,
-			  std::string("Unsupported credential chain: managed_identity. Supported: env, cli, interactive"));
-
 	// a platform not served yet: refused by name, nothing asked (test_managed_identity.cpp has the rest)
-	run = RunOne(Secret("managed_identity"), MapEnvironment({{"MSI_ENDPOINT", "http://localhost:50342/x"}}), none);
+	auto run = RunOne(Secret("managed_identity"), MapEnvironment({{"MSI_ENDPOINT", "http://localhost:50342/x"}}), none);
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
 	ASSERT_EQ(run.step, std::string("managed_identity"));
 	ASSERT_TRUE(Contains(run.outcome.reason, "managed identity on Azure Cloud Shell is not supported yet"));
@@ -440,9 +506,13 @@ static void test_interactive_refused_without_prompt() {
 
 class FixedSource : public TokenSource {
 public:
-	FixedSource(const char *name, TokenOutcome outcome, int *calls) : name_(name), outcome_(outcome), calls_(calls) {}
+	FixedSource(const char *name, TokenOutcome outcome, int *calls, bool outside_budget = false)
+		: name_(name), outcome_(outcome), calls_(calls), outside_budget_(outside_budget) {}
 	const char *Name() const override {
 		return name_;
+	}
+	bool OutsideBudget() const override {
+		return outside_budget_;
 	}
 	TokenOutcome Acquire(const SourceCall &) override {
 		(*calls_)++;
@@ -453,6 +523,7 @@ private:
 	const char *name_;
 	TokenOutcome outcome_;
 	int *calls_;
+	bool outside_budget_;
 };
 
 static void test_loop() {
@@ -477,7 +548,7 @@ static void test_loop() {
 	failing.emplace_back(new FixedSource("b", TokenOutcome::Token("tok", later), &b));
 	run = RunTokenSources(failing, Request(false));
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
-	ASSERT_EQ(run.outcome.reason, std::string("a refused"));
+	ASSERT_EQ(run.outcome.reason, std::string("the credential chain ended at step 'a':\n  a: a refused"));
 	ASSERT_EQ(run.step, std::string("a"));
 	ASSERT_EQ(b, 0);
 
@@ -486,7 +557,9 @@ static void test_loop() {
 	unavailable.emplace_back(new FixedSource("b", TokenOutcome::Unavailable("b has nothing"), &b));
 	run = RunTokenSources(unavailable, Request(false));
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Unavailable);
-	ASSERT_EQ(run.outcome.reason, std::string("b has nothing"));
+	ASSERT_EQ(
+		run.outcome.reason,
+		std::string("no step of the credential chain could give a token:\n  a: a has nothing\n  b: b has nothing"));
 	ASSERT_EQ(run.step, std::string("b"));
 
 	TokenSourceList empty;
@@ -494,6 +567,38 @@ static void test_loop() {
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Unavailable);
 	ASSERT_EQ(run.step, std::string(""));
 	std::cout << "  loop: token ends, failed ends, unavailable passes, none" << std::endl;
+}
+
+//! A sign-in reached by passing others over is announced before the prompt; one that comes first, or may not prompt, is
+//! not.
+static void test_sign_in_announced() {
+	auto later = std::chrono::system_clock::now() + std::chrono::hours(1);
+	int a = 0, b = 0;
+	std::vector<std::string> log;
+	int prompts_at_log = -1;
+	const TokenLog write = [&](const std::string &message) {
+		log.push_back(message);
+		prompts_at_log = b;
+	};
+	auto list = [&]() {
+		TokenSourceList sources;
+		sources.emplace_back(new FixedSource("cli", TokenOutcome::Unavailable("not logged in"), &a));
+		sources.emplace_back(new FixedSource("interactive", TokenOutcome::Token("tok", later), &b, true));
+		return sources;
+	};
+	ASSERT_EQ(RunTokenSources(list(), Request(true), write).step, std::string("interactive"));
+	ASSERT_EQ(log.size(), static_cast<size_t>(1));
+	ASSERT_TRUE(Contains(log[0], "goes on to an interactive sign-in; cli: not logged in"));
+	ASSERT_EQ(prompts_at_log, 0);
+	RunTokenSources(list(), Request(false), write);
+	TokenSourceList alone;
+	alone.emplace_back(new FixedSource("interactive", TokenOutcome::Token("tok", later), &b, true));
+	RunTokenSources(alone, Request(true), write);
+	ASSERT_EQ(log.size(), static_cast<size_t>(1));
+	// a log that throws fails no login
+	ASSERT_TRUE(RunTokenSources(list(), Request(true), [](const std::string &) { throw 1; }).outcome.kind ==
+				TokenOutcomeKind::Token);
+	std::cout << "  chain: a sign-in reached by fall-through is announced first" << std::endl;
 }
 
 //==============================================================================
@@ -615,7 +720,7 @@ static void test_interrupt_between_steps() {
 								   return true;
 							   }));
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
-	ASSERT_EQ(run.outcome.reason, std::string("b: interrupted"));
+	ASSERT_EQ(run.outcome.reason, std::string("the credential chain ended at step 'b':\n  a: none\n  b: interrupted"));
 	ASSERT_EQ(a->calls, 1);	 // the first step is reached as it always was
 	ASSERT_EQ(b->calls, 0);
 	ASSERT_EQ(asked, 1);
@@ -647,7 +752,7 @@ static void test_sources_pass_the_deadline() {
 	auto environment =
 		MapEnvironment({{"AZURE_TENANT_ID", "t"}, {"AZURE_CLIENT_ID", "c"}, {"AZURE_CLIENT_SECRET", "s"}});
 	for (const auto &secret : {principal, Secret("credential_chain", "env")}) {
-		auto sources = MakeTokenSources(secret, environment, none);
+		auto sources = MakeTokenSources(secret, SourceMode::Choosing, environment, none);
 		auto outcome = sources[0]->Acquire(call);
 		ASSERT_TRUE(outcome.kind == TokenOutcomeKind::Failed);
 		ASSERT_TRUE(Contains(outcome.reason, "the deadline passed before the request was sent"));
@@ -670,7 +775,9 @@ static void test_device_code_poll_interrupted() {
 
 int main() {
 	std::cout << "Spec 096 PR 0 / 1a: token sources" << std::endl;
-	test_factory_picks_today_s_source();
+	test_factory_lists_the_steps();
+	test_chain_falls_through();
+	test_sign_in_announced();
 	test_factory_refusals_keep_today_s_messages();
 	test_access_token();
 	test_env_unavailable_and_failed();

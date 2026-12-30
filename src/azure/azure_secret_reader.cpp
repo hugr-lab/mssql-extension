@@ -109,6 +109,15 @@ AzureSecretInfo ReadAzureSecret(DatabaseInstance &db, const std::string &secret_
 		if (!ChooseIdentityId(given, info.identity_key, info.identity_value, error)) {
 			throw InvalidInputException("Azure secret '%s' (managed_identity): %s", secret_name, error);
 		}
+	} else if (info.provider == "credential_chain") {
+		// CREATE SECRET checks no CHAIN (spec 096, M1): refused here, so at ATTACH, under lazy_validation too.
+		std::vector<std::string> steps;
+		std::string error;
+		if (!ParseChain(info.chain, steps, error)) {
+			throw InvalidInputException("Azure secret '%s' (credential_chain): %s", secret_name, error);
+		}
+	}
+	if (info.provider == "managed_identity" || info.provider == "credential_chain") {
 		info.identity_hosts = MSSQLSettingString(DBConfig::GetConfig(db), "mssql_azure_identity_hosts");
 	}
 

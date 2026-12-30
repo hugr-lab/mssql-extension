@@ -643,7 +643,7 @@ The `jwt_parser.cpp` module provides JWT validation for manually-provided access
 | Interactive | `credential_chain` (chain=`interactive`) | Device code flow with browser authentication |
 | Manual Token | `ACCESS_TOKEN` option | Pre-provided JWT token in ATTACH or MSSQL secret (Spec 032) |
 
-**Chain priority order** (matches Azure SDK DefaultAzureCredential): `env` > `cli` > `interactive`
+**A chain runs in the order written** (spec 096 PR 5): a step with nothing to try passes to the next, one that is refused ends the chain; no `CHAIN` is `env;managed_identity;cli`
 
 ### Token Sizes and Fragmentation
 

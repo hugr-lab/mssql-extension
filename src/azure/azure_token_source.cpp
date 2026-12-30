@@ -3,9 +3,8 @@
 //
 // azure_token_source.cpp
 //
-// Spec 096 § D0: today's five token sources behind TokenSource, the factory
-// and the loop. Their behaviour is AcquireToken's before PR 0, moved, but for
-// `cli`, whose reading of az's answer was put right.
+// Spec 096 § D0: the token sources behind TokenSource, the factory and the
+// loop; § D6: a credential_chain in the order written.
 //===----------------------------------------------------------------------===//
 
 #include "azure/azure_token_source.hpp"
@@ -16,6 +15,7 @@
 #include "azure/azure_token.hpp"
 #include "azure/jwt_parser.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdio>
@@ -225,6 +225,9 @@ private:
 	std::string token_;
 };
 
+constexpr const char *WORKLOAD_IDENTITY_NOT_YET =
+	"a workload identity (AZURE_FEDERATED_TOKEN_FILE is set) is not supported yet";
+
 //! The chain's `env` step: AZURE_TENANT_ID / AZURE_CLIENT_ID /
 //! AZURE_CLIENT_SECRET, a client secret only. With no client secret set the
 //! step had nothing to try (§ D6); with one set and another variable missing
@@ -270,6 +273,12 @@ public:
 				error_msg = "Environment variable" + std::string(missing_vars.size() > 1 ? "s " : " ") + missing_str +
 							" not set. " + set_str + " " + (set_vars.size() > 1 ? "are" : "is") +
 							" set but all three are required for credential_chain with 'env' provider.";
+			}
+			std::string token_file;
+			if (values[2].empty() && environment_.Get("AZURE_FEDERATED_TOKEN_FILE", token_file) &&
+				!token_file.empty()) {
+				// § D6: the pod has an identity to try, which § D5's exchange will; going on would be another's.
+				return TokenOutcome::Failed(WORKLOAD_IDENTITY_NOT_YET);
 			}
 			if (values[2].empty()) {
 				return TokenOutcome::Unavailable(error_msg);
@@ -401,7 +410,27 @@ private:
 	AzureSecretInfo secret_;
 };
 
-//! A secret no source serves yet: its refusal, every time.
+//! The chain's `workload_identity` step until § D5's exchange is built: nothing to try where the platform set no
+//! token file, a refusal by name where it did.
+class WorkloadIdentitySource : public TokenSource {
+public:
+	explicit WorkloadIdentitySource(const Environment &environment) : environment_(environment) {}
+	const char *Name() const override {
+		return "workload_identity";
+	}
+	TokenOutcome Acquire(const SourceCall &) override {
+		std::string file;
+		if (!environment_.Get("AZURE_FEDERATED_TOKEN_FILE", file) || file.empty()) {
+			return TokenOutcome::Unavailable("AZURE_FEDERATED_TOKEN_FILE is not set");
+		}
+		return TokenOutcome::Failed(WORKLOAD_IDENTITY_NOT_YET);
+	}
+
+private:
+	Environment environment_;
+};
+
+//! A secret no source serves: its refusal, every time.
 class RefusalSource : public TokenSource {
 public:
 	RefusalSource(const char *name, const std::string &reason) : name_(name), reason_(reason) {}
@@ -423,37 +452,51 @@ private:
 // The factory and the loop
 //===----------------------------------------------------------------------===//
 
-std::vector<std::string> ParseChain(const std::string &chain) {
-	std::vector<std::string> items;
-	if (chain.empty()) {
-		// Today's default: of these only `env` is ever run (§ Problem).
-		items.push_back("cli");
-		items.push_back("env");
-		items.push_back("managed_identity");
-		return items;
+static bool HasStep(const std::vector<std::string> &steps, const std::string &step) {
+	return std::find(steps.begin(), steps.end(), step) != steps.end();
+}
+
+static void AddStep(std::vector<std::string> &steps, const std::string &step) {
+	if (!HasStep(steps, step)) {
+		steps.push_back(step);
 	}
-	std::istringstream ss(chain);
+}
+
+bool ParseChain(const std::string &chain, std::vector<std::string> &steps, std::string &error) {
+	static const std::vector<std::string> KNOWN = {"env", "workload_identity", "managed_identity", "cli",
+												   "interactive"};
+	steps.clear();
+	// An empty CHAIN is no CHAIN; duckdb-azure's own default is `default` too.
+	std::istringstream items(chain.empty() ? "default" : chain);
 	std::string item;
-	while (std::getline(ss, item, ';')) {
-		size_t start = item.find_first_not_of(" \t");
-		size_t end = item.find_last_not_of(" \t");
-		if (start != std::string::npos) {
-			items.push_back(item.substr(start, end - start + 1));
+	while (std::getline(items, item, ';')) {
+		const size_t start = item.find_first_not_of(" \t");
+		if (start == std::string::npos) {
+			continue;
+		}
+		item = item.substr(start, item.find_last_not_of(" \t") - start + 1);
+		if (item == "default") {
+			for (const char *step : {"env", "managed_identity", "cli"}) {
+				AddStep(steps, step);
+			}
+		} else if (HasStep(KNOWN, item)) {
+			AddStep(steps, item);
+		} else {
+			steps.clear();
+			error = "unknown step '" + item +
+					"' in CHAIN; the steps are env, workload_identity, managed_identity, cli, interactive and default "
+					"(env;managed_identity;cli)";
+			return false;
 		}
 	}
-	return items;
-}
-
-static bool ChainHas(const std::vector<std::string> &items, const char *step) {
-	for (const auto &item : items) {
-		if (item == step) {
-			return true;
-		}
+	if (steps.empty()) {
+		error = "CHAIN names no step";
+		return false;
 	}
-	return false;
+	return true;
 }
 
-TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, const Environment &environment,
+TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, SourceMode mode, const Environment &environment,
 								 const CommandRunner &run_command, const TokenLog &log) {
 	TokenSourceList sources;
 	if (secret.provider == "access_token") {
@@ -461,57 +504,92 @@ TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, const Environmen
 	} else if (secret.provider == "service_principal") {
 		sources.emplace_back(new ServicePrincipalSource(secret));
 	} else if (secret.provider == "credential_chain") {
-		// Today's fixed priority, whatever the order written: env > cli > interactive.
-		auto items = ParseChain(secret.chain);
-		if (ChainHas(items, "env")) {
-			sources.emplace_back(new EnvSource(environment));
-		} else if (ChainHas(items, "cli")) {
-			sources.emplace_back(new CliSource(run_command));
-		} else if (ChainHas(items, "interactive")) {
-			sources.emplace_back(new InteractiveSource(secret));
-		} else {
-			sources.emplace_back(new RefusalSource("credential_chain", "Unsupported credential chain: " + secret.chain +
-																		   ". Supported: env, cli, interactive"));
+		std::vector<std::string> steps;
+		std::string error;
+		if (!ParseChain(secret.chain, steps, error)) {
+			sources.emplace_back(new RefusalSource("credential_chain", error));
+		}
+		// One step is not a choice: nothing would follow a probe cut short.
+		const SourceMode step_mode = steps.size() == 1 ? SourceMode::Outright : mode;
+		for (const auto &step : steps) {
+			if (step == "env") {
+				sources.emplace_back(new EnvSource(environment));
+			} else if (step == "workload_identity") {
+				sources.emplace_back(new WorkloadIdentitySource(environment));
+			} else if (step == "managed_identity") {
+				sources.emplace_back(MakeManagedIdentitySource(secret, step_mode, environment, log));
+			} else if (step == "cli") {
+				sources.emplace_back(new CliSource(run_command));
+			} else {
+				sources.emplace_back(new InteractiveSource(secret));
+			}
 		}
 	} else if (secret.provider == "managed_identity") {
-		sources.emplace_back(MakeManagedIdentitySource(secret, environment, log));
+		sources.emplace_back(MakeManagedIdentitySource(secret, SourceMode::Outright, environment, log));
 	} else {
 		sources.emplace_back(new RefusalSource("unknown", "Unknown provider: " + secret.provider));
 	}
 	return sources;
 }
 
-TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, const TokenLog &log) {
-	return MakeTokenSources(secret, Environment::Process(), ProcessCommandRunner(), log);
+TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, SourceMode mode, const TokenLog &log) {
+	return MakeTokenSources(secret, mode, Environment::Process(), ProcessCommandRunner(), log);
 }
 
-TokenRun RunTokenSources(const TokenSourceList &sources, const AcquireRequest &request) {
+//! For a list of several steps: each step that was run with its own reason, a line each, the last one's last.
+static void NameEveryStep(TokenRun &run, bool found_nothing) {
+	std::string text = found_nothing ? "no step of the credential chain could give a token:"
+									 : "the credential chain ended at step '" + run.step + "':";
+	for (const auto &passed : run.passed) {
+		text += "\n  " + passed.step + ": " + passed.reason;
+	}
+	if (!found_nothing) {
+		text += "\n  " + run.step + ": " + run.outcome.reason;
+	}
+	run.outcome.reason = text;
+}
+
+//! § D6: a job found waiting at a device code says how it got there.
+static void AnnounceSignIn(const TokenRun &run, const TokenLog &log) {
+	std::string text = "Azure AD: the credential chain goes on to an interactive sign-in";
+	for (const auto &passed : run.passed) {
+		text += "; " + passed.step + ": " + passed.reason;
+	}
+	try {
+		log(text);
+	} catch (...) {	 // NOLINT: a log that cannot be written fails no login
+	}
+}
+
+TokenRun RunTokenSources(const TokenSourceList &sources, const AcquireRequest &request, const TokenLog &log) {
 	TokenRun run;
 	run.outcome = TokenOutcome::Unavailable("no token source");
 	auto deadline = std::chrono::steady_clock::now() + request.budget;
 	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(request.budget).count();
-	bool first = true;
 	for (const auto &source : sources) {
 		run.step = source->Name();
 		// The interrupt is asked between a chain's steps; the first step is
 		// reached as it always was.
-		if (!first && request.interrupted && request.interrupted()) {
-			run.outcome = TokenOutcome::Failed(std::string(source->Name()) + ": interrupted");
+		if (!run.passed.empty() && request.interrupted && request.interrupted()) {
+			run.outcome = TokenOutcome::Failed("interrupted");
 			break;
 		}
-		first = false;
 		SourceCall call;
 		call.interrupted = request.interrupted;
 		call.allow_interactive = request.allow_interactive;
 		if (source->OutsideBudget()) {
+			if (log && !run.passed.empty() && request.allow_interactive && run.step == "interactive") {
+				AnnounceSignIn(run, log);
+			}
 			call.deadline = std::chrono::steady_clock::time_point::max();
 			run.outcome = source->Acquire(call);
 			// A fresh budget for the steps after it, not the remainder (§ D1).
 			deadline = std::chrono::steady_clock::now() + request.budget;
 		} else {
 			if (std::chrono::steady_clock::now() >= deadline) {
-				run.outcome = TokenOutcome::Failed(std::string(source->Name()) + ": no time left of the token's " +
-												   std::to_string(seconds) + " s budget");
+				run.outcome =
+					TokenOutcome::Failed((sources.size() > 1 ? "" : run.step + ": ") + "no time left of the token's " +
+										 std::to_string(seconds) + " s budget");
 				break;
 			}
 			call.deadline = deadline;
@@ -520,6 +598,10 @@ TokenRun RunTokenSources(const TokenSourceList &sources, const AcquireRequest &r
 		if (run.outcome.kind != TokenOutcomeKind::Unavailable) {
 			break;
 		}
+		run.passed.push_back({run.step, run.outcome.reason});
+	}
+	if (sources.size() > 1 && run.outcome.kind != TokenOutcomeKind::Token) {
+		NameEveryStep(run, run.outcome.kind == TokenOutcomeKind::Unavailable);
 	}
 	return run;
 }

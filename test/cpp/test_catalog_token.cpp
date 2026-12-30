@@ -94,7 +94,11 @@ struct World {
 	std::function<void()> on_acquire;	// run inside the acquisition, before its answer is taken
 	std::function<void()> on_secret;	// run where the secret is read
 	bool silent = false;				// no answer: a call fails at its deadline
+	std::vector<SourceMode> modes;		// what each list was asked for; under the mutex
 	std::vector<std::string> warnings;	// written by the thread whose refill failed, read after joins
+
+	std::function<TokenSourceList()> make_list;	 // the list, when it is not the one stub
+	std::vector<std::string> log;				 // under the mutex
 
 	std::mutex mutex;
 	std::condition_variable changed;
@@ -184,16 +188,27 @@ private:
 static std::shared_ptr<CatalogToken> Make(World &world, const std::string &catalog = "") {
 	return std::make_shared<CatalogToken>(
 		"s",
-		[&world]() {
+		[&world](SourceMode mode) {
+			{
+				std::lock_guard<std::mutex> lock(world.mutex);
+				world.modes.push_back(mode);
+			}
 			if (world.on_secret) {
 				world.on_secret();
 			}
 			TokenSourceList list;
+			if (world.make_list) {
+				return world.make_list();
+			}
 			list.emplace_back(new StubSource(&world));
 			return list;
 		},
 		[&world](const std::string &message) { world.warnings.push_back(message); }, [&world]() { return world.now; },
-		catalog);
+		catalog,
+		[&world](const std::string &message) {
+			std::lock_guard<std::mutex> lock(world.mutex);
+			world.log.push_back(message);
+		});
 }
 
 static AcquireRequest RenewRequest() {
@@ -662,7 +677,7 @@ static void test_warning_that_throws() {
 	World w;
 	auto token = std::make_shared<CatalogToken>(
 		"s",
-		[&w]() {
+		[&w](SourceMode) {
 			TokenSourceList list;
 			list.emplace_back(new StubSource(&w));
 			return list;
@@ -745,6 +760,126 @@ static void test_step_change_refused_without_calling() {
 	std::cout << "  binding: another step refused by name, its source not called" << std::endl;
 }
 
+//! A step with a fixed answer, counting its calls.
+class NamedSource : public TokenSource {
+public:
+	NamedSource(const char *name, const TokenOutcome &outcome, int *calls)
+		: name_(name), outcome_(outcome), calls_(calls) {}
+	const char *Name() const override {
+		return name_;
+	}
+	TokenOutcome Acquire(const SourceCall &) override {
+		(*calls_)++;
+		return outcome_;
+	}
+
+private:
+	const char *name_;
+	TokenOutcome outcome_;
+	int *calls_;
+};
+
+//! PR 5: a list of several. The first acquisition chooses; from then on its step alone is asked, outright.
+static void test_chain_binds_to_its_step() {
+	World w;
+	int a = 0, b = 0, c = 0;
+	TokenOutcome first = TokenOutcome::Unavailable("a has nothing");
+	TokenOutcome second = TokenOutcome::Unavailable("b has nothing");
+	TokenOutcome third = TokenOutcome::Token(Jwt(w.In(3600), "o3", "t3"), w.now);
+	bool with_b = true;
+	w.make_list = [&]() {
+		TokenSourceList list;
+		list.emplace_back(new NamedSource("a", first, &a));
+		if (with_b) {
+			list.emplace_back(new NamedSource("b", second, &b));
+		}
+		list.emplace_back(new NamedSource("c", third, &c));
+		return list;
+	};
+	auto token = Make(w, "db");
+	// a first acquisition that fails leaves the catalog unbound: the next one chooses again
+	const TokenOutcome good = third;
+	third = TokenOutcome::Failed("c refused");
+	ASSERT_TRUE(!token->Get(BUDGET).success);
+	ASSERT_TRUE(!token->IsBound());
+	ASSERT_TRUE(w.log.empty());
+	third = good;
+	second = TokenOutcome::Token(Jwt(w.In(600), "o1", "t1"), w.now);
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	ASSERT_EQ(token->GetBoundStep(), std::string("b"));
+	ASSERT_EQ(a, 2);
+	ASSERT_EQ(b, 2);
+	ASSERT_EQ(c, 1);
+	ASSERT_EQ(w.log.size(), static_cast<size_t>(1));
+	ASSERT_TRUE(Contains(w.log[0], "catalog 'db': step 'b' answered, oid o1, tid t1"));
+	ASSERT_TRUE(Contains(w.log[0], "passed over a: a has nothing"));
+	ASSERT_TRUE(!Contains(w.log[0], "eyJ"));
+
+	// the bound step turns unavailable: no other step is asked, though both would answer
+	w.now += seconds(590);
+	first = good;
+	second = TokenOutcome::Unavailable("b has nothing");
+	auto refused = token->Get(BUDGET);
+	ASSERT_TRUE(!refused.success);
+	ASSERT_EQ(refused.error_message, std::string("b has nothing"));
+	ASSERT_EQ(a, 2);
+	ASSERT_EQ(b, 3);
+	ASSERT_EQ(c, 1);
+
+	// it answers again, also in a renewal; the binding is logged once
+	second = TokenOutcome::Token(Jwt(w.In(3600), "o1", "t1"), w.now);
+	ASSERT_TRUE(token->Get(BUDGET).success);
+	ASSERT_TRUE(token->Renew(RenewRequest()).success);
+	ASSERT_EQ(w.log.size(), static_cast<size_t>(1));
+	ASSERT_EQ(w.modes.size(), static_cast<size_t>(5));
+	for (size_t i = 0; i < w.modes.size(); i++) {
+		ASSERT_TRUE(w.modes[i] == (i < 2 ? SourceMode::Choosing : SourceMode::Outright));
+	}
+
+	// the step is taken out of the chain
+	with_b = false;
+	auto gone = token->Renew(RenewRequest());
+	ASSERT_TRUE(!gone.success);
+	ASSERT_TRUE(Contains(gone.error, "came from step 'b', the secret now gives 'a;c'; DETACH and ATTACH"));
+	ASSERT_EQ(a, 2);
+	ASSERT_EQ(c, 1);
+	std::cout << "  binding: a chain chooses once, then its step alone is asked, outright" << std::endl;
+}
+
+//! Two first logins choose apart: the one that ends last drops its token and takes the bound step's.
+static void test_first_logins_that_choose_apart() {
+	World w;
+	int cli = 0;
+	w.step = "cli";
+	bool slow = true;
+	TokenOutcome answer = TokenOutcome::Token(Jwt(w.In(3600), "vm", "t1"), w.now);
+	w.make_list = [&]() {
+		TokenSourceList list;
+		if (slow) {
+			list.emplace_back(new StubSource(&w));
+		} else {
+			list.emplace_back(new NamedSource("managed_identity", answer, &cli));
+			list.emplace_back(new StubSource(&w));
+		}
+		return list;
+	};
+	auto token = Make(w);
+	w.Answer(Jwt(w.In(7200), "me", "t1"));	// expires later: only the step tells it apart
+	w.HoldNextCall();
+	auto first = std::async(std::launch::async, [&]() { return token->Get(SHORT_BUDGET); });
+	w.WaitHeld();
+	slow = false;
+	auto second = token->Get(SHORT_BUDGET);	 // waits its budget, then asks for itself
+	ASSERT_TRUE(second.success);
+	ASSERT_EQ(token->GetBoundStep(), std::string("managed_identity"));
+	w.Release();
+	auto late = first.get();
+	ASSERT_TRUE(late.success);
+	ASSERT_EQ(late.access_token, second.access_token);
+	ASSERT_EQ(token->HeldNow().oid, std::string("vm"));
+	std::cout << "  binding: of two first logins that chose apart, the later takes the bound step's token" << std::endl;
+}
+
 static void test_attach_acquire_binds_and_prompts() {
 	World w;
 	int prompts = 0;
@@ -763,7 +898,7 @@ static void test_attach_acquire_binds_and_prompts() {
 	};
 	auto token = std::make_shared<CatalogToken>(
 		"s",
-		[&]() {
+		[&](SourceMode) {
 			TokenSourceList list;
 			list.emplace_back(new PromptSource(&w, &prompts));
 			return list;
@@ -1109,6 +1244,8 @@ int main() {
 	test_principal_change_refused();
 	test_first_token_not_a_jwt_has_no_principal();
 	test_step_change_refused_without_calling();
+	test_chain_binds_to_its_step();
+	test_first_logins_that_choose_apart();
 	test_attach_acquire_binds_and_prompts();
 	test_two_catalogs_never_share();
 	test_two_catalogs_one_secret_bind_apart();

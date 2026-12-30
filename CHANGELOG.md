@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A `credential_chain` secret runs its `CHAIN` in the order written, and goes on to the next step when one has nothing to try** (spec 096 PR 5). Until now one step was run, by a fixed priority (`env`, then `cli`, then `interactive`), whatever was written. What changes for a secret you have:
+  - `CHAIN 'cli;env'` asks `az` first; it ran `env`.
+  - With no `CHAIN`, or `CHAIN 'default'`, the chain is `env;managed_identity;cli`; it was `env` alone.
+  - An unknown step is refused at ATTACH; it was ignored beside a known one.
+  - `CHAIN 'cli;interactive'` goes on to a sign-in when `az` is not logged in, so an unattended job can wait at a device code where it failed at once.
+  - `CHAIN 'managed_identity;cli'` signs in as the machine's or the app's identity where there is one; it ran `cli`. The step names no identity: it is the system-assigned one, or, on a virtual machine that has none, its only user-assigned one.
+
+  A step that is refused ends the chain. The error lists every step with its reason, and the catalog keeps to the step that gave its first token.
 - **Each attached Azure catalog holds its own token** (spec 096 PR 1b). The process-wide token cache is gone: two ATTACHes of one secret no longer share a token, and an ATTACH after `CREATE OR REPLACE SECRET` reads the secret as it is now. A refresh that fails while the held token has more than a minute left no longer fails the connection: the held token is used, the failure is logged as a WARNING, and the secret is asked again after 30 s. A catalog's tokens must come from the step and the principal (`oid`, `tid`) of its first one: a secret replaced with another identity, or an `az` logged in as another account, fails by name until DETACH and ATTACH. Under `lazy_validation true` a secret that cannot prompt acquires its token at the catalog's first login -- with the catalog enabled, a query the ATTACH runs itself, whose failure is silent and which can wait for the token request --; a chain holding `interactive` still acquires at ATTACH. Logins that have no usable token wait for one acquisition, where each made its own; the wait ends at the token budget (`mssql_connection_timeout`, at least 10 s), and the login then acquires for itself, so an `az` that hangs once does not hold the catalog. What it costs: a second ATTACH of a secret acquires for itself (a second sign-in for `interactive`), and `mssql_azure_auth_test` no longer leaves a token for a later ATTACH or renews an attached catalog's.
 - **An Azure AD token acquisition has a budget** (spec 096 PR 1a): `mssql_connection_timeout` (at ATTACH `mssql_attach_validation_timeout`), at least 10 s, where a service principal's request had 30 s for each HTTP phase and for each wait of a slow answer. Ctrl-C interrupts an ATTACH's device-code sign-in between polls. `cli` and the device code are not bounded by it.
 
