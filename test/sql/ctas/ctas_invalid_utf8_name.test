@@ -22,7 +22,7 @@ SELECT mssql_exec('db_utf8name', 'DROP TABLE IF EXISTS dbo.ctas_invalid_utf8_nam
 statement error
 CREATE TABLE db_utf8name.dbo.ctas_invalid_utf8_name AS SELECT * FROM 'test/data/invalid_utf8_name.parquet';
 ----
-MSSQL: identifier is not valid UTF-8: "ab\xE0]c"
+Invalid Input Error: MSSQL: identifier is not valid UTF-8: "ab\xE0]c"
 
 query I
 SELECT n FROM mssql_scan('db_utf8name', 'SELECT COUNT(*) AS n FROM sys.tables WHERE name = ''ctas_invalid_utf8_name''');
@@ -45,7 +45,7 @@ COPY (SELECT * FROM 'test/data/invalid_utf8_name.parquet') TO 'mssql://db_utf8na
 statement error
 CREATE OR REPLACE TABLE db_utf8name.dbo.ctas_invalid_utf8_name AS SELECT * FROM 'test/data/invalid_utf8_name.parquet';
 ----
-MSSQL: identifier is not valid UTF-8: "ab\xE0]c"
+Invalid Input Error: MSSQL: identifier is not valid UTF-8: "ab\xE0]c"
 
 query I
 SELECT k FROM db_utf8name.dbo.ctas_invalid_utf8_name;

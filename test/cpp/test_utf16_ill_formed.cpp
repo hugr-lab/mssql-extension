@@ -114,6 +114,9 @@ int main() {
 	// Well-formed neighbours are untouched.
 	CheckDecodesTo("\xC3\xA9\xFF\xF0\x9F\x98\x80\xE0\xE2\x82\xAC",
 				   "\xC3\xA9" + R + "\xF0\x9F\x98\x80" + R + "\xE2\x82\xAC");
+	// A lone continuation byte behind a whole character, which is not taken apart.
+	CheckDecodesTo("\xF0\x9F\x98\x80\x80]", "\xF0\x9F\x98\x80" + R + "]");
+	CheckDecodesTo("\xC3\xA9\xA9]", "\xC3\xA9" + R + "]");
 	CheckDecodesTo("", "");
 
 	// Every string of up to 5 bytes over the bytes Table 3-7 tells apart, 200,000 or so of them.
@@ -140,7 +143,8 @@ int main() {
 	}
 
 	// The ill-formed place at every offset of a text several SIMD blocks long, after ASCII and after wider characters.
-	for (const std::string &filler : {std::string("a"), std::string("\xC3\xA9"), std::string("\xE2\x82\xAC")}) {
+	for (const std::string &filler :
+		 {std::string("a"), std::string("\xC3\xA9"), std::string("\xE2\x82\xAC"), std::string("\xF0\x9F\x98\x80")}) {
 		for (size_t before = 0; before <= 200; before++) {
 			for (const std::string &bad : {std::string("\xE0"), std::string("\xF0\x9F\x98"), std::string("\xC1\x9D")}) {
 				std::string head;
@@ -149,7 +153,10 @@ int main() {
 					head += filler;
 					tail += i % 3 ? filler : "]";
 				}
-				CheckDecodesTo(head + bad + "']" + tail, head + (bad == "\xC1\x9D" ? R + R : R) + "']" + tail);
+				const std::string replaced = bad == "\xC1\x9D" ? R + R : R;
+				CheckDecodesTo(head + bad + "']" + tail, head + replaced + "']" + tail);
+				// A second one behind `before` well-formed characters: read one by one, then by simdutf again.
+				CheckDecodesTo(bad + tail + bad + "']" + head, replaced + tail + replaced + "']" + head);
 			}
 		}
 	}

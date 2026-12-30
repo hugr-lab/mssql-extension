@@ -83,12 +83,10 @@ size_t Utf16LEDecodeValidInto(const uint8_t *data, size_t byte_length, char *out
 /// written through a scratch buffer, with the same bytes.
 size_t Utf16LEEncodeDirect(const char *input, size_t input_len, uint8_t *output);
 
-/// D4 debug counters (spec 054): number of conversions on THIS thread that
-/// left the fast path: invalid UTF input, which takes a replacing fallback,
-/// and an unaligned output of Utf16LEEncodeDirect, which goes through scratch. Thread-local so per-stream / per-writer
-/// deltas can be attributed without atomics: snapshot before a chunk, subtract after — each FillChunk / WriteRows call
-/// runs entirely on one thread. The sizing pass (Utf16LEByteLength) is deliberately NOT counted to avoid counting the
-/// same value twice on the size-then-encode path.
+/// D4 debug counters (spec 054): number of conversions on THIS thread whose input was not valid UTF, which take a
+/// replacing fallback. Thread-local so per-stream / per-writer deltas can be attributed without atomics: snapshot
+/// before a chunk, subtract after — each FillChunk / WriteRows call runs entirely on one thread. The sizing pass
+/// (Utf16LEByteLength) is deliberately NOT counted to avoid counting the same value twice on the size-then-encode path.
 uint64_t Utf16FallbackCount();
 
 //===----------------------------------------------------------------------===//

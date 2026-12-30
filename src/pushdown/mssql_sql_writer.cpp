@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdio>
 #include <deque>
+#include <stdexcept>
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/decimal.hpp"
@@ -81,6 +82,22 @@ SQLWriterOptions SQLWriterOptions::FromContext(ClientContext &context) {
 	return options;
 }
 
+namespace {
+
+//! Run `write`; a name it cannot quote (not valid UTF-8, which an alias given through an API can be) is a veto, so the
+//! statement runs in DuckDB, which takes such a name.
+template <class WRITE>
+bool VetoUnquotable(std::string &why, WRITE &&write) {
+	try {
+		return write();
+	} catch (const std::invalid_argument &ex) {
+		why = ex.what();
+		return false;
+	}
+}
+
+}  // namespace
+
 SQLWriter::SQLWriter(SQLWriterOptions options, TableResolver resolver)
 	: options_(options), resolver_(std::move(resolver)) {}
 
@@ -88,7 +105,7 @@ bool SQLWriter::Write(const QueryNode &node, WrittenQuery &out, std::string &why
 	out = WrittenQuery();
 	NodeWriter writer(options_, resolver_, out, why);
 	writer.SetWrittenUnqualified(&written_unqualified_);
-	if (!writer.WriteQueryNode(node)) {
+	if (!VetoUnquotable(why, [&]() { return writer.WriteQueryNode(node); })) {
 		return false;
 	}
 	writer.TakeParams(out.params);
@@ -102,13 +119,13 @@ bool SQLWriter::WriteDml(const QueryNode &node, WrittenQuery &out, std::string &
 	bool written;
 	switch (node.type) {
 	case QueryNodeType::UPDATE_QUERY_NODE:
-		written = writer.WriteUpdate(node.Cast<UpdateQueryNode>());
+		written = VetoUnquotable(why, [&]() { return writer.WriteUpdate(node.Cast<UpdateQueryNode>()); });
 		break;
 	case QueryNodeType::DELETE_QUERY_NODE:
-		written = writer.WriteDelete(node.Cast<DeleteQueryNode>());
+		written = VetoUnquotable(why, [&]() { return writer.WriteDelete(node.Cast<DeleteQueryNode>()); });
 		break;
 	case QueryNodeType::MERGE_QUERY_NODE:
-		written = writer.WriteMerge(node.Cast<MergeQueryNode>());
+		written = VetoUnquotable(why, [&]() { return writer.WriteMerge(node.Cast<MergeQueryNode>()); });
 		break;
 	default:
 		why = "not an UPDATE / DELETE / MERGE";
@@ -129,7 +146,7 @@ bool SQLWriter::WriteInsert(const QueryNode &node, const BaseTableRef &target, W
 	}
 	NodeWriter writer(options_, resolver_, out, why);
 	writer.SetWrittenUnqualified(&written_unqualified_);
-	if (!writer.WriteInsert(node.Cast<InsertQueryNode>(), target)) {
+	if (!VetoUnquotable(why, [&]() { return writer.WriteInsert(node.Cast<InsertQueryNode>(), target); })) {
 		return false;
 	}
 	writer.TakeParams(out.params);

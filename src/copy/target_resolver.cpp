@@ -1,11 +1,11 @@
 #include "copy/target_resolver.hpp"
 #include "catalog/mssql_column_info.hpp"
 #include "catalog/mssql_column_names.hpp"
+#include "catalog/mssql_ddl_translator.hpp"
 #include "codec/clr/spatial_codec.hpp"
 #include "codec/code_page/code_page.hpp"
 #include "codec/sql_vector/vector_codec.hpp"
 #include "codec/variant/variant_write.hpp"
-#include "query/mssql_identifier.hpp"
 #include "query/mssql_sql_params.hpp"
 
 #include "tds/encoding/bcp_row_encoder.hpp"
@@ -80,11 +80,11 @@ string BCPCopyTarget::GetFullyQualifiedName() const {
 }
 
 string BCPCopyTarget::GetBracketedSchema() const {
-	return mssql::QuoteIdentifier(schema_name);
+	return MSSQLDDLTranslator::QuoteName(schema_name);
 }
 
 string BCPCopyTarget::GetBracketedTable() const {
-	return mssql::QuoteIdentifier(table_name);
+	return MSSQLDDLTranslator::QuoteName(table_name);
 }
 
 //===----------------------------------------------------------------------===//
@@ -675,7 +675,7 @@ string TargetResolver::CreateTableSql(const BCPCopyTarget &target, const vector<
 		if (i > 0) {
 			sql += ",\n";
 		}
-		sql += "  " + mssql::QuoteIdentifier(source_names[i]) + " " +
+		sql += "  " + MSSQLDDLTranslator::QuoteName(source_names[i]) + " " +
 			   GetSQLServerTypeDeclaration(source_types[i], varchar_collation, single_byte_text) + " NULL";
 	}
 
