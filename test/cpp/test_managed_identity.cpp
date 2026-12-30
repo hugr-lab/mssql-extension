@@ -1,12 +1,12 @@
 // test/cpp/test_managed_identity.cpp
 //
-// Spec 096 PR 2 and 3: PROVIDER managed_identity. § D2's choice of the endpoint,
+// Spec 096 PR 2, 3 and 6: PROVIDER managed_identity. § D2's choice of the endpoint,
 // the plain-HTTP rule, and the source against servers on loopback that answer as
-// the VM's metadata service and App Service's endpoint were measured to
-// (measured/M2.md, M4.md, M5.md). The source reaches them through
+// the VM's metadata service, App Service's endpoint and Azure Arc's agent were
+// measured to (measured/M2.md, M4.md, M5.md, M8.md). The source reaches them through
 // AZURE_POD_IDENTITY_AUTHORITY_HOST and IDENTITY_ENDPOINT in the Environment it is
 // given; the process's own environment is not touched. What this does not cover:
-// the dial to 169.254.169.254 itself.
+// the dial to 169.254.169.254 itself, and Arc's key file on Windows (test_azure_arc.cpp).
 
 #ifdef _WIN32
 #include <cstdio>
@@ -20,6 +20,7 @@ int main() {
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <csignal>
 
@@ -36,6 +37,7 @@ int main() {
 #include <thread>
 #include <vector>
 
+#include "azure/azure_arc.hpp"
 #include "azure/azure_http.hpp"
 #include "azure/azure_json.hpp"
 #include "azure/azure_managed_identity.hpp"
@@ -56,6 +58,10 @@ static bool Has(const std::string &text, const std::string &part) {
 	return text.find(part) != std::string::npos;
 }
 
+//! What every Environment of these tests says of Arc.
+static std::string g_arc_keys;
+static std::string g_arc_agent;
+
 static Environment MapEnvironment(const std::map<std::string, std::string> &values) {
 	Environment environment;
 	environment.lookup = [values](const std::string &name, std::string &value) {
@@ -66,6 +72,8 @@ static Environment MapEnvironment(const std::map<std::string, std::string> &valu
 		value = it->second;
 		return true;
 	};
+	environment.arc_key_directory = g_arc_keys;
+	environment.arc_agent_program = g_arc_agent;
 	return environment;
 }
 
@@ -277,13 +285,14 @@ static Asked Ask(MetadataService &service, const std::string &id_key = "", const
 
 //! The `managed_identity` step of CHAIN 'managed_identity;cli', built for `mode`.
 static Asked AskInChain(const std::map<std::string, std::string> &variables, SourceMode mode = SourceMode::Choosing,
-						const std::string &chain = "managed_identity;cli") {
+						const std::string &chain = "managed_identity;cli",
+						const std::string &hosts = DEFAULT_IDENTITY_HOSTS) {
 	Asked asked;
 	AzureSecretInfo secret;
 	secret.secret_name = "chain";
 	secret.provider = "credential_chain";
 	secret.chain = chain;
-	secret.identity_hosts = DEFAULT_IDENTITY_HOSTS;
+	secret.identity_hosts = hosts;
 	auto sources = MakeTokenSources(secret, mode, MapEnvironment(variables), nullptr);
 	size_t step = 0;
 	while (step < sources.size() && sources[step]->Name() != std::string("managed_identity")) {
@@ -343,9 +352,10 @@ static void TestRules() {
 		  {"MSI_SECRET", "h"}},
 		 P::AppService,
 		 ""},
-		{{{"IDENTITY_ENDPOINT", "http://localhost:40342/x"}, {"IMDS_ENDPOINT", "http://localhost:40342"}},
+		{{{"IDENTITY_ENDPOINT", "http://localhost:40342/x"}, {"IMDS_ENDPOINT", "http://localhost:40342"}}, P::Arc, ""},
+		{{{"IDENTITY_ENDPOINT", "http://10.0.0.4:40342/x"}, {"IMDS_ENDPOINT", "http://10.0.0.4:40342"}},
 		 P::Arc,
-		 "Azure Arc-enabled server is not supported yet"},
+		 "is on '10.0.0.4', which the setting mssql_azure_identity_hosts"},
 		// rule 4 before rule 5b: a Linux function app with no identity (M5)
 		{{{"IDENTITY_ENDPOINT", "http://169.254.255.2:8081/msi/token"},
 		  {"MSI_ENDPOINT", "http://169.254.255.2:8081/msi/token"}},
@@ -760,7 +770,6 @@ static void TestRulesInChain() {
 	const std::string url = "http://localhost:1/x";
 	const std::vector<std::map<std::string, std::string>> nothing = {
 		{{"IDENTITY_SERVER_THUMBPRINT", "t"}, {"IDENTITY_ENDPOINT", url}, {"IDENTITY_HEADER", "h"}},
-		{{"IDENTITY_ENDPOINT", url}, {"IMDS_ENDPOINT", url}},
 		{{"IDENTITY_ENDPOINT", url}},
 		{{"MSI_ENDPOINT", url}, {"MSI_SECRET", "s"}},
 		{{"MSI_ENDPOINT", url}}};
@@ -1090,6 +1099,216 @@ static void TestLocalhostAndTheSetting() {
 	Check(asked.outcome.kind == TokenOutcomeKind::Token, "the VM's service: " + asked.outcome.reason);
 }
 
+//===----------------------------------------------------------------------===//
+// PR 6: Azure Arc
+
+static void WriteFile(const std::string &path, const std::string &text) {
+	FILE *f = fopen(path.c_str(), "w");
+	Check(f != nullptr, "writes " + path);
+	if (f) {
+		fwrite(text.data(), 1, text.size(), f);
+		fclose(f);
+	}
+}
+
+//! The agent as M8 measured it: a new key file for each 401, good for one request with `Metadata: true`.
+class ArcAgent {
+public:
+	ArcAgent() : service_([this](const std::string &request) { return Reply(request); }) {}
+	~ArcAgent() {
+		for (const auto &path : files_) {
+			unlink(path.c_str());
+		}
+	}
+	std::map<std::string, std::string> Variables(const std::string &host = "127.0.0.1") const {
+		const std::string origin = "http://" + host + ":" + std::to_string(service_.Port());
+		return {{"IDENTITY_ENDPOINT", origin + "/metadata/identity/oauth2/token"}, {"IMDS_ENDPOINT", origin}};
+	}
+	std::vector<std::string> Requests() {
+		return service_.Requests();
+	}
+
+	std::vector<Answer> with_key;  // the answers to requests with the right key, the last one from then on
+
+private:
+	Answer Reply(const std::string &request) {
+		if (!Has(request, "Metadata: true\r\n")) {
+			return Refuse(400, "bad_request_102");
+		}
+		if (!key_.empty() && Has(request, "Authorization: Basic " + key_ + "\r\n")) {
+			key_.clear();
+			return with_key[std::min(next_++, with_key.size() - 1)];
+		}
+		key_ = "key-" + std::to_string(files_.size());
+		files_.push_back(g_arc_keys + "/" + key_ + ".key");
+		WriteFile(files_.back(), key_ + "\n");
+		return Refuse(401, "", "Www-Authenticate: Basic realm=" + files_.back() + "\r\n");
+	}
+
+	std::string key_;
+	std::vector<std::string> files_;
+	size_t next_ = 0;
+	MetadataService service_;
+};
+
+static void TestArc() {
+	using P = ManagedIdentityPlatform;
+	const std::string jwt = Jwt(86700);
+	for (const std::string host : {"127.0.0.1", "localhost"}) {
+		ArcAgent agent;
+		agent.with_key = {Token(jwt)};
+		auto asked = Ask(agent.Variables(host));
+		const auto requests = agent.Requests();
+		Check(asked.outcome.kind == TokenOutcomeKind::Token && asked.outcome.access_token == jwt,
+			  "Arc gives a token: " + asked.outcome.reason);
+		Check(requests.size() == 2 && !Has(requests[0], "Authorization") && Has(requests[1], "Basic key-0\r\n"),
+			  "a challenge, then its key");
+		for (const auto &request : requests) {
+			Check(Has(request, "GET /metadata/identity/oauth2/token?api-version=2020-06-01&resource=https") &&
+					  Has(request, "Host: " + host + ":"),
+				  "Arc's request: " + request);
+		}
+		Check(asked.log.size() == 1 && Has(asked.log[0], "Azure Arc's agent at ") && !Has(asked.log[0], "key-0"),
+			  "one line in the log, without the key");
+	}
+	{
+		// a retry answers a challenge of its own
+		ArcAgent agent;
+		agent.with_key = {Refuse(503), Token(jwt)};
+		auto asked = Ask(agent.Variables());
+		const auto requests = agent.Requests();
+		Check(asked.outcome.kind == TokenOutcomeKind::Token && requests.size() == 4 && Has(requests[3], "Basic key-1"),
+			  "a retry takes a new key: " + asked.outcome.reason);
+	}
+	{
+		ArcAgent agent;
+		agent.with_key = {Refuse(401, "Invalid authentication info")};
+		auto asked = Ask(agent.Variables());
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed && agent.Requests().size() == 2 &&
+				  Has(asked.outcome.reason, "HTTP 401: Invalid authentication info; the agent did not take its key") &&
+				  !Has(asked.outcome.reason, "key-0"),
+			  "the key refused: " + asked.outcome.reason);
+	}
+	{
+		ArcAgent agent;
+		auto asked = Ask(agent.Variables(), "client_id", "c");
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed && agent.Requests().empty() &&
+				  Has(asked.outcome.reason, "client_id 'c'") && Has(asked.outcome.reason, "system-assigned"),
+			  "an id is refused before a request: " + asked.outcome.reason);
+	}
+
+	// a process without the agent's variables: its program says where it runs, after every variable's rule
+	g_arc_agent = g_arc_keys;
+	const auto guessed = Choose({});
+	Check(guessed.platform == P::Arc && guessed.guessed && guessed.Origin() == "http://localhost:40342" &&
+			  guessed.path == "/metadata/identity/oauth2/token",
+		  "the agent's own address: " + guessed.Origin() + guessed.path);
+	Check(Has(Choose({}, "169.254.0.0/16").refusal, "Azure Arc's agent is on 'localhost', which the setting"),
+		  "the setting's hosts bind it too");
+	{
+		const std::map<std::string, std::string> neighbour = {{"IDENTITY_ENDPOINT", "http://169.254.1.2:40342/x"},
+															  {"IMDS_ENDPOINT", "http://169.254.1.2:40342"}};
+		const auto endpoint = Choose(neighbour);
+		Check(endpoint.platform == P::Arc && !endpoint.nothing_here &&
+				  Has(endpoint.refusal, "'169.254.1.2'; Azure Arc's agent listens on localhost alone"),
+			  "an address the setting allows, but not this machine's: " + endpoint.refusal);
+	}
+	{
+		// nothing listens at the agent's port here: a chain goes on at once, outright it is waited for
+		auto passed = AskInChain({});
+		Check(passed.outcome.kind == TokenOutcomeKind::Unavailable && passed.seconds < 6 &&
+				  Has(passed.outcome.reason, "http://localhost:40342"),
+			  "a guessed agent that is not there: " + passed.outcome.reason);
+		auto asked = Ask({}, "", "", std::chrono::milliseconds(1200));
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed && Has(asked.outcome.reason, "asked 2 times"),
+			  "outright: " + asked.outcome.reason);
+		Check(AskInChain({}, SourceMode::Choosing, "managed_identity;cli", "169.254.0.0/16").outcome.kind ==
+					  TokenOutcomeKind::Unavailable &&
+				  AskInChain({}, SourceMode::Choosing, "managed_identity;cli", "nonsense").outcome.kind ==
+					  TokenOutcomeKind::Unavailable &&
+				  AskInChain({}, SourceMode::Outright, "managed_identity;cli", "169.254.0.0/16").outcome.kind ==
+					  TokenOutcomeKind::Failed,
+			  "a guess the setting does not allow ends no chain");
+	}
+	Check(Choose({{"AZURE_FEDERATED_TOKEN_FILE", "/f"}}).platform == P::WorkloadIdentity &&
+			  Choose({{"AZURE_POD_IDENTITY_AUTHORITY_HOST", "http://127.0.0.1:9"}}).platform == P::VirtualMachine,
+		  "a variable decides before it");
+	g_arc_agent = g_arc_keys + "/none";
+	Check(Choose({}).platform == P::VirtualMachine, "no agent, no Arc");
+	g_arc_agent.clear();
+}
+
+static void TestArcKey() {
+	const std::string path = g_arc_keys + "/a-1.key";
+	std::string key, error;
+	const auto read = [&](const std::string &challenge) {
+		error.clear();
+		return ReadArcKey(challenge, g_arc_keys, key, error);
+	};
+	WriteFile(path, std::string(4096, 'k'));
+	Check(read("Basic realm=" + path) == ArcKeyResult::Read && key.size() == 4096, "4096 bytes: " + error);
+	Check(read("basic Realm=\"" + path + "\"") == ArcKeyResult::Read, "in quotes: " + error);
+
+	WriteFile(path, std::string(4097, 'k'));
+	Check(read("Basic realm=" + path) == ArcKeyResult::Refused && key.empty() && Has(error, "larger than 4096"),
+		  "too large: " + error);
+	for (const std::string content : {"", "\n", "secret\r\nX: y", "sec ret"}) {
+		WriteFile(path, content);
+		Check(read("Basic realm=" + path) == ArcKeyResult::Refused && key.empty() && Has(error, "holds no key") &&
+				  !Has(error, "sec"),
+			  "no key: " + error);
+	}
+	WriteFile(path, "k");
+
+	for (const std::string &challenge :
+		 std::vector<std::string>{"", "Basic", "Basic realm=", "Bearer realm=" + path, path}) {
+		Check(read(challenge) == ArcKeyResult::Refused && Has(error, "names no key file"),
+			  "no challenge: " + challenge);
+	}
+	const std::string base = g_arc_keys.substr(g_arc_keys.rfind('/') + 1);
+	WriteFile(g_arc_keys + "/a.txt", "k");
+	mkdir((g_arc_keys + "/sub").c_str(), 0700);
+	WriteFile(g_arc_keys + "/sub/a.key", "k");
+	for (const std::string bad :
+		 {g_arc_keys + "/a.txt", g_arc_keys + "/sub/a.key", g_arc_keys + "/../" + base + "/a-1.key",
+		  g_arc_keys + "/./a-1.key", g_arc_keys + "//a-1.key", g_arc_keys + "x/a-1.key", g_arc_keys + "/.key",
+		  std::string("a-1.key"), std::string("/etc/passwd"), g_arc_keys + "/a 1.key"}) {
+		Check(read("Basic realm=" + bad) == ArcKeyResult::Refused && Has(error, "which is not a .key file directly in"),
+			  "not the agent's file: " + bad + ": " + error);
+	}
+	Check(ReadArcKey("Basic realm=/a.key", "", key, error) == ArcKeyResult::Refused, "no directory known");
+
+	const std::string link = g_arc_keys + "/link.key", pipe = g_arc_keys + "/pipe.key";
+	Check(symlink(path.c_str(), link.c_str()) == 0 && mkfifo(pipe.c_str(), 0600) == 0, "a link and a pipe");
+	for (const auto &other : {link, pipe}) {
+		Check(read("Basic realm=" + other) == ArcKeyResult::Refused && Has(error, "is not a file"),
+			  other + ": " + error);
+	}
+	Check(read("Basic realm=" + g_arc_keys + "/none.key") == ArcKeyResult::Refused && Has(error, "cannot be read"),
+		  "no such file: " + error);
+
+	// root reads what nobody may
+	if (geteuid() != 0) {
+		chmod(path.c_str(), 0);
+		Check(read("Basic realm=" + path) == ArcKeyResult::NotAllowed && Has(error, "group 'himds'"),
+			  "closed to this user: " + error);
+		// the ordinary user of a server: a chain goes on, a plain provider says why
+		MetadataService agent({Refuse(401, "", "WWW-Authenticate: Basic realm=" + path + "\r\n")});
+		const std::map<std::string, std::string> variables = {{"IDENTITY_ENDPOINT", agent.Url() + "/x"},
+															  {"IMDS_ENDPOINT", agent.Url()}};
+		auto asked = AskInChain(variables);
+		Check(asked.outcome.kind == TokenOutcomeKind::Unavailable && agent.Requests().size() == 1 &&
+				  Has(asked.outcome.reason, "group 'himds'"),
+			  "a chain passes over it: " + asked.outcome.reason);
+	} else {
+		std::cout << "  not run as root: a key closed to this user" << std::endl;
+	}
+	for (const std::string file : {"/a-1.key", "/a.txt", "/sub/a.key", "/link.key", "/pipe.key"}) {
+		unlink((g_arc_keys + file).c_str());
+	}
+	rmdir((g_arc_keys + "/sub").c_str());
+}
+
 int main() {
 	std::signal(SIGPIPE, SIG_IGN);
 	TestRules();
@@ -1110,6 +1329,12 @@ int main() {
 	TestAppEndpoint();
 	TestAppService();
 	TestLocalhostAndTheSetting();
+	char keys[] = "/tmp/mssql_arc_XXXXXX";
+	Check(mkdtemp(keys) != nullptr, "a key directory");
+	g_arc_keys = keys;
+	TestArc();
+	TestArcKey();
+	rmdir(keys);
 	if (g_failures) {
 		std::cerr << g_failures << " check(s) failed" << std::endl;
 		return 1;

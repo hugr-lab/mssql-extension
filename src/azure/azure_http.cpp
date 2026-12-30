@@ -212,6 +212,7 @@ HttpResponse HttpGet(const std::string &address, int port, const std::string &pa
 
 	response.status = res->status;
 	response.retry_after = res->get_header_value("Retry-After");
+	response.challenge = res->get_header_value("WWW-Authenticate");
 	return response;
 }
 

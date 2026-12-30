@@ -32,6 +32,9 @@ public:
 	//! What the VM's metadata service may be: 169.254.169.254, or loopback.
 	static const IdentityHosts &VirtualMachine();
 
+	//! This machine: what Azure Arc's agent listens on, whatever the setting allows.
+	static const IdentityHosts &Loopback();
+
 	//! Whether a request may be sent to this address. An address, never a name:
 	//! `localhost` is not one, its caller dials 127.0.0.1 and ::1.
 	bool AllowsAddress(const std::string &address) const;

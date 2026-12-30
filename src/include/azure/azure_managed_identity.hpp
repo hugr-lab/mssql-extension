@@ -3,10 +3,10 @@
 //
 // azure_managed_identity.hpp
 //
-// Spec 096 PR 2 and 3: a token from a managed identity. § D2 decides from the
-// environment which platform's endpoint would answer; the VM's metadata service
-// and App Service's (Functions and Container Apps too) are served, the others are
-// refused by name until their PRs.
+// Spec 096 PR 2, 3 and 6: a token from a managed identity. § D2 decides from the
+// environment which platform's endpoint would answer; the VM's metadata service,
+// App Service's (Functions and Container Apps too) and Azure Arc's agent are
+// served, the others are refused by name until their PRs.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -27,7 +27,7 @@ namespace azure {
 enum class ManagedIdentityPlatform {
 	ServiceFabric,	   //! rule 1
 	AppService,		   //! rule 2: App Service, Functions, Container Apps
-	Arc,			   //! rule 3
+	Arc,			   //! rule 3, and 6c: the agent is installed and the process has none of its variables
 	Unknown,		   //! rule 4: IDENTITY_ENDPOINT with nothing that says whose
 	AzureML,		   //! rule 5a, and the legacy App Service form
 	CloudShell,		   //! rule 5b
@@ -44,19 +44,22 @@ struct ManagedIdentityEndpoint {
 	//! endpoint is there and its variables cannot be used.
 	bool nothing_here = false;
 	//! The VM's metadata service: 169.254.169.254, or AZURE_POD_IDENTITY_AUTHORITY_HOST.
-	//! App Service: IDENTITY_ENDPOINT's, where `localhost` may stand.
+	//! App Service and Arc: IDENTITY_ENDPOINT's, where `localhost` may stand.
 	std::string host;
 	int port = 80;
-	//! App Service: IDENTITY_ENDPOINT's path, and IDENTITY_HEADER, which no message shows.
+	//! IDENTITY_ENDPOINT's path, and App Service's IDENTITY_HEADER, which no message shows.
 	std::string path;
 	std::string header;
+	//! Rule 6c: no variable names this endpoint, so a chain passes over it where nothing answers.
+	bool guessed = false;
 
 	std::string Origin() const;
 };
 
 //! § D2: the first rule the environment matches. An empty variable counts as
 //! not set. An endpoint the environment names must be on a host of `allowed`
-//! (mssql_azure_identity_hosts). Asks nothing of the network.
+//! (mssql_azure_identity_hosts). Asks nothing of the network;
+//! of the file system, whether Arc's agent is installed.
 ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environment, const IdentityHosts &allowed);
 
 //! § D3: which identity a secret names, of the ids it was given (key, value):

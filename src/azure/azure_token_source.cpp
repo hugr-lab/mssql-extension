@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "azure/azure_token_source.hpp"
+#include "azure/azure_arc.hpp"
 #include "azure/azure_device_code.hpp"
 #include "azure/azure_http.hpp"
 #include "azure/azure_json.hpp"
@@ -77,6 +78,8 @@ Environment Environment::Process() {
 		value = found;
 		return true;
 	};
+	environment.arc_key_directory = ArcKeyDirectory();
+	environment.arc_agent_program = ArcAgentProgram();
 	return environment;
 }
 
