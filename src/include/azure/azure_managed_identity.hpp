@@ -3,13 +3,15 @@
 //
 // azure_managed_identity.hpp
 //
-// Spec 096 PR 2: a token from a managed identity. § D2 decides from the
+// Spec 096 PR 2 and 3: a token from a managed identity. § D2 decides from the
 // environment which platform's endpoint would answer; the VM's metadata service
-// is the one served so far, the others are refused by name until their PRs.
+// and App Service's (Functions and Container Apps too) are served, the others are
+// refused by name until their PRs.
 //===----------------------------------------------------------------------===//
 
 #pragma once
 
+#include "azure/azure_identity_hosts.hpp"
 #include "azure/azure_token_source.hpp"
 
 #include <memory>
@@ -38,15 +40,20 @@ struct ManagedIdentityEndpoint {
 	//! Not empty: no request is made, and this is why.
 	std::string refusal;
 	//! The VM's metadata service: 169.254.169.254, or AZURE_POD_IDENTITY_AUTHORITY_HOST.
+	//! App Service: IDENTITY_ENDPOINT's, where `localhost` may stand.
 	std::string host;
 	int port = 80;
+	//! App Service: IDENTITY_ENDPOINT's path, and IDENTITY_HEADER, which no message shows.
+	std::string path;
+	std::string header;
 
 	std::string Origin() const;
 };
 
 //! § D2: the first rule the environment matches. An empty variable counts as
-//! not set. Asks nothing of the network.
-ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environment);
+//! not set. An endpoint the environment names must be on a host of `allowed`
+//! (mssql_azure_identity_hosts). Asks nothing of the network.
+ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environment, const IdentityHosts &allowed);
 
 //! § D3: which identity a secret names, of the ids it was given (key, value):
 //! none, or one of client_id, object_id, resource_id. False with `error` when

@@ -78,6 +78,7 @@ int64_t MSSQLSettingInt(ClientContext &context, const char *name);
 string MSSQLSettingString(ClientContext &context, const char *name);
 //! The same for the database's own (GLOBAL) value, where no ClientContext is at hand.
 bool MSSQLSettingBool(const DBConfig &config, const char *name);
+string MSSQLSettingString(const DBConfig &config, const char *name);
 
 // Load current pool configuration from context settings
 MSSQLPoolConfig LoadPoolConfig(ClientContext &context);

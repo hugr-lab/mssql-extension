@@ -1,5 +1,6 @@
 #include "connection/mssql_settings.hpp"
 #include <cstdlib>
+#include "azure/azure_identity_hosts.hpp"
 #include "catalog/mssql_column_info.hpp"
 #include "catalog/mssql_metadata_pool.hpp"
 #include "copy/bcp_config.hpp"
@@ -49,6 +50,17 @@ static void AddGlobalOnlyOption(DBConfig &config, const Identifier &name, string
 						   SetScope::GLOBAL, false, false);
 	option.supports_session = false;
 	config.AddExtensionOption(name, std::move(option));
+}
+
+static void ValidateIdentityHosts(ClientContext &context, SetScope scope, Value &parameter) {
+	if (parameter.IsNull()) {
+		return;
+	}
+	mssql::azure::IdentityHosts hosts;
+	string error;
+	if (!mssql::azure::IdentityHosts::Parse(StringValue::Get(parameter), hosts, error)) {
+		throw InvalidInputException("mssql_azure_identity_hosts: %s", error);
+	}
 }
 
 static void ValidateCatalogCacheTTL(ClientContext &context, SetScope scope, Value &parameter) {
@@ -340,6 +352,15 @@ void RegisterMSSQLSettings(DBConfig &config) {
 							  "Timeout in seconds for the ATTACH-time credential round trip "
 							  "(0 = inherit mssql_connection_timeout). Spec 047 / US2.",
 							  LogicalType::BIGINT, Value::BIGINT(0), ValidateNonNegative, SetScope::GLOBAL);
+
+	// mssql_azure_identity_hosts - Spec 096 § D1: where a managed identity's request, whose header is worth a token,
+	// may go over plain HTTP when the platform names the endpoint in the environment (IDENTITY_ENDPOINT). GLOBAL
+	// only: it is a decision about the process, not a session's. The VM's metadata service does not ask it.
+	AddGlobalOnlyOption(config, "mssql_azure_identity_hosts",
+						"Hosts a managed identity's endpoint named by the environment may have, over plain HTTP: "
+						"localhost, IPv4 addresses and subnets, separated by commas "
+						"(default: 'localhost, 169.254.0.0/16')",
+						LogicalType::VARCHAR, Value(mssql::azure::DEFAULT_IDENTITY_HOSTS), ValidateIdentityHosts);
 
 	// mssql_query_timeout - Query execution timeout in seconds (0 = no timeout)
 	config.AddExtensionOption("mssql_query_timeout", "Query execution timeout in seconds (0 = no timeout, default: 30)",
@@ -887,6 +908,12 @@ bool MSSQLSettingBool(const DBConfig &config, const char *name) {
 	Value value;
 	const bool found = static_cast<bool>(config.TryGetCurrentSetting(name, value));
 	return BooleanValue::Get(SettingOrDefault(config, name, found, value));
+}
+
+string MSSQLSettingString(const DBConfig &config, const char *name) {
+	Value value;
+	const bool found = static_cast<bool>(config.TryGetCurrentSetting(name, value));
+	return StringValue::Get(SettingOrDefault(config, name, found, value));
 }
 
 //===----------------------------------------------------------------------===//

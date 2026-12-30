@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "azure/azure_identity_hosts.hpp"
+
 #include <chrono>
 #include <map>
 #include <string>
@@ -20,9 +22,10 @@ namespace azure {
 struct HttpResponse {
 	int status;
 	std::string body;
-	std::string error;		  //! Non-empty on network/connection failure
-	std::string retry_after;  //! HttpGet: the Retry-After header, or ""
-	bool too_large = false;	  //! HttpGet: the answer was past the cap and was not read; error says so
+	std::string error;			 //! Non-empty on network/connection failure
+	std::string retry_after;	 //! HttpGet: the Retry-After header, or ""
+	bool too_large = false;		 //! HttpGet: the answer was past the cap and was not read; error says so
+	bool not_connected = false;	 //! HttpGet: no connection was made, so nothing was sent; error says why
 
 	bool Success() const {
 		return error.empty() && status >= 200 && status < 300;
@@ -53,18 +56,14 @@ HttpResponse HttpPost(const std::string &host, const std::string &path,
 HttpResponse HttpPost(const std::string &host, const std::string &path, const std::string &body,
 					  const std::string &content_type, std::chrono::steady_clock::time_point deadline);
 
-//! Spec 096 § D1: whether a request may go to `host` over plain HTTP. A loopback
-//! literal (127.0.0.0/8, ::1) or the VM's metadata service, 169.254.169.254: no
-//! name, whose address a DNS answer would decide, and no other link-local host,
-//! which off Azure can be a neighbour.
-bool PlainHttpAllowed(const std::string &host);
-
-//! GET over plain HTTP, for a managed identity's endpoint. `host` as
-//! PlainHttpAllowed takes it, else it is refused before a socket is opened;
-//! `path` with its query, already encoded. Never through a proxy, never follows
-//! a redirect. One request: the retries are the caller's.
-HttpResponse HttpGet(const std::string &host, int port, const std::string &path,
-					 const std::map<std::string, std::string> &headers, std::chrono::steady_clock::time_point deadline);
+//! GET over plain HTTP, for a managed identity's endpoint (spec 096 § D1). `address`
+//! is an IP literal `allowed` takes, else the request is refused before a socket is
+//! opened: no name, whose address a DNS answer would decide. `path` with its query,
+//! already encoded. Never through a proxy, never follows a redirect. One request:
+//! the retries are the caller's.
+HttpResponse HttpGet(const std::string &address, int port, const std::string &path,
+					 const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
+					 std::chrono::steady_clock::time_point deadline);
 
 //! URL-encode a single string value
 std::string UrlEncode(const std::string &value);

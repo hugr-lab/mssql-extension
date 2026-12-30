@@ -17,7 +17,7 @@ Connect to Azure SQL Database and Microsoft Fabric using Azure Active Directory 
   - [Interactive (Device Code)](#4-interactive-device-code-flow)
   - [Manual Access Token](#5-manual-access-token)
   - [Reusable Access Token](#6-reusable-access-token-via-azure-secret)
-  - [Managed Identity](#7-managed-identity-azure-virtual-machine)
+  - [Managed Identity](#7-managed-identity-azure-vm-app-service-functions-container-apps)
 - [Connection Examples](#connection-examples)
 - [Using MSSQL Secrets](#using-mssql-secrets)
 - [Troubleshooting](#troubleshooting)
@@ -244,10 +244,11 @@ ATTACH '' AS mydb (TYPE mssql, SECRET azure_sql_conn);
 - You need to connect to multiple servers/databases with the same token
 - You want to manage the token separately from connection details
 
-### 7. Managed Identity (Azure Virtual Machine)
+### 7. Managed Identity (Azure VM, App Service, Functions, Container Apps)
 
-On a virtual machine in Azure the machine's own identity signs in: no password, no client secret, no `az login`.
-The token comes from the machine's metadata service.
+On a virtual machine in Azure, or in an App Service, Functions or Container Apps app, the machine's or the app's own
+identity signs in: no password, no client secret, no `az login`. The token comes from the platform's identity endpoint.
+The same secret works on all of them.
 
 ```sql
 INSTALL azure;
@@ -264,8 +265,9 @@ ATTACH 'Server=myserver.database.windows.net;Database=mydb' AS db (
 );
 ```
 
-**Which identity.** With no id the service decides: the system-assigned identity where there is one, else the only
-user-assigned one; with several it refuses and asks for an id. Name a user-assigned identity by **one** of these:
+**Which identity.** With no id the platform decides. On a virtual machine: the system-assigned identity where there is
+one, else the only user-assigned one; with several it refuses and asks for an id. In an app: the system-assigned
+identity alone, so a user-assigned one always has to be named. Name a user-assigned identity by **one** of these:
 
 ```sql
 CREATE SECRET azure_vm_user (
@@ -278,23 +280,30 @@ CREATE SECRET azure_vm_user (
 Two at once, or an empty one, is refused when the catalog is attached. The `AZURE_CLIENT_ID` environment variable is
 not read for a managed identity, and `azure_tenant_id` has no effect: an identity belongs to one tenant.
 
-**Azure setup:** assign an identity to the machine, then give it a user in the database, by the identity's name (a
-system-assigned identity has the machine's name):
+**Azure setup:** assign an identity to the machine or the app, then give it a user in the database, by the identity's
+name (a system-assigned identity has the machine's or the app's name):
 
 ```sql
 CREATE USER [my-vm-name] FROM EXTERNAL PROVIDER;
 ALTER ROLE db_datareader ADD MEMBER [my-vm-name];
 ```
 
-**Where it works.** Virtual machines, so far. An app with an identity on App Service, Functions, Container Apps, Azure
-Arc, Azure Machine Learning, Cloud Shell or Service Fabric is told at once that the platform is not supported yet. So
-is a pod with a workload identity: the identity that would answer there is the node's. An app with **no** identity
+**Where it works.** Virtual machines, App Service, Functions and Container Apps, so far. On Azure Arc, Azure Machine
+Learning, Cloud Shell or Service Fabric the ATTACH says at once that the platform is not supported yet. So does it in
+a pod with a workload identity: the identity that would answer there is the node's. An app with **no** identity
 assigned mostly cannot be told from a virtual machine: the metadata service is asked, and where none answers the
 ATTACH fails once its time is up. A Service Fabric application with no identity is refused at once, as the pod is. To
 sign in as the node on purpose, set `AZURE_POD_IDENTITY_AUTHORITY_HOST=http://169.254.169.254`. A `managed_identity`
 step of a `credential_chain` is not supported yet: use the provider.
 
-**At boot.** The service may not answer for a moment after the machine starts, and it pauses while it is updated. A
+**The app's endpoint** is named by the platform in `IDENTITY_ENDPOINT`, and the request carries a secret header over
+plain HTTP. It is sent only to the hosts of the setting `mssql_azure_identity_hosts`: `localhost, 169.254.0.0/16` by
+default, which covers what these platforms use. That is the whole link-local range, because on some of them the
+address changes from one start to the next. An endpoint elsewhere is refused by name; an administrator can allow it, or
+allow less, with `SET GLOBAL`. While the endpoint does not answer, or answers that it is busy or failing (408, 429,
+500, 502, 503, 504), the request is repeated for as long as the token may take, 30 s by default.
+
+**At boot, on a virtual machine.** The service may not answer for a moment after the machine starts, and it pauses while it is updated. A
 request is repeated for as long as the token may take: `mssql_connection_timeout` (30 s by default; at ATTACH
 `mssql_attach_validation_timeout`, when set). An update can last 70 seconds: raise the timeout for a job that must
 attach through one, or attach with `lazy_validation true`.
@@ -391,8 +400,10 @@ ATTACH '' AS mydb (TYPE mssql, SECRET mssql_token);
 | `Azure CLI not found` | `az` is not installed, or not on the `PATH` of the process DuckDB runs in | Install it, or fix the `PATH` |
 | `Azure CLI error: ... AADSTS...` | `az` is logged in and Azure AD refused the token (for example multi-factor authentication or consent) | Follow the reason; often `az login` with the `--scope` it names |
 | `Secret provider "managed_identity" not found for type "azure"` | The azure extension is not loaded, and DuckDB does not load it by itself for this provider | `LOAD azure;` first (`INSTALL azure;` once) |
-| `Managed identity (...): no answer: ...` | The process does not run on an Azure virtual machine, or a firewall blocks `169.254.169.254` | Use another provider there |
+| `Managed identity (...): no answer: ...` | The address in the message did not answer. `169.254.169.254`: the process does not run on an Azure virtual machine, or a firewall blocks the address. Another one: the app's own identity endpoint | Off Azure use another provider; in an app restart it |
 | `Managed identity (...): this machine has no managed identity` | None is assigned to the machine | Assign one in the Azure Portal, under the machine's Identity |
+| `Managed identity (...): this app has no system-assigned identity...` | The app has none, or user-assigned ones only | Name a user-assigned identity in the secret: `CLIENT_ID`, `OBJECT_ID` or `RESOURCE_ID` |
+| `Managed identity: IDENTITY_ENDPOINT is on '...', which the setting mssql_azure_identity_hosts does not allow` | The platform's identity endpoint has another host than those allowed | If the host is the platform's, add it: `SET GLOBAL mssql_azure_identity_hosts = 'localhost, 169.254.0.0/16, <address>'` |
 | `Managed identity (...): HTTP 400: Multiple user assigned identities exist...` | Several identities, none named | Name one: `CLIENT_ID`, `OBJECT_ID` or `RESOURCE_ID` |
 | `Connection reset by peer` | Token too large (older versions) | Update to v0.1.11+ |
 | `Invalid access token format` | Malformed JWT | Verify token format |

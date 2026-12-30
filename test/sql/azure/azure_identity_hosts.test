@@ -1,0 +1,41 @@
+# name: test/sql/azure/azure_identity_hosts.test
+# description: mssql_azure_identity_hosts: its default, its values, GLOBAL only (spec 096 § D1); needs no Azure
+# group: [azure]
+#
+# What the setting decides, a request sent or refused, is test/cpp/test_managed_identity.cpp's.
+
+require mssql
+
+query I
+SELECT current_setting('mssql_azure_identity_hosts');
+----
+localhost, 169.254.0.0/16
+
+statement ok
+SET GLOBAL mssql_azure_identity_hosts = 'localhost,10.0.0.4, 169.254.0.0/16';
+
+statement ok
+SET GLOBAL mssql_azure_identity_hosts = '';
+
+statement ok
+RESET GLOBAL mssql_azure_identity_hosts;
+
+foreach bad example.com 10.0.0.4:80 169.254.0.0/33 169.254.1.0/16 localhost, http://127.0.0.1
+
+statement error
+SET GLOBAL mssql_azure_identity_hosts = '{bad}';
+----
+mssql_azure_identity_hosts:
+
+endloop
+
+# a session decides nothing about where the header may go
+statement error
+SET SESSION mssql_azure_identity_hosts = 'localhost';
+----
+<REGEX>:.*(global|GLOBAL).*
+
+query I
+SELECT current_setting('mssql_azure_identity_hosts');
+----
+localhost, 169.254.0.0/16

@@ -161,45 +161,20 @@ HttpResponse HttpPost(const std::string &host, const std::string &path, const st
 	return response;
 }
 
-bool PlainHttpAllowed(const std::string &host) {
-	if (host == "::1" || host == "169.254.169.254") {
-		return true;
-	}
-	// 127.a.b.c, four plain decimal numbers: the short and octal forms a resolver may take are not
-	if (host.compare(0, 4, "127.") != 0) {
-		return false;
-	}
-	int parts = 1;
-	size_t start = 4;
-	while (true) {
-		const size_t dot = host.find('.', start);
-		const std::string part = host.substr(start, dot == std::string::npos ? dot : dot - start);
-		if (part.empty() || part.size() > 3 || part.find_first_not_of("0123456789") != std::string::npos ||
-			(part.size() > 1 && part[0] == '0') || std::atoi(part.c_str()) > 255) {
-			return false;
-		}
-		parts++;
-		if (dot == std::string::npos) {
-			return parts == 4;
-		}
-		start = dot + 1;
-	}
-}
-
-HttpResponse HttpGet(const std::string &host, int port, const std::string &path,
-					 const std::map<std::string, std::string> &headers,
+HttpResponse HttpGet(const std::string &address, int port, const std::string &path,
+					 const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
 					 std::chrono::steady_clock::time_point deadline) {
-	if (!PlainHttpAllowed(host)) {
+	if (!allowed.AllowsAddress(address)) {
 		HttpResponse response;
 		response.status = 0;
-		response.error = "plain HTTP to '" + host + "' is refused: it is neither loopback nor 169.254.169.254";
+		response.error = "plain HTTP to '" + address + "' is refused";
 		return response;
 	}
 	std::chrono::microseconds left;
 	if (!Remaining(deadline, left)) {
 		return DeadlinePassed();
 	}
-	httplib::ClientImpl client(host, port);
+	httplib::ClientImpl client(address, port);
 	SetTimeouts(client, left);
 	client.set_follow_location(false);	// the headers and the token stay with the host that was checked
 
@@ -225,7 +200,10 @@ HttpResponse HttpGet(const std::string &host, int port, const std::string &path,
 		return response;
 	}
 	if (!res) {
-		return NoAnswer(res.error(), deadline);
+		HttpResponse none = NoAnswer(res.error(), deadline);
+		none.not_connected =
+			res.error() == httplib::Error::Connection || res.error() == httplib::Error::ConnectionTimeout;
+		return none;
 	}
 
 	response.status = res->status;

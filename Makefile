@@ -401,6 +401,12 @@ azure-test:
 	fi; \
 	set -o pipefail; \
 	env HOME="$(AZURE_TEST_HOME)" LOCAL_EXTENSION_REPO="$(AZURE_EXT_REPO)" \
+		IDENTITY_ENDPOINT=http://localhost:9/msi/token IDENTITY_HEADER=any \
+		build/release/test/unittest test/sql/azure/azure_identity_hosts_applied.test \
+		--autoloading available --force-reload 2>&1 | tee /tmp/mssql_azure_app.out || exit 1; \
+	grep -q '(4 assertions' /tmp/mssql_azure_app.out || \
+		{ echo "azure-test: azure_identity_hosts_applied.test did not run" >&2; exit 1; }; \
+	env HOME="$(AZURE_TEST_HOME)" LOCAL_EXTENSION_REPO="$(AZURE_EXT_REPO)" \
 		build/release/test/unittest "[azure],[fabric]" --autoloading available --force-reload \
 		2>&1 | tee /tmp/mssql_azure.out
 	@asserts=$$(grep -oE '[0-9]+ assertions?' /tmp/mssql_azure.out | tail -1 | grep -oE '^[0-9]+'); \
