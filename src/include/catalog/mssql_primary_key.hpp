@@ -106,8 +106,9 @@ struct RowIdKeyInfo {
 	//! that shape. Rows arrive ordered by index_id, key_ordinal, so consecutive
 	//! rows of one index form one candidate.
 	//! `base`: where those 17 columns start in the row (1 for the bulk loads'
-	//! rows, which lead with object_id).
-	static bool AppendCandidateRow(RowIdKeyInfo &info, const vector<string> &values, idx_t base = 0);
+	//! rows, which lead with object_id). `table`: the table's name, for an error about the row.
+	static bool AppendCandidateRow(RowIdKeyInfo &info, const vector<string> &values, idx_t base = 0,
+								   const string &table = string());
 	//! Spec 084 D5: the same statement for every object a bulk load covers,
 	//! leading with i.object_id and ordered by object_id, index_id, key_ordinal.
 	//! `from` is the FROM clause up to and including the join to sys.indexes i;

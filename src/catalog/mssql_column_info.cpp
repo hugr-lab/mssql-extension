@@ -361,6 +361,8 @@ struct ColumnShape {
 };
 
 LogicalType MapDecimal(const ColumnShape &shape) {
+	// Where the name is known the caller has asked already; this is for the callers that have none.
+	MSSQLColumnInfo::RequireDecimalShape("decimal", shape.precision, shape.scale, string());
 	return LogicalType::DECIMAL(shape.precision, shape.scale);
 }
 
@@ -506,6 +508,21 @@ const TypeMapping TYPE_MAPPINGS[] = {
 };
 
 }  // namespace
+
+void MSSQLColumnInfo::RequireDecimalShape(const string &sql_type_name, int64_t precision, int64_t scale,
+										  const string &column, const string &table) {
+	if (!StringUtil::CIEquals(sql_type_name, "decimal") && !StringUtil::CIEquals(sql_type_name, "numeric")) {
+		return;
+	}
+	if (precision >= 1 && precision <= 38 && scale >= 0 && scale <= precision) {
+		return;
+	}
+	throw InvalidInputException(
+		"MSSQL: %s%s described as %s(%lld, %lld); a precision is 1 to 38 and a scale 0 to the precision",
+		column.empty() ? string("a column is") : "column '" + column + "'",
+		column.empty() ? string() : (table.empty() ? string() : " of '" + table + "'") + " is",
+		StringUtil::Lower(sql_type_name), (long long)precision, (long long)scale);
+}
 
 LogicalType MSSQLColumnInfo::MapSQLServerTypeToDuckDB(const string &sql_type_name, int16_t max_length,
 													  uint8_t precision, uint8_t scale,

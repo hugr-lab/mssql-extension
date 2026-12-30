@@ -299,9 +299,69 @@ void TestWellFormedVariantReads() {
 	CHECK(after == tds::ConnectionState::Idle);
 }
 
+// Spec 103 D1: one nullable int column of `width` bytes and one row, 42, read into a vector of `target` handed
+// to the stream after its COLMETADATA was read (a composite rowid's STRUCT child). Returns the error, or the value.
+std::string ReadIntoTarget(uint8_t width, const LogicalType &target, tds::ConnectionState &state_after) {
+	Bytes w;
+	w.U8(0x81);		// COLMETADATA
+	w.U16(1);		// one column
+	w.U32(0);		// user type
+	w.U16(0x0009);	// flags: nullable, updatable
+	w.U8(0x26);		// INTN
+	w.U8(width);
+	w.U8(1);  // name: "k"
+	w.U8('k');
+	w.U8(0);
+	w.U8(0xD1);	 // ROW
+	w.U8(width);
+	w.U8(42);
+	for (uint8_t i = 1; i < width; i++) {
+		w.U8(0);
+	}
+	WriteFinalDone(w);
+
+	Listener listener;
+	std::thread server(Serve, listener.fd, w.b);
+	auto connection = IdleConnection(listener.port);
+	std::string answer;
+	{
+		MSSQLResultStream stream(connection, tds::Request("select k from t"), "ctx", /*client_transcode*/ true,
+								 tds::GeometryAs::Geometry);
+		CHECK(stream.Initialize());
+		Vector child(target);
+		stream.SetTargetVectors({&child});
+		DataChunk chunk;
+		chunk.Initialize(Allocator::DefaultAllocator(), stream.GetColumnTypes());
+		try {
+			CHECK(stream.FillChunk(chunk) == 1);
+			answer = child.GetValue(0).ToString();
+		} catch (const std::exception &e) {
+			answer = e.what();
+		}
+	}
+	state_after = connection->GetState();
+	connection->Close();
+	server.join();
+	return answer;
+}
+
+void TestTargetVectorTypes() {
+	std::cout << "Test: a target vector's type is compared with the wire's before the first row\n";
+	tds::ConnectionState state = tds::ConnectionState::Disconnected;
+	CHECK(ReadIntoTarget(4, LogicalType::INTEGER, state) == "42");
+	CHECK(state == tds::ConnectionState::Idle);
+	CHECK(ReadIntoTarget(4, LogicalType::VARCHAR, state) == "42");	// as text, issue #89
+	const std::string refused = ReadIntoTarget(8, LogicalType::INTEGER, state);
+	CHECK(refused.find("column 'k' is declared INTEGER in the catalog, and SQL Server sent bigint") !=
+		  std::string::npos);
+	// The stream was cancelled with its rows unread, and the drain left the connection reusable.
+	CHECK(state == tds::ConnectionState::Idle);
+}
+
 }  // namespace
 
 int main() {
+	TestTargetVectorTypes();
 	TestWellFormedVariantReads();
 	TestMalformedVariantLengthThenDestroy();
 	TestMalformedVariantLengthThenCancel();

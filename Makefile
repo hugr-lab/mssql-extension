@@ -813,6 +813,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_spilling_rows.cpp \
     test/cpp/test_udt_variant_wire.cpp \
     test/cpp/test_column_metadata.cpp \
+    test/cpp/test_value_widths.cpp \
     test/cpp/test_column_names.cpp \
     test/cpp/test_sql_params.cpp \
     test/cpp/test_vector_distance.cpp \

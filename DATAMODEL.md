@@ -766,6 +766,11 @@ Four decoders publish these bytes:
 | constant | `DecodeFirstValue`, through `code_page::DecodeFromTds` or `binary::DecodeFromTds` | a chunk whose values are uniform (`TryEmitConstant`) |
 | per value | `string::DecodeFromTds`, which has a code-page arm | `TypeConverter::ConvertValue`: a composite rowid's STRUCT, INSERT…RETURNING |
 
+The per-value decoders choose the C++ type they write by the value's length, so the vector's type is compared with
+the wire's before the first row (`staging::RequireWritableTarget`, the stager's own rule: once a result set for
+RETURNING, once a stream for a composite rowid) and a value must be as wide as its column declares
+(`RequireDeclaredWidth`); the staged path resolves both once per column (spec 103 D1 - D3).
+
 They share the staging arms (`P2StageBinary` / `PlpStageBinary` / `LobStageBinary`), with
 `IMAGE` and `VARBINARY`, whose bytes land in a `BLOB`. The staged payload starts on a cache
 line (`PayloadBuffer`), because `DecodeColumn` walks it from its start in blocks that are

@@ -24,6 +24,8 @@
 
 #include "codec/money_codec.hpp"
 
+#include "codec/declared_width.hpp"
+
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -36,7 +38,8 @@ namespace mssql {
 namespace codec {
 namespace money {
 
-void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata & /*col*/, Vector &out, idx_t row) {
+void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata &col, Vector &out, idx_t row) {
+	RequireDeclaredWidth(bytes.size(), col, tds::TDS_TYPE_MONEYN);
 	if (bytes.size() == 8) {
 		// MONEY → DECIMAL(19,4), hugeint storage (precision > 18).
 		hugeint_t int_value = tds::encoding::DecimalEncoding::ConvertMoney(bytes.data());
@@ -51,10 +54,17 @@ void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata 
 	}
 }
 
-void DecodeChunkFromStaging(const staging::ColumnStaging &st, idx_t count, const tds::ColumnMetadata & /*col*/,
+void DecodeChunkFromStaging(const staging::ColumnStaging &st, idx_t count, const tds::ColumnMetadata &col,
 							Vector &out) {
 	const uint8_t *const base = st.buffer.data();
 	const uint32_t stride = st.stride;
+	// Once a chunk: the loops below read 8 or 4 bytes a value whatever the stride (spec 103 D2).
+	if (stride != 8 && stride != 4) {
+		throw InvalidInputException(
+			"MSSQL: money column '%s' was staged %d bytes a value; money is 8 bytes and "
+			"smallmoney 4. The TDS stream is malformed.",
+			col.name, static_cast<int>(stride));
+	}
 	if (stride == 8) {
 		// MONEY -> DECIMAL(19,4), hugeint storage.
 		hugeint_t *result = FlatVector::GetDataMutable<hugeint_t>(out);

@@ -1185,6 +1185,7 @@ BCPColumnMetadata BCPColumnMetadata::FromServerColumn(const string &name, const 
 	} else if (type_lower == "float") {
 		col.duckdb_type = LogicalType::DOUBLE;
 	} else if (type_lower == "decimal" || type_lower == "numeric") {
+		MSSQLColumnInfo::RequireDecimalShape(type_name, col.precision, col.scale, name);
 		col.duckdb_type = LogicalType::DECIMAL(col.precision, col.scale);
 	} else if (type_lower == "money") {
 		col.duckdb_type = LogicalType::DECIMAL(19, 4);
@@ -1295,19 +1296,21 @@ vector<BCPColumnMetadata> TargetResolver::GetExistingTableColumnMetadata(tds::Td
 			continue;
 		}
 		int16_t max_length = 0;
-		uint8_t precision = 0;
-		uint8_t scale = 0;
+		int32_t precision = 0;
+		int32_t scale = 0;
 		try {
 			max_length = static_cast<int16_t>(std::stoi(row[2]));
-			precision = static_cast<uint8_t>(std::stoi(row[3]));
-			scale = static_cast<uint8_t>(std::stoi(row[4]));
+			precision = std::stoi(row[3]);
+			scale = std::stoi(row[4]);
 		} catch (...) {
 			throw InvalidInputException("MSSQL COPY: malformed column metadata for '%s'", row[0]);
 		}
+		MSSQLColumnInfo::RequireDecimalShape(row[1], precision, scale, row[0], target.table_name);
 		const bool nullable = (row[5] == "1" || row[5] == "true");
 		const string &collation_name = row.size() > 6 ? row[6] : string();
-		columns.push_back(BCPColumnMetadata::FromServerColumn(row[0], row[1], max_length, precision, scale, nullable,
-															  collation_name));
+		columns.push_back(BCPColumnMetadata::FromServerColumn(row[0], row[1], max_length,
+															  static_cast<uint8_t>(precision),
+															  static_cast<uint8_t>(scale), nullable, collation_name));
 	}
 
 	DebugLog(2, "GetExistingTableColumnMetadata: retrieved %llu columns from target table",

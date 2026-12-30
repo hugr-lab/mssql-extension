@@ -218,7 +218,8 @@ static bool ToBool(const string &v) {
 	return v == "1" || v == "true" || v == "True";
 }
 
-bool RowIdKeyInfo::AppendCandidateRow(RowIdKeyInfo &info, const vector<string> &all_values, idx_t base) {
+bool RowIdKeyInfo::AppendCandidateRow(RowIdKeyInfo &info, const vector<string> &all_values, idx_t base,
+									  const string &table) {
 	if (all_values.size() < base + 17) {
 		return false;
 	}
@@ -242,6 +243,7 @@ bool RowIdKeyInfo::AppendCandidateRow(RowIdKeyInfo &info, const vector<string> &
 	col.key_ordinal = ToInt(values(9));
 	col.type_name = values(10);
 	col.max_length = static_cast<int16_t>(ToInt(values(11)));
+	MSSQLColumnInfo::RequireDecimalShape(col.type_name, ToInt(values(12)), ToInt(values(13)), col.name, table);
 	col.precision = static_cast<uint8_t>(ToInt(values(12)));
 	col.scale = static_cast<uint8_t>(ToInt(values(13)));
 	col.collation_name = values(14);

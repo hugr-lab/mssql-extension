@@ -583,9 +583,12 @@ static MSSQLDescribedShape DescribeFirstResultSet(tds::TdsConnection &connection
 		(void)mssql::codec::ParseSqlServerTypeText(type_name, type_text);
 		const string &base = type_text.base;
 		auto max_length = static_cast<int16_t>(std::atoi(row[len_idx].c_str()));
-		auto precision = static_cast<uint8_t>(std::atoi(row[prec_idx].c_str()));
-		auto scale = static_cast<uint8_t>(std::atoi(row[scale_idx].c_str()));
 		const string &name = row[name_idx];
+		const int described_precision = std::atoi(row[prec_idx].c_str());
+		const int described_scale = std::atoi(row[scale_idx].c_str());
+		MSSQLColumnInfo::RequireDecimalShape(base, described_precision, described_scale, name);
+		auto precision = static_cast<uint8_t>(described_precision);
+		auto scale = static_cast<uint8_t>(described_scale);
 		tds::ColumnMetadata column;
 		column.name = name;
 		if (!DescribedTypeToTdsMetadata(base, max_length, precision, scale, column)) {

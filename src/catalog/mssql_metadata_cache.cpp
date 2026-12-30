@@ -291,8 +291,8 @@ static bool FlagIsSet(const string &value) {
 // max_length, precision, scale, is_nullable, collation_name at values[base] ..
 // values[base + 7], and is_identity / code_page where the query puts them (the
 // bulk queries carry the table's shape between collation_name and is_identity).
-static MSSQLColumnInfo ColumnFromRow(const vector<string> &values, idx_t base, idx_t identity_idx, idx_t code_page_idx,
-									 const string &database_collation, int32_t database_code_page,
+static MSSQLColumnInfo ColumnFromRow(const string &table, const vector<string> &values, idx_t base, idx_t identity_idx,
+									 idx_t code_page_idx, const string &database_collation, int32_t database_code_page,
 									 MSSQLDatetime2Read datetime2_read, tds::GeometryAs geometry_as) {
 	int32_t col_id = 0;
 	try {
@@ -304,16 +304,19 @@ static MSSQLColumnInfo ColumnFromRow(const vector<string> &values, idx_t base, i
 		max_len = static_cast<int16_t>(std::stoi(values[base + 3]));
 	} catch (...) {
 	}
-	uint8_t prec = 0;
+	int32_t precision = 0;
 	try {
-		prec = static_cast<uint8_t>(std::stoi(values[base + 4]));
+		precision = std::stoi(values[base + 4]);
 	} catch (...) {
 	}
-	uint8_t scl = 0;
+	int32_t scale = 0;
 	try {
-		scl = static_cast<uint8_t>(std::stoi(values[base + 5]));
+		scale = std::stoi(values[base + 5]);
 	} catch (...) {
 	}
+	MSSQLColumnInfo::RequireDecimalShape(values[base + 2], precision, scale, values[base], table);
+	const uint8_t prec = static_cast<uint8_t>(precision);
+	const uint8_t scl = static_cast<uint8_t>(scale);
 	MSSQLColumnInfo col_info(values[base], col_id, values[base + 2], max_len, prec, scl, FlagIsSet(values[base + 6]),
 							 values[base + 7], database_collation, datetime2_read, geometry_as);
 	// sys.columns.is_identity (spec 062 W4, issue #327): what the INSERT planner
@@ -727,13 +730,13 @@ bool MSSQLMetadataCache::GetTableMetadata(optional_ptr<ClientContext> context, t
 				// ColumnDiscoverySql: the eight column fields, then
 				// is_identity and code_page.
 				if (values.size() >= 8) {
-					table_meta.columns.push_back(ColumnFromRow(values, 0, 8, 9, database_collation_,
+					table_meta.columns.push_back(ColumnFromRow(table_meta.name, values, 0, 8, 9, database_collation_,
 															   database_code_page_, datetime2_read_, geometry_as_));
 				}
 				return;
 			}
 			if (result_set == 2) {
-				mssql::RowIdKeyInfo::AppendCandidateRow(table_meta.pk_info, values);
+				mssql::RowIdKeyInfo::AppendCandidateRow(table_meta.pk_info, values, 0, table_meta.name);
 			}
 		},
 		reset_table);
@@ -1171,8 +1174,9 @@ void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext>
 				if (found == by_object_id.end()) {
 					return;
 				}
-				found->second->columns.push_back(ColumnFromRow(values, 1, 9, 10, database_collation_,
-															   database_code_page_, datetime2_read_, geometry_as_));
+				found->second->columns.push_back(ColumnFromRow(found->second->name, values, 1, 9, 10,
+															   database_collation_, database_code_page_,
+															   datetime2_read_, geometry_as_));
 				charge(sizeof(MSSQLColumnInfo) + mssql::HeapBytes(values[1]));
 				stage.column_count++;
 				return;
@@ -1181,7 +1185,7 @@ void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext>
 				// The keys: object_id, then the key discovery's 17 columns.
 				auto found = by_object_id.find(values.empty() ? string() : values[0]);
 				if (found != by_object_id.end()) {
-					mssql::RowIdKeyInfo::AppendCandidateRow(found->second->pk_info, values, 1);
+					mssql::RowIdKeyInfo::AppendCandidateRow(found->second->pk_info, values, 1, found->second->name);
 				}
 			}
 		},

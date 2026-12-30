@@ -193,6 +193,17 @@ struct ColumnOps {
 //! a vector of a different physical type.
 ColumnOps ResolveColumnOps(const tds::ColumnMetadata &column, const LogicalType &target_type);
 
+//! Refuse, by name, a column whose wire type the target's type cannot hold: the catalog's entry is stale, or a view
+//! casts the column (issue #554). `what` names the statement, empty for a scan.
+[[noreturn]] void ThrowTypeDivergence(const tds::ColumnMetadata &column, const LogicalType &target_type,
+									  const std::string &what = std::string());
+
+//! Spec 103 D1: may the per-value path (TypeConverter::ConvertValue) write `column` into a vector of `target_type`?
+//! Throws ThrowTypeDivergence's error if not. Asked once per result set, before its first row: the decoders write
+//! at the wire's width and never look at the vector's type. The rule is ResolveAppend's.
+void RequireWritableTarget(const tds::ColumnMetadata &column, const LogicalType &target_type,
+						   const std::string &what = std::string());
+
 }  // namespace staging
 }  // namespace codec
 }  // namespace mssql
