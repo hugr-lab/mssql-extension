@@ -108,6 +108,10 @@ az login
 az account set --subscription "Your Subscription Name"
 ```
 
+`az` is looked up on the `PATH` of the process DuckDB runs in. On Windows it is started from the Windows system
+directory, so an `az.cmd` in the current directory is not run, and relative paths in `PATH` and in the variables `az`
+reads, such as `AZURE_CONFIG_DIR`, are not relative to the current directory.
+
 ### 3. Environment Variables (For CI/CD)
 
 Uses Azure SDK standard environment variables—compatible with GitHub Actions, Azure DevOps, and all Azure SDKs.

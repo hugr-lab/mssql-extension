@@ -409,6 +409,7 @@ The extension supports Azure AD authentication for Azure SQL Database and Micros
 - `src/azure/azure_http.cpp` - HTTP client wrapper (single httplib compilation unit)
 - `src/azure/azure_token.cpp` - OAuth2 token acquisition
 - `src/azure/azure_token_source.cpp` - The token sources, their factory and the loop (spec 096 § D0)
+- `src/azure/azure_command_runner.cpp` - How the `cli` source starts `az`: popen, on Windows cmd.exe in the system directory (spec 103 D12; DuckDB-free, its test in ci.yml's `windows-sspi-test`)
 - `src/azure/azure_catalog_token.cpp` - A catalog's own token (spec 096 § D0b)
 - `src/azure/azure_managed_identity.cpp` - Which managed identity endpoint the environment names, and the VM's and App Service's as a token source
 - `src/azure/azure_identity_hosts.cpp` - The hosts such a request may go to over plain HTTP (`mssql_azure_identity_hosts`)

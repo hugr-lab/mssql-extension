@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "azure/azure_command_runner.hpp"
 #include "azure/azure_secret_reader.hpp"
 
 #include <chrono>
@@ -89,18 +90,6 @@ struct Environment {
 	static Environment Process();
 };
 
-//! The command ran, and how it ended could not be learnt (the host process
-//! ignores SIGCHLD, or collects its children itself): not a failure of the command.
-static constexpr int EXIT_CODE_UNKNOWN = -1;
-
-//! Runs a command through the shell: its stdout in `output` (stderr too when the
-//! command redirects it there), and in `exit_code` the code it exited with (not
-//! a wait status), 128 + the signal that ended it, or EXIT_CODE_UNKNOWN. False
-//! when the shell could not be started; a command the shell does not find is
-//! started, and exits 127 on POSIX. The `cli` source's seam: production runs `popen`.
-using CommandRunner = std::function<bool(const std::string &command, std::string &output, int &exit_code)>;
-CommandRunner ProcessCommandRunner();
-
 //! Where a source says at INFO what it chose (§ D2, § D3); never a token or a
 //! header's value. May be empty.
 using TokenLog = std::function<void(const std::string &message)>;
@@ -123,7 +112,7 @@ enum class SourceMode { Choosing, Outright };
 //! `credential_chain` gives its steps in the order written.
 TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, SourceMode mode, const Environment &environment,
 								 const CommandRunner &run_command, const TokenLog &log = nullptr);
-//! The same with the process's environment and `popen`.
+//! The same with the process's environment and ProcessCommandRunner.
 TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, SourceMode mode, const TokenLog &log = nullptr);
 
 //! A step that had nothing to try, and why.

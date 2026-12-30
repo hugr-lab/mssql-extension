@@ -101,6 +101,7 @@ src/
 │   ├── azure_token.cpp           # AcquireToken (one acquisition, kept nowhere)
 │   ├── azure_catalog_token.cpp   # Spec 096 § D0b: CatalogToken, a catalog's own token
 │   ├── azure_token_source.cpp    # Spec 096 § D0: one TokenSource per way of getting a token
+│   ├── azure_command_runner.cpp  # How the cli source starts az (spec 103 D12)
 │   ├── azure_device_code.cpp     # Interactive device code flow (RFC 8628)
 │   └── azure_secret_reader.cpp   # Azure secret parsing from DuckDB SecretManager
 │
@@ -590,6 +591,7 @@ src/azure/
 ├── azure_token.cpp           # AcquireToken (one acquisition, kept nowhere: mssql_azure_auth_test)
 ├── azure_catalog_token.cpp   # Spec 096 § D0b: CatalogToken, a catalog's own token
 ├── azure_token_source.cpp    # Spec 096 § D0: TokenSource per way of getting a token; MakeTokenSources, RunTokenSources
+├── azure_command_runner.cpp  # How the cli source starts az: popen; Windows: cmd.exe in the system directory (spec 103 D12)
 ├── azure_device_code.cpp     # Interactive device code flow (RFC 8628)
 ├── azure_secret_reader.cpp   # Azure secret parsing from DuckDB SecretManager
 ├── azure_fedauth.cpp         # FEDAUTH data structures and endpoint detection

@@ -440,6 +440,20 @@ jobs:
           ./test_winsspi_context.exe
           if ($LASTEXITCODE -ne 0) { throw "test failed" }
 
+      # Spec 103 D12: an az.cmd in the working directory is not run. DuckDB-free like the test above.
+      - name: Build + run the az command runner test (spec 103 D12)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cl /std:c++17 /EHsc /nologo /MT /W3 `
+            /I src/include `
+            test/cpp/test_azure_command_runner.cpp `
+            src/azure/azure_command_runner.cpp `
+            /Fe:test_azure_command_runner.exe
+          if ($LASTEXITCODE -ne 0) { throw "compile failed" }
+          ./test_azure_command_runner.exe
+          if ($LASTEXITCODE -ne 0) { throw "test failed" }
+
   # ============================================================================
   # Build Job - Build against DuckDB stable on representative platforms
   # (Manual trigger only via workflow_dispatch)

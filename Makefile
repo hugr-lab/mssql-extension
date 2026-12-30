@@ -805,6 +805,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_batch_builder.cpp \
     test/cpp/test_insert_executor.cpp \
     test/cpp/test_jwt_parser.cpp \
+    test/cpp/test_azure_command_runner.cpp \
     test/cpp/test_token_sources.cpp \
     test/cpp/test_azure_http.cpp \
     test/cpp/test_managed_identity.cpp \
