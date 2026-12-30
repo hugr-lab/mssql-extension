@@ -3,10 +3,11 @@
 //
 // azure_managed_identity.hpp
 //
-// Spec 096 PR 2, 3 and 6: a token from a managed identity. § D2 decides from the
+// Spec 096 PR 2, 3, 6 and 7: a token from a managed identity. § D2 decides from the
 // environment which platform's endpoint would answer; the VM's metadata service,
-// App Service's (Functions and Container Apps too) and Azure Arc's agent are
-// served, the others are refused by name until their PRs.
+// App Service's (Functions and Container Apps too), Azure Arc's agent, an Azure
+// Machine Learning compute's and Cloud Shell's are served; Service Fabric is
+// refused by name until its PR.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -44,10 +45,11 @@ struct ManagedIdentityEndpoint {
 	//! endpoint is there and its variables cannot be used.
 	bool nothing_here = false;
 	//! The VM's metadata service: 169.254.169.254, or AZURE_POD_IDENTITY_AUTHORITY_HOST.
-	//! App Service and Arc: IDENTITY_ENDPOINT's, where `localhost` may stand.
+	//! The others: IDENTITY_ENDPOINT's, or MSI_ENDPOINT's for Azure ML and Cloud Shell, where `localhost` may stand.
 	std::string host;
 	int port = 80;
-	//! IDENTITY_ENDPOINT's path, and App Service's IDENTITY_HEADER, which no message shows.
+	//! That variable's path, and the secret sent with the request, which no message shows: App Service's
+	//! IDENTITY_HEADER, Azure ML's MSI_SECRET.
 	std::string path;
 	std::string header;
 	//! Rule 6c: no variable names this endpoint, so a chain passes over it where nothing answers.
