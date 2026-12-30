@@ -33,6 +33,8 @@ struct MSSQLPoolConfig {
 	bool utf8_support = true;
 	//! Spec 093 D4: mssql_vector_support, read at ATTACH.
 	bool vector_support = true;
+	//! Spec 103: mssql_windows_roots_only, read at ATTACH.
+	bool windows_roots_only = true;
 };
 
 //===----------------------------------------------------------------------===//

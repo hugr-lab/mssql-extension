@@ -64,6 +64,11 @@ to (`hostname mismatch`).
   Debian, Ubuntu, Azure Linux, the RHEL family, openSUSE and Alpine), or point
   `SSL_CERT_FILE` at a bundle; a private CA goes into the platform store or
   `SSL_CERT_FILE`
+- On Windows, `unable to get issuer certificate`, `unable to get local issuer
+  certificate` or a `self-signed certificate` error for a root you did install: look which store it is in. In
+  `Intermediate Certification Authorities` it is not a root; move it to `Trusted Root
+  Certification Authorities` and restart the process, or, to go on as before,
+  `SET GLOBAL mssql_windows_roots_only = false` before `ATTACH`
 - `certificate rejected`: Windows or macOS distrusts a certificate of the chain, or,
   on macOS, trusts it for another host name only. Look in the `Untrusted Certificates`
   store or in Keychain Access, change it there if it is wrong, and restart the process

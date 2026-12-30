@@ -47,7 +47,9 @@ struct TrustRule {
 };
 
 struct PlatformTrust {
-	std::vector<X509 *> anchors;			 // owned
+	std::vector<X509 *> anchors;  // owned, as the next
+	//! Windows: the self-signed ones of its CA store, which it does not take for roots.
+	std::vector<X509 *> intermediate_self_signed;
 	std::map<std::string, TrustRule> rules;	 // by TrustKey; those with something to say
 
 	PlatformTrust() = default;
@@ -68,8 +70,9 @@ std::string CanonicalHost(const std::string &host);
 const PlatformTrust &ReadPlatformTrust();
 
 //! Adds the anchors to a context's store, by reference, and has the rules asked of every chain it verifies. `trust`
-//! must outlive the context.
-void UsePlatformTrust(SSL_CTX *ssl_ctx, const PlatformTrust &trust);
+//! must outlive the context. Without `roots_only` (mssql_windows_roots_only) `intermediate_self_signed` are anchors
+//! too.
+void UsePlatformTrust(SSL_CTX *ssl_ctx, const PlatformTrust &trust, bool roots_only = true);
 
 }  // namespace tls
 }  // namespace tds

@@ -476,13 +476,13 @@ static const std::vector<X509 *> &BundleCertificates(const std::string &path) {
 	return other;
 }
 
-static void LoadPlatformTrustStore(SSL_CTX *ssl_ctx) {
+static void LoadPlatformTrustStore(SSL_CTX *ssl_ctx, bool windows_roots_only) {
 	X509_STORE *store = SSL_CTX_get_cert_store(ssl_ctx);
 	if (!store) {
 		return;
 	}
 	// Its anchors, and what it says against a certificate, asked of the chain wherever that certificate comes from.
-	tls::UsePlatformTrust(ssl_ctx, tls::ReadPlatformTrust());
+	tls::UsePlatformTrust(ssl_ctx, tls::ReadPlatformTrust(), windows_roots_only);
 	// OpenSSL's own paths on every platform: the OPENSSLDIR the library was
 	// built with (/etc/ssl on the vcpkg build), or SSL_CERT_FILE / SSL_CERT_DIR.
 	if (SSL_CTX_set_default_verify_paths(ssl_ctx) != 1) {
@@ -550,7 +550,7 @@ static void ApplyCertificatePolicy(TlsImplContext &ctx, const TlsOptions &option
 	ctx.expected_host = options.expected_host;
 	if (ctx.verify_certificate) {
 		SSL_CTX_set_verify(ctx.ssl_ctx, SSL_VERIFY_PEER, nullptr);
-		LoadPlatformTrustStore(ctx.ssl_ctx);
+		LoadPlatformTrustStore(ctx.ssl_ctx, options.windows_roots_only);
 	} else {
 		SSL_CTX_set_verify(ctx.ssl_ctx, SSL_VERIFY_NONE, nullptr);
 	}

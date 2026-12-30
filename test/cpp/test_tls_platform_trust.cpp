@@ -92,10 +92,10 @@ struct Peer {
 };
 
 //! What a client under this trust says of a server, in a handshake: "ok" or OpenSSL's reason.
-static std::string Verify(const PlatformTrust &trust, const Peer &peer) {
+static std::string Verify(const PlatformTrust &trust, const Peer &peer, bool roots_only = true) {
 	SSL_CTX *client_ctx = SSL_CTX_new(TLS_client_method());
 	SSL_CTX_set_verify(client_ctx, SSL_VERIFY_PEER, nullptr);
-	UsePlatformTrust(client_ctx, trust);
+	UsePlatformTrust(client_ctx, trust, roots_only);
 	for (const Identity *identity : peer.paths) {
 		X509 *plain = X509_dup(identity->cert);
 		X509_STORE_add_cert(SSL_CTX_get_cert_store(client_ctx), plain);
@@ -268,6 +268,15 @@ static void TestRules() {
 		rule.denied_hosts = {HOST};
 		CheckVerdict("denied for this host", Verify(trust, peer), REJECTED);
 	}
+	// A self-signed certificate of Windows' intermediate store (mssql_windows_roots_only).
+	{
+		PlatformTrust trust;
+		trust.intermediate_self_signed.push_back(X509_dup(ca.cert));
+		CheckVerdict("self-signed, not in ROOT", Verify(trust, peer), NOT_AN_ANCHOR);
+		CheckVerdict("the same, the setting off", Verify(trust, peer, false), "ok");
+		trust.rules[Key(ca)].denied = true;
+		CheckVerdict("the same, denied", Verify(trust, peer, false), REJECTED);
+	}
 	// The host's name is still checked.
 	{
 		PlatformTrust trust;
@@ -378,7 +387,7 @@ static void CheckRoot(const std::string &what, const std::vector<Property> &prop
 	}
 	CertFreeCertificateContext(cert);
 	PlatformTrust trust;
-	ReadTrustedStore(store, trust);
+	ReadRootStore(store, trust);
 	CheckVerdict(what, Verify(trust, {leaf, {}, {}}),
 				 expected == REJECTED && trust.anchors.empty() ? NOT_AN_ANCHOR : expected);
 	CheckVerdict(what + ", and in OpenSSL's paths", Verify(trust, {leaf, {}, {&ca}}), expected);
@@ -418,13 +427,24 @@ static void TestJudging() {
 		CertFreeCertificateContext(AddTo(root, ca));
 		CertFreeCertificateContext(AddTo(disallowed, *distrusted));
 		PlatformTrust trust;
-		ReadTrustedStore(root, trust);
+		ReadRootStore(root, trust);
 		CheckVerdict("before it is disallowed", Verify(trust, {leaf, {&middle}, {}}), "ok");
 		ReadDisallowedStore(disallowed, trust);
 		CheckVerdict("in Disallowed", Verify(trust, {leaf, {&middle}, {}}), REJECTED);
 		CertCloseStore(root, 0);
 		CertCloseStore(disallowed, 0);
 	}
+
+	// The CA store: a self-signed certificate is no root, one with an issuer completes a chain.
+	HCERTSTORE intermediates = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
+	CertFreeCertificateContext(AddTo(intermediates, ca));
+	CertFreeCertificateContext(AddTo(intermediates, middle));
+	PlatformTrust trust;
+	ReadIntermediateStore(intermediates, trust);
+	CheckVerdict("a root in the CA store alone", Verify(trust, {leaf, {}, {}}), "unable to get issuer certificate");
+	CheckVerdict("the same, the setting off", Verify(trust, {leaf, {}, {}}, false), "ok");
+	CheckVerdict("an intermediate the server leaves out", Verify(trust, {leaf, {}, {&ca}}), "ok");
+	CertCloseStore(intermediates, 0);
 }
 
 //! The user's real stores, by their names. ReadPlatformTrust reads once, so this runs before anything reads it.

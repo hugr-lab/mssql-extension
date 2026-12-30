@@ -254,6 +254,8 @@ reported, not hidden.
     authentication; one disabled (`CERT_DISALLOWED_FILETIME_PROP_ID`, `CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID`), unless
     for other usages alone, as Microsoft disables some roots for code signing; and what a root issued after
     `CERT_NOT_BEFORE_FILETIME_PROP_ID`. A property that cannot be read counts against the certificate.
+    A self-signed certificate that is only in `CA` is no root, as for Windows; `mssql_windows_roots_only = false`
+    brings it back (owner, 2026-12-30).
   - **macOS** reads `SecTrustSettingsCopyTrustSettings` for the User and Admin domains. A denial for SSL in either
     refuses, also for a root of the System domain. A self-signed certificate trusted for one
     host name is an anchor for that host.

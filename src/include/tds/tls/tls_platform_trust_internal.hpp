@@ -32,8 +32,9 @@ namespace tls {
 //! Every certificate of a store of distrust (Disallowed) is denied.
 void ReadDisallowedStore(HCERTSTORE store, PlatformTrust &trust);
 
-//! The certificates of a store of trust (ROOT, CA), with what their properties say against them.
-void ReadTrustedStore(HCERTSTORE store, PlatformTrust &trust);
+//! The certificates of Windows' ROOT or CA store, with what their properties say against them.
+void ReadRootStore(HCERTSTORE store, PlatformTrust &trust);
+void ReadIntermediateStore(HCERTSTORE store, PlatformTrust &trust);
 #endif
 
 #ifdef __APPLE__

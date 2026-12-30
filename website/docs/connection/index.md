@@ -405,6 +405,10 @@ hashed links there, verify too. `SSL_CERT_FILE` / `SSL_CERT_DIR` override the
 paths on every platform (no bundle is looked for then). A private CA goes into the platform store or into
 `SSL_CERT_FILE`; there is no per-connection CA-file option.
 
+On Windows a self-signed certificate that is only in the `CA` store (intermediate certificates) is not a root,
+as for Windows itself. Move it to `ROOT`, or bring back the earlier behaviour with
+`SET GLOBAL mssql_windows_roots_only = false` before `ATTACH`.
+
 What the platform distrusts is refused with `certificate rejected`, wherever the certificate comes from (the
 server and `SSL_CERT_FILE` included): on Windows the `Disallowed` store and certificates disabled for server
 authentication or for what they issue after a date, on macOS "Never Trust" for SSL. A self-signed

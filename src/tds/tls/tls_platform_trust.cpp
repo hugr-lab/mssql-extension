@@ -25,6 +25,9 @@ PlatformTrust::~PlatformTrust() {
 	for (X509 *cert : anchors) {
 		X509_free(cert);
 	}
+	for (X509 *cert : intermediate_self_signed) {
+		X509_free(cert);
+	}
 }
 
 std::string TrustKey(const X509 *cert) {
@@ -138,13 +141,18 @@ static int VerifyChain(X509_STORE_CTX *ctx, void *arg) {
 	return 0;
 }
 
-void UsePlatformTrust(SSL_CTX *ssl_ctx, const PlatformTrust &trust) {
+void UsePlatformTrust(SSL_CTX *ssl_ctx, const PlatformTrust &trust, bool roots_only) {
 	X509_STORE *store = SSL_CTX_get_cert_store(ssl_ctx);
 	if (!store) {
 		return;
 	}
 	for (X509 *cert : trust.anchors) {
 		X509_STORE_add_cert(store, cert);  // a reference, not a copy; a duplicate is no error that matters
+	}
+	if (!roots_only) {
+		for (X509 *cert : trust.intermediate_self_signed) {
+			X509_STORE_add_cert(store, cert);
+		}
 	}
 	ERR_clear_error();
 	if (!trust.rules.empty()) {
@@ -287,7 +295,7 @@ void ReadDisallowedStore(HCERTSTORE store, PlatformTrust &trust) {
 	}
 }
 
-void ReadTrustedStore(HCERTSTORE store, PlatformTrust &trust) {
+static void ReadTrustedStore(HCERTSTORE store, bool intermediate, PlatformTrust &trust) {
 	PCCERT_CONTEXT cert = nullptr;
 	while ((cert = CertEnumCertificatesInStore(store, cert)) != nullptr) {
 		X509 *x509 = ParseDer(cert->pbCertEncoded, static_cast<long>(cert->cbCertEncoded));
@@ -307,16 +315,27 @@ void ReadTrustedStore(HCERTSTORE store, PlatformTrust &trust) {
 		if (rule.denied) {
 			// No anchor: it could hide a trusted one of its name and key.
 			X509_free(x509);
+		} else if (intermediate && X509_self_signed(x509, 0) == 1) {
+			trust.intermediate_self_signed.push_back(x509);
 		} else {
+			// One that is not self-signed ends no chain: OpenSSL goes on to its root.
 			trust.anchors.push_back(x509);
 		}
 	}
 }
 
+void ReadRootStore(HCERTSTORE store, PlatformTrust &trust) {
+	ReadTrustedStore(store, false, trust);
+}
+
+void ReadIntermediateStore(HCERTSTORE store, PlatformTrust &trust) {
+	ReadTrustedStore(store, true, trust);
+}
+
 static void ReadPlatform(PlatformTrust &trust) {
 	using Reader = void (*)(HCERTSTORE, PlatformTrust &);
 	const std::pair<const wchar_t *, Reader> stores[] = {
-		{L"Disallowed", ReadDisallowedStore}, {L"ROOT", ReadTrustedStore}, {L"CA", ReadTrustedStore}};
+		{L"Disallowed", ReadDisallowedStore}, {L"ROOT", ReadRootStore}, {L"CA", ReadIntermediateStore}};
 	for (const auto &entry : stores) {
 		HCERTSTORE store = CertOpenSystemStoreW(0, entry.first);
 		if (store) {
