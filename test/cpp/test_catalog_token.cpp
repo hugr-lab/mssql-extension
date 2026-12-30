@@ -250,6 +250,45 @@ static void test_inside_margin_refreshes() {
 	std::cout << "  get: inside the margin, refreshed" << std::endl;
 }
 
+//! Spec 096 PR 2 (§ D4): an endpoint with a cache of its own hands out the same
+//! token until it expires. Inside the margin it is asked once in 30 s, not at
+//! every login; in the last minute at every one.
+static void test_same_token_inside_margin_asked_once_in_30_s() {
+	for (bool at_attach : {false, true}) {
+		World w;
+		auto token = Make(w);
+		const std::string cached = Jwt(w.In(200), "o1", "t1");	// arrives inside the margin
+		w.Answer(cached);
+		ASSERT_TRUE((at_attach ? token->Acquire(RenewRequest()) : token->Get(BUDGET)).success);
+		ASSERT_EQ(w.calls.load(), 1);
+		for (int i = 0; i < 5; i++) {
+			auto held = token->Get(BUDGET);
+			ASSERT_TRUE(held.success);
+			ASSERT_EQ(held.access_token, cached);
+		}
+		ASSERT_EQ(w.calls.load(), 1);
+		w.now += seconds(29);
+		ASSERT_TRUE(token->Get(BUDGET).success);
+		ASSERT_EQ(w.calls.load(), 1);
+		w.now += seconds(2);  // 169 s left; the same token comes back
+		ASSERT_TRUE(token->Get(BUDGET).success);
+		ASSERT_TRUE(token->Get(BUDGET).success);
+		ASSERT_EQ(w.calls.load(), 2);
+		w.now += seconds(90);  // 79 s left: asked, and paused again
+		ASSERT_TRUE(token->Get(BUDGET).success);
+		ASSERT_EQ(w.calls.load(), 3);
+		w.now += seconds(20);  // 59 s left, inside the pause: it does not hold the login back
+		const std::string fresh = Jwt(w.In(86700), "o1", "t1", 2);
+		w.Answer(fresh);
+		auto last = token->Get(BUDGET);
+		ASSERT_TRUE(last.success);
+		ASSERT_EQ(last.access_token, fresh);
+		ASSERT_EQ(w.calls.load(), 4);
+		ASSERT_TRUE(w.warnings.empty());
+	}
+	std::cout << "  get: a token that arrives inside the margin is asked for again once in 30 s" << std::endl;
+}
+
 static void test_absorbed_failure_and_pause() {
 	World w;
 	auto token = Make(w);
@@ -1050,6 +1089,7 @@ int main() {
 	std::cout << "Spec 096 PR 1b / 1c: CatalogToken" << std::endl;
 	test_outside_margin_returns_held();
 	test_inside_margin_refreshes();
+	test_same_token_inside_margin_asked_once_in_30_s();
 	test_absorbed_failure_and_pause();
 	test_none_held_failure_is_the_login_s();
 	test_first_logins_share_one_acquisition();

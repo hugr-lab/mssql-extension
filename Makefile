@@ -798,6 +798,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_jwt_parser.cpp \
     test/cpp/test_token_sources.cpp \
     test/cpp/test_azure_http.cpp \
+    test/cpp/test_managed_identity.cpp \
     test/cpp/test_catalog_token.cpp \
     test/cpp/test_fedauth_encoding.cpp \
     test/cpp/test_bcp_row_encoder.cpp \

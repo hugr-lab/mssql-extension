@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "azure/azure_secret_reader.hpp"
+#include "azure/azure_managed_identity.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/database.hpp"
@@ -93,6 +94,19 @@ AzureSecretInfo ReadAzureSecret(DatabaseInstance &db, const std::string &secret_
 	} else if (info.provider == "access_token") {
 		if (info.access_token.empty()) {
 			throw InvalidInputException("access_token provider requires ACCESS_TOKEN parameter");
+		}
+	} else if (info.provider == "managed_identity") {
+		// duckdb-azure takes any of them at CREATE SECRET, two at once and empty ones too (spec 096, M1).
+		std::vector<std::pair<std::string, std::string>> given;
+		for (const char *key : {"client_id", "object_id", "resource_id"}) {
+			const auto id = kv_secret.TryGetValue(key);
+			if (!id.IsNull()) {
+				given.emplace_back(key, id.ToString());
+			}
+		}
+		std::string error;
+		if (!ChooseIdentityId(given, info.identity_key, info.identity_value, error)) {
+			throw InvalidInputException("Azure secret '%s' (managed_identity): %s", secret_name, error);
 		}
 	}
 

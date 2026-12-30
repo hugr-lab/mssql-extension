@@ -49,8 +49,9 @@ public:
 	static constexpr int REFRESH_MARGIN_SECONDS = 300;	// 5 minutes
 	//! A token with this little left is not handed to a login beside a failure.
 	static constexpr int LAST_MINUTE_SECONDS = 60;
-	//! After a refresh failure absorbed beside a working token, the source is
-	//! not asked again for this long (Q18: fixed, no backoff).
+	//! After a refresh failure absorbed beside a working token, or an acquisition
+	//! that left a token already inside the margin, the source is not asked again
+	//! for this long (Q18: fixed, no backoff).
 	static constexpr int PAUSE_SECONDS = 30;
 	//! A login waits for a refill this much longer than the budget they share: the
 	//! refill's own starts later, once the secret is read. Without it the logins
@@ -152,6 +153,10 @@ private:
 	//! is over. Checked again if the catalog was bound meanwhile; its token is
 	//! kept only if it expires later than the held one.
 	void StoreRefilledLocked(Attempt &attempt, const Binding &checked);
+	//! § D4, with the mutex held, after an acquisition: an endpoint with a cache of its
+	//! own (a managed identity's) gives the same token until it expires, so one that
+	//! arrives inside the margin is not asked for again at every login.
+	void PauseIfInsideMarginLocked();
 	//! § D0c: the refusal a pool login of an interactive catalog meets names the way back.
 	void NameRenewal(Attempt &attempt) const;
 	//! A login whose wait for the running refill is over: one acquisition of its own.
@@ -173,8 +178,8 @@ private:
 	std::string token_;
 	std::chrono::system_clock::time_point expires_at_;
 	Binding binding_;
-	//! The refill lane's: until when the source is not asked after an absorbed
-	//! failure. A renewal does not move it.
+	//! The refill lane's: until when the source is not asked beside a token with more
+	//! than a minute left (PAUSE_SECONDS). A renewal does not move it.
 	std::chrono::system_clock::time_point paused_until_;
 	std::shared_ptr<Refill> refill_;  //! the one running, or none
 	//! The renewal lane (§ D0c): at most one renewal runs.

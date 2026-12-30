@@ -643,6 +643,7 @@ relies on each.
 | 5a | `MSI_ENDPOINT` and `MSI_SECRET`, without rule 2's pair | an Azure ML compute (and the legacy App Service form, which sets the same two; accepted, Q14) | GET `$MSI_ENDPOINT?resource=…&api-version=2017-09-01`, header `secret: $MSI_SECRET` (M12) |
 | 5b | `MSI_ENDPOINT` alone | Cloud Shell | POST `$MSI_ENDPOINT`, form body `resource=…`, header `Metadata: true` (M11) |
 | 6 | none of the above, `AZURE_FEDERATED_TOKEN_FILE` set and `AZURE_POD_IDENTITY_AUTHORITY_HOST` not set | an AKS pod with workload identity | refused by name: "this pod has a workload identity; use `workload_identity`" (the step, or the provider M1 finds) |
+| 6b | none of the above, `Fabric_ApplicationName` set and `AZURE_POD_IDENTITY_AUTHORITY_HOST` not set | a Service Fabric application with no identity of its own (M10) | refused by name: the identity that would answer is the node's |
 | 7 | no rule above matched (so also a token file beside the pod-identity override) | VM / VMSS | GET `http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=…`, header `Metadata: true` [doc] |
 
 - **An empty variable counts as not set,** as today's `env` code reads it (`azure_token.cpp:245`).

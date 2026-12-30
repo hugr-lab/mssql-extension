@@ -432,6 +432,8 @@ set(EXTENSION_SOURCES
     src/copy/copy_function.cpp
     # Azure AD authentication layer
     src/azure/azure_http.cpp
+    src/azure/azure_json.cpp
+    src/azure/azure_managed_identity.cpp
     src/azure/azure_secret_reader.cpp
     src/azure/azure_token.cpp
     src/azure/azure_token_source.cpp

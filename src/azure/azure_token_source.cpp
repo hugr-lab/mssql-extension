@@ -11,11 +11,12 @@
 #include "azure/azure_token_source.hpp"
 #include "azure/azure_device_code.hpp"
 #include "azure/azure_http.hpp"
+#include "azure/azure_json.hpp"
+#include "azure/azure_managed_identity.hpp"
 #include "azure/azure_token.hpp"
 #include "azure/jwt_parser.hpp"
 
 #include <array>
-#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -128,53 +129,6 @@ CommandRunner ProcessCommandRunner() {
 	};
 }
 
-//===----------------------------------------------------------------------===//
-// JSON helpers for the token endpoint's answer (Azure AD's known fields)
-//===----------------------------------------------------------------------===//
-
-static std::string ParseJsonString(const std::string &json, const std::string &key) {
-	std::string search_key = "\"" + key + "\"";
-	auto key_pos = json.find(search_key);
-	if (key_pos == std::string::npos) {
-		return "";
-	}
-	auto colon_pos = json.find(':', key_pos + search_key.length());
-	if (colon_pos == std::string::npos) {
-		return "";
-	}
-	auto value_start = json.find('"', colon_pos);
-	if (value_start == std::string::npos) {
-		return "";
-	}
-	auto value_end = json.find('"', value_start + 1);
-	if (value_end == std::string::npos) {
-		return "";
-	}
-	return json.substr(value_start + 1, value_end - value_start - 1);
-}
-
-static int ParseJsonInt(const std::string &json, const std::string &key) {
-	std::string search_key = "\"" + key + "\"";
-	auto key_pos = json.find(search_key);
-	if (key_pos == std::string::npos) {
-		return 0;
-	}
-	auto colon_pos = json.find(':', key_pos + search_key.length());
-	if (colon_pos == std::string::npos) {
-		return 0;
-	}
-	auto value_start = colon_pos + 1;
-	while (value_start < json.length() && (json[value_start] == ' ' || json[value_start] == '\t')) {
-		value_start++;
-	}
-	int value = 0;
-	while (value_start < json.length() && isdigit(static_cast<unsigned char>(json[value_start]))) {
-		value = value * 10 + (json[value_start] - '0');
-		value_start++;
-	}
-	return value;
-}
-
 static TokenOutcome FromTokenResult(const TokenResult &result) {
 	if (result.success) {
 		return TokenOutcome::Token(result.access_token, result.expires_at);
@@ -202,20 +156,20 @@ static TokenOutcome RequestClientCredentials(const std::string &tenant_id, const
 		return TokenOutcome::Failed("HTTP request failed: " + response.error);
 	}
 	if (response.status != 200) {
-		std::string error_desc = ParseJsonString(response.body, "error_description");
+		std::string error_desc = JsonStringField(response.body, "error_description");
 		if (!error_desc.empty()) {
 			return TokenOutcome::Failed("Azure AD error: " + error_desc);
 		}
 		return TokenOutcome::Failed("HTTP error " + std::to_string(response.status));
 	}
 
-	std::string access_token = ParseJsonString(response.body, "access_token");
+	std::string access_token = JsonStringField(response.body, "access_token");
 	if (access_token.empty()) {
 		return TokenOutcome::Failed("No access token in response");
 	}
-	int expires_in = ParseJsonInt(response.body, "expires_in");
+	int64_t expires_in = JsonIntField(response.body, "expires_in");
 	if (expires_in == 0) {
-		expires_in = static_cast<int>(DEFAULT_TOKEN_LIFETIME_SECONDS);
+		expires_in = DEFAULT_TOKEN_LIFETIME_SECONDS;
 	}
 	return TokenOutcome::Token(access_token, std::chrono::system_clock::now() + std::chrono::seconds(expires_in));
 }
@@ -500,7 +454,7 @@ static bool ChainHas(const std::vector<std::string> &items, const char *step) {
 }
 
 TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, const Environment &environment,
-								 const CommandRunner &run_command) {
+								 const CommandRunner &run_command, const TokenLog &log) {
 	TokenSourceList sources;
 	if (secret.provider == "access_token") {
 		sources.emplace_back(new AccessTokenSource(secret.secret_name, secret.access_token));
@@ -520,17 +474,15 @@ TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, const Environmen
 																		   ". Supported: env, cli, interactive"));
 		}
 	} else if (secret.provider == "managed_identity") {
-		sources.emplace_back(new RefusalSource("managed_identity",
-											   "Managed identity not yet implemented. Use service_principal or "
-											   "credential_chain with cli/interactive."));
+		sources.emplace_back(MakeManagedIdentitySource(secret, environment, log));
 	} else {
 		sources.emplace_back(new RefusalSource("unknown", "Unknown provider: " + secret.provider));
 	}
 	return sources;
 }
 
-TokenSourceList MakeTokenSources(const AzureSecretInfo &secret) {
-	return MakeTokenSources(secret, Environment::Process(), ProcessCommandRunner());
+TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, const TokenLog &log) {
+	return MakeTokenSources(secret, Environment::Process(), ProcessCommandRunner(), log);
 }
 
 TokenRun RunTokenSources(const TokenSourceList &sources, const AcquireRequest &request) {

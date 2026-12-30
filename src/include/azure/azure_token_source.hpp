@@ -103,6 +103,10 @@ static constexpr int EXIT_CODE_UNKNOWN = -1;
 using CommandRunner = std::function<bool(const std::string &command, std::string &output, int &exit_code)>;
 CommandRunner ProcessCommandRunner();
 
+//! Where a source says at INFO what it chose (§ D2, § D3); never a token or a
+//! header's value. May be empty.
+using TokenLog = std::function<void(const std::string &message)>;
+
 //! How the interactive step's refusal from a pooled connection ends; a catalog
 //! replaces it with the way back, mssql_azure_renew_token (spec 096 § D0c).
 constexpr const char *INTERACTIVE_POOL_REFUSAL_TAIL = "; DETACH and ATTACH to authenticate again";
@@ -114,9 +118,9 @@ std::vector<std::string> ParseChain(const std::string &chain);
 //! `credential_chain` gives the one step today's fixed priority picks
 //! (env, then cli, then interactive) until the chain runs as written (PR 5).
 TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, const Environment &environment,
-								 const CommandRunner &run_command);
+								 const CommandRunner &run_command, const TokenLog &log = nullptr);
 //! The same with the process's environment and `popen`.
-TokenSourceList MakeTokenSources(const AzureSecretInfo &secret);
+TokenSourceList MakeTokenSources(const AzureSecretInfo &secret, const TokenLog &log = nullptr);
 
 struct TokenRun {
 	TokenOutcome outcome;

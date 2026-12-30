@@ -1,0 +1,42 @@
+# name: test/sql/azure/azure_managed_identity.test
+# description: PROVIDER managed_identity: the ids a secret may name (spec 096 § D3); nothing is asked of the network
+# group: [azure]
+#
+# The azure extension takes two ids at once, and an empty one, at CREATE SECRET;
+# they are refused when the secret is read. The requests themselves are
+# test/cpp/test_managed_identity.cpp's, against a server on loopback.
+
+require mssql
+
+require azure
+
+# DuckDB 2.0.1 does not load azure by itself for this provider (it is not in EXTENSION_SECRET_PROVIDERS)
+statement ok
+LOAD azure;
+
+statement ok
+CREATE SECRET mi_two (TYPE azure, PROVIDER managed_identity, CLIENT_ID 'c', RESOURCE_ID 'r');
+
+query I
+SELECT mssql_azure_auth_test('mi_two') LIKE '%(managed_identity): both client_id and resource_id are set; a managed identity is named by one of them%';
+----
+true
+
+statement error
+ATTACH 'Server=placeholder.invalid;Database=d' AS mi (TYPE mssql, AZURE_SECRET 'mi_two');
+----
+both client_id and resource_id are set
+
+# lazy_validation puts the token off, not the reading of the secret
+statement error
+ATTACH 'Server=placeholder.invalid;Database=d' AS mi (TYPE mssql, AZURE_SECRET 'mi_two', LAZY_VALIDATION true);
+----
+both client_id and resource_id are set
+
+statement ok
+CREATE SECRET mi_empty (TYPE azure, PROVIDER managed_identity, CLIENT_ID '');
+
+statement error
+ATTACH 'Server=placeholder.invalid;Database=d' AS mi (TYPE mssql, AZURE_SECRET 'mi_empty');
+----
+client_id is empty; leave it out to name no identity

@@ -16,6 +16,8 @@ Connect to Azure SQL Database and Microsoft Fabric using Azure Active Directory 
   - [Environment Variables](#3-environment-variables-for-cicd)
   - [Interactive (Device Code)](#4-interactive-device-code-flow)
   - [Manual Access Token](#5-manual-access-token)
+  - [Reusable Access Token](#6-reusable-access-token-via-azure-secret)
+  - [Managed Identity](#7-managed-identity-azure-virtual-machine)
 - [Connection Examples](#connection-examples)
 - [Using MSSQL Secrets](#using-mssql-secrets)
 - [Troubleshooting](#troubleshooting)
@@ -242,6 +244,65 @@ ATTACH '' AS mydb (TYPE mssql, SECRET azure_sql_conn);
 - You need to connect to multiple servers/databases with the same token
 - You want to manage the token separately from connection details
 
+### 7. Managed Identity (Azure Virtual Machine)
+
+On a virtual machine in Azure the machine's own identity signs in: no password, no client secret, no `az login`.
+The token comes from the machine's metadata service.
+
+```sql
+INSTALL azure;
+LOAD azure;   -- needed: DuckDB does not load it by itself for this provider
+
+CREATE SECRET azure_vm (
+    TYPE azure,
+    PROVIDER managed_identity
+);
+
+ATTACH 'Server=myserver.database.windows.net;Database=mydb' AS db (
+    TYPE mssql,
+    AZURE_SECRET 'azure_vm'
+);
+```
+
+**Which identity.** With no id the service decides: the system-assigned identity where there is one, else the only
+user-assigned one; with several it refuses and asks for an id. Name a user-assigned identity by **one** of these:
+
+```sql
+CREATE SECRET azure_vm_user (
+    TYPE azure,
+    PROVIDER managed_identity,
+    CLIENT_ID 'the-identity-client-id'   -- or OBJECT_ID, or RESOURCE_ID
+);
+```
+
+Two at once, or an empty one, is refused when the catalog is attached. The `AZURE_CLIENT_ID` environment variable is
+not read for a managed identity, and `azure_tenant_id` has no effect: an identity belongs to one tenant.
+
+**Azure setup:** assign an identity to the machine, then give it a user in the database, by the identity's name (a
+system-assigned identity has the machine's name):
+
+```sql
+CREATE USER [my-vm-name] FROM EXTERNAL PROVIDER;
+ALTER ROLE db_datareader ADD MEMBER [my-vm-name];
+```
+
+**Where it works.** Virtual machines, so far. An app with an identity on App Service, Functions, Container Apps, Azure
+Arc, Azure Machine Learning, Cloud Shell or Service Fabric is told at once that the platform is not supported yet. So
+is a pod with a workload identity: the identity that would answer there is the node's. An app with **no** identity
+assigned mostly cannot be told from a virtual machine: the metadata service is asked, and where none answers the
+ATTACH fails once its time is up. A Service Fabric application with no identity is refused at once, as the pod is. To
+sign in as the node on purpose, set `AZURE_POD_IDENTITY_AUTHORITY_HOST=http://169.254.169.254`. A `managed_identity`
+step of a `credential_chain` is not supported yet: use the provider.
+
+**At boot.** The service may not answer for a moment after the machine starts, and it pauses while it is updated. A
+request is repeated for as long as the token may take: `mssql_connection_timeout` (30 s by default; at ATTACH
+`mssql_attach_validation_timeout`, when set). An update can last 70 seconds: raise the timeout for a job that must
+attach through one, or attach with `lazy_validation true`.
+
+**After an identity is replaced** the service can go on handing out the old one's token for a while (seen after four
+minutes; how long at most is not known). A catalog attached then keeps to that identity and refuses the next token by
+name: DETACH and ATTACH.
+
 ---
 
 ## Connection Examples
@@ -329,6 +390,10 @@ ATTACH '' AS mydb (TYPE mssql, SECRET mssql_token);
 | `Azure CLI credentials expired` | `az` is not logged in | Run `az login` |
 | `Azure CLI not found` | `az` is not installed, or not on the `PATH` of the process DuckDB runs in | Install it, or fix the `PATH` |
 | `Azure CLI error: ... AADSTS...` | `az` is logged in and Azure AD refused the token (for example multi-factor authentication or consent) | Follow the reason; often `az login` with the `--scope` it names |
+| `Secret provider "managed_identity" not found for type "azure"` | The azure extension is not loaded, and DuckDB does not load it by itself for this provider | `LOAD azure;` first (`INSTALL azure;` once) |
+| `Managed identity (...): no answer: ...` | The process does not run on an Azure virtual machine, or a firewall blocks `169.254.169.254` | Use another provider there |
+| `Managed identity (...): this machine has no managed identity` | None is assigned to the machine | Assign one in the Azure Portal, under the machine's Identity |
+| `Managed identity (...): HTTP 400: Multiple user assigned identities exist...` | Several identities, none named | Name one: `CLIENT_ID`, `OBJECT_ID` or `RESOURCE_ID` |
 | `Connection reset by peer` | Token too large (older versions) | Update to v0.1.11+ |
 | `Invalid access token format` | Malformed JWT | Verify token format |
 | `Access token audience` | Wrong token audience | Token must be for `https://database.windows.net/` |
@@ -401,7 +466,7 @@ extension handles both (issue #302):
   **when it creates the connection**, not when the catalog was attached: the
   catalog's own token is used while it is good, and past the refresh margin the
   secret is read again and a new token minted, one acquisition at a time for the
-  catalog. `service_principal`, `cli` and `env` refresh silently. A refresh that
+  catalog. `service_principal`, `managed_identity`, `cli` and `env` refresh silently. A refresh that
   fails while the held token has more than a minute left does not fail the
   connection: the held token is used, the failure is logged as a WARNING, and the
   secret is asked again after 30 seconds. Every token of a catalog must come from
@@ -412,7 +477,7 @@ extension handles both (issue #302):
   `mssql_azure_auth_test` keeps nothing for a later ATTACH.
 
   Under `lazy_validation true` a secret that cannot prompt (`service_principal`,
-  `access_token`, `credential_chain` without `interactive`) acquires no token at
+  `managed_identity`, `access_token`, `credential_chain` without `interactive`) acquires no token at
   ATTACH: the catalog's first login does. With the catalog enabled that is
   usually the ATTACH's own collation query, which waits for the token request (up
   to `mssql_connection_timeout`) and whose failure is silent, so a wrong client

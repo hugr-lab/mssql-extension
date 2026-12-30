@@ -76,7 +76,7 @@ static int SplitPort(std::string &host) {
 // - a quiet shutdown: httplib's SSL_shutdown waits for the peer's close_notify, a whole read timeout again after a
 //   server that never answered. The client serves one request, so nothing is lost by not waiting.
 // What the deadline does not bound is listed at HttpPost's declaration.
-static void SetDeadline(httplib::SSLClient &client, std::chrono::microseconds left) {
+static void SetTimeouts(httplib::ClientImpl &client, std::chrono::microseconds left) {
 	const time_t sec = static_cast<time_t>(left.count() / 1000000);
 	const time_t usec = static_cast<time_t>(left.count() % 1000000);
 	client.set_connection_timeout(sec, usec);
@@ -85,6 +85,10 @@ static void SetDeadline(httplib::SSLClient &client, std::chrono::microseconds le
 	// 0 is "no maximum" to httplib
 	client.set_max_timeout(static_cast<time_t>(std::max<int64_t>(1, left.count() / 1000)));
 	client.set_payload_max_length(MAX_ANSWER_BYTES);
+}
+
+static void SetDeadline(httplib::SSLClient &client, std::chrono::microseconds left) {
+	SetTimeouts(client, left);
 	if (auto *ctx = static_cast<SSL_CTX *>(client.tls_context())) {
 		SSL_CTX_set_quiet_shutdown(ctx, 1);
 	}
@@ -154,6 +158,78 @@ HttpResponse HttpPost(const std::string &host, const std::string &path, const st
 	HttpResponse response;
 	response.status = res->status;
 	response.body = res->body;
+	return response;
+}
+
+bool PlainHttpAllowed(const std::string &host) {
+	if (host == "::1" || host == "169.254.169.254") {
+		return true;
+	}
+	// 127.a.b.c, four plain decimal numbers: the short and octal forms a resolver may take are not
+	if (host.compare(0, 4, "127.") != 0) {
+		return false;
+	}
+	int parts = 1;
+	size_t start = 4;
+	while (true) {
+		const size_t dot = host.find('.', start);
+		const std::string part = host.substr(start, dot == std::string::npos ? dot : dot - start);
+		if (part.empty() || part.size() > 3 || part.find_first_not_of("0123456789") != std::string::npos ||
+			(part.size() > 1 && part[0] == '0') || std::atoi(part.c_str()) > 255) {
+			return false;
+		}
+		parts++;
+		if (dot == std::string::npos) {
+			return parts == 4;
+		}
+		start = dot + 1;
+	}
+}
+
+HttpResponse HttpGet(const std::string &host, int port, const std::string &path,
+					 const std::map<std::string, std::string> &headers,
+					 std::chrono::steady_clock::time_point deadline) {
+	if (!PlainHttpAllowed(host)) {
+		HttpResponse response;
+		response.status = 0;
+		response.error = "plain HTTP to '" + host + "' is refused: it is neither loopback nor 169.254.169.254";
+		return response;
+	}
+	std::chrono::microseconds left;
+	if (!Remaining(deadline, left)) {
+		return DeadlinePassed();
+	}
+	httplib::ClientImpl client(host, port);
+	SetTimeouts(client, left);
+	client.set_follow_location(false);	// the headers and the token stay with the host that was checked
+
+	httplib::Headers http_headers;
+	for (const auto &kv : headers) {
+		http_headers.emplace(kv.first, kv.second);
+	}
+	// Counted here: httplib reports an answer past its own cap as a failed read, like a lost connection.
+	client.set_payload_max_length(2 * MAX_ANSWER_BYTES);
+	HttpResponse response;
+	response.status = 0;
+	auto res = client.Get(path, http_headers, [&response](const char *data, size_t length) {
+		if (length > MAX_ANSWER_BYTES - response.body.size()) {
+			response.too_large = true;
+			return false;
+		}
+		response.body.append(data, length);
+		return true;
+	});
+	if (response.too_large) {
+		response.body.clear();
+		response.error = "the answer is larger than 1 MiB";
+		return response;
+	}
+	if (!res) {
+		return NoAnswer(res.error(), deadline);
+	}
+
+	response.status = res->status;
+	response.retry_after = res->get_header_value("Retry-After");
 	return response;
 }
 
