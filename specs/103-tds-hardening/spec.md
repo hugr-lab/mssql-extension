@@ -65,7 +65,10 @@ CLAUDE.md), in interleaved runs of one session. The cases are:
   a scan of `nvarchar(200)`, and a BCP INSERT of 100,000 rows;
 - **the paths PR 1 changes**: a composite-rowid scan (two `int` keys, 3 million rows) and an `INSERT … RETURNING` of
   the D2 families. A fixed-width scan never reaches `ConvertValue`;
-- for PR 2, a wide scan at the default packet size and at the largest.
+- for PR 2, a wide scan at the default packet size and at the largest;
+- for PR 3, besides valid text and one bad byte in a large statement, **dense errors**: Latin-1 bytes in a VARCHAR
+  value (`a` / `0xE9` alternating, and all `0xE9`), which must stay within a small factor of main (#988's review
+  measured 10-18× with a simdutf call per ill-formed sequence).
 
 **Acceptance:** no regression above noise in ns/row on the staged cases. On the per-value path, the cost of D3 is
 reported, not hidden.

@@ -184,7 +184,7 @@ test-identity-insert` still builds with no linking; `fuzz_utf16` replays clean.
 - [ ] T042 [US3] Try to build a Parquet fixture whose column name is not valid UTF-8 (`test/data/invalid_utf8_name.parquet`):
   - if DuckDB reads it, add `test/sql/ctas/ctas_invalid_utf8_name.test`, asserting that the CTAS fails naming the identifier and that nothing reaches the server;
   - if no tool writes it or DuckDB refuses it, record that in `specs/103-tds-hardening/measured/pr3.md` and rely on T037 and T038.
-- [ ] T043 [US3] Record the after numbers in `specs/103-tds-hardening/measured/pr3.md`: `bench_codec_e2e.sh` with 10M rows, and one large statement with a single ill-formed byte against the same statement valid
+- [ ] T043 [US3] Record the after numbers in `specs/103-tds-hardening/measured/pr3.md`: `bench_codec_e2e.sh` with 10M rows, one large statement with a single ill-formed byte against the same statement valid, and dense errors (Latin-1 bytes in VARCHAR values) against main
 - [ ] T044 [P] [US3] Update `CHANGELOG.md`
 
 **Checkpoint**: US3 is mergeable; F3 is closed.

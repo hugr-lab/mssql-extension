@@ -59,8 +59,9 @@ fuzz/run.sh utf16 600                       # inside fuzz/Dockerfile: length == 
 ```
 
 Performance: `test/bench/bench_codec_e2e.sh` with `MSSQL_BENCH_ROW_COUNT=10000000`, plus one large statement with a
-single ill-formed byte. Expected: valid text unchanged; the one-bad-byte statement stays within noise of the valid
-one.
+single ill-formed byte, and dense errors (Latin-1 bytes in a VARCHAR: `a` / `0xE9` alternating, all `0xE9`).
+Expected: valid text unchanged; the one-bad-byte statement within noise of the valid one; dense errors within a small
+factor of main.
 
 ## PR 4 to PR 7
 
