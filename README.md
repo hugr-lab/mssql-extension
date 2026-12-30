@@ -73,7 +73,7 @@ architecture), [docs/](docs/) (internals), [docs/TESTING.md](docs/TESTING.md),
 - Transaction support: BEGIN/COMMIT/ROLLBACK with connection pinning
 - Multi-statement SQL batches via `mssql_scan()` (e.g., temp table workflows)
 - DuckDB secret management for secure credential storage
-- [Azure AD authentication](AZURE.md) (service principal, managed identity of a VM, CLI, interactive device code flow)
+- [Azure AD authentication](AZURE.md) (service principal, managed identity, CLI, interactive device code flow)
 - [Kerberos / Windows SSPI integrated authentication](Kerberos.md) — POSIX (`kinit` / keytab / raw credentials) and Windows (current logon session via `secur32.dll`)
 - Custom `Application Name` propagated to SQL Server `APP_NAME()` / `sys.dm_exec_sessions.program_name`
 - ATTACH-time credential validation (opt-out via `lazy_validation true`)

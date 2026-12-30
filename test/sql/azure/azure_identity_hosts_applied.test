@@ -1,0 +1,27 @@
+# name: test/sql/azure/azure_identity_hosts_applied.test
+# description: mssql_azure_identity_hosts reaches the managed identity's request (spec 096 § D1); nothing is asked of the network
+# group: [azure]
+#
+# Run with IDENTITY_ENDPOINT=http://localhost:9/msi/token IDENTITY_HEADER=any, as an App Service app has them.
+
+require mssql
+
+require azure
+
+require-env IDENTITY_ENDPOINT http://localhost:9/msi/token
+
+require-env IDENTITY_HEADER
+
+statement ok
+LOAD azure;
+
+statement ok
+CREATE SECRET mi (TYPE azure, PROVIDER managed_identity);
+
+statement ok
+SET GLOBAL mssql_azure_identity_hosts = '169.254.0.0/16';
+
+query I
+SELECT mssql_azure_auth_test('mi') LIKE '%IDENTITY_ENDPOINT is on ''localhost'', which the setting mssql_azure_identity_hosts does not allow%';
+----
+true

@@ -25,6 +25,7 @@ timeout (`current_setting()` still shows the `NULL`).
 | `mssql_catalog_cache_limit` | VARCHAR | unset | `'10%'`, `'256MB'` | How much memory the metadata of all attached catalogs may keep together: a percentage of `memory_limit`, or a size. Past it the tables older than `mssql_catalog_cache_ttl`, then the least recently used, are dropped, and read from SQL Server again when next used. Unset, only the former are, and metadata that does not fit `memory_limit` is refused with an error. Set globally only |
 | `mssql_exec_invalidate_cache` | BOOLEAN | false | true/false | Auto-invalidate the catalog cache after DDL run via `mssql_exec()`. Default `false` (like the Postgres extension's `postgres_execute`): invalidate manually with `mssql_invalidate_cache()` after schema-changing DDL. Set `true` to auto-invalidate. |
 | `mssql_attach_validation_timeout` | BIGINT | 0 | ≥0 | ATTACH-time eager-validation timeout (seconds). `0` inherits `mssql_connection_timeout`. Also the budget of the ATTACH's Azure AD token request, at least 10 s. Spec 047 FR-011. |
+| `mssql_azure_identity_hosts` | VARCHAR | `localhost, 169.254.0.0/16` | `localhost`, IPv4 addresses and subnets, separated by commas | Hosts a managed identity's endpoint may have when the platform names it in the environment (App Service, Functions, Container Apps). Its request carries a secret header over plain HTTP, so an endpoint on any other host is refused. `SET GLOBAL` only. A virtual machine's metadata service does not depend on it. |
 
 ### Filter Pushdown Settings
 

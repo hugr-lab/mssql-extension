@@ -589,20 +589,21 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
   off Azure a link-local address can be a neighbour on the same segment, and the request carries
   `X-IDENTITY-HEADER` or the Arc key.
   - **The VM endpoint:** exactly `169.254.169.254`, or the override of § D2.
-  - **App Service and Arc:** loopback only. The host of `IDENTITY_ENDPOINT` is a loopback IP literal, or
-    the name `localhost`, which is dialled as `127.0.0.1` / `::1`: the address that was checked is the
+  - **App Service, Functions, Container Apps and Arc:** the hosts of the GLOBAL setting
+    `mssql_azure_identity_hosts`, by default `localhost, 169.254.0.0/16` (the owner's decision,
+    2026-12-23: App Service and Functions on Linux have a link-local endpoint whose address changes from
+    one start to the next, M5). Its values are `localhost`, IPv4 addresses and IPv4 subnets; any other
+    name is refused. The host of `IDENTITY_ENDPOINT` is an IP literal on the list, or the name
+    `localhost`, which is dialled as `127.0.0.1`, then `::1`: the address that was checked is the
     address connected to, and no DNS answer decides trust.
-  - **Cloud Shell and Azure ML:** the same rule on the host of `MSI_ENDPOINT` (believed loopback on
-    both; M11 and M12 record it).
+  - **Cloud Shell and Azure ML:** the same rule on the host of `MSI_ENDPOINT` (M11 and M12).
   - **Service Fabric** is HTTPS to the host `IDENTITY_ENDPOINT` names, which is believed to be the
     node's address and not loopback; what is trusted there is the pinned certificate (above), so this
     rule does not bind it.
   - **Arc's second request** goes to the origin that sent the 401, and nowhere else.
   - **A redirect is never followed** (httplib's `follow_location` off, stated in the code and tested with
     a mock 302).
-  - Any other host over plain HTTP is refused by name before a socket opens. If M5 or M8 finds a platform
-    whose `IDENTITY_ENDPOINT` is not loopback, that platform's PR brings the measurement and the owner
-    decides what is admitted; PR 2 does not guess.
+  - Any other host over plain HTTP is refused before a socket opens, naming the host and the setting.
 - **No proxy.** A request to a metadata endpoint never goes through a proxy; Microsoft's troubleshooting
   guidance names proxies as the cause of 502 / 504 from the metadata address [doc]. httplib uses none
   unless told to, and this spec tells it nothing.
@@ -1126,8 +1127,8 @@ relies on each.
   cloud's service (M3's bodies) makes `managed_identity` unavailable inside a chain after one request,
   with no retry; a mock that answers after more than 1 s, or with a retryable status and then a token,
   succeeds for a bound step, built `Outright`, and makes ATTACH's chain, built `Choosing`, move on.
-- **The rules of § D1, § D2 and § D4:** plain HTTP refused to a routable host, to a link-local host other
-  than the VM endpoint's, to a name other than `localhost`; the override taken with a port and with a
+- **The rules of § D1, § D2 and § D4:** plain HTTP refused to a host that is not on the setting's list, to
+  a name other than `localhost`; the override taken with a port and with a
   trailing slash, and refused with `https`, a routable host or another link-local one; a mock 302 not followed; Arc's second request sent
   only to the origin of the 401; an Arc key path that is a symbolic link, leaves the directory through
   `..`, has another extension or is too large refused; no secret value in any message.
@@ -1281,8 +1282,8 @@ Each answer is recorded here and built into the section named.
 - **Asked for with the approval: a login beside a held token.** A login beside a token with more than
   a minute left takes it at once and does not wait for the refill in flight; only a login with less
   than a minute left waits (§ D0b). The thirteenth revision had left this for the owner to weigh.
-- **Left as it was:** loopback only for App Service's endpoint; the platform's PR brings the
-  measurement (§ D1).
+- **Left as it was, then decided on 2026-12-23:** loopback only for App Service's endpoint until M5
+  measured it; now the setting `mssql_azure_identity_hosts` (§ D1).
 - **Q23: ATTACH's collation login under `lazy_validation`** (answered 2026-12-09; raised by the design
   review of the fourteenth revision). With the catalog enabled ATTACH reads the database's collation
   through the pool whatever the validation setting says, and drops a login that fails
@@ -1301,7 +1302,10 @@ None.
 
 ## Revisions
 
-**Twentieth (this one).** VGSML's texts for #890 and #891 (#886, 2026-12-29), describing the code as
+**Twenty-first (this one).** With PR 3: the owner's decision of 2026-12-23 on § D1's open point, the
+setting `mssql_azure_identity_hosts` in place of "loopback only" (§ D1, § Tests).
+
+**Twentieth.** VGSML's texts for #890 and #891 (#886, 2026-12-29), describing the code as
 pushed there (f99adc0b, a14f14bc).
 - **A login's wait for a running refill is bounded:** the shared budget and one second, then one
   acquisition of its own outside the lane; a pool login's token is stored only if it expires later

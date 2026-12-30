@@ -30,6 +30,9 @@ struct AzureSecretInfo {
 	//! or "resource_id", or "" when it names none -- and that id (spec 096 § D3)
 	std::string identity_key;
 	std::string identity_value;
+	//! Not the secret's: mssql_azure_identity_hosts as the secret was read, for managed_identity.
+	//! Empty, no host is allowed: a reader that forgets it sends the header nowhere.
+	std::string identity_hosts;
 };
 
 //===----------------------------------------------------------------------===//

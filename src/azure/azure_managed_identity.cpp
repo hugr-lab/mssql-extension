@@ -3,9 +3,10 @@
 //
 // azure_managed_identity.cpp
 //
-// Spec 096 PR 2: § D2's choice of the endpoint, § D3's identity, and the VM's
-// metadata service as a token source with § D1's retries and § D4's answers.
-// What the service answers was measured in measured/M2.md and M4.md.
+// Spec 096 PR 2 and 3: § D2's choice of the endpoint, § D3's identity, and the
+// VM's metadata service and App Service's endpoint as a token source with § D1's
+// retries and § D4's answers. What they answer was measured: measured/M2.md, M4.md
+// and M5.md.
 //===----------------------------------------------------------------------===//
 
 #include "azure/azure_managed_identity.hpp"
@@ -36,6 +37,31 @@ std::string ManagedIdentityEndpoint::Origin() const {
 	return "http://" + name + (port == 80 ? "" : ":" + std::to_string(port));
 }
 
+static constexpr size_t LONGEST_DESCRIPTION = 500;
+
+//! Text of the endpoint's or the environment's for a message: only printable
+//! ASCII, and not all of a long one.
+static std::string ForMessage(std::string text) {
+	if (text.size() > LONGEST_DESCRIPTION) {
+		text.resize(LONGEST_DESCRIPTION);
+	}
+	for (char &c : text) {
+		if (c < 0x20 || c > 0x7e) {
+			c = '?';
+		}
+	}
+	return text;
+}
+
+static bool IsVisibleAscii(const std::string &text) {
+	for (char c : text) {
+		if (c <= 0x20 || c > 0x7e) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static bool IsSet(const Environment &environment, const char *name) {
 	std::string value;
 	return environment.Get(name, value) && !value.empty();
@@ -57,16 +83,18 @@ static std::string NotYet(const std::string &platform) {
 	return "managed identity on " + platform + " is not supported yet";
 }
 
-//! AZURE_POD_IDENTITY_AUTHORITY_HOST: http://<loopback literal or the VM's own address>[:port][/], nothing else.
-static bool ParseOverride(const std::string &value, std::string &host, int &port) {
+//! http://<host>[:port][/path], the scheme in lower case; an IPv6 host in brackets. No query, no fragment, and
+//! nothing but visible ASCII. Whether the host may be asked is the caller's to check.
+static bool ParseUrl(const std::string &value, std::string &host, int &port, std::string &path) {
 	static const std::string SCHEME = "http://";
-	if (value.compare(0, SCHEME.size(), SCHEME) != 0) {
+	if (value.compare(0, SCHEME.size(), SCHEME) != 0 || !IsVisibleAscii(value) ||
+		value.find_first_of("?#") != std::string::npos) {
 		return false;
 	}
 	std::string rest = value.substr(SCHEME.size());
-	if (!rest.empty() && rest.back() == '/') {
-		rest.pop_back();
-	}
+	const size_t slash = rest.find('/');
+	path = slash == std::string::npos ? "" : rest.substr(slash);
+	rest = rest.substr(0, slash);
 	std::string port_text;
 	bool has_port = false;
 	if (!rest.empty() && rest[0] == '[') {
@@ -98,10 +126,27 @@ static bool ParseOverride(const std::string &value, std::string &host, int &port
 			return false;
 		}
 	}
-	return PlainHttpAllowed(host);
+	return !host.empty();
 }
 
-ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environment) {
+//! § D2's rule 2: the endpoint and the header the platform gave this process.
+static void ChooseAppService(const Environment &environment, const IdentityHosts &allowed,
+							 ManagedIdentityEndpoint &endpoint) {
+	endpoint.platform = ManagedIdentityPlatform::AppService;
+	std::string url;
+	environment.Get("IDENTITY_ENDPOINT", url);
+	environment.Get("IDENTITY_HEADER", endpoint.header);
+	if (!ParseUrl(url, endpoint.host, endpoint.port, endpoint.path)) {
+		endpoint.refusal = "IDENTITY_ENDPOINT is not usable: it must be http:// with a host, a port and a path at most";
+	} else if (!allowed.AllowsHost(endpoint.host)) {
+		endpoint.refusal = "IDENTITY_ENDPOINT is on '" + ForMessage(endpoint.host) +
+						   "', which the setting mssql_azure_identity_hosts does not allow";
+	} else if (!IsVisibleAscii(endpoint.header)) {
+		endpoint.refusal = "IDENTITY_HEADER is not usable: it holds a space or another character no header may have";
+	}
+}
+
+ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environment, const IdentityHosts &allowed) {
 	ManagedIdentityEndpoint endpoint;
 	const bool identity_endpoint = IsSet(environment, "IDENTITY_ENDPOINT");
 	const bool identity_header = IsSet(environment, "IDENTITY_HEADER");
@@ -118,8 +163,7 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 									 VariablesFound(environment) + ")";
 	} else if (identity_endpoint && identity_header) {
 		// Before 5a: App Service sets MSI_ENDPOINT and MSI_SECRET too (M5).
-		endpoint.platform = ManagedIdentityPlatform::AppService;
-		endpoint.refusal = NotYet("App Service, Functions and Container Apps");
+		ChooseAppService(environment, allowed, endpoint);
 	} else if (identity_endpoint && IsSet(environment, "IMDS_ENDPOINT")) {
 		endpoint.platform = ManagedIdentityPlatform::Arc;
 		endpoint.refusal = NotYet("an Azure Arc-enabled server");
@@ -147,7 +191,9 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 			"IDENTITY_SERVER_THUMBPRINT is not); the managed identity that would answer here is the node's";
 	} else {
 		endpoint.host = VM_METADATA_HOST;
-		if (has_override && !ParseOverride(override_url, endpoint.host, endpoint.port)) {
+		std::string path;
+		if (has_override && (!ParseUrl(override_url, endpoint.host, endpoint.port, path) || path.size() > 1 ||
+							 !IdentityHosts::VirtualMachine().AllowsAddress(endpoint.host))) {
 			endpoint.refusal = std::string(VM_OVERRIDE_VARIABLE) +
 							   " is not usable: it must be http:// (in lower case) with a loopback address or " +
 							   VM_METADATA_HOST + ", and a port at most";
@@ -180,7 +226,7 @@ bool ChooseIdentityId(const std::vector<std::pair<std::string, std::string>> &gi
 }
 
 //===----------------------------------------------------------------------===//
-// The VM's metadata service
+// The endpoints
 //===----------------------------------------------------------------------===//
 
 namespace {
@@ -193,21 +239,6 @@ constexpr int LONGEST_WAIT_MILLISECONDS = 5000;
 constexpr int LAST_ATTEMPT_MILLISECONDS = 1000;
 //! A token with less left than this would race its expiry at the login (§ D4).
 constexpr int LAST_MINUTE_SECONDS = 60;
-constexpr size_t LONGEST_DESCRIPTION = 500;
-
-//! Text of the endpoint's for a message: it comes over plain HTTP, so only
-//! printable ASCII, and not all of a long one.
-std::string ForMessage(std::string text) {
-	if (text.size() > LONGEST_DESCRIPTION) {
-		text.resize(LONGEST_DESCRIPTION);
-	}
-	for (char &c : text) {
-		if (c < 0x20 || c > 0x7e) {
-			c = '?';
-		}
-	}
-	return text;
-}
 
 //! A bearer token's characters (RFC 6750), and so ASCII when the login encodes it.
 bool IsBearerToken(const std::string &token) {
@@ -216,17 +247,22 @@ bool IsBearerToken(const std::string &token) {
 								 "-._~+/=") == std::string::npos;
 }
 
-//! The statuses Microsoft documents for a retry.
-bool IsRetried(int status) {
+//! The statuses Microsoft documents for a retry of the VM's service. None is
+//! known for App Service's: there a request is repeated only for want of an answer.
+bool IsRetried(ManagedIdentityPlatform platform, int status) {
+	if (platform != ManagedIdentityPlatform::VirtualMachine) {
+		return false;
+	}
 	return status == 404 || status == 410 || status == 429 || (status >= 500 && status < 600);
 }
 
-class VmManagedIdentitySource : public TokenSource {
+class ManagedIdentitySource : public TokenSource {
 public:
-	VmManagedIdentitySource(const AzureSecretInfo &secret, const Environment &environment, const TokenLog &log)
+	ManagedIdentitySource(const AzureSecretInfo &secret, const Environment &environment, const TokenLog &log)
 		: secret_name_(secret.secret_name),
 		  id_key_(secret.identity_key),
 		  id_value_(secret.identity_value),
+		  hosts_(secret.identity_hosts),
 		  environment_(environment),
 		  log_(log) {}
 
@@ -235,20 +271,30 @@ public:
 	}
 
 	TokenOutcome Acquire(const SourceCall &call) override {
-		const ManagedIdentityEndpoint endpoint = ChooseManagedIdentityEndpoint(environment_);
+		IdentityHosts hosts;
+		std::string error;
+		// Checked by SET; a value given when the database was opened is not. The VM's service does not need it.
+		const bool parsed = IdentityHosts::Parse(hosts_, hosts, error);
+		const ManagedIdentityEndpoint endpoint = ChooseManagedIdentityEndpoint(environment_, hosts);
+		if (!parsed && endpoint.platform == ManagedIdentityPlatform::AppService) {
+			return TokenOutcome::Failed("Managed identity: mssql_azure_identity_hosts: " + ForMessage(error));
+		}
 		if (!endpoint.refusal.empty()) {
 			return TokenOutcome::Failed("Managed identity: " + endpoint.refusal);
 		}
 		const std::string whose = "Managed identity (" + endpoint.Origin() + ", " + Identity() + "): ";
-		Log("Azure AD token for secret '" + secret_name_ + "': asking the virtual machine's metadata service at " +
+		Log("Azure AD token for secret '" + secret_name_ + "': asking " +
+			(OnVm(endpoint) ? "the virtual machine's metadata service at " : "the app's identity endpoint at ") +
 			endpoint.Origin() + ", " + Identity());
 		if (IsSet(environment_, "AZURE_CLIENT_ID")) {
 			Log("Azure AD token for secret '" + secret_name_ +
 				"': AZURE_CLIENT_ID is set and is not read for a managed identity; the secret's CLIENT_ID names one");
 		}
 
-		const std::string path = Path();
-		const std::map<std::string, std::string> headers = {{"Metadata", "true"}};
+		const std::string path = Path(endpoint);
+		const std::map<std::string, std::string> headers = {
+			{OnVm(endpoint) ? "Metadata" : "X-IDENTITY-HEADER", OnVm(endpoint) ? "true" : endpoint.header}};
+		const IdentityHosts &allowed = OnVm(endpoint) ? IdentityHosts::VirtualMachine() : hosts;
 		std::string last;
 		bool no_answer = false;
 		int asked = 0;
@@ -265,7 +311,7 @@ public:
 			}
 			const auto attempt_ends =
 				std::min(call.deadline, std::chrono::steady_clock::now() + std::chrono::seconds(ATTEMPT_SECONDS));
-			const HttpResponse response = HttpGet(endpoint.host, endpoint.port, path, headers, attempt_ends);
+			const HttpResponse response = Ask(endpoint, path, headers, allowed, attempt_ends);
 			asked++;
 			no_answer = !response.error.empty();
 			if (response.too_large) {
@@ -273,10 +319,10 @@ public:
 			}
 			if (no_answer) {
 				last = "no answer: " + response.error;
-			} else if (IsRetried(response.status)) {
+			} else if (IsRetried(endpoint.platform, response.status)) {
 				last = Refusal(response);
 			} else if (response.status != 200) {
-				return Refused(whose, response);
+				return Refused(endpoint, whose, response);
 			} else {
 				const std::string token = JsonStringField(response.body, "access_token");
 				if (!IsBearerToken(token)) {
@@ -312,7 +358,7 @@ public:
 		}
 		std::string reason = whose + last + " (asked " + std::to_string(asked) + (asked == 1 ? " time" : " times") +
 							 " within the token's budget)";
-		if (no_answer && endpoint.host == VM_METADATA_HOST) {
+		if (no_answer && OnVm(endpoint) && endpoint.host == VM_METADATA_HOST) {
 			reason += "; only a virtual machine in Azure has this service";
 		}
 		return TokenOutcome::Failed(reason);
@@ -324,13 +370,50 @@ private:
 		return id_key_.empty() ? "no identity named" : id_key_ + " '" + id_value_ + "'";
 	}
 
-	std::string Path() const {
-		std::string path =
-			"/metadata/identity/oauth2/token?api-version=2018-02-01&resource=" + UrlEncode(AZURE_SQL_AUDIENCE);
+	static bool OnVm(const ManagedIdentityEndpoint &endpoint) {
+		return endpoint.platform == ManagedIdentityPlatform::VirtualMachine;
+	}
+
+	std::string Path(const ManagedIdentityEndpoint &endpoint) const {
+		std::string path = OnVm(endpoint) ? "/metadata/identity/oauth2/token?api-version=2018-02-01"
+										  : (endpoint.path.empty() ? "/" : endpoint.path) + "?api-version=2019-08-01";
+		path += "&resource=" + UrlEncode(AZURE_SQL_AUDIENCE);
 		if (!id_key_.empty()) {
-			path += "&" + std::string(id_key_ == "resource_id" ? "msi_res_id" : id_key_) + "=" + UrlEncode(id_value_);
+			path += "&" + std::string(IdParameter(endpoint)) + "=" + UrlEncode(id_value_);
 		}
 		return path;
+	}
+
+	//! § D3's names. A wrong one is no error: App Service's endpoint ignores a parameter
+	//! it does not know and answers as the system-assigned identity (M5).
+	const char *IdParameter(const ManagedIdentityEndpoint &endpoint) const {
+		if (id_key_ == "object_id") {
+			return OnVm(endpoint) ? "object_id" : "principal_id";
+		}
+		if (id_key_ == "resource_id") {
+			return OnVm(endpoint) ? "msi_res_id" : "mi_res_id";
+		}
+		return "client_id";
+	}
+
+	//! One attempt. `localhost` is dialled as its two addresses, IPv4 first, and keeps its name in Host.
+	static HttpResponse Ask(const ManagedIdentityEndpoint &endpoint, const std::string &path,
+							std::map<std::string, std::string> headers, const IdentityHosts &allowed,
+							std::chrono::steady_clock::time_point ends) {
+		if (endpoint.host != "localhost") {
+			return HttpGet(endpoint.host, endpoint.port, path, headers, allowed, ends);
+		}
+		headers["Host"] = endpoint.Origin().substr(std::string("http://").size());
+		HttpResponse response = HttpGet("127.0.0.1", endpoint.port, path, headers, allowed, ends);
+		if (response.error.empty() || response.too_large) {
+			return response;
+		}
+		const HttpResponse second = HttpGet("::1", endpoint.port, path, headers, allowed, ends);
+		if (second.error.empty() || second.too_large) {
+			return second;
+		}
+		response.error = "127.0.0.1: " + response.error + "; ::1: " + second.error;
+		return response;
 	}
 
 	//! The JWT's own exp; the answer's fields only for a token that is not a JWT.
@@ -345,17 +428,27 @@ private:
 		return std::chrono::system_clock::now() + std::chrono::seconds(DEFAULT_TOKEN_LIFETIME_SECONDS);
 	}
 
+	//! The VM's error_description, App Service's message.
+	static std::string Description(const HttpResponse &response) {
+		const std::string description = JsonStringField(response.body, "error_description");
+		return description.empty() ? JsonStringField(response.body, "message") : description;
+	}
+
 	//! The status, and the endpoint's own words when it has any.
 	static std::string Refusal(const HttpResponse &response) {
 		std::string text = "HTTP " + std::to_string(response.status);
 		if (response.status >= 300 && response.status < 400) {
 			text += ", a redirect, which is not followed";
 		}
-		const std::string description = ForMessage(JsonStringField(response.body, "error_description"));
+		const std::string description = ForMessage(Description(response));
 		return description.empty() ? text : text + ": " + description;
 	}
 
-	TokenOutcome Refused(const std::string &whose, const HttpResponse &response) const {
+	TokenOutcome Refused(const ManagedIdentityEndpoint &endpoint, const std::string &whose,
+						 const HttpResponse &response) const {
+		if (!OnVm(endpoint)) {
+			return RefusedByApp(whose, response);
+		}
 		const bool not_found =
 			response.status == 400 && JsonStringField(response.body, "error_description") == "Identity not found";
 		if (id_key_.empty()) {
@@ -366,6 +459,24 @@ private:
 		}
 		return TokenOutcome::Failed(whose + Refusal(response) +
 									(response.status == 400 ? "; it is probably not assigned to this machine" : ""));
+	}
+
+	TokenOutcome RefusedByApp(const std::string &whose, const HttpResponse &response) const {
+		if (response.status == 403) {
+			return TokenOutcome::Failed(whose + Refusal(response) + "; the endpoint did not take IDENTITY_HEADER");
+		}
+		// The answer to a request that names no identity where there is no system-assigned one, whether or not
+		// there are user-assigned ones (M5).
+		if (id_key_.empty() && response.status == 400 &&
+			Description(response) == "Unable to load the proper Managed Identity.") {
+			return TokenOutcome::Unavailable(whose +
+											 "this app has no system-assigned identity; a user-assigned one is named "
+											 "in the secret by CLIENT_ID, OBJECT_ID or RESOURCE_ID (" +
+											 Refusal(response) + ")");
+		}
+		return TokenOutcome::Failed(
+			whose + Refusal(response) +
+			(!id_key_.empty() && response.status == 400 ? "; it is probably not assigned to this app" : ""));
 	}
 
 	//! Retry-After in seconds; its other form, a date, is not read.
@@ -406,6 +517,7 @@ private:
 	std::string secret_name_;
 	std::string id_key_;
 	std::string id_value_;
+	std::string hosts_;
 	Environment environment_;
 	TokenLog log_;
 };
@@ -414,7 +526,7 @@ private:
 
 std::unique_ptr<TokenSource> MakeManagedIdentitySource(const AzureSecretInfo &secret, const Environment &environment,
 													   const TokenLog &log) {
-	return std::unique_ptr<TokenSource>(new VmManagedIdentitySource(secret, environment, log));
+	return std::unique_ptr<TokenSource>(new ManagedIdentitySource(secret, environment, log));
 }
 
 }  // namespace azure

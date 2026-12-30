@@ -8,6 +8,7 @@
 
 #include "azure/azure_secret_reader.hpp"
 #include "azure/azure_managed_identity.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/database.hpp"
@@ -108,6 +109,7 @@ AzureSecretInfo ReadAzureSecret(DatabaseInstance &db, const std::string &secret_
 		if (!ChooseIdentityId(given, info.identity_key, info.identity_value, error)) {
 			throw InvalidInputException("Azure secret '%s' (managed_identity): %s", secret_name, error);
 		}
+		info.identity_hosts = MSSQLSettingString(DBConfig::GetConfig(db), "mssql_azure_identity_hosts");
 	}
 
 	return info;

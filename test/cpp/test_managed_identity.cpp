@@ -1,9 +1,10 @@
 // test/cpp/test_managed_identity.cpp
 //
-// Spec 096 PR 2: PROVIDER managed_identity. § D2's choice of the endpoint, the
-// plain-HTTP rule, and the VM's source against a server on loopback that answers
-// as the metadata service was measured to (measured/M2.md, M4.md). The source
-// reaches it through AZURE_POD_IDENTITY_AUTHORITY_HOST in the Environment it is
+// Spec 096 PR 2 and 3: PROVIDER managed_identity. § D2's choice of the endpoint,
+// the plain-HTTP rule, and the source against servers on loopback that answer as
+// the VM's metadata service and App Service's endpoint were measured to
+// (measured/M2.md, M4.md, M5.md). The source reaches them through
+// AZURE_POD_IDENTITY_AUTHORITY_HOST and IDENTITY_ENDPOINT in the Environment it is
 // given; the process's own environment is not touched. What this does not cover:
 // the dial to 169.254.169.254 itself.
 
@@ -25,6 +26,7 @@ int main() {
 #include <chrono>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -35,6 +37,7 @@ int main() {
 #include "azure/azure_http.hpp"
 #include "azure/azure_json.hpp"
 #include "azure/azure_managed_identity.hpp"
+#include "azure/jwt_parser.hpp"
 
 using namespace duckdb::mssql::azure;
 
@@ -116,26 +119,34 @@ static Answer Refuse(int status, const std::string &description = "", const std:
 	return answer;
 }
 
-//! Answers each request with the next of `answers`, the last one from then on.
+//! Answers each request with the next of `answers`, the last one from then on; or by what the request says.
 class MetadataService {
 public:
-	explicit MetadataService(std::vector<Answer> answers) : answers_(std::move(answers)) {
-		listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
-		sockaddr_in addr = Address(0);
-		socklen_t length = sizeof(addr);
-		if (bind(listen_fd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || listen(listen_fd_, 8) != 0 ||
+	using Rule = std::function<Answer(const std::string &request)>;
+	explicit MetadataService(Rule rule) : MetadataService(std::vector<Answer>{Answer()}, std::move(rule)) {}
+	explicit MetadataService(std::vector<Answer> answers, Rule rule = nullptr)
+		: MetadataService(std::move(answers), std::move(rule), AF_INET) {}
+	//! On ::1 for AF_INET6; Port() is 0 on a machine that has none.
+	MetadataService(std::vector<Answer> answers, Rule rule, int family)
+		: answers_(std::move(answers)), rule_(std::move(rule)), family_(family) {
+		listen_fd_ = socket(family_, SOCK_STREAM, 0);
+		socklen_t length;
+		sockaddr_storage addr = Address(0, length);
+		if (bind(listen_fd_, reinterpret_cast<sockaddr *>(&addr), length) != 0 || listen(listen_fd_, 8) != 0 ||
 			getsockname(listen_fd_, reinterpret_cast<sockaddr *>(&addr), &length) != 0) {
-			Check(false, "the test server starts");
+			Check(family_ == AF_INET6, "the test server starts");
 			return;
 		}
-		port_ = ntohs(addr.sin_port);
+		port_ = ntohs(family_ == AF_INET6 ? reinterpret_cast<sockaddr_in6 *>(&addr)->sin6_port
+										  : reinterpret_cast<sockaddr_in *>(&addr)->sin_port);
 		thread_ = std::thread([this]() { Serve(); });
 	}
 	~MetadataService() {
 		stop_ = true;
-		int wake = socket(AF_INET, SOCK_STREAM, 0);
-		sockaddr_in addr = Address(port_);
-		(void)connect(wake, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+		int wake = socket(family_, SOCK_STREAM, 0);
+		socklen_t length;
+		sockaddr_storage addr = Address(port_, length);
+		(void)connect(wake, reinterpret_cast<sockaddr *>(&addr), length);
 		close(wake);
 		if (thread_.joinable()) {
 			thread_.join();
@@ -158,13 +169,23 @@ public:
 	}
 
 private:
-	static sockaddr_in Address(int port) {
-		sockaddr_in addr;
-		std::memset(&addr, 0, sizeof(addr));
-		addr.sin_family = AF_INET;
-		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-		addr.sin_port = htons(static_cast<uint16_t>(port));
-		return addr;
+	sockaddr_storage Address(int port, socklen_t &length) const {
+		sockaddr_storage storage;
+		std::memset(&storage, 0, sizeof(storage));
+		if (family_ == AF_INET6) {
+			auto *addr = reinterpret_cast<sockaddr_in6 *>(&storage);
+			addr->sin6_family = AF_INET6;
+			addr->sin6_addr = in6addr_loopback;
+			addr->sin6_port = htons(static_cast<uint16_t>(port));
+			length = sizeof(sockaddr_in6);
+		} else {
+			auto *addr = reinterpret_cast<sockaddr_in *>(&storage);
+			addr->sin_family = AF_INET;
+			addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			addr->sin_port = htons(static_cast<uint16_t>(port));
+			length = sizeof(sockaddr_in);
+		}
+		return storage;
 	}
 	void Serve() {
 		size_t next = 0;
@@ -189,7 +210,7 @@ private:
 				std::lock_guard<std::mutex> lock(mutex_);
 				requests_.push_back(request);
 			}
-			const Answer &answer = answers_[std::min(next++, answers_.size() - 1)];
+			const Answer answer = rule_ ? rule_(request) : answers_[std::min(next++, answers_.size() - 1)];
 			if (answer.never) {
 				held_.push_back(fd);
 				continue;
@@ -204,6 +225,8 @@ private:
 	}
 
 	std::vector<Answer> answers_;
+	Rule rule_;
+	int family_;
 	int listen_fd_ = -1;
 	int port_ = 0;
 	std::atomic<bool> stop_{false};
@@ -221,13 +244,14 @@ struct Asked {
 
 static Asked Ask(const std::map<std::string, std::string> &variables, const std::string &id_key = "",
 				 const std::string &id_value = "", std::chrono::milliseconds budget = std::chrono::seconds(20),
-				 std::function<bool()> interrupted = nullptr) {
+				 std::function<bool()> interrupted = nullptr, const std::string &hosts = DEFAULT_IDENTITY_HOSTS) {
 	Asked asked;
 	AzureSecretInfo secret;
 	secret.secret_name = "mi";
 	secret.provider = "managed_identity";
 	secret.identity_key = id_key;
 	secret.identity_value = id_value;
+	secret.identity_hosts = hosts;
 	auto log = std::make_shared<std::vector<std::string>>();
 	auto sources = MakeTokenSources(secret, MapEnvironment(variables), nullptr,
 									[log](const std::string &message) { log->push_back(message); });
@@ -247,6 +271,18 @@ static Asked Ask(MetadataService &service, const std::string &id_key = "", const
 				 std::chrono::milliseconds budget = std::chrono::seconds(20),
 				 std::function<bool()> interrupted = nullptr) {
 	return Ask({{"AZURE_POD_IDENTITY_AUTHORITY_HOST", service.Url()}}, id_key, id_value, budget, interrupted);
+}
+
+static IdentityHosts Hosts(const std::string &text = DEFAULT_IDENTITY_HOSTS) {
+	IdentityHosts hosts;
+	std::string error;
+	Check(IdentityHosts::Parse(text, hosts, error), "hosts '" + text + "': " + error);
+	return hosts;
+}
+
+static ManagedIdentityEndpoint Choose(const std::map<std::string, std::string> &variables,
+									  const std::string &hosts = DEFAULT_IDENTITY_HOSTS) {
+	return ChooseManagedIdentityEndpoint(MapEnvironment(variables), Hosts(hosts));
 }
 
 //===----------------------------------------------------------------------===//
@@ -276,7 +312,7 @@ static void TestRules() {
 		  {"MSI_ENDPOINT", "http://169.254.129.2:8081/msi/token"},
 		  {"MSI_SECRET", "h"}},
 		 P::AppService,
-		 "App Service, Functions and Container Apps is not supported yet"},
+		 ""},
 		{{{"IDENTITY_ENDPOINT", "http://localhost:40342/x"}, {"IMDS_ENDPOINT", "http://localhost:40342"}},
 		 P::Arc,
 		 "Azure Arc-enabled server is not supported yet"},
@@ -301,7 +337,7 @@ static void TestRules() {
 		 ""},
 	};
 	for (size_t i = 0; i < cases.size(); i++) {
-		const auto endpoint = ChooseManagedIdentityEndpoint(MapEnvironment(cases[i].variables));
+		const auto endpoint = Choose(cases[i].variables);
 		const std::string what = "rules, case " + std::to_string(i) + ": " + endpoint.refusal;
 		Check(endpoint.platform == cases[i].platform, what + " (platform)");
 		const std::string refusal = cases[i].refusal;
@@ -314,7 +350,7 @@ static void TestRules() {
 				  what + " (the source: " + asked.outcome.reason + ")");
 		}
 	}
-	const auto vm = ChooseManagedIdentityEndpoint(MapEnvironment({}));
+	const auto vm = Choose({});
 	Check(vm.host == "169.254.169.254" && vm.port == 80 && vm.Origin() == "http://169.254.169.254", "the VM's address");
 }
 
@@ -347,8 +383,7 @@ static void TestOverride() {
 										   {"http://[127.0.0.1]", ""},
 										   {"http://[::1", ""},
 										   {"http://[::1]x", ""}}) {
-		const auto endpoint =
-			ChooseManagedIdentityEndpoint(MapEnvironment({{"AZURE_POD_IDENTITY_AUTHORITY_HOST", c.url}}));
+		const auto endpoint = Choose({{"AZURE_POD_IDENTITY_AUTHORITY_HOST", c.url}});
 		const std::string origin = c.origin;
 		if (origin.empty()) {
 			Check(Has(endpoint.refusal, "AZURE_POD_IDENTITY_AUTHORITY_HOST is not usable"),
@@ -362,18 +397,18 @@ static void TestOverride() {
 
 static void TestPlainHttp() {
 	for (const char *host : {"127.0.0.1", "127.255.0.9", "::1", "169.254.169.254"}) {
-		Check(PlainHttpAllowed(host), std::string("plain HTTP allowed: ") + host);
+		Check(IdentityHosts::VirtualMachine().AllowsAddress(host), std::string("plain HTTP allowed: ") + host);
 	}
 	for (const char *host :
 		 {"", "localhost", "example.com", "10.0.0.1", "169.254.169.253", "127.1", "127.0.0.1.", "127.0.0.256",
 		  "127.0.0.01", "127.0.0.1.1", "127.0.0.x", "0177.0.0.1", "0.0.0.0", "::", "::ffff:127.0.0.1"}) {
-		Check(!PlainHttpAllowed(host), std::string("plain HTTP refused: ") + host);
+		Check(!IdentityHosts::VirtualMachine().AllowsAddress(host), std::string("plain HTTP refused: ") + host);
 	}
 	MetadataService service({Token("x")});
-	auto response = HttpGet("localhost", service.Port(), "/", {}, HttpFixedDeadline());
+	auto response = HttpGet("localhost", service.Port(), "/", {}, Hosts(), HttpFixedDeadline());
 	Check(Has(response.error, "plain HTTP to 'localhost' is refused") && service.Requests().empty(),
 		  "HttpGet refuses a name before a request: " + response.error);
-	response = HttpGet("127.0.0.1", service.Port(), "/", {}, std::chrono::steady_clock::now());
+	response = HttpGet("127.0.0.1", service.Port(), "/", {}, Hosts(), std::chrono::steady_clock::now());
 	Check(Has(response.error, "the deadline passed") && service.Requests().empty(), "HttpGet: no time, no request");
 }
 
@@ -623,6 +658,248 @@ static void TestLastMinute() {
 	}
 }
 
+//===----------------------------------------------------------------------===//
+// PR 3: App Service, Functions, Container Apps
+
+static void TestHosts() {
+	struct Case {
+		const char *hosts;
+		std::vector<std::string> allowed;
+		std::vector<std::string> refused;
+	};
+	for (const Case &c : std::vector<Case>{
+			 {DEFAULT_IDENTITY_HOSTS,
+			  {"localhost", "127.0.0.1", "127.9.9.9", "::1", "169.254.0.0", "169.254.129.2", "169.254.255.255"},
+			  {"", "169.253.255.255", "169.255.0.0", "10.0.0.1", "example.com", "Localhost", "localhost.", "169.254.1",
+			   "169.254.129.02", "::ffff:127.0.0.1", "127.0.0.1.example.com"}},
+			 {" 10.1.2.3 ,\t10.8.0.0/13",
+			  {"10.1.2.3", "10.8.0.0", "10.15.255.255"},
+			  {"10.1.2.4", "10.16.0.0", "localhost"}},
+			 {"0.0.0.0/0", {"8.8.8.8", "127.0.0.1"}, {"localhost", "::1"}},
+			 {"", {}, {"localhost", "127.0.0.1", "169.254.129.2"}}}) {
+		const auto hosts = Hosts(c.hosts);
+		for (const auto &host : c.allowed) {
+			Check(hosts.AllowsHost(host), std::string("'") + c.hosts + "' allows " + host);
+		}
+		for (const auto &host : c.refused) {
+			Check(!hosts.AllowsHost(host), std::string("'") + c.hosts + "' refuses '" + host + "'");
+		}
+	}
+	Check(!Hosts().AllowsAddress("localhost"), "localhost is a host, not an address");
+	for (const char *text :
+		 {"example.com", "localhost,", ",", "localhost,,127.0.0.1", "169.254.0.0/33", "169.254.0.0/", "169.254.0.0/016",
+		  "169.254.1.0/16", "169.254/16", "::1", "10.0.0.256", "http://10.0.0.1", "10.0.0.1:80", "10.0.0.1 10.0.0.2"}) {
+		IdentityHosts hosts;
+		std::string error;
+		Check(!IdentityHosts::Parse(text, hosts, error) && !error.empty(), std::string("not a list of hosts: ") + text);
+	}
+}
+
+static std::map<std::string, std::string> AppVariables(const std::string &endpoint,
+													   const std::string &header = "h-secret") {
+	// all four, as App Service sets them
+	return {{"IDENTITY_ENDPOINT", endpoint},
+			{"IDENTITY_HEADER", header},
+			{"MSI_ENDPOINT", endpoint},
+			{"MSI_SECRET", header}};
+}
+
+static void TestAppEndpoint() {
+	struct Case {
+		const char *url;
+		const char *origin;	 // or the refusal's text
+		const char *path;	 // nullptr: refused
+	};
+	for (const Case &c : std::vector<Case>{
+			 // the four measured (M5)
+			 {"http://169.254.129.3:8081/msi/token", "http://169.254.129.3:8081", "/msi/token"},
+			 {"http://169.254.255.2:8081/msi/token", "http://169.254.255.2:8081", "/msi/token"},
+			 {"http://127.0.0.1:41234/msi/token/", "http://127.0.0.1:41234", "/msi/token/"},
+			 {"http://localhost:12356/msi/token", "http://localhost:12356", "/msi/token"},
+			 {"http://[::1]:80", "http://[::1]", ""},
+			 {"http://10.0.0.4/msi/token", "is on '10.0.0.4', which the setting mssql_azure_identity_hosts", nullptr},
+			 {"http://example.com/msi/token", "is on 'example.com', which the setting", nullptr},
+			 {"http://127.0.0.1@example.com/", "is on '127.0.0.1@example.com', which", nullptr},
+			 {"https://127.0.0.1/msi/token", "IDENTITY_ENDPOINT is not usable", nullptr},
+			 {"http:///msi/token", "IDENTITY_ENDPOINT is not usable", nullptr},
+			 {"http://127.0.0.1/a?b=c", "IDENTITY_ENDPOINT is not usable", nullptr},
+			 {"http://127.0.0.1/a#b", "IDENTITY_ENDPOINT is not usable", nullptr},
+			 {"http://127.0.0.1/a b", "IDENTITY_ENDPOINT is not usable", nullptr},
+			 {"http://127.0.0.1/a\r\nX: y", "IDENTITY_ENDPOINT is not usable", nullptr},
+			 {"http://127.0.0.1:99999/", "IDENTITY_ENDPOINT is not usable", nullptr}}) {
+		const auto endpoint = Choose(AppVariables(c.url));
+		const std::string what = std::string("IDENTITY_ENDPOINT ") + c.url + ": " + endpoint.refusal;
+		Check(endpoint.platform == ManagedIdentityPlatform::AppService, what);
+		if (c.path) {
+			Check(endpoint.refusal.empty() && endpoint.Origin() == c.origin && endpoint.path == c.path, what);
+		} else {
+			Check(Has(endpoint.refusal, c.origin) && !Has(endpoint.refusal, "h-secret"), what);
+		}
+	}
+	const auto header = Choose(AppVariables("http://127.0.0.1/", "h-secret\r\nX: y"));
+	Check(Has(header.refusal, "IDENTITY_HEADER is not usable") && !Has(header.refusal, "h-secret"),
+		  "a header with a line end: " + header.refusal);
+}
+
+static std::string QueryValue(const std::string &request, const std::string &name) {
+	const std::string line = request.substr(0, request.find(" HTTP/"));
+	for (const char *before : {"?", "&"}) {
+		const size_t at = line.find(before + name + "=");
+		if (at != std::string::npos) {
+			const size_t start = at + name.size() + 2;
+			return line.substr(start, line.find('&', start) - start);
+		}
+	}
+	return "";
+}
+
+static Answer AppRefusal(const std::string &message) {
+	Answer answer;
+	answer.status = 400;
+	answer.body = "{\"statusCode\":400,\"message\":\"" + message + "\",\"correlationId\":\"c\"}";
+	return answer;
+}
+
+//! The endpoint as measured: the header checked, the identity by any parameter it knows, and one it does not know
+//! ignored, so that a wrong name gets the system-assigned identity's token and not an error.
+static MetadataService::Rule AppService(bool system_assigned, const std::string &header = "h-secret") {
+	return [system_assigned, header](const std::string &request) {
+		if (!Has(request, "\r\nX-IDENTITY-HEADER: " + header + "\r\n")) {
+			Answer refused;
+			refused.status = 403;
+			return refused;
+		}
+		for (const char *name : {"client_id", "principal_id", "object_id", "mi_res_id"}) {
+			const std::string id = QueryValue(request, name);
+			if (!id.empty()) {
+				return Has(id, "u1") ? Token(Jwt(86400, "u1"))
+									 : AppRefusal(
+										   "No User Assigned or Delegated Managed Identity found for specified "
+										   "ClientId/ResourceId/PrincipalId.");
+			}
+		}
+		return system_assigned ? Token(Jwt(86400, "system"))
+							   : AppRefusal("Unable to load the proper Managed Identity.");
+	};
+}
+
+static bool IsTokenOf(const Asked &asked, const std::string &mark) {
+	return asked.outcome.kind == TokenOutcomeKind::Token && ParseJwtClaims(asked.outcome.access_token).oid == mark;
+}
+
+static void TestAppService() {
+	{
+		MetadataService service(AppService(true));
+		auto asked = Ask(AppVariables(service.Url() + "/msi/token/"));
+		Check(IsTokenOf(asked, "system"), "the system-assigned identity: " + asked.outcome.reason);
+		const std::string request = service.Requests().at(0);
+		Check(request.compare(0, 16, "GET /msi/token/?") == 0 && QueryValue(request, "api-version") == "2019-08-01" &&
+				  Has(QueryValue(request, "resource"), "database.windows.net") && !Has(request, "Metadata:"),
+			  "the request: " + request);
+		Check(asked.log.size() == 1 && Has(asked.log[0], "the app's identity endpoint at " + service.Url()) &&
+				  !Has(asked.log[0], "h-secret"),
+			  "one INFO line, without the header");
+
+		// § D3's names; a wrong one would get the system-assigned identity's token from this server, as from Azure
+		for (const auto &id : std::vector<std::vector<std::string>>{{"client_id", "u1-c", "client_id"},
+																	{"object_id", "u1-o", "principal_id"},
+																	{"resource_id", "/r/u1&x", "mi_res_id"}}) {
+			asked = Ask(AppVariables(service.Url() + "/msi/token"), id[0], id[1]);
+			Check(IsTokenOf(asked, "u1"), id[0] + ": " + asked.outcome.reason);
+			Check(!QueryValue(service.Requests().back(), id[2]).empty() && !Has(service.Requests().back(), "u1&x"),
+				  id[0] + " is sent as " + id[2] + ", encoded: " + service.Requests().back());
+		}
+		const size_t before = service.Requests().size();
+		asked = Ask(AppVariables(service.Url() + "/msi/token"), "client_id", "other");
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed && service.Requests().size() == before + 1 &&
+				  Has(asked.outcome.reason, "client_id 'other'") &&
+				  Has(asked.outcome.reason, "HTTP 400: No User Assigned or Delegated") &&
+				  Has(asked.outcome.reason, "probably not assigned to this app"),
+			  "an identity not assigned: " + asked.outcome.reason);
+
+		asked = Ask(AppVariables(service.Url() + "/msi/token", "wrong-header"));
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed &&
+				  Has(asked.outcome.reason, "HTTP 403; the endpoint did not take IDENTITY_HEADER") &&
+				  !Has(asked.outcome.reason, "wrong-header"),
+			  "a wrong header: " + asked.outcome.reason);
+	}
+	{
+		MetadataService service(AppService(false));
+		auto asked = Ask(AppVariables(service.Url() + "/msi/token"));
+		Check(asked.outcome.kind == TokenOutcomeKind::Unavailable && service.Requests().size() == 1 &&
+				  Has(asked.outcome.reason, "no system-assigned identity; a user-assigned one is named"),
+			  "no system-assigned identity: " + asked.outcome.reason);
+	}
+	{
+		// no status is known for a busy endpoint here: only a request with no answer is repeated
+		MetadataService service({Refuse(500), Token(Jwt(3600))});
+		auto asked = Ask(AppVariables(service.Url() + "/msi/token"));
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed && service.Requests().size() == 1,
+			  "a 500 is final: " + asked.outcome.reason);
+	}
+	{
+		MetadataService service({Token(Jwt(30)), Token(Jwt(3600))});
+		auto asked = Ask(AppVariables(service.Url() + "/msi/token"));
+		Check(asked.outcome.kind == TokenOutcomeKind::Token && service.Requests().size() == 2,
+			  "a token in its last minute is asked for again: " + asked.outcome.reason);
+	}
+	{
+		// the header goes nowhere else
+		MetadataService elsewhere(AppService(true));
+		MetadataService service({Refuse(302, "", "Location: " + elsewhere.Url() + "/\r\n")});
+		auto asked = Ask(AppVariables(service.Url() + "/msi/token"));
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed && elsewhere.Requests().empty(),
+			  "a redirect is not followed: " + asked.outcome.reason);
+	}
+}
+
+static void TestLocalhostAndTheSetting() {
+	MetadataService service(AppService(true));
+	const std::string url = "http://localhost:" + std::to_string(service.Port());
+	auto asked = Ask(AppVariables(url + "/msi/token"));
+	Check(IsTokenOf(asked, "system") &&
+			  Has(service.Requests().at(0), "\r\nHost: localhost:" + std::to_string(service.Port())),
+		  "localhost is dialled as 127.0.0.1 and named in Host: " + asked.outcome.reason);
+
+	const size_t before = service.Requests().size();
+	asked = Ask(AppVariables(url), "", "", std::chrono::seconds(5), nullptr, "169.254.0.0/16");
+	Check(asked.outcome.kind == TokenOutcomeKind::Failed && Has(asked.outcome.reason, "is on 'localhost', which"),
+		  "not on the list: " + asked.outcome.reason);
+	asked = Ask(AppVariables(url), "", "", std::chrono::seconds(5), nullptr, "nonsense");
+	Check(asked.outcome.kind == TokenOutcomeKind::Failed &&
+			  Has(asked.outcome.reason, "mssql_azure_identity_hosts: 'nonsense' is not localhost"),
+		  "a list given unchecked: " + asked.outcome.reason);
+	Check(service.Requests().size() == before, "neither sent a request");
+
+	{
+		// a service on ::1 alone, where the machine has one
+		MetadataService six({Token(Jwt(86400, "six"))}, nullptr, AF_INET6);
+		if (six.Port() != 0) {
+			asked = Ask(AppVariables("http://localhost:" + std::to_string(six.Port()) + "/msi/token"));
+			Check(IsTokenOf(asked, "six"), "localhost is dialled as ::1 too: " + asked.outcome.reason);
+		} else {
+			std::cout << "no ::1 on this machine: that case is not run" << std::endl;
+		}
+	}
+	{
+		int port;
+		{
+			MetadataService gone({Token("x")});
+			port = gone.Port();
+		}
+		asked = Ask(AppVariables("http://localhost:" + std::to_string(port)), "", "", std::chrono::seconds(2));
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed && Has(asked.outcome.reason, "no answer: 127.0.0.1: ") &&
+				  Has(asked.outcome.reason, "; ::1: ") && !Has(asked.outcome.reason, "only a virtual machine"),
+			  "nobody on either address, both named: " + asked.outcome.reason);
+	}
+
+	// the VM's service does not ask the setting, an unusable one included
+	MetadataService vm({Token(Jwt(3600))});
+	asked =
+		Ask({{"AZURE_POD_IDENTITY_AUTHORITY_HOST", vm.Url()}}, "", "", std::chrono::seconds(5), nullptr, "nonsense");
+	Check(asked.outcome.kind == TokenOutcomeKind::Token, "the VM's service: " + asked.outcome.reason);
+}
+
 int main() {
 	std::signal(SIGPIPE, SIG_IGN);
 	TestRules();
@@ -636,6 +913,10 @@ int main() {
 	TestRetries();
 	TestNeverAnswers();
 	TestLastMinute();
+	TestHosts();
+	TestAppEndpoint();
+	TestAppService();
+	TestLocalhostAndTheSetting();
 	if (g_failures) {
 		std::cerr << g_failures << " check(s) failed" << std::endl;
 		return 1;

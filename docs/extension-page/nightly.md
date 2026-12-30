@@ -48,7 +48,8 @@ FROM mssql_backup_apply('sales', 'lake');
   Nearest-neighbour searches can run on the server.
 - **Spatial data and sql_variant.** `geometry` and `geography` keep Z and M and load in bulk. A
   `sql_variant` column is a DuckDB `VARIANT`.
-- **Managed identity.** On an Azure virtual machine, sign in to Azure SQL and Fabric with the machine's own identity:
-  no password and no client secret. So far tried against a stand-in for Azure's service, not on a real machine.
+- **Managed identity.** On an Azure virtual machine, and in App Service, Functions and Container Apps, sign in to
+  Azure SQL and Fabric with the machine's or the app's own identity: no password and no client secret. So far tried
+  against a stand-in for Azure's service, not on Azure.
 - **Strict encryption.** `Encrypt=Strict` (TDS 8.0, TLS 1.3) for SQL Server 2022 and later and Azure SQL,
   and a pinned server certificate.

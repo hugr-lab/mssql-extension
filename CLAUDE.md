@@ -403,14 +403,15 @@ The extension supports Azure AD authentication for Azure SQL Database and Micros
 - **Service Principal**: Client credentials flow with tenant_id, client_id, client_secret
 - **Azure CLI**: Uses `az account get-access-token` for developers with `az login`
 - **Device Code Flow**: Interactive authentication for MFA-enabled accounts
-- **Managed identity**: an Azure VM's, from its metadata service (spec 096 PR 2); the other platforms are refused by name until their PRs
+- **Managed identity**: an Azure VM's, from its metadata service (spec 096 PR 2), and an App Service / Functions / Container Apps app's, from `IDENTITY_ENDPOINT` (PR 3); the other platforms are refused by name until their PRs
 
 **Implementation files:**
 - `src/azure/azure_http.cpp` - HTTP client wrapper (single httplib compilation unit)
 - `src/azure/azure_token.cpp` - OAuth2 token acquisition
 - `src/azure/azure_token_source.cpp` - The token sources, their factory and the loop (spec 096 § D0)
 - `src/azure/azure_catalog_token.cpp` - A catalog's own token (spec 096 § D0b)
-- `src/azure/azure_managed_identity.cpp` - Which managed identity endpoint the environment names, and the VM's as a token source
+- `src/azure/azure_managed_identity.cpp` - Which managed identity endpoint the environment names, and the VM's and App Service's as a token source
+- `src/azure/azure_identity_hosts.cpp` - The hosts such a request may go to over plain HTTP (`mssql_azure_identity_hosts`)
 - `src/azure/azure_device_code.cpp` - RFC 8628 device code flow
 - `src/azure/azure_secret_reader.cpp` - Reads Azure secrets from DuckDB Azure extension
 - `src/azure/azure_test_function.cpp` - `mssql_azure_auth_test()` function
