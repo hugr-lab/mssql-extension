@@ -3,11 +3,11 @@
 //
 // azure_managed_identity.cpp
 //
-// Spec 096 PR 2, 3, 6 and 7: § D2's choice of the endpoint, § D3's identity, and the
+// Spec 096 PR 2, 3 and 6 to 8: § D2's choice of the endpoint, § D3's identity, and the
 // VM's metadata service, App Service's endpoint, Azure Arc's agent, an Azure ML
-// compute's endpoint and Cloud Shell's as a token source with § D1's retries and
+// compute's endpoint, Cloud Shell's and Service Fabric's as a token source with § D1's retries and
 // § D4's answers. What they answer was measured: measured/M2.md, M4.md, M5.md,
-// M8.md and M12.md; Cloud Shell's is from its libraries' source, M11.md.
+// M8.md, M10.md and M12.md; Cloud Shell's is from its libraries' source, M11.md.
 //===----------------------------------------------------------------------===//
 
 #include "azure/azure_managed_identity.hpp"
@@ -39,7 +39,8 @@ static constexpr const char *VM_OVERRIDE_VARIABLE = "AZURE_POD_IDENTITY_AUTHORIT
 
 std::string ManagedIdentityEndpoint::Origin() const {
 	const std::string name = host.find(':') == std::string::npos ? host : "[" + host + "]";
-	return "http://" + name + (port == 80 ? "" : ":" + std::to_string(port));
+	const bool tls = !thumbprint.empty();
+	return (tls ? "https://" : "http://") + name + (port == (tls ? 443 : 80) ? "" : ":" + std::to_string(port));
 }
 
 static bool IsSet(const Environment &environment, const char *name) {
@@ -57,10 +58,6 @@ static std::string VariablesFound(const Environment &environment) {
 		}
 	}
 	return found;
-}
-
-static std::string NotYet(const std::string &platform) {
-	return "managed identity on " + platform + " is not supported yet";
 }
 
 //! The endpoint `url` names, the value of `variable` or Arc's own address.
@@ -88,6 +85,24 @@ static void UseEndpointWithSecret(const Environment &environment, const std::str
 	}
 }
 
+//! § D2's rule 1. No host is refused: what is trusted is the certificate, before the header is sent.
+static void UseServiceFabric(const Environment &environment, ManagedIdentityEndpoint &endpoint) {
+	std::string url;
+	environment.Get("IDENTITY_ENDPOINT", url);
+	environment.Get("IDENTITY_HEADER", endpoint.header);
+	environment.Get("IDENTITY_SERVER_THUMBPRINT", endpoint.thumbprint);
+	if (!ParseUrl(url, "https://", 443, endpoint.host, endpoint.port, endpoint.path)) {
+		endpoint.refusal =
+			"IDENTITY_ENDPOINT is not usable: on Service Fabric it must be https:// with a host, a port and a path at "
+			"most";
+	} else if (endpoint.thumbprint.size() != 40 ||
+			   endpoint.thumbprint.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+		endpoint.refusal = "IDENTITY_SERVER_THUMBPRINT is not usable: it must be a certificate's SHA-1, 40 hex digits";
+	} else if (!IsVisibleAscii(endpoint.header)) {
+		endpoint.refusal = "IDENTITY_HEADER is not usable: it holds a space or another character no header may have";
+	}
+}
+
 ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environment, const IdentityHosts &allowed) {
 	ManagedIdentityEndpoint endpoint;
 	const bool identity_endpoint = IsSet(environment, "IDENTITY_ENDPOINT");
@@ -98,12 +113,14 @@ ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environ
 	if (IsSet(environment, "IDENTITY_SERVER_THUMBPRINT")) {
 		// First: a Service Fabric application has rule 2's pair as well (M10).
 		endpoint.platform = ManagedIdentityPlatform::ServiceFabric;
-		endpoint.nothing_here = identity_endpoint && identity_header;
-		endpoint.refusal = endpoint.nothing_here
-							   ? NotYet("Service Fabric")
-							   : "IDENTITY_SERVER_THUMBPRINT is set without IDENTITY_ENDPOINT and IDENTITY_HEADER, "
-								 "which Service Fabric sets beside it (set: " +
-									 VariablesFound(environment) + ")";
+		if (identity_endpoint && identity_header) {
+			UseServiceFabric(environment, endpoint);
+		} else {
+			endpoint.refusal =
+				"IDENTITY_SERVER_THUMBPRINT is set without IDENTITY_ENDPOINT and IDENTITY_HEADER, which Service Fabric "
+				"sets beside it (set: " +
+				VariablesFound(environment) + ")";
+		}
 	} else if (identity_endpoint && identity_header) {
 		// Before 5a: App Service sets MSI_ENDPOINT and MSI_SECRET too (M5).
 		endpoint.platform = ManagedIdentityPlatform::AppService;
@@ -216,6 +233,9 @@ bool IsBearerToken(const std::string &token) {
 //! The statuses Microsoft documents for a retry of the VM's service; for the
 //! others', those its own library retries (MSAL for Go, `retryStatusCodes`).
 bool IsRetried(ManagedIdentityPlatform platform, int status) {
+	if (platform == ManagedIdentityPlatform::ServiceFabric && status == 500) {
+		return false;  // its answer to a resource it refuses, which no retry changes (M10)
+	}
 	if (platform != ManagedIdentityPlatform::VirtualMachine) {
 		return status == 408 || status == 429 || status == 500 || (status >= 502 && status <= 504);
 	}
@@ -241,10 +261,11 @@ public:
 	TokenOutcome Acquire(const SourceCall &call) override {
 		IdentityHosts hosts;
 		std::string error;
-		// Checked by SET; a value given when the database was opened is not. The VM's service does not need it.
+		// Checked by SET; a value given when the database was opened is not. The VM's service and Service
+		// Fabric's do not need it.
 		const bool parsed = IdentityHosts::Parse(hosts_, hosts, error);
 		const ManagedIdentityEndpoint endpoint = ChooseManagedIdentityEndpoint(environment_, hosts);
-		if (!parsed && !OnVm(endpoint) && !endpoint.host.empty()) {
+		if (!parsed && !OnVm(endpoint) && !OnServiceFabric(endpoint) && !endpoint.host.empty()) {
 			const std::string reason = "Managed identity: mssql_azure_identity_hosts: " + ForMessage(error);
 			return mode_ == SourceMode::Choosing && endpoint.guessed ? TokenOutcome::Unavailable(reason)
 																	 : TokenOutcome::Failed(reason);
@@ -271,7 +292,7 @@ public:
 		std::map<std::string, std::string> headers;
 		if (endpoint.platform == ManagedIdentityPlatform::AppService) {
 			headers["X-IDENTITY-HEADER"] = endpoint.header;
-		} else if (endpoint.platform == ManagedIdentityPlatform::AzureML) {
+		} else if (endpoint.platform == ManagedIdentityPlatform::AzureML || OnServiceFabric(endpoint)) {
 			headers["secret"] = endpoint.header;
 		} else {
 			headers["Metadata"] = "true";
@@ -328,7 +349,7 @@ public:
 																		  Refusal(endpoint, response) + ")"));
 			}
 			probing = false;
-			if (response.too_large) {
+			if (response.too_large || response.wrong_certificate) {
 				return TokenOutcome::Failed(whose + response.error);
 			}
 			if (no_answer) {
@@ -396,6 +417,10 @@ private:
 		return endpoint.platform == ManagedIdentityPlatform::Arc;
 	}
 
+	static bool OnServiceFabric(const ManagedIdentityEndpoint &endpoint) {
+		return endpoint.platform == ManagedIdentityPlatform::ServiceFabric;
+	}
+
 	static std::string Whom(const ManagedIdentityEndpoint &endpoint) {
 		switch (endpoint.platform) {
 		case ManagedIdentityPlatform::VirtualMachine:
@@ -406,6 +431,8 @@ private:
 			return "the Azure Machine Learning compute's identity endpoint";
 		case ManagedIdentityPlatform::CloudShell:
 			return "Cloud Shell, for the signed-in user,";
+		case ManagedIdentityPlatform::ServiceFabric:
+			return "Service Fabric's token service";
 		default:
 			return "the app's identity endpoint";
 		}
@@ -424,6 +451,9 @@ private:
 		if (endpoint.platform == ManagedIdentityPlatform::CloudShell) {
 			return "Cloud Shell signs in as its user and takes no id";
 		}
+		if (OnServiceFabric(endpoint)) {
+			return "Service Fabric takes no id: the application's manifest says which identity it has";
+		}
 		if (endpoint.platform == ManagedIdentityPlatform::AzureML && id_key_ != "client_id") {
 			return "an Azure Machine Learning compute takes a client id alone";
 		}
@@ -434,16 +464,26 @@ private:
 		return "resource=" + UrlEncode(AZURE_SQL_AUDIENCE);
 	}
 
+	//! What an endpoint the environment names is asked by; each as measured.
+	static const char *ApiVersion(const ManagedIdentityEndpoint &endpoint) {
+		switch (endpoint.platform) {
+		case ManagedIdentityPlatform::Arc:
+			return "?api-version=2020-06-01";
+		case ManagedIdentityPlatform::AzureML:
+			return "?api-version=2017-09-01";
+		case ManagedIdentityPlatform::ServiceFabric:
+			return "?api-version=2019-07-01-preview";
+		default:
+			return "?api-version=2019-08-01";
+		}
+	}
+
 	std::string Path(const ManagedIdentityEndpoint &endpoint) const {
 		if (endpoint.platform == ManagedIdentityPlatform::CloudShell) {
 			return endpoint.path.empty() ? "/" : endpoint.path;	 // the rest is the POST's form (M11)
 		}
-		std::string path =
-			OnVm(endpoint) ? "/metadata/identity/oauth2/token?api-version=2018-02-01"
-						   : (endpoint.path.empty() ? "/" : endpoint.path) +
-								 (OnArc(endpoint)										  ? "?api-version=2020-06-01"
-								  : endpoint.platform == ManagedIdentityPlatform::AzureML ? "?api-version=2017-09-01"
-																						  : "?api-version=2019-08-01");
+		std::string path = OnVm(endpoint) ? "/metadata/identity/oauth2/token?api-version=2018-02-01"
+										  : (endpoint.path.empty() ? "/" : endpoint.path) + ApiVersion(endpoint);
 		path += "&resource=" + UrlEncode(AZURE_SQL_AUDIENCE);
 		if (!id_key_.empty()) {
 			path += "&" + std::string(IdParameter(endpoint)) + "=" + UrlEncode(id_value_);
@@ -467,6 +507,9 @@ private:
 							 const std::string &path, const std::map<std::string, std::string> &headers,
 							 const IdentityHosts &allowed, std::chrono::steady_clock::time_point ends,
 							 int connect_limit = 0) {
+		if (OnServiceFabric(endpoint)) {
+			return HttpPinnedGet(address, endpoint.port, path, headers, endpoint.thumbprint, ends);
+		}
 		if (endpoint.platform == ManagedIdentityPlatform::CloudShell) {
 			return HttpPlainPost(address, endpoint.port, path, FormBody(), headers, allowed, ends);
 		}
@@ -483,7 +526,7 @@ private:
 							std::map<std::string, std::string> headers, const IdentityHosts &allowed,
 							std::chrono::steady_clock::time_point ends, bool probing, std::string &address) {
 		address = endpoint.host;
-		if (endpoint.host != "localhost") {
+		if (endpoint.host != "localhost" || OnServiceFabric(endpoint)) {
 			return Send(endpoint, address, path, headers, allowed, ends, probing ? int(PROBE_CONNECT_MILLISECONDS) : 0);
 		}
 		// Never a probe: only the VM's is probed, and that is never `localhost`: the VM's override takes an IP literal
@@ -548,15 +591,22 @@ private:
 		return description.empty() ? JsonStringField(response.body, "message") : description;
 	}
 
+	//! Service Fabric's: a problem document's detail, else error (M10).
+	static std::string FabricDescription(const HttpResponse &response) {
+		const std::string detail = JsonStringField(response.body, "detail");
+		return detail.empty() ? JsonStringField(response.body, "error") : detail;
+	}
+
 	//! The status, and the endpoint's own words when it has any.
 	static std::string Refusal(const ManagedIdentityEndpoint &endpoint, const HttpResponse &response) {
 		std::string text = "HTTP " + std::to_string(response.status);
 		if (response.status >= 300 && response.status < 400) {
 			text += ", a redirect, which is not followed";
 		}
-		const std::string description = endpoint.platform == ManagedIdentityPlatform::AzureML
-											? CodesOf(response.body)
-											: ForMessage(Description(response));
+		const std::string description =
+			ForMessage(endpoint.platform == ManagedIdentityPlatform::AzureML ? CodesOf(response.body)
+					   : OnServiceFabric(endpoint)							 ? FabricDescription(response)
+																			 : Description(response));
 		return description.empty() ? text : text + ": " + description;
 	}
 
@@ -569,6 +619,11 @@ private:
 			}
 			if (endpoint.platform == ManagedIdentityPlatform::AzureML) {
 				return RefusedByMl(endpoint, whose, response);
+			}
+			if (OnServiceFabric(endpoint)) {
+				return TokenOutcome::Failed(
+					whose + Refusal(endpoint, response) +
+					(response.status == 401 ? "; the endpoint did not take IDENTITY_HEADER" : ""));
 			}
 			return OnArc(endpoint)
 					   ? TokenOutcome::Failed(whose + Refusal(endpoint, response) +

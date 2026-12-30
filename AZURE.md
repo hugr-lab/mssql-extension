@@ -288,7 +288,8 @@ ATTACH 'Server=myserver.database.windows.net;Database=mydb' AS db (
 one, else the only user-assigned one; with several it refuses and asks for an id. In an app: the system-assigned
 identity alone, so a user-assigned one always has to be named. On an Arc-enabled server only the server's own
 identity is supported, and an id in the secret is refused. An Azure Machine Learning compute takes `CLIENT_ID` alone;
-a compute *instance* gives no token without one. Cloud Shell signs in as its user and takes no id. Name a user-assigned identity by **one** of these:
+a compute *instance* gives no token without one. Cloud Shell signs in as its user and takes no id. Service
+Fabric takes none either: the application's manifest says which identity it has. Name a user-assigned identity by **one** of these:
 
 ```sql
 CREATE SECRET azure_vm_user (
@@ -310,8 +311,8 @@ ALTER ROLE db_datareader ADD MEMBER [my-vm-name];
 ```
 
 **Where it works.** Virtual machines, App Service, Functions, Container Apps, Azure Arc-enabled servers, Azure Machine
-Learning computes and Cloud Shell. Cloud Shell was not tested: its request follows Microsoft's own libraries, and whether
-it gives a token for a database is not known. On Service Fabric the ATTACH says at once that it is not supported yet. A pod with a
+Learning computes, Service Fabric and Cloud Shell. Cloud Shell was not tested: its request follows Microsoft's own libraries, and whether
+it gives a token for a database is not known. A pod with a
 workload identity is refused as well, because the identity that would answer there is the node's: use
 `CHAIN 'workload_identity'`. An app with **no** identity
 assigned mostly cannot be told from a virtual machine: the metadata service is asked, and where none answers the
@@ -335,6 +336,11 @@ default, which covers what these platforms use. That is the whole link-local ran
 address changes from one start to the next. An endpoint elsewhere is refused by name; an administrator can allow it, or
 allow less, with `SET GLOBAL`. While the endpoint does not answer, or answers that it is busy or failing (408, 429,
 500, 502, 503, 504), the request is repeated for as long as the token may take, 30 s by default.
+
+**Service Fabric's endpoint** is HTTPS and not bound by that setting: the request goes only to a server with the
+certificate that the platform names in `IDENTITY_SERVER_THUMBPRINT`. A status 500 is final there: it is the service's
+answer to a resource it refuses. The service was measured on a managed cluster with Windows nodes; this extension was not
+run on a cluster.
 
 **At boot, on a virtual machine.** The service may not answer for a moment after the machine starts, and it pauses while it is updated. A
 request is repeated for as long as the token may take: `mssql_connection_timeout` (30 s by default; at ATTACH
@@ -475,6 +481,7 @@ ATTACH '' AS mydb (TYPE mssql, SECRET mssql_token);
 | `Managed identity (...): this app has no system-assigned identity...` | The app has none, or user-assigned ones only | Name a user-assigned identity in the secret: `CLIENT_ID`, `OBJECT_ID` or `RESOURCE_ID` |
 | `Managed identity (...): the agent's key file '...' is closed to this process's user...` | An Azure Arc-enabled server: the process may not read the agent's key | Run it as a service with the group the message names, or as root / an elevated administrator |
 | `Managed identity (...): ... a compute instance gives no token to a request that names no identity...` | An Azure Machine Learning compute instance | Name a user-assigned identity in the secret by `CLIENT_ID` |
+| `Managed identity (...): the server's certificate has the thumbprint '...', not '...'` | On Service Fabric something other than the platform's token service answers, or its certificate was replaced after the process started | Restart the application, so that it gets the new thumbprint |
 | `Managed identity: IDENTITY_ENDPOINT` (or `MSI_ENDPOINT`) `is on '...', which the setting mssql_azure_identity_hosts does not allow` | The platform's identity endpoint has another host than those allowed | If the host is the platform's, add it: `SET GLOBAL mssql_azure_identity_hosts = 'localhost, 169.254.0.0/16, <address>'` |
 | `Managed identity (...): HTTP 400: Multiple user assigned identities exist...` | Several identities, none named | Name one: `CLIENT_ID`, `OBJECT_ID` or `RESOURCE_ID` |
 | `Workload identity: Azure AD error: AADSTS70025...` | The identity has no federated credential, or `AZURE_CLIENT_ID` names no identity | Add a federated credential for the pod's service account to the identity, or correct the client id in the service account's annotation |

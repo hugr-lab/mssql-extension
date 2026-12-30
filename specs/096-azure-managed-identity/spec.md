@@ -535,11 +535,11 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
     answer, and `HttpPost` stays HTTPS alone;
   - **a GET over HTTPS to a pinned certificate** for Service Fabric (PR 8). Its endpoint presents the
     cluster's own certificate, which chains to nothing in a trust store, and the platform names it by
-    `IDENTITY_SERVER_THUMBPRINT`. `HttpGet` takes an optional thumbprint: with one, the handshake is
-    accepted when the certificate's digest equals it and refused by name otherwise, and no chain or host
-    name is checked; without one, the platform trust store and the host name, as for every other HTTPS
-    request here. Only that source passes one, and no secret key, setting or other variable maps to it.
-    Not taken: the request with verification off, which is what some SDKs are believed to do (M10).
+    `IDENTITY_SERVER_THUMBPRINT`. `HttpPinnedGet` takes that thumbprint: the handshake is
+    accepted when the certificate's SHA-1 equals it and refused by name otherwise, before the request is
+    sent, and no chain or host name is checked. Only that source passes one, and no secret key, setting or other variable maps to it.
+    Not taken: the request with verification off, which is what azure-identity for Python does (`service_fabric.py`,
+    `connection_verify=False`, `c7148b74`); MSAL for Go pins (`servicefabric.go`, `9b88aa18`).
     The owner took the pin, with the chain and host-name checks off (Q17): verification off would
     send the header to whatever answers at that address.
 - **The caller gives a budget; the loop keeps the clock.** The deadline does not bound the whole
@@ -631,6 +631,8 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
     to record, and until then only a request with no answer is retried there.
   - **App Service's** (PR 3, the review of #987): 408, 429, 500, 502, 503 and 504, which Microsoft's
     MSAL for Go retries at every endpoint but the VM's (`retryStatusCodes`); M5 met none of them.
+  - **Service Fabric's** (PR 8): App Service's without 500, its answer to a resource it refuses (M10). A
+    certificate other than the pinned one is final.
   - A POST to Azure AD -- a service principal's, `env`'s, the workload-identity exchange -- is sent
     once, as today: retrying those would be a change of behaviour no PR here lists.
 
@@ -1332,7 +1334,12 @@ None.
 
 ## Revisions
 
-**Twenty-fifth (this one).** With PR 7, what M11 and M12 left to it:
+**Twenty-sixth (this one).** With PR 8, what M10 left to it:
+- the pinned GET is a function of its own, `HttpPinnedGet` (§ D1);
+- Service Fabric's 500 is final, its other busy statuses are retried as App Service's are (§ D1);
+- no platform is refused as "not supported yet" any more; rule 4 stays.
+
+**Twenty-fifth.** With PR 7, what M11 and M12 left to it:
 - M11 is read from the libraries' source, by commit; Cloud Shell itself was not asked;
 - an Azure ML instance's refusal of a request without an id, and anything but a token from Cloud Shell, pass a chain on (§ D6);
 - of an Azure ML refusal only the codes are shown: its text names the workspace and can repeat the secret (§ D4);

@@ -161,27 +161,10 @@ HttpResponse HttpPost(const std::string &host, const std::string &path, const st
 	return response;
 }
 
-// HttpGet, and HttpPlainPost when `form` is given.
-static HttpResponse PlainRequest(const std::string &address, int port, const std::string &path, const std::string *form,
-								 const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
-								 std::chrono::steady_clock::time_point deadline,
-								 std::chrono::milliseconds connect_limit) {
-	if (!allowed.AllowsAddress(address)) {
-		HttpResponse response;
-		response.status = 0;
-		response.error = "plain HTTP to '" + address + "' is refused";
-		return response;
-	}
-	std::chrono::microseconds left;
-	if (!Remaining(deadline, left)) {
-		return DeadlinePassed();
-	}
-	httplib::ClientImpl client(address, port);
-	SetTimeouts(client, left);
-	if (connect_limit.count() > 0 && connect_limit < left) {
-		client.set_connection_timeout(static_cast<time_t>(connect_limit.count() / 1000),
-									  static_cast<time_t>(connect_limit.count() % 1000 * 1000));
-	}
+// The request of a managed identity's source on a client that has its clock: a GET, or a POST of `form`.
+static HttpResponse IdentityRequest(httplib::ClientImpl &client, const std::string &path, const std::string *form,
+									const std::map<std::string, std::string> &headers,
+									std::chrono::steady_clock::time_point deadline) {
 	client.set_follow_location(false);	// the headers and the token stay with the host that was checked
 
 	httplib::Headers http_headers;
@@ -220,6 +203,30 @@ static HttpResponse PlainRequest(const std::string &address, int port, const std
 	return response;
 }
 
+// HttpGet, and HttpPlainPost when `form` is given.
+static HttpResponse PlainRequest(const std::string &address, int port, const std::string &path, const std::string *form,
+								 const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
+								 std::chrono::steady_clock::time_point deadline,
+								 std::chrono::milliseconds connect_limit) {
+	if (!allowed.AllowsAddress(address)) {
+		HttpResponse response;
+		response.status = 0;
+		response.error = "plain HTTP to '" + address + "' is refused";
+		return response;
+	}
+	std::chrono::microseconds left;
+	if (!Remaining(deadline, left)) {
+		return DeadlinePassed();
+	}
+	httplib::ClientImpl client(address, port);
+	SetTimeouts(client, left);
+	if (connect_limit.count() > 0 && connect_limit < left) {
+		client.set_connection_timeout(static_cast<time_t>(connect_limit.count() / 1000),
+									  static_cast<time_t>(connect_limit.count() % 1000 * 1000));
+	}
+	return IdentityRequest(client, path, form, headers, deadline);
+}
+
 HttpResponse HttpGet(const std::string &address, int port, const std::string &path,
 					 const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
 					 std::chrono::steady_clock::time_point deadline, std::chrono::milliseconds connect_limit) {
@@ -230,6 +237,55 @@ HttpResponse HttpPlainPost(const std::string &address, int port, const std::stri
 						   const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
 						   std::chrono::steady_clock::time_point deadline) {
 	return PlainRequest(address, port, path, &form, headers, allowed, deadline, std::chrono::milliseconds(0));
+}
+
+// The SHA-1 of the certificate the server presented, 40 hex digits in lower case, or "".
+static std::string PeerThumbprint(SSL *ssl) {
+	X509 *const certificate = SSL_get1_peer_certificate(ssl);
+	if (!certificate) {
+		return "";
+	}
+	unsigned char digest[EVP_MAX_MD_SIZE];
+	unsigned int length = 0;
+	const bool digested = X509_digest(certificate, EVP_sha1(), digest, &length) == 1;
+	X509_free(certificate);
+	std::string text;
+	for (unsigned int i = 0; digested && i < length; i++) {
+		text += "0123456789abcdef"[digest[i] >> 4];
+		text += "0123456789abcdef"[digest[i] & 15];
+	}
+	return text;
+}
+
+HttpResponse HttpPinnedGet(const std::string &host, int port, const std::string &path,
+						   const std::map<std::string, std::string> &headers, const std::string &thumbprint,
+						   std::chrono::steady_clock::time_point deadline) {
+	std::chrono::microseconds left;
+	if (!Remaining(deadline, left)) {
+		return DeadlinePassed();
+	}
+	std::string expected = thumbprint;
+	for (char &c : expected) {
+		c = c >= 'A' && c <= 'F' ? static_cast<char>(c - 'A' + 'a') : c;
+	}
+	httplib::SSLClient client(host, port);
+	SetDeadline(client, left);
+	// httplib's own checks are off for the verifier's: it is asked in every handshake, and refuses what it cannot read.
+	client.enable_server_certificate_verification(false);
+	std::string presented;
+	bool refused = false;
+	client.set_session_verifier([&](httplib::tls::session_t session) {
+		presented = PeerThumbprint(static_cast<SSL *>(session));
+		refused = presented.empty() || presented != expected;
+		return refused ? httplib::SSLVerifierResponse::CertificateRejected
+					   : httplib::SSLVerifierResponse::CertificateAccepted;
+	});
+	HttpResponse response = IdentityRequest(client, path, nullptr, headers, deadline);
+	if (refused) {
+		response.wrong_certificate = true;
+		response.error = "the server's certificate has the thumbprint '" + presented + "', not '" + expected + "'";
+	}
+	return response;
 }
 
 std::string UrlEncode(const std::string &value) {

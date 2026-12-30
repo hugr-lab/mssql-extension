@@ -7,6 +7,8 @@
 //
 // PR 4 (§ D5): a pod's federated token exchanged with that server as Azure AD, through
 // the token source and the AZURE_AUTHORITY_HOST of the Environment it is given.
+//
+// PR 8 (§ D1): Service Fabric's token service, whose certificate is trusted by its thumbprint alone.
 
 #ifdef _WIN32
 #include <cstdio>
@@ -29,6 +31,7 @@ int main() {
 #include <csignal>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -82,8 +85,9 @@ struct ServerIdentity {
 	X509 *cert = nullptr;
 	std::string pem_path;  // the certificate, trusted through g_test_ca
 
-	bool Create() {
-		key = EVP_EC_gen("P-256");
+	//! `as_fabric`: like Service Fabric's (M10), RSA, signed with SHA-1, without names; not put in g_test_ca.
+	bool Create(bool as_fabric = false) {
+		key = as_fabric ? EVP_RSA_gen(2048) : EVP_EC_gen("P-256");
 		if (!key) {
 			return false;
 		}
@@ -99,6 +103,9 @@ struct ServerIdentity {
 		X509_set_issuer_name(cert, name);
 		X509_NAME_free(name);
 		X509_set_pubkey(cert, key);
+		if (as_fabric) {
+			return X509_sign(cert, key, EVP_sha1()) > 0;
+		}
 
 		X509V3_CTX ctx;
 		X509V3_set_ctx_nodb(&ctx);
@@ -124,6 +131,20 @@ struct ServerIdentity {
 		fclose(f);
 		pem_path = path_template;
 		return true;
+	}
+
+	//! The certificate's SHA-1, in lower case as the platform gives it.
+	std::string Thumbprint() const {
+		unsigned char digest[EVP_MAX_MD_SIZE];
+		unsigned int length = 0;
+		X509_digest(cert, EVP_sha1(), digest, &length);
+		std::string text;
+		char hex[3];
+		for (unsigned int i = 0; i < length; i++) {
+			std::snprintf(hex, sizeof(hex), "%02x", digest[i]);
+			text += hex;
+		}
+		return text;
 	}
 
 	~ServerIdentity() {
@@ -218,8 +239,9 @@ struct Server {
 			request.append(buffer, static_cast<size_t>(count));
 			const size_t end = request.find("\r\n\r\n");
 			const size_t length = request.find("Content-Length: ");
-			if (end != std::string::npos && length != std::string::npos &&
-				request.size() >= end + 4 + static_cast<size_t>(std::atoi(request.c_str() + length + 16))) {
+			if (end != std::string::npos &&
+				(length == std::string::npos ||
+				 request.size() >= end + 4 + static_cast<size_t>(std::atoi(request.c_str() + length + 16)))) {
 				return;
 			}
 		}
@@ -280,6 +302,7 @@ struct Exchange {
 	TokenOutcome outcome;
 	std::string request;
 	std::vector<std::string> log;
+	double seconds = 0;
 };
 
 static Exchange RunExchange(const ServerIdentity &id, const std::string &chain, const std::string &token_file,
@@ -386,6 +409,123 @@ static void TestFederatedToken(const ServerIdentity &id) {
 	unlink(path.c_str());
 }
 
+//! PROVIDER managed_identity in a Service Fabric application whose service has the certificate `id`.
+static Exchange RunFabric(const ServerIdentity &id, const std::string &thumbprint, const std::string &status,
+						  const std::string &body, const std::string &id_key = "",
+						  SourceMode mode = SourceMode::Outright) {
+	Exchange exchange;
+	Server server;
+	if (!server.Start(id)) {
+		Check(false, "the test server starts");
+		return exchange;
+	}
+	server.reply = "HTTP/1.1 " + status + "\r\nContent-Length: " + std::to_string(body.size()) +
+				   "\r\nConnection: close\r\n\r\n" + body;
+	const std::map<std::string, std::string> variables = {
+		{"IDENTITY_ENDPOINT", "https://127.0.0.1:" + std::to_string(server.port) + "/metadata/identity/oauth2/token"},
+		{"IDENTITY_HEADER", "f-secret"},
+		{"IDENTITY_SERVER_THUMBPRINT", thumbprint}};
+	Environment environment;
+	environment.lookup = [&variables](const std::string &name, std::string &value) {
+		const auto found = variables.find(name);
+		if (found == variables.end()) {
+			return false;
+		}
+		value = found->second;
+		return true;
+	};
+	AzureSecretInfo secret;
+	secret.secret_name = "fabric";
+	secret.provider = mode == SourceMode::Outright ? "managed_identity" : "credential_chain";
+	secret.chain = mode == SourceMode::Outright ? "" : "managed_identity";
+	secret.identity_key = id_key;
+	secret.identity_value = id_key.empty() ? "" : "x";
+	secret.identity_hosts = "nonsense";	 // the setting is for plain HTTP: not even read here
+	std::thread serving([&server]() { server.Serve(Answer::Reply); });
+	auto sources = MakeTokenSources(secret, mode, environment, nullptr,
+									[&exchange](const std::string &message) { exchange.log.push_back(message); });
+	SourceCall call;
+	const auto start = std::chrono::steady_clock::now();
+	call.deadline = start + std::chrono::seconds(10);
+	call.allow_interactive = false;
+	exchange.outcome = sources[0]->Acquire(call);
+	exchange.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+	server.Finish(serving);
+	exchange.request = server.request;
+	return exchange;
+}
+
+static void TestServiceFabric(const ServerIdentity &trusted) {
+	ServerIdentity fabric;
+	if (!fabric.Create(true)) {
+		Check(false, "the token service's certificate is made");
+		return;
+	}
+	const std::string pin = fabric.Thumbprint();
+	std::string upper = pin;
+	for (char &c : upper) {
+		c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+	}
+	const std::string token = "{\"access_token\":\"granted\",\"expires_on\":4102444800}";
+	for (const auto &thumbprint : {pin, upper}) {
+		auto exchange = RunFabric(fabric, thumbprint, "200 OK", token);
+		Check(exchange.outcome.kind == TokenOutcomeKind::Token && exchange.outcome.access_token == "granted",
+			  "the certificate the thumbprint names: " + exchange.outcome.reason);
+		Check(
+			Has(exchange.request, "GET /metadata/identity/oauth2/token?api-version=2019-07-01-preview&resource=http") &&
+				Has(exchange.request, "database.windows.net"),
+			"the request: " + exchange.request);
+		Check(Has(exchange.request, "\r\nsecret: f-secret\r\n") && !Has(exchange.request, "Metadata:"),
+			  "the header: " + exchange.request);
+		Check(exchange.log.size() == 1 &&
+				  Has(exchange.log[0], "Service Fabric's token service at https://127.0.0.1:") &&
+				  !Has(exchange.log[0], "f-secret"),
+			  "one INFO line, without the header");
+	}
+
+	// It is the thumbprint that admits it: the checks every other request makes do not.
+	{
+		Server server;
+		Check(server.Start(fabric), "the test server starts");
+		std::thread serving([&server]() { server.Serve(Answer::Reply); });
+		const auto response = HttpPost("127.0.0.1:" + std::to_string(server.port), "/", "k=v", "text/plain",
+									   std::chrono::steady_clock::now() + std::chrono::seconds(10));
+		server.Finish(serving);
+		Check(Has(response.error, "verification failed") && server.request.empty(),
+			  "without a pin its certificate is refused: " + response.error);
+	}
+	// Another certificate is refused before the header is sent, also one the trust store takes; and at once.
+	for (const ServerIdentity *other : {&trusted, static_cast<const ServerIdentity *>(&fabric)}) {
+		const std::string wrong = other == &trusted ? pin : trusted.Thumbprint();
+		auto exchange = RunFabric(*other, wrong, "200 OK", token);
+		Check(exchange.outcome.kind == TokenOutcomeKind::Failed && exchange.request.empty() && exchange.seconds < 5 &&
+				  Has(exchange.outcome.reason, "has the thumbprint '" + other->Thumbprint() + "', not '" + wrong + "'"),
+			  "another certificate: " + exchange.outcome.reason + exchange.request);
+		exchange = RunFabric(*other, wrong, "200 OK", token, "", SourceMode::Choosing);
+		Check(exchange.outcome.kind == TokenOutcomeKind::Failed && exchange.request.empty() &&
+				  Has(exchange.outcome.reason, "has the thumbprint"),
+			  "another certificate ends a chain: " + exchange.outcome.reason);
+	}
+
+	auto refused = RunFabric(fabric, pin, "401 Unauthorized", "");
+	Check(refused.outcome.kind == TokenOutcomeKind::Failed &&
+			  Has(refused.outcome.reason, "HTTP 401; the endpoint did not take IDENTITY_HEADER"),
+		  "a wrong header: " + refused.outcome.reason);
+	// final, though a 500: this server answers one request, so a second would time out and the reason say so
+	refused = RunFabric(fabric, pin, "500 X", "{\"title\":\"t\",\"detail\":\"query token failed\"}");
+	Check(refused.outcome.kind == TokenOutcomeKind::Failed &&
+			  Has(refused.outcome.reason, "HTTP 500: query token failed") && !Has(refused.outcome.reason, "(asked"),
+		  "a refused resource: " + refused.outcome.reason);
+	refused = RunFabric(fabric, pin, "500 X", "{\"error\":\"Index (zero based)\"}");
+	Check(Has(refused.outcome.reason, "HTTP 500: Index (zero based)"), "its other form: " + refused.outcome.reason);
+	for (const std::string key : {"client_id", "object_id", "resource_id"}) {
+		refused = RunFabric(fabric, pin, "200 OK", token, key);
+		Check(refused.outcome.kind == TokenOutcomeKind::Failed && refused.request.empty() &&
+				  Has(refused.outcome.reason, "takes no id"),
+			  key + " is refused before a request: " + refused.outcome.reason);
+	}
+}
+
 int main() {
 	std::signal(SIGPIPE, SIG_IGN);
 	ServerIdentity id;
@@ -422,6 +562,7 @@ int main() {
 	}
 
 	TestFederatedToken(id);
+	TestServiceFabric(id);
 
 	if (g_failures) {
 		std::cerr << g_failures << " check(s) failed" << std::endl;

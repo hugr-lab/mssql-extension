@@ -22,11 +22,12 @@ namespace azure {
 struct HttpResponse {
 	int status;
 	std::string body;
-	std::string error;			 //! Non-empty on network/connection failure
-	std::string retry_after;	 //! HttpGet: the Retry-After header, or ""
-	std::string challenge;		 //! HttpGet: the WWW-Authenticate header, or ""
-	bool too_large = false;		 //! HttpGet: the answer was past the cap and was not read; error says so
-	bool not_connected = false;	 //! HttpGet: no connection was made, so nothing was sent; error says why
+	std::string error;				 //! Non-empty on network/connection failure
+	std::string retry_after;		 //! HttpGet: the Retry-After header, or ""
+	std::string challenge;			 //! HttpGet: the WWW-Authenticate header, or ""
+	bool too_large = false;			 //! HttpGet: the answer was past the cap and was not read; error says so
+	bool not_connected = false;		 //! HttpGet: no connection was made, so nothing was sent; error says why
+	bool wrong_certificate = false;	 //! HttpPinnedGet: another certificate, so nothing was sent; error says so
 
 	bool Success() const {
 		return error.empty() && status >= 200 && status < 300;
@@ -71,6 +72,13 @@ HttpResponse HttpGet(const std::string &address, int port, const std::string &pa
 //! The same as a POST of `form`, already encoded: Cloud Shell's (§ D1).
 HttpResponse HttpPlainPost(const std::string &address, int port, const std::string &path, const std::string &form,
 						   const std::map<std::string, std::string> &headers, const IdentityHosts &allowed,
+						   std::chrono::steady_clock::time_point deadline);
+
+//! GET over HTTPS from the server whose certificate has the SHA-1 fingerprint `thumbprint`, 40 hex digits in either
+//! case: Service Fabric's (§ D1). That replaces the checks of the chain and of the name, which its certificate cannot
+//! pass, and is made before the request is sent. Otherwise as HttpGet, but `host` may be any.
+HttpResponse HttpPinnedGet(const std::string &host, int port, const std::string &path,
+						   const std::map<std::string, std::string> &headers, const std::string &thumbprint,
 						   std::chrono::steady_clock::time_point deadline);
 
 //! URL-encode a single string value
