@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include "tds/encoding/utf16.hpp"
 #include "tds/tds_packet.hpp"
 #include "tds/tds_socket.hpp"
@@ -96,27 +97,27 @@ static std::string ConvertValueToString(const std::vector<uint8_t> &value, const
 //===----------------------------------------------------------------------===//
 
 SimpleQueryResult MSSQLSimpleQuery::Execute(tds::TdsConnection &connection, const tds::Request &sql, int timeout_ms) {
-	SimpleQueryResult result;
+	Options options;
+	options.timeout_ms = timeout_ms;
+	return Run(connection, sql, options);
+}
 
-	// Use callback version to collect all rows
-	auto collect_result = ExecuteWithCallback(
-		connection, sql,
-		[&result](const std::vector<std::string> &row) {
-			result.rows.push_back(row);
-			return true;  // continue
-		},
-		timeout_ms);
+SimpleQueryResult MSSQLSimpleQuery::ExecuteControl(tds::TdsConnection &connection, const tds::Request &sql,
+												   int timeout_ms) {
+	Options options;
+	options.timeout_ms = timeout_ms;
+	options.answer_max = tds::TDS_CONTROL_MESSAGE_MAX;
+	return Run(connection, sql, options);
+}
 
-	// Copy error info, column names, and rows_affected
-	result.success = collect_result.success;
-	result.error_message = collect_result.error_message;
-	result.error_number = collect_result.error_number;
-	result.column_names = collect_result.column_names;
-	result.result_sets = std::move(collect_result.result_sets);
-	result.rows_affected = collect_result.rows_affected;
-	result.info_messages = std::move(collect_result.info_messages);
-
-	return result;
+SimpleQueryResult MSSQLSimpleQuery::ExecuteForCount(tds::TdsConnection &connection, const tds::Request &sql,
+													int timeout_ms, InfoCallback on_info, mssql::MemoryHook *memory) {
+	Options options;
+	options.timeout_ms = timeout_ms;
+	options.count_only = true;
+	options.on_info = std::move(on_info);
+	options.memory = memory;
+	return Run(connection, sql, options);
 }
 
 std::string MSSQLSimpleQuery::ExecuteScalar(tds::TdsConnection &connection, const tds::Request &sql, int timeout_ms) {
@@ -136,9 +137,55 @@ SimpleQueryResult MSSQLSimpleQuery::ExecuteWithCallback(tds::TdsConnection &conn
 
 SimpleQueryResult MSSQLSimpleQuery::ExecuteWithSetCallback(tds::TdsConnection &connection, const tds::Request &sql,
 														   RowSetCallback callback, int timeout_ms) {
+	Options options;
+	options.timeout_ms = timeout_ms;
+	options.on_row = std::move(callback);
+	return Run(connection, sql, options);
+}
+
+//! Cancels the statement and reads what was still to come; a connection that gives no acknowledgement is Disconnected.
+static void Cancel(tds::TdsConnection &connection) {
+	connection.SendAttention();
+	connection.WaitForAttentionAck(5000);
+	if (connection.GetState() == tds::ConnectionState::Executing) {
+		connection.TransitionState(tds::ConnectionState::Executing, tds::ConnectionState::Disconnected);
+	}
+}
+
+//! TryParseNext, with a row whose lengths cannot be read as the parse error it is: a row passed over is measured
+//! outside the parser's own handling, and throws.
+static tds::ParsedTokenType NextToken(tds::TokenParser &parser) {
+	try {
+		return parser.TryParseNext();
+	} catch (const std::runtime_error &e) {
+		parser.InjectParseError(std::string("ROW parse error: ") + e.what());
+		return tds::ParsedTokenType::NeedMoreData;
+	}
+}
+
+//! What a kept row holds.
+static size_t HeldBytes(const std::vector<std::string> &row) {
+	size_t bytes = sizeof(row) + row.size() * sizeof(std::string);
+	for (const auto &value : row) {
+		bytes += value.size();
+	}
+	return bytes;
+}
+
+//! What a kept result set's description holds.
+static size_t HeldBytes(const std::vector<tds::ColumnMetadata> &columns) {
+	size_t bytes = sizeof(columns) + columns.size() * sizeof(tds::ColumnMetadata);
+	for (const auto &column : columns) {
+		bytes += column.name.size();
+	}
+	return bytes;
+}
+
+SimpleQueryResult MSSQLSimpleQuery::Run(tds::TdsConnection &connection, const tds::Request &sql,
+										const Options &options) {
 	SimpleQueryResult result;
 
-	SIMPLE_QUERY_DEBUG(2, "ExecuteWithCallback: starting, timeout=%dms", timeout_ms);
+	SIMPLE_QUERY_DEBUG(2, "Run: starting, timeout=%dms", options.timeout_ms);
 
 	// Check connection state
 	if (connection.GetState() != tds::ConnectionState::Idle) {
@@ -166,8 +213,29 @@ SimpleQueryResult MSSQLSimpleQuery::ExecuteWithSetCallback(tds::TdsConnection &c
 		return result;
 	}
 
+	try {
+		ReadAnswer(connection, options, result);
+	} catch (...) {
+		// A callback's error, or memory refused: the answer is half read.
+		if (connection.GetState() == tds::ConnectionState::Executing) {
+			Cancel(connection);
+		}
+		throw;
+	}
+	return result;
+}
+
+void MSSQLSimpleQuery::ReadAnswer(tds::TdsConnection &connection, const Options &options, SimpleQueryResult &result) {
+	auto *socket = connection.GetSocket();
+	const int timeout_ms = options.timeout_ms;
+
 	// Create parser for reading response
 	tds::TokenParser parser;
+	parser.SetMemoryHook(options.memory);
+	parser.SetSkipMode(options.count_only);
+	size_t received = 0;  // the whole answer so far
+	size_t held = 0;	  // of the rows and the descriptions in `result`
+	size_t unparsed = 0;  // since the last whole token: one that has not ended is in the parser's buffer
 	std::vector<tds::ColumnMetadata> columns;
 
 	// timeout_ms <= 0 means no timeout (wait indefinitely)
@@ -183,14 +251,9 @@ SimpleQueryResult MSSQLSimpleQuery::ExecuteWithSetCallback(tds::TdsConnection &c
 			if (now >= deadline) {
 				result.success = false;
 				result.error_message = "Query timeout";
-				SIMPLE_QUERY_DEBUG(1, "ExecuteWithCallback: TIMEOUT after %dms", timeout_ms);
-				connection.SendAttention();
-				connection.WaitForAttentionAck(5000);
-				// State is reset by WaitForAttentionAck on success, or we should mark it disconnected
-				if (connection.GetState() == tds::ConnectionState::Executing) {
-					connection.TransitionState(tds::ConnectionState::Executing, tds::ConnectionState::Disconnected);
-				}
-				return result;
+				SIMPLE_QUERY_DEBUG(1, "Run: TIMEOUT after %dms", timeout_ms);
+				Cancel(connection);
+				return;
 			}
 		}
 
@@ -224,20 +287,15 @@ SimpleQueryResult MSSQLSimpleQuery::ExecuteWithSetCallback(tds::TdsConnection &c
 			if (has_timeout && socket->IsConnected()) {
 				result.success = false;
 				result.error_message = "Query timeout";
-				SIMPLE_QUERY_DEBUG(1, "ExecuteWithCallback: query TIMEOUT after %dms", timeout_ms);
-				connection.SendAttention();
-				connection.WaitForAttentionAck(5000);
-				// State is reset by WaitForAttentionAck on success, else mark disconnected
-				if (connection.GetState() == tds::ConnectionState::Executing) {
-					connection.TransitionState(tds::ConnectionState::Executing, tds::ConnectionState::Disconnected);
-				}
-				return result;
+				SIMPLE_QUERY_DEBUG(1, "Run: query TIMEOUT after %dms", timeout_ms);
+				Cancel(connection);
+				return;
 			}
 			result.success = false;
 			result.error_message = "Failed to receive TDS packet: " + socket->GetLastError();
 			// Mark connection as disconnected since we can't trust it after a receive error
 			connection.TransitionState(tds::ConnectionState::Executing, tds::ConnectionState::Disconnected);
-			return result;
+			return;
 		}
 
 		bool is_eom = packet.IsEndOfMessage();
@@ -249,17 +307,24 @@ SimpleQueryResult MSSQLSimpleQuery::ExecuteWithSetCallback(tds::TdsConnection &c
 		// response in memory for nothing. The packets are still READ: that is
 		// what leaves the socket clean for the next statement.
 		const auto &payload = packet.GetPayload();
+		received += payload.size();
 		if (!payload.empty() && parser.GetState() != tds::ParserState::Error) {
+			unparsed += payload.size();
 			parser.Feed(payload);
 		}
 
 		// Parse tokens
 		tds::ParsedTokenType token;
-		while ((token = parser.TryParseNext()) != tds::ParsedTokenType::NeedMoreData) {
+		while ((token = NextToken(parser)) != tds::ParsedTokenType::NeedMoreData) {
+			unparsed = 0;
 			switch (token) {
 			case tds::ParsedTokenType::ColMetadata:
+				if (options.count_only) {
+					break;
+				}
 				// Store column metadata
 				columns = parser.GetColumnMetadata();
+				held += HeldBytes(columns);
 				result.result_sets.push_back(columns);
 				result.column_names.clear();
 				for (const auto &col : columns) {
@@ -268,6 +333,9 @@ SimpleQueryResult MSSQLSimpleQuery::ExecuteWithSetCallback(tds::TdsConnection &c
 				break;
 
 			case tds::ParsedTokenType::Row: {
+				if (options.count_only) {
+					break;
+				}
 				// Get row data from parser
 				const tds::RowData &row = parser.GetRow();
 
@@ -287,16 +355,16 @@ SimpleQueryResult MSSQLSimpleQuery::ExecuteWithSetCallback(tds::TdsConnection &c
 					}
 				}
 
+				if (!options.on_row) {
+					held += HeldBytes(row_values);
+					result.rows.push_back(std::move(row_values));
+					break;
+				}
 				// Call callback
-				if (!callback(result.result_sets.empty() ? 0 : result.result_sets.size() - 1, row_values)) {
+				if (!options.on_row(result.result_sets.empty() ? 0 : result.result_sets.size() - 1, row_values)) {
 					// Callback requested stop - cancel query
-					connection.SendAttention();
-					connection.WaitForAttentionAck(5000);
-					// Ensure connection is in proper state
-					if (connection.GetState() == tds::ConnectionState::Executing) {
-						connection.TransitionState(tds::ConnectionState::Executing, tds::ConnectionState::Disconnected);
-					}
-					return result;
+					Cancel(connection);
+					return;
 				}
 				break;
 			}
@@ -306,8 +374,7 @@ SimpleQueryResult MSSQLSimpleQuery::ExecuteWithSetCallback(tds::TdsConnection &c
 				// Capture rows_affected from DONE token (for DML operations)
 				if (done_token.HasRowCount()) {
 					result.rows_affected = static_cast<int64_t>(done_token.row_count);
-					SIMPLE_QUERY_DEBUG(2, "ExecuteWithCallback: DONE token rows_affected=%lld",
-									   (long long)result.rows_affected);
+					SIMPLE_QUERY_DEBUG(2, "Run: DONE token rows_affected=%lld", (long long)result.rows_affected);
 				}
 				if (done_token.IsFinal()) {
 					done = true;
@@ -332,10 +399,9 @@ SimpleQueryResult MSSQLSimpleQuery::ExecuteWithSetCallback(tds::TdsConnection &c
 			}
 
 			case tds::ParsedTokenType::Info:
-				// Kept rather than ignored, so a caller holding a ClientContext
-				// can log them. mssql_exec() is the one that matters: running a
-				// procedure that PRINTs was silently dropping every line.
-				result.info_messages.push_back(parser.GetInfo());
+				if (options.on_info) {
+					options.on_info(parser.GetInfo());
+				}
 				break;
 
 			default:
@@ -359,7 +425,22 @@ SimpleQueryResult MSSQLSimpleQuery::ExecuteWithSetCallback(tds::TdsConnection &c
 			result.success = false;
 			result.error_number = 0;
 			result.error_message = "TDS parse error: " + parser.GetParseError();
-			SIMPLE_QUERY_DEBUG(1, "ExecuteWithCallback: %s", result.error_message.c_str());
+			SIMPLE_QUERY_DEBUG(1, "Run: %s", result.error_message.c_str());
+		}
+
+		// Spec 103 D15: a server that goes on without end must not take the memory with it, nor, for a control
+		// statement, the time. A row passed over (count_only) is bounded by memory_limit instead: a value may be 2 GB.
+		// Not cancelled: the drain would read on.
+		const bool too_long = received > options.answer_max;
+		if (!done && (too_long || (!options.count_only && held + unparsed > tds::TDS_HELD_ANSWER_MAX))) {
+			if (result.success) {
+				result.success = false;
+				result.error_message = "The server's answer is longer than " +
+									   std::to_string(too_long ? options.answer_max : tds::TDS_HELD_ANSWER_MAX) +
+									   " bytes";
+			}
+			connection.TransitionState(tds::ConnectionState::Executing, tds::ConnectionState::Disconnected);
+			return;
 		}
 
 		// If EOM was set and we're not done, there's no more data coming
@@ -370,8 +451,6 @@ SimpleQueryResult MSSQLSimpleQuery::ExecuteWithSetCallback(tds::TdsConnection &c
 			connection.TransitionState(tds::ConnectionState::Executing, tds::ConnectionState::Idle);
 		}
 	}
-
-	return result;
 }
 
 }  // namespace duckdb

@@ -5,6 +5,9 @@
 // What is checked: the acknowledgement is found wherever the packets cut it; the connection is Idle after it, through
 // the simple query's cancel too, and TdsConnection::Close does not wait on; bytes that only look like it are not
 // taken for it; a remainder of 10 MB is never held; a frame of an impossible length ends the wait and the connection.
+//
+// And D15: what a simple query keeps of an answer is bounded, whatever the server repeats, and mssql_exec's keeps
+// neither rows nor messages.
 
 #ifdef _WIN32
 #include <cstdio>
@@ -59,6 +62,16 @@ void *operator new(size_t size) {
 }
 void *operator new[](size_t size) {
 	return Allocate(size);
+}
+// An alignment of its own is what the parser's buffer asks for (HookedAllocator).
+void *operator new(size_t size, std::align_val_t) {
+	return Allocate(size);	// malloc's alignment is what it asks for
+}
+void operator delete(void *memory, std::align_val_t) noexcept {
+	std::free(memory);
+}
+void operator delete(void *memory, size_t, std::align_val_t) noexcept {
+	std::free(memory);
 }
 void operator delete(void *memory) noexcept {
 	std::free(memory);
@@ -157,13 +170,37 @@ bool AwaitPacket(int fd, uint8_t type) {
 	}
 }
 
+//! An answer too long to be laid out: `first`, `packet` `times` over, `last`.
+struct Answer {
+	Bytes first;
+	Bytes packet;
+	size_t times = 0;
+	Bytes last;
+
+	Answer(Bytes whole) : first(std::move(whole)) {}  // NOLINT: converting
+	Answer(Bytes first_p, Bytes packet_p, size_t times_p, Bytes last_p)
+		: first(std::move(first_p)), packet(std::move(packet_p)), times(times_p), last(std::move(last_p)) {}
+
+	bool Send(int fd) const {
+		if (!SendAll(fd, first)) {
+			return false;
+		}
+		for (size_t i = 0; i < times; i++) {
+			if (!SendAll(fd, packet)) {
+				return false;
+			}
+		}
+		return SendAll(fd, last);
+	}
+};
+
 //! A connection to a peer that sends `at_request` when a SQL batch has come, and `at_attention` when an ATTENTION has.
 struct Peer {
 	std::shared_ptr<TdsConnection> connection = std::make_shared<TdsConnection>();
 	std::thread server;
 	int fd = -1;
 
-	Peer(Bytes at_request, Bytes at_attention) {
+	Peer(Answer at_request, Bytes at_attention) {
 		const int listener = socket(AF_INET, SOCK_STREAM, 0);
 		sockaddr_in addr = {};
 		addr.sin_family = AF_INET;
@@ -184,7 +221,7 @@ struct Peer {
 #endif
 		const int peer = fd;
 		server = std::thread([peer, at_request, at_attention] {
-			if (!at_request.empty() && (!AwaitPacket(peer, 0x01) || !SendAll(peer, at_request))) {
+			if (!at_request.first.empty() && (!AwaitPacket(peer, 0x01) || !at_request.Send(peer))) {
 				return;
 			}
 			if (AwaitPacket(peer, 0x06)) {
@@ -202,7 +239,7 @@ struct Peer {
 
 //! Whether the wait finds the acknowledgement in `answer`; `state` is the connection's afterwards.
 bool Drained(const Bytes &answer, ConnectionState &state, int timeout_ms = 5000) {
-	Peer peer({}, answer);
+	Peer peer(Bytes(), answer);
 	peer.connection->TransitionState(ConnectionState::Idle, ConnectionState::Executing);
 	const bool sent = peer.connection->SendAttention();
 	const bool acknowledged = sent && peer.connection->WaitForAttentionAck(timeout_ms);
@@ -294,7 +331,7 @@ void TestLargeRemainder() {
 	Bytes payload = Remainder(10 << 20);
 	Add(payload, Done(DONE_ATTN));
 	const Bytes answer = Message(payload, {32759});
-	Peer peer({}, answer);
+	Peer peer(Bytes(), answer);
 	peer.connection->TransitionState(ConnectionState::Idle, ConnectionState::Executing);
 	peer.connection->SendAttention();
 	largest_allocation = 0;
@@ -313,7 +350,7 @@ void TestThroughTheCallers() {
 	Add(payload, Done(DONE_ATTN));
 	const Bytes answer = Message(payload, {32000});
 	{
-		Peer peer({}, answer);
+		Peer peer(Bytes(), answer);
 		peer.connection->TransitionState(ConnectionState::Idle, ConnectionState::Executing);
 		const auto start = std::chrono::steady_clock::now();
 		peer.connection->Close();
@@ -336,10 +373,130 @@ void TestThroughTheCallers() {
 	}
 	{
 		// No answer to the statement: its timeout cancels it.
-		Peer peer({}, answer);
+		Peer peer(Bytes(), answer);
 		const auto result = MSSQLSimpleQuery::Execute(*peer.connection, "waitfor delay '1:00'", 200);
 		Check(!result.success && peer.connection->GetState() == ConnectionState::Idle,
 			  "a simple query that timed out leaves the connection Idle");
+	}
+}
+
+//! One nvarchar(4000) column "a".
+const Bytes TEXT_COLUMN = {0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0xE7, 0x40, 0x1F, 9, 4, 0xD0, 0, 52, 1, 'a', 0};
+
+Bytes TextRow() {
+	Bytes row = {0xD1, 0x40, 0x1F};
+	for (int i = 0; i < 4000; i++) {
+		row.push_back('x');
+		row.push_back(0);
+	}
+	return row;
+}
+
+Bytes Info(const std::string &text) {
+	Bytes body = {1, 0, 0, 0, 1, 0, static_cast<uint8_t>(text.size()), static_cast<uint8_t>(text.size() >> 8)};
+	for (const char c : text) {
+		body.push_back(static_cast<uint8_t>(c));
+		body.push_back(0);
+	}
+	body.insert(body.end(), {0, 0, 1, 0, 0, 0});  // no server name, no procedure, line 1
+	Bytes info = {0xAB, static_cast<uint8_t>(body.size()), static_cast<uint8_t>(body.size() >> 8)};
+	Add(info, body);
+	return info;
+}
+
+//! `first`, then packets of `token` until there are `size` bytes, then a DONE.
+Answer Repeated(const Bytes &first, const Bytes &token, size_t size) {
+	Bytes payload;
+	while (payload.empty() || payload.size() + token.size() <= 32000) {
+		Add(payload, token);
+	}
+	return Answer(Packet(first, false), Packet(payload, false), size / payload.size() + 1,
+				  Packet(Done(DONE_COUNT), true));
+}
+
+void TestWhatIsKeptIsBounded() {
+	std::cout << "What a simple query keeps" << std::endl;
+	constexpr size_t MB = size_t(1) << 20;
+	const std::string held_cap = "The server's answer is longer than 67108864 bytes";
+	const Bytes endless_value = [] {
+		// One row of an nvarchar(max) with a chunk of 2 GB: what has come of it waits in the parser's buffer.
+		Bytes first = {0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0xE7, 0xFF, 0xFF, 9, 4, 0xD0, 0, 52, 1, 'a', 0, 0xD1};
+		Add(first, {0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F});
+		return first;
+	}();
+
+	const auto refused = [](const std::string &what, const Answer &answer, const std::string &cause,
+							const std::function<duckdb::SimpleQueryResult(TdsConnection &)> &run) {
+		Peer peer(answer, {});
+		const auto result = run(*peer.connection);
+		Check(!result.success && result.error_number == 0 && result.error_message == cause &&
+				  peer.connection->GetState() == ConnectionState::Disconnected,
+			  what + ": refused, disconnected (" + result.error_message + ")");
+	};
+	const auto execute = [](TdsConnection &connection) { return MSSQLSimpleQuery::Execute(connection, "x"); };
+	const auto each_row = [](TdsConnection &connection) {
+		return MSSQLSimpleQuery::ExecuteWithCallback(connection, "x",
+													 [](const std::vector<std::string> &) { return true; });
+	};
+	// A value is kept as UTF-8, so half of its bytes.
+	refused("kept rows", Repeated(TEXT_COLUMN, TextRow(), 140 * MB), held_cap, execute);
+	refused("result sets without end", Repeated({}, TEXT_COLUMN, 20 * MB), held_cap, each_row);
+	refused("a value without end", Repeated(endless_value, Bytes(8000, 'x'), 70 * MB), held_cap, each_row);
+	refused("a COMMIT's messages", Repeated({}, Info(std::string(1000, 'm')), 2 * MB),
+			"The server's answer is longer than 1048576 bytes",
+			[](TdsConnection &connection) { return MSSQLSimpleQuery::ExecuteControl(connection, "commit"); });
+
+	{
+		Peer peer(Repeated(TEXT_COLUMN, TextRow(), 140 * MB), {});
+		size_t rows = 0;
+		const auto result =
+			MSSQLSimpleQuery::ExecuteWithCallback(*peer.connection, "x", [&](const std::vector<std::string> &row) {
+				rows += row[0].size() == 4000;
+				return true;
+			});
+		Check(result.success && rows > 18000 && peer.connection->GetState() == ConnectionState::Idle,
+			  "rows a callback takes are not kept, and not refused: " + std::to_string(rows));
+	}
+	{
+		Bytes token = TextRow();
+		Add(token, Info("50 percent"));
+		Peer peer(Repeated(TEXT_COLUMN, token, 140 * MB), {});
+		size_t messages = 0;
+		largest_allocation = 0;
+		watched = true;
+		const auto result = MSSQLSimpleQuery::ExecuteForCount(
+			*peer.connection, "x", 30000,
+			[&](const duckdb::tds::TdsInfo &info) { messages += info.message == "50 percent"; }, nullptr);
+		watched = false;
+		Check(result.success && result.rows.empty() && result.result_sets.empty() && messages > 18000 &&
+				  peer.connection->GetState() == ConnectionState::Idle,
+			  "for the count alone nothing is kept, every message is given: " + std::to_string(messages));
+		Check(largest_allocation > 0 && largest_allocation <= 256 * 1024,
+			  "the largest allocation was " + std::to_string(largest_allocation) + " bytes");
+	}
+	{
+		// A sql_variant of more bytes than one can have.
+		Bytes payload = {0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x62, 0x49, 0x1F, 0, 0, 1, 'a', 0, 0xD1, 0xFF, 0xFF, 0xFF, 0x7F};
+		Add(payload, Done(DONE_COUNT));
+		Peer peer(Message(payload, {32000}), {});
+		const auto result = MSSQLSimpleQuery::ExecuteForCount(*peer.connection, "x", 5000, nullptr, nullptr);
+		Check(!result.success && result.error_message.find("TDS parse error: ROW parse error") == 0 &&
+				  peer.connection->GetState() == ConnectionState::Idle,
+			  "a row passed over whose length is impossible is a parse error: " + result.error_message);
+	}
+	{
+		// The message comes, the statement goes on: the error leaves the connection usable.
+		Peer peer(Packet(Info("m"), false), Message(Done(DONE_ATTN), {13}));
+		bool thrown = false;
+		try {
+			MSSQLSimpleQuery::ExecuteForCount(
+				*peer.connection, "x", 5000,
+				[](const duckdb::tds::TdsInfo &) { throw std::runtime_error("the log is full"); }, nullptr);
+		} catch (const std::runtime_error &) {
+			thrown = true;
+		}
+		Check(thrown && peer.connection->GetState() == ConnectionState::Idle,
+			  "an error of the message's callback cancels the statement, the connection Idle");
 	}
 }
 
@@ -374,6 +531,7 @@ int main() {
 	TestWhatIsNone();
 	TestLargeRemainder();
 	TestThroughTheCallers();
+	TestWhatIsKeptIsBounded();
 	TestBeginNamesTheCause();
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) : std::string("all passed")) << std::endl;
 	return failures ? 1 : 0;

@@ -1877,15 +1877,13 @@ static int64_t RunExecBatch(ClientContext &client_context, const string &context
 		timeout_ms = query_timeout_s * 1000;
 	}
 	try {
-		auto query_result = MSSQLSimpleQuery::Execute(*connection, sql, timeout_ms);
-
-		// PRINT output and RAISERROR below severity 11 from whatever was run
-		// here -- a procedure's progress notices, most of all. Logged before
-		// the error check below, because a batch that ultimately failed is
-		// exactly when its notices are worth reading.
-		for (const auto &info : query_result.info_messages) {
-			LogTdsInfo(client_context, info);
-		}
+		// Only the count is returned, so the rows of a SELECT are passed over (spec 103 D15). PRINT output and
+		// RAISERROR below severity 11 -- a procedure's progress notices, most of all -- are logged as they come, those
+		// of a batch that fails in the end too: that is exactly when they are worth reading.
+		mssql::StatementMemory memory(BufferManager::GetBufferManager(client_context).GetBufferAllocator(),
+									  context_name);
+		auto query_result = MSSQLSimpleQuery::ExecuteForCount(
+			*connection, sql, timeout_ms, [&](const tds::TdsInfo &info) { LogTdsInfo(client_context, info); }, &memory);
 
 		// Release connection via ConnectionProvider (no-op if in transaction)
 		ConnectionProvider::ReleaseConnection(client_context, catalog, std::move(connection));

@@ -53,7 +53,7 @@ void LoadTransaction::Begin(std::shared_ptr<tds::TdsConnection> connection, bool
 		// connection cannot be used without the descriptor and must not go back
 		// with a transaction open (spec 062 self-review): undo it, then fail.
 		connection->TransitionState(tds::ConnectionState::Executing, tds::ConnectionState::Idle);
-		auto undo = MSSQLSimpleQuery::Execute(*connection, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION");
+		auto undo = MSSQLSimpleQuery::ExecuteControl(*connection, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION");
 		if (!undo.success) {
 			connection->Close();
 		}
@@ -69,9 +69,11 @@ void LoadTransaction::Commit() {
 	if (!open_) {
 		return;
 	}
-	auto result = MSSQLSimpleQuery::Execute(*connection_, "COMMIT TRANSACTION");
+	auto result = MSSQLSimpleQuery::ExecuteControl(*connection_, "COMMIT TRANSACTION");
 	if (!result.success) {
-		throw IOException("could not commit the load's transaction: %s", result.error_message);
+		// No error of the server's: whether the COMMIT ran is not known (mssql_transaction.cpp says it the same way).
+		throw IOException("could not commit the load's transaction: %s%s", result.error_message,
+						  result.error_number == 0 ? "; the server may or may not have committed: check the data" : "");
 	}
 	open_ = false;
 	connection_->ClearTransactionDescriptor();
@@ -93,7 +95,7 @@ void LoadTransaction::Rollback() noexcept {
 		bool confirmed = false;
 		if (connection_->GetState() == tds::ConnectionState::Idle) {
 			try {
-				confirmed = MSSQLSimpleQuery::Execute(*connection_, "ROLLBACK TRANSACTION").success;
+				confirmed = MSSQLSimpleQuery::ExecuteControl(*connection_, "ROLLBACK TRANSACTION").success;
 			} catch (...) {
 				confirmed = false;
 			}

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <string>
 #include <vector>
@@ -47,13 +48,6 @@ struct SimpleQueryResult {
 	// Affected row count from DONE token (for DML operations)
 	int64_t rows_affected = 0;
 
-	//! INFO tokens the server sent: PRINT output, RAISERROR below severity 11,
-	//! procedure progress notices. Collected rather than dropped so the callers
-	//! that have a ClientContext can log them; this class has none by design --
-	//! every catalog metadata query goes through it too, and a normal query
-	//! sends no INFO tokens at all, so an untouched empty vector costs nothing.
-	std::vector<tds::TdsInfo> info_messages;
-
 	bool HasError() const {
 		return !success;
 	}
@@ -79,6 +73,9 @@ struct SimpleQueryResult {
 	}
 };
 
+//! What it keeps of an answer is bounded (spec 103 D15): TDS_HELD_ANSWER_MAX, or for ExecuteControl
+//! TDS_CONTROL_MESSAGE_MAX of the whole answer. Past it the query fails (error_number 0) and the connection is
+//! Disconnected, the rest of the answer unread.
 class MSSQLSimpleQuery {
 public:
 	// Callback type for streaming row processing
@@ -87,6 +84,19 @@ public:
 
 	// Execute a query and return all results as strings
 	static SimpleQueryResult Execute(tds::TdsConnection &connection, const tds::Request &sql, int timeout_ms = 30000);
+
+	//! A statement whose answer is a few tokens: COMMIT, ROLLBACK, SET, SELECT @@TRANCOUNT.
+	static SimpleQueryResult ExecuteControl(tds::TdsConnection &connection, const tds::Request &sql,
+											int timeout_ms = 30000);
+
+	//! PRINT output, RAISERROR below severity 11, a procedure's progress notices.
+	using InfoCallback = std::function<void(const tds::TdsInfo &info)>;
+
+	//! For rows_affected alone (mssql_exec): rows are passed over, no result set is kept, and each INFO goes to
+	//! `on_info` as it comes. What it still holds, a row that has not ended, is `memory`'s, which must outlive the
+	//! call.
+	static SimpleQueryResult ExecuteForCount(tds::TdsConnection &connection, const tds::Request &sql, int timeout_ms,
+											 InfoCallback on_info, mssql::MemoryHook *memory);
 
 	// Execute a query with row callback (for large results)
 	static SimpleQueryResult ExecuteWithCallback(tds::TdsConnection &connection, const tds::Request &sql,
@@ -102,6 +112,20 @@ public:
 
 	// Execute a query and return single scalar value
 	static std::string ExecuteScalar(tds::TdsConnection &connection, const tds::Request &sql, int timeout_ms = 30000);
+
+private:
+	struct Options {
+		int timeout_ms = 30000;
+		//! Bytes of the whole answer, whatever is kept of it.
+		size_t answer_max = static_cast<size_t>(-1);
+		//! Rows go to `on_row`; without it they are kept in the result, or passed over under `count_only`.
+		RowSetCallback on_row;
+		bool count_only = false;
+		InfoCallback on_info;
+		mssql::MemoryHook *memory = nullptr;
+	};
+	static SimpleQueryResult Run(tds::TdsConnection &connection, const tds::Request &sql, const Options &options);
+	static void ReadAnswer(tds::TdsConnection &connection, const Options &options, SimpleQueryResult &result);
 };
 
 }  // namespace duckdb
