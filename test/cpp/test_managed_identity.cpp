@@ -1,9 +1,10 @@
 // test/cpp/test_managed_identity.cpp
 //
-// Spec 096 PR 2, 3 and 6: PROVIDER managed_identity. § D2's choice of the endpoint,
+// Spec 096 PR 2, 3, 6 and 7: PROVIDER managed_identity. § D2's choice of the endpoint,
 // the plain-HTTP rule, and the source against servers on loopback that answer as
-// the VM's metadata service, App Service's endpoint and Azure Arc's agent were
-// measured to (measured/M2.md, M4.md, M5.md, M8.md). The source reaches them through
+// the VM's metadata service, App Service's endpoint, Azure Arc's agent and an
+// Azure ML compute were measured to (measured/M2.md, M4.md, M5.md, M8.md, M12.md),
+// and as Cloud Shell does by its libraries' source (M11.md). The source reaches them through
 // AZURE_POD_IDENTITY_AUTHORITY_HOST and IDENTITY_ENDPOINT in the Environment it is
 // given; the process's own environment is not touched. What this does not cover:
 // the dial to 169.254.169.254 itself, and Arc's key file on Windows (test_azure_arc.cpp).
@@ -27,6 +28,7 @@ int main() {
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <functional>
@@ -136,15 +138,17 @@ public:
 	explicit MetadataService(Rule rule) : MetadataService(std::vector<Answer>{Answer()}, std::move(rule)) {}
 	explicit MetadataService(std::vector<Answer> answers, Rule rule = nullptr)
 		: MetadataService(std::move(answers), std::move(rule), AF_INET) {}
-	//! On ::1 for AF_INET6; Port() is 0 on a machine that has none.
-	MetadataService(std::vector<Answer> answers, Rule rule, int family)
+	//! On ::1 for AF_INET6; Port() is 0 on a machine that has none, and where a `port` of its own is taken.
+	MetadataService(std::vector<Answer> answers, Rule rule, int family, int port = 0)
 		: answers_(std::move(answers)), rule_(std::move(rule)), family_(family) {
 		listen_fd_ = socket(family_, SOCK_STREAM, 0);
 		socklen_t length;
-		sockaddr_storage addr = Address(0, length);
+		sockaddr_storage addr = Address(port, length);
+		const int reuse = 1;
+		setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 		if (bind(listen_fd_, reinterpret_cast<sockaddr *>(&addr), length) != 0 || listen(listen_fd_, 8) != 0 ||
 			getsockname(listen_fd_, reinterpret_cast<sockaddr *>(&addr), &length) != 0) {
-			Check(family_ == AF_INET6, "the test server starts");
+			Check(family_ == AF_INET6 || port != 0, "the test server starts");
 			return;
 		}
 		port_ = ntohs(family_ == AF_INET6 ? reinterpret_cast<sockaddr_in6 *>(&addr)->sin6_port
@@ -197,6 +201,16 @@ private:
 		}
 		return storage;
 	}
+	//! The head, and the body its Content-Length announces.
+	static bool IsWhole(const std::string &request) {
+		const size_t end = request.find("\r\n\r\n");
+		if (end == std::string::npos) {
+			return false;
+		}
+		const size_t length = request.find("Content-Length: ");
+		return length == std::string::npos || length > end ||
+			   request.size() >= end + 4 + static_cast<size_t>(std::atoi(request.c_str() + length + 16));
+	}
 	void Serve() {
 		size_t next = 0;
 		while (true) {
@@ -209,7 +223,7 @@ private:
 			}
 			std::string request;
 			char buffer[4096];
-			while (!Has(request, "\r\n\r\n")) {
+			while (!IsWhole(request)) {
 				ssize_t count = recv(fd, buffer, sizeof(buffer), 0);
 				if (count <= 0) {
 					break;
@@ -361,10 +375,15 @@ static void TestRules() {
 		  {"MSI_ENDPOINT", "http://169.254.255.2:8081/msi/token"}},
 		 P::Unknown,
 		 "set: IDENTITY_ENDPOINT, MSI_ENDPOINT"},
-		{{{"MSI_ENDPOINT", "http://127.0.0.1:46808/MSI/auth"}, {"MSI_SECRET", "s"}},
+		{{{"MSI_ENDPOINT", "http://127.0.0.1:46808/MSI/auth"}, {"MSI_SECRET", "s"}}, P::AzureML, ""},
+		{{{"MSI_ENDPOINT", "http://10.0.0.4/x"}, {"MSI_SECRET", "h-value"}},
 		 P::AzureML,
-		 "Azure Machine Learning compute is not supported yet"},
-		{{{"MSI_ENDPOINT", "http://localhost:50342/oauth2/token"}}, P::CloudShell, "Cloud Shell is not supported yet"},
+		 "MSI_ENDPOINT is on '10.0.0.4', which the setting mssql_azure_identity_hosts"},
+		{{{"MSI_ENDPOINT", "http://127.0.0.1/x"}, {"MSI_SECRET", "h-value\r\nX: y"}},
+		 P::AzureML,
+		 "MSI_SECRET is not usable"},
+		{{{"MSI_ENDPOINT", "http://localhost:50342/oauth2/token"}}, P::CloudShell, ""},
+		{{{"MSI_ENDPOINT", "https://localhost/x"}}, P::CloudShell, "MSI_ENDPOINT is not usable"},
 		// a Service Fabric application with no identity (M10), and its exception
 		{{{"Fabric_ApplicationName", "fabric:/a"}}, P::ServiceFabric, "has no identity of its own"},
 		{{{"Fabric_ApplicationName", "fabric:/a"}, {"AZURE_POD_IDENTITY_AUTHORITY_HOST", "http://127.0.0.1:9"}},
@@ -770,14 +789,14 @@ static void TestRulesInChain() {
 	const std::string url = "http://localhost:1/x";
 	const std::vector<std::map<std::string, std::string>> nothing = {
 		{{"IDENTITY_SERVER_THUMBPRINT", "t"}, {"IDENTITY_ENDPOINT", url}, {"IDENTITY_HEADER", "h"}},
-		{{"IDENTITY_ENDPOINT", url}},
-		{{"MSI_ENDPOINT", url}, {"MSI_SECRET", "s"}},
-		{{"MSI_ENDPOINT", url}}};
+		{{"IDENTITY_ENDPOINT", url}}};
 	const std::vector<std::map<std::string, std::string>> refused = {
 		{{"AZURE_FEDERATED_TOKEN_FILE", "/f"}},
 		{{"Fabric_ApplicationName", "a"}},
 		{{"IDENTITY_SERVER_THUMBPRINT", "t"}},
 		{{"IDENTITY_ENDPOINT", "http://10.0.0.1/x"}, {"IDENTITY_HEADER", "h"}},
+		{{"MSI_ENDPOINT", "http://10.0.0.1/x"}, {"MSI_SECRET", "s"}},
+		{{"MSI_ENDPOINT", "http://10.0.0.1/x"}},
 		{{"AZURE_POD_IDENTITY_AUTHORITY_HOST", "http://10.0.0.1"}}};
 	for (const auto &variables : nothing) {
 		auto asked = AskInChain(variables);
@@ -1230,6 +1249,29 @@ static void TestArc() {
 					  TokenOutcomeKind::Failed,
 			  "a guess the setting does not allow ends no chain");
 	}
+	{
+		// at the agent's own port: whatever is not a usable token, a chain asks once and goes on
+		const std::vector<std::pair<Answer, std::string>> answers = {
+			{Refuse(401, "", "Www-Authenticate: Basic realm=" + g_arc_keys + "/none.key\r\n"), "cannot be read"},
+			{Refuse(400, "no identity"), "HTTP 400: no identity"},
+			{Refuse(500), "HTTP 500"},
+			{Token("not a token"), "holds no access token"},
+			{Token(Jwt(30)), "s left"}};
+		std::vector<Answer> in_order;
+		for (const auto &answer : answers) {
+			in_order.push_back(answer.first);
+		}
+		MetadataService agent(in_order, nullptr, AF_INET, 40342);
+		for (size_t i = 0; agent.Port() != 0 && i < answers.size(); i++) {
+			auto passed = AskInChain({});
+			Check(passed.outcome.kind == TokenOutcomeKind::Unavailable && agent.Requests().size() == i + 1 &&
+					  Has(passed.outcome.reason, answers[i].second),
+				  "a guessed agent without a token: " + passed.outcome.reason);
+		}
+		if (agent.Port() == 0) {
+			std::cout << "  not run, port 40342 is taken: a guessed agent that refuses" << std::endl;
+		}
+	}
 	Check(Choose({{"AZURE_FEDERATED_TOKEN_FILE", "/f"}}).platform == P::WorkloadIdentity &&
 			  Choose({{"AZURE_POD_IDENTITY_AUTHORITY_HOST", "http://127.0.0.1:9"}}).platform == P::VirtualMachine,
 		  "a variable decides before it");
@@ -1309,6 +1351,179 @@ static void TestArcKey() {
 	rmdir((g_arc_keys + "/sub").c_str());
 }
 
+//===----------------------------------------------------------------------===//
+// PR 7: Azure Machine Learning, Cloud Shell
+
+static std::map<std::string, std::string> MlVariables(const MetadataService &service,
+													  const std::string &secret = "m-secret") {
+	return {{"MSI_ENDPOINT", service.Url() + "/MSI/token"}, {"MSI_SECRET", secret}};
+}
+
+static Answer Text(int status, const std::string &body) {
+	Answer answer;
+	answer.status = status;
+	answer.body = body;
+	return answer;
+}
+
+//! A compute of M12: one with a system-assigned identity and u1, one with neither, or an instance.
+enum class Compute { Cluster, NoIdentity, Instance };
+
+static MetadataService::Rule MachineLearning(Compute compute) {
+	return [compute](const std::string &request) {
+		const size_t at = request.find("\r\nsecret: ");
+		const std::string sent =
+			at == std::string::npos ? "" : request.substr(at + 10, request.find("\r\n", at + 10) - at - 10);
+		if (sent != "m-secret") {
+			return Text(403, "Invalid secret token header: " + sent);
+		}
+		const std::string id = QueryValue(request, "clientid");
+		if (id == "u1-c" && compute != Compute::NoIdentity) {
+			return Token(Jwt(3600, "u1"));
+		}
+		if (!id.empty() || compute == Compute::NoIdentity) {
+			return Text(404,
+						"failure while getting AAD token, HTTP status code: 404, HTTP response: "
+						"{\"errorCode\":\"IdentityNotPresent\",\"message\":\"in my-workspace\"}, Err");
+		}
+		return compute == Compute::Cluster ? Token(Jwt(3600, "system"))
+										   : Text(404, "{\"error\":\"SSO failure, to mitigated it please try\"}");
+	};
+}
+
+static void TestMachineLearning() {
+	{
+		MetadataService service(MachineLearning(Compute::Cluster));
+		auto asked = Ask(MlVariables(service));
+		Check(IsTokenOf(asked, "system"), "a cluster's own identity: " + asked.outcome.reason);
+		const std::string request = service.Requests().at(0);
+		Check(request.compare(0, 16, "GET /MSI/token?a") == 0 && QueryValue(request, "api-version") == "2017-09-01" &&
+				  Has(QueryValue(request, "resource"), "database.windows.net") && !Has(request, "Metadata:"),
+			  "the request: " + request);
+		Check(asked.log.size() == 1 && Has(asked.log[0], "Azure Machine Learning compute's identity endpoint at ") &&
+				  !Has(asked.log[0], "m-secret"),
+			  "one INFO line, without the secret");
+		asked = Ask(MlVariables(service), "client_id", "u1-c");
+		Check(IsTokenOf(asked, "u1"), "a client id is sent as clientid: " + asked.outcome.reason);
+		asked = Ask(MlVariables(service), "client_id", "other");
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed &&
+				  Has(asked.outcome.reason, "HTTP 404: IdentityNotPresent; it is probably not assigned") &&
+				  !Has(asked.outcome.reason, "my-workspace"),
+			  "an identity not assigned: " + asked.outcome.reason);
+		const size_t before = service.Requests().size();
+		for (const std::string key : {"object_id", "resource_id"}) {
+			asked = Ask(MlVariables(service), key, "x");
+			Check(
+				asked.outcome.kind == TokenOutcomeKind::Failed && Has(asked.outcome.reason, "takes a client id alone"),
+				key + " is refused: " + asked.outcome.reason);
+		}
+		Check(service.Requests().size() == before, "before a request");
+		asked = Ask(MlVariables(service, "wrong-secret"));
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed &&
+				  Has(asked.outcome.reason, "HTTP 403; the endpoint did not take MSI_SECRET") &&
+				  !Has(asked.outcome.reason, "wrong-secret"),
+			  "a wrong secret, which the answer repeats: " + asked.outcome.reason);
+	}
+	{
+		MetadataService service(MachineLearning(Compute::NoIdentity));
+		auto asked = AskInChain(MlVariables(service));
+		Check(asked.outcome.kind == TokenOutcomeKind::Unavailable && Has(asked.outcome.reason, "no system-assigned"),
+			  "no identity: a chain goes on: " + asked.outcome.reason);
+	}
+	{
+		MetadataService service(MachineLearning(Compute::Instance));
+		auto variables = MlVariables(service);
+		variables["DEFAULT_IDENTITY_CLIENT_ID"] = "u1-c";
+		auto asked = AskInChain(variables);
+		Check(
+			asked.outcome.kind == TokenOutcomeKind::Unavailable && Has(asked.outcome.reason, "by CLIENT_ID (DEFAULT_"),
+			"an instance, no id: a chain goes on: " + asked.outcome.reason);
+		Check(IsTokenOf(Ask(variables, "client_id", "u1-c"), "u1"), "an instance, by client id");
+	}
+	{
+		MetadataService service({Text(400, "HTTP status code: 400 {\"errorCode\":\"BadRequest\"} AADSTS500011: x")});
+		auto asked = Ask(MlVariables(service));
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed && Has(asked.outcome.reason, "BadRequest, AADSTS500011") &&
+				  !Has(asked.outcome.reason, "AADSTS500011:"),
+			  "a refusal's codes: " + asked.outcome.reason);
+	}
+	{
+		// a status that is retried goes into the last error too
+		MetadataService service({Text(500, "{\"message\":\"in my-workspace, sent m-secret\"}")});
+		auto asked = Ask(MlVariables(service), "", "", std::chrono::milliseconds(1200));
+		Check(asked.outcome.kind == TokenOutcomeKind::Failed && Has(asked.outcome.reason, "HTTP 500 (asked 2 times") &&
+				  !Has(asked.outcome.reason, "my-workspace") && !Has(asked.outcome.reason, "m-secret"),
+			  "a busy endpoint's text is not shown: " + asked.outcome.reason);
+		for (const auto &variables : {MlVariables(service), {{"MSI_ENDPOINT", service.Url()}}}) {
+			const size_t before = service.Requests().size();
+			asked = Ask(variables, "", "", std::chrono::seconds(5), nullptr, "nonsense");
+			Check(asked.outcome.kind == TokenOutcomeKind::Failed && service.Requests().size() == before &&
+					  Has(asked.outcome.reason, "Managed identity: mssql_azure_identity_hosts: "),
+				  "a setting that cannot be read: " + asked.outcome.reason);
+		}
+	}
+}
+
+static void TestCloudShell() {
+	const std::string jwt = Jwt(3600);
+	MetadataService service([jwt](const std::string &request) {
+		if (request.compare(0, 19, "POST /oauth2/token ") != 0 || !Has(request, "\r\nMetadata: true\r\n") ||
+			!Has(request, "\r\nContent-Type: application/x-www-form-urlencoded\r\n") ||
+			!Has(request, "\r\n\r\nresource=https://database.windows.net/")) {
+			return Text(400, "{\"error\":{\"code\":\"bad\",\"message\":\"not the request\"}}");
+		}
+		return Token(jwt);
+	});
+	const std::map<std::string, std::string> variables = {{"MSI_ENDPOINT", service.Url() + "/oauth2/token"}};
+	auto asked = Ask(variables);
+	Check(asked.outcome.kind == TokenOutcomeKind::Token && asked.outcome.access_token == jwt,
+		  "Cloud Shell gives its user's token: " + asked.outcome.reason + " " + service.Requests().at(0));
+	Check(asked.log.size() == 1 && Has(asked.log[0], "Cloud Shell, for the signed-in user"), "the log names the user");
+	asked = Ask({{"MSI_ENDPOINT", "http://localhost:" + std::to_string(service.Port()) + "/oauth2/token"}});
+	Check(asked.outcome.kind == TokenOutcomeKind::Token && Has(service.Requests().back(), "Host: localhost:"),
+		  "by the name localhost: " + asked.outcome.reason);
+	const size_t before = service.Requests().size();
+	asked = Ask(variables, "client_id", "c");
+	Check(asked.outcome.kind == TokenOutcomeKind::Failed && service.Requests().size() == before &&
+			  Has(asked.outcome.reason, "takes no id"),
+		  "an id is refused before a request: " + asked.outcome.reason);
+
+	MetadataService refuses({Text(400, "{\"error\":{\"code\":\"c\",\"message\":\"no such audience\"}}")});
+	asked = AskInChain({{"MSI_ENDPOINT", refuses.Url()}});
+	Check(asked.outcome.kind == TokenOutcomeKind::Unavailable &&
+			  Has(asked.outcome.reason, "HTTP 400: no such audience") &&
+			  Has(refuses.Requests().at(0), "POST / HTTP/1.1"),
+		  "a refusal passes to the user's az: " + asked.outcome.reason);
+
+	// busy, or not there: a chain asks once, outright it is waited for
+	MetadataService busy({Refuse(503), Token(jwt)});
+	const std::map<std::string, std::string> at_busy = {{"MSI_ENDPOINT", busy.Url()}};
+	asked = AskInChain(at_busy);
+	Check(asked.outcome.kind == TokenOutcomeKind::Unavailable && busy.Requests().size() == 1,
+		  "busy, in a chain: " + asked.outcome.reason);
+	MetadataService once({Refuse(503), Token(jwt)});
+	asked = Ask({{"MSI_ENDPOINT", once.Url()}});
+	Check(asked.outcome.kind == TokenOutcomeKind::Token && once.Requests().size() == 2,
+		  "busy, outright: " + asked.outcome.reason);
+	int port;
+	{
+		MetadataService gone({Token("x")});
+		port = gone.Port();
+	}
+	asked = AskInChain({{"MSI_ENDPOINT", "http://127.0.0.1:" + std::to_string(port)}});
+	Check(asked.outcome.kind == TokenOutcomeKind::Unavailable && asked.seconds < 6 &&
+			  Has(asked.outcome.reason, "no answer: "),
+		  "nobody there: " + asked.outcome.reason);
+
+	Answer large;
+	large.body = std::string(3 * 1024 * 1024, 'x');
+	MetadataService endless({large});
+	const auto response = HttpPlainPost("127.0.0.1", endless.Port(), "/", "a=b", {}, Hosts(), HttpFixedDeadline());
+	Check(response.too_large && response.body.empty(), "a POST's answer is capped too: " + response.error);
+	Check(Has(HttpPlainPost("10.0.0.1", 80, "/", "a=b", {}, Hosts(), HttpFixedDeadline()).error, "is refused"),
+		  "a POST goes to the same hosts alone");
+}
+
 int main() {
 	std::signal(SIGPIPE, SIG_IGN);
 	TestRules();
@@ -1334,6 +1549,8 @@ int main() {
 	g_arc_keys = keys;
 	TestArc();
 	TestArcKey();
+	TestMachineLearning();
+	TestCloudShell();
 	rmdir(keys);
 	if (g_failures) {
 		std::cerr << g_failures << " check(s) failed" << std::endl;

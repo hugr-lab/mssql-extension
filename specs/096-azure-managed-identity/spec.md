@@ -156,7 +156,8 @@ No endpoint ships on recollection: a client and a mock written from the same mem
 first read of azure-identity's and MSAL's Python sources during the review of the twelfth revision
 agreed with § D2's rule order, Service Fabric's API version and `secret` header, Azure ML's
 `2017-09-01`, `secret` and `clientid`, and Arc's key directory and 4096-byte limit; it is not recorded
-by commit yet, so each stays **[measure]**. Cloud Shell's request was not found there.
+by commit yet, so each stays **[measure]**. Cloud Shell's request was not found there; PR 7 found it
+(M11).
 
 | Id | Question | Needed by |
 |---|---|---|
@@ -529,8 +530,9 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
   today and always dials 443 (`SSLClient(host)`). § D5's authority may name a port, and without this
   change it would be parsed and then ignored.
 - **Two more forms, each with the endpoint that needs it** (R8), neither before its PR:
-  - **a POST over plain HTTP** for Cloud Shell (PR 7), under the plain-HTTP rule below: `HttpPost`'s
-    origin may then have the scheme `http`, and only that source passes one;
+  - **a POST over plain HTTP** for Cloud Shell (PR 7), under the plain-HTTP rule below:
+    `HttpPlainPost`, `HttpGet` with a form, so the two share the host check, the clock and the cap on the
+    answer, and `HttpPost` stays HTTPS alone;
   - **a GET over HTTPS to a pinned certificate** for Service Fabric (PR 8). Its endpoint presents the
     cluster's own certificate, which chains to nothing in a trust store, and the platform names it by
     `IDENTITY_SERVER_THUMBPRINT`. `HttpGet` takes an optional thumbprint: with one, the handshake is
@@ -717,7 +719,7 @@ relies on each.
   a dropped id would authenticate as another identity than the one asked for.
 - **Service Fabric and Cloud Shell take no id either** (from recollection; M10, M11): a Service Fabric
   application's identity is set in its manifest, and Cloud Shell answers as the signed-in user. An id
-  in the secret is refused by name there too. Azure ML is believed to take a client id alone.
+  in the secret is refused by name there too. Azure ML takes a client id alone (M12).
 - **`AZURE_CLIENT_ID` is not read for a managed identity** (derived). The secret says which identity; an
   environment variable changing it silently is the kind of surprise #656's reporter could not debug. § D5
   reads it, where it is the platform's own contract. When it is set and not read, an INFO line says so:
@@ -862,7 +864,7 @@ relies on each.
   |---|---|---|
   | `env` | neither `AZURE_CLIENT_SECRET` nor `AZURE_FEDERATED_TOKEN_FILE` is set, whatever else is: a host with a user-assigned identity often has `AZURE_CLIENT_ID` alone, which the Azure SDKs read to choose that identity, and the chain must get past it to `managed_identity` | `AZURE_CLIENT_SECRET` is set and the tenant or the client id is missing (today's error, `azure_token.cpp:264-289`); a complete form refused; with no client secret and the token file set (§ D5): the file cannot be read, the tenant or the client id is missing, the exchange is refused |
   | `workload_identity` | `AZURE_FEDERATED_TOKEN_FILE` is not set | the file cannot be read; the tenant or the client id is missing; the exchange is refused |
-  | `managed_identity` | no rule of § D2 but the VM's matches and its address does not answer the probe, or answers as something that is not Azure's metadata service (another cloud's: M3); the endpoint § D2 chose -- the VM's, App Service's, Arc's, Azure ML's, Cloud Shell's, Service Fabric's -- says there is no identity to give here when none was named (each platform's measurement fixes how that answer is told from others: M2, M5, M8, M10 to M12; until it has, that platform's answer is `Failed`); Arc's key is closed to this user (§ D4); Arc's agent, found by its program alone, gives no token (§ D2's rule 6c) | § D2's rules 6 and 6b; an endpoint whose variables cannot be used; a named identity refused; any other answer after the retries. (§ D2's other refusals, rule 4 and a platform not supported yet, are `Unavailable` in a chain still choosing: § D2) |
+  | `managed_identity` | no rule of § D2 but the VM's matches and its address does not answer the probe, or answers as something that is not Azure's metadata service (another cloud's: M3); the endpoint § D2 chose -- the VM's, App Service's, Arc's, Azure ML's, Cloud Shell's, Service Fabric's -- says there is no identity to give here when none was named (each platform's measurement fixes how that answer is told from others: M2, M5, M8, M10 to M12; until it has, that platform's answer is `Failed`); Arc's key is closed to this user (§ D4); Arc's agent, found by its program alone, gives no token (§ D2's rule 6c); an Azure ML compute instance's *SSO failure* when no identity was named (M12; the owner, 2026-12-26); anything but a token from Cloud Shell, whose user the next step's `az` is as well (M11): it is asked once, and a status that is retried or no answer is not waited out | § D2's rules 6 and 6b; an endpoint whose variables cannot be used; a named identity refused; any other answer after the retries. (§ D2's other refusals, rule 4 and a platform not supported yet, are `Unavailable` in a chain still choosing: § D2) |
   | `cli` | `az` is not installed; `az` is installed and not logged in (M9 fixes how that is recognised) | `az` is logged in and the token is refused |
   | `interactive` | never | reached from a pool refill: today's refusal (`azure_token.cpp:477-486`), which from PR 1c names `mssql_azure_renew_token`; the device code refused or expired; interrupted |
 
@@ -1330,7 +1332,13 @@ None.
 
 ## Revisions
 
-**Twenty-fourth (this one).** With PR 6, what M8 left to it:
+**Twenty-fifth (this one).** With PR 7, what M11 and M12 left to it:
+- M11 is read from the libraries' source, by commit; Cloud Shell itself was not asked;
+- an Azure ML instance's refusal of a request without an id, and anything but a token from Cloud Shell, pass a chain on (§ D6);
+- of an Azure ML refusal only the codes are shown: its text names the workspace and can repeat the secret (§ D4);
+- the POST is a function of its own (§ D1).
+
+**Twenty-fourth.** With PR 6, what M8 left to it:
 - rule 6c: a process without the agent's variables finds it by its program (§ D2);
 - the review of #997: Arc held to loopback (§ D1), a guessed agent passed over for anything but a token
   (§ D2), the Windows directories asked of Windows and no link above the key file (§ D4);
