@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Text that is not valid UTF-8 no longer changes the characters after it** (spec 103 PR 3). In SQL text and in values sent as `nvarchar`, each ill-formed sequence becomes one U+FFFD and everything else is kept; it used to take up to three of the bytes behind it with it, or to be dropped. Such a value is cut to its column's length after the replacement.
 - **A schema, table or column name that is not valid UTF-8 is refused**, naming it, before its statement is sent (spec 103 PR 3): `MSSQL: identifier is not valid UTF-8`. A CREATE TABLE AS from a file with such a column name used to make a table with another name for the column.
 - **`COPY … (REPLACE true)` and `CREATE OR REPLACE TABLE` no longer drop the table when the new one cannot be declared**: its statement is written before the DROP is sent.
+- **On Windows the Azure CLI step no longer runs an `az.cmd` from the current directory** (spec 103 PR 5). `az` is started from the Windows system directory, so the one on `PATH` runs. A missing `az` is reported as such whatever the language of Windows, not only in English.
 
 ## [0.4.0-rc1] - 2026-12-29
 

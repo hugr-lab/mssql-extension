@@ -16,27 +16,16 @@
 #include "azure/azure_token.hpp"
 #include "azure/jwt_parser.hpp"
 
-#include <array>
-#include <cerrno>
-#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <sstream>
-
-// Windows compatibility for popen/pclose
-#ifdef _WIN32
-#define popen _popen
-#define pclose _pclose
-#else
-#include <sys/wait.h>
-#endif
 
 namespace duckdb {
 namespace mssql {
 namespace azure {
 
 //===----------------------------------------------------------------------===//
-// TokenOutcome, Environment, CommandRunner
+// TokenOutcome, Environment
 //===----------------------------------------------------------------------===//
 
 TokenOutcome TokenOutcome::Token(const std::string &token, std::chrono::system_clock::time_point expires_at) {
@@ -88,45 +77,6 @@ Environment Environment::Process() {
 		return true;
 	};
 	return environment;
-}
-
-//! What pclose() returned as CommandRunner's exit code.
-static int ExitCodeOf(int status) {
-	if (status == -1) {
-		// The child's status could not be collected: a host that ignores SIGCHLD
-		// or reaps every child itself leaves pclose() with ECHILD. az may have succeeded.
-		return EXIT_CODE_UNKNOWN;
-	}
-#ifdef _WIN32
-	return status;
-#else
-	return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-#endif
-}
-
-CommandRunner ProcessCommandRunner() {
-	return [](const std::string &command, std::string &output, int &exit_code) {
-		FILE *pipe = popen(command.c_str(), "r");
-		if (!pipe) {
-			return false;
-		}
-		std::array<char, 4096> buffer;
-		output.clear();
-		while (true) {
-			// fread, not fgets: it says how much it read before a signal cut it short
-			errno = 0;
-			const size_t count = fread(buffer.data(), 1, buffer.size(), pipe);
-			const bool interrupted = ferror(pipe) && errno == EINTR;
-			output.append(buffer.data(), count);
-			if (interrupted) {
-				clearerr(pipe);
-			} else if (count < buffer.size()) {
-				break;
-			}
-		}
-		exit_code = ExitCodeOf(pclose(pipe));
-		return true;
-	};
 }
 
 static TokenOutcome FromTokenResult(const TokenResult &result) {
@@ -314,7 +264,7 @@ public:
 	const char *Name() const override {
 		return "cli";
 	}
-	//! `az` is a child process read through popen, which cannot be cut off
+	//! `az` is a child process read to its end, which cannot be cut off
 	//! portably; a token it returns late is a good token (§ D1).
 	bool OutsideBudget() const override {
 		return true;
@@ -353,7 +303,7 @@ public:
 		}
 
 		// az failed, and what it printed is its error, not a token.
-		if (not_found) {
+		if (not_found || (!reads_as_error && AzureCliIsMissing(run_command_))) {
 			return TokenOutcome::Unavailable(
 				"Azure CLI not found: install it, or add az to the PATH of this process (" + result + ")");
 		}

@@ -8,17 +8,12 @@
 
 #include <cassert>
 #include <chrono>
-#include <csignal>
 #include <ctime>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <string>
 #include <thread>
-
-#ifndef _WIN32
-#include <sys/time.h>
-#endif
 
 #include "azure/azure_device_code.hpp"
 #include "azure/azure_http.hpp"
@@ -375,47 +370,6 @@ static void test_cli() {
 }
 
 //==============================================================================
-// The process's command runner: exit codes, not wait statuses
-//==============================================================================
-
-static void test_process_command_runner() {
-#ifndef _WIN32
-	auto runner = ProcessCommandRunner();
-	std::string output;
-	int exit_code = 99;
-	ASSERT_TRUE(runner("echo out", output, exit_code));
-	ASSERT_EQ(exit_code, 0);
-	ASSERT_TRUE(Contains(output, "out"));
-	ASSERT_TRUE(runner("exit 3", output, exit_code));
-	ASSERT_EQ(exit_code, 3);
-	ASSERT_TRUE(runner("mssql_no_such_command_096 2>&1", output, exit_code));
-	ASSERT_EQ(exit_code, 127);
-	ASSERT_TRUE(runner("kill -9 $$", output, exit_code));
-	ASSERT_EQ(exit_code, 128 + 9);
-
-	// a host that ignores SIGCHLD: the output is whole, the status is not known
-	auto previous = std::signal(SIGCHLD, SIG_IGN);
-	ASSERT_TRUE(runner("echo out", output, exit_code));
-	std::signal(SIGCHLD, previous);
-	ASSERT_EQ(exit_code, EXIT_CODE_UNKNOWN);
-	ASSERT_EQ(output, std::string("out\n"));
-
-	// a signal that interrupts the read loses nothing of the output
-	struct sigaction on_alarm = {}, before = {};
-	on_alarm.sa_handler = [](int) {};  // no SA_RESTART: the read returns EINTR
-	sigaction(SIGALRM, &on_alarm, &before);
-	struct itimerval timer = {};
-	timer.it_value.tv_usec = 100000;
-	setitimer(ITIMER_REAL, &timer, nullptr);
-	ASSERT_TRUE(runner("printf AAAA; sleep 0.4; printf BBBB", output, exit_code));
-	sigaction(SIGALRM, &before, nullptr);
-	ASSERT_EQ(exit_code, 0);
-	ASSERT_EQ(output, std::string("AAAABBBB"));
-	std::cout << "  command runner: exit codes, a signal, an unknown status, an interrupted read" << std::endl;
-#endif
-}
-
-//==============================================================================
 // interactive: refused where no one can answer a prompt
 //==============================================================================
 
@@ -675,7 +629,6 @@ int main() {
 	test_access_token();
 	test_env_unavailable_and_failed();
 	test_cli();
-	test_process_command_runner();
 	test_interactive_refused_without_prompt();
 	test_loop();
 	test_budget_normalised_and_floored();
