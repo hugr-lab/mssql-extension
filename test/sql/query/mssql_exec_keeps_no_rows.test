@@ -1,0 +1,78 @@
+# name: test/sql/query/mssql_exec_keeps_no_rows.test
+# description: mssql_exec passes over the rows of what it runs, counts them as before, and logs messages as they come
+# group: [query]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN - Connection string to test database
+#
+# Spec 103 D15. Until it, every row of a SELECT was kept, as text and outside memory_limit, for a count.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS ekn (TYPE mssql);
+
+query I
+SELECT mssql_exec('ekn', 'SELECT TOP (50000) a.* FROM sys.all_columns a CROSS JOIN sys.all_columns b');
+----
+50000
+
+# A type each, NULLs among them: a row is passed over by its lengths.
+query I
+SELECT mssql_exec('ekn', 'SELECT CAST(1 AS sql_variant), CAST(N''<a/>'' AS xml), CAST(''x'' AS varchar(max)), CAST(0x01 AS varbinary(max)), CAST(''t'' AS text), CAST(N''n'' AS ntext), CAST(0x02 AS image), CAST(1.5 AS decimal(38,4)), CAST(1 AS money), SYSDATETIMEOFFSET(), CAST(''10:00'' AS time(3)), NEWID(), hierarchyid::GetRoot(), geometry::Point(1, 2, 0) UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL');
+----
+2
+
+# The last statement's count, over several result sets.
+query I
+SELECT mssql_exec('ekn', 'SELECT 1 UNION ALL SELECT 2; SELECT 3; SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6');
+----
+3
+
+# An error after rows is still the statement's.
+statement error
+SELECT mssql_exec('ekn', 'SELECT 1; SELECT 1 / 0');
+----
+8134
+
+statement ok
+CALL enable_logging(level = 'info');
+
+statement error
+SELECT mssql_exec('ekn', 'PRINT ''ekn before''; SELECT 1; PRINT ''ekn 100%''; THROW 50001, ''ekn failed'', 1');
+----
+ekn failed
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%] ekn before%' OR message LIKE '%] ekn 100\%%' ESCAPE '\';
+----
+2
+
+statement ok
+CALL disable_logging();
+
+# A value that has not ended is held in DuckDB's memory: refused past memory_limit, the statement cancelled and its
+# connection, the pool's only one, kept.
+statement ok
+SET VARIABLE ekn_connection = (SELECT id FROM mssql_scan('ekn', 'SELECT CAST(connection_id AS varchar(36)) AS id FROM sys.dm_exec_connections WHERE session_id = @@SPID'));
+
+statement ok
+SET memory_limit = '60MB';
+
+statement error
+SELECT mssql_exec('ekn', 'SELECT REPLICATE(CAST(''x'' AS varchar(max)), 200000000)');
+----
+memory_limit
+
+query I
+SELECT id = getvariable('ekn_connection') FROM mssql_scan('ekn', 'SELECT CAST(connection_id AS varchar(36)) AS id FROM sys.dm_exec_connections WHERE session_id = @@SPID');
+----
+true
+
+statement ok
+RESET memory_limit;
+
+statement ok
+DETACH ekn;

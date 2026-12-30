@@ -276,7 +276,7 @@ std::shared_ptr<tds::TdsConnection> ConnectionProvider::GetConnection(ClientCont
 	// write keeps the level it always ran at.
 	auto isolation = is_autocommit ? string() : catalog.TransactionIsolationStatement();
 	if (!isolation.empty()) {
-		auto result = MSSQLSimpleQuery::Execute(*conn, isolation);
+		auto result = MSSQLSimpleQuery::ExecuteControl(*conn, isolation);
 		if (!result.success) {
 			pool.Release(conn);
 			throw IOException("MSSQL: %s failed: %s", isolation, result.error_message);

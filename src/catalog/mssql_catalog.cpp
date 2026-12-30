@@ -545,7 +545,7 @@ void MSSQLCatalog::ValidateThroughPool() {
 	if (connection_info_->UsesTls()) {
 		string error;
 		try {
-			auto result = MSSQLSimpleQuery::Execute(*connection, "SELECT 1");
+			auto result = MSSQLSimpleQuery::ExecuteControl(*connection, "SELECT 1");
 			if (!result.success) {
 				error = result.error_message;
 			}

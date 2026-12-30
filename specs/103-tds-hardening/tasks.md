@@ -275,6 +275,7 @@ per process (spec D13).
 
 - [x] T068 [P] Once US1 to US3 are merged, run `make fuzz-backup-replay`, `make fuzz-encode-replay` and `make test-debug`, and record the results in `specs/103-tds-hardening/measured/README.md`
 - [ ] T069 [P] Add spec 103's summary to `CLAUDE_HISTORY.md` when the last story merges, and mark the spec's Status done
+- [x] T071 The answers of simple queries bounded, `mssql_exec` without rows (spec D15): `mssql_simple_query`, tests in `test_attention_drain.cpp` and `mssql_exec_keeps_no_rows.test`
 - [ ] T070 Open a follow-up issue: a security scan of `src/codec`, of the 16 unfollowed leads, and the move of the per-value path onto `RowStager` (spec D1, postponed past 0.4.0)
 
 ---

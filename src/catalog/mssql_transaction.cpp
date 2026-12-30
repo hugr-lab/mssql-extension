@@ -49,7 +49,7 @@ void RestoreIsolationLevel(duckdb::MSSQLCatalog &catalog, duckdb::tds::TdsConnec
 	if (restore.empty()) {
 		return;
 	}
-	auto result = duckdb::MSSQLSimpleQuery::Execute(conn, restore);
+	auto result = duckdb::MSSQLSimpleQuery::ExecuteControl(conn, restore);
 	if (!result.success) {
 		MSSQL_TXN_LOG("RestoreIsolationLevel: %s failed (%s) -- closing the connection", restore.c_str(),
 					  result.error_message.c_str());
@@ -309,7 +309,7 @@ static string EndServerTransaction(MSSQLCatalog &catalog, MSSQLTransaction &txn,
 		if (pinned_conn->GetState() == tds::ConnectionState::Idle) {
 			sent = true;
 			try {
-				auto result = MSSQLSimpleQuery::Execute(*pinned_conn, "COMMIT TRANSACTION");
+				auto result = MSSQLSimpleQuery::ExecuteControl(*pinned_conn, "COMMIT TRANSACTION");
 				confirmed = result.success;
 				if (!result.success) {
 					commit_error = result.DescribeError();
@@ -346,7 +346,7 @@ static string EndServerTransaction(MSSQLCatalog &catalog, MSSQLTransaction &txn,
 		bool server_answered = false;
 		if (pinned_conn->GetState() == tds::ConnectionState::Idle) {
 			try {
-				auto result = MSSQLSimpleQuery::Execute(*pinned_conn, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION");
+				auto result = MSSQLSimpleQuery::ExecuteControl(*pinned_conn, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION");
 				confirmed = result.success;
 				server_answered = result.error_number != 0;
 			} catch (...) {
@@ -361,7 +361,7 @@ static string EndServerTransaction(MSSQLCatalog &catalog, MSSQLTransaction &txn,
 			// below runs on it).
 			pinned_conn->ClearTransactionDescriptor();
 			try {
-				auto open = MSSQLSimpleQuery::Execute(*pinned_conn, "SELECT @@TRANCOUNT");
+				auto open = MSSQLSimpleQuery::ExecuteControl(*pinned_conn, "SELECT @@TRANCOUNT");
 				confirmed = open.success && open.rows.size() == 1 && !open.rows[0].empty() && open.rows[0][0] == "0";
 			} catch (...) {
 				confirmed = false;

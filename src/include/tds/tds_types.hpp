@@ -237,6 +237,9 @@ constexpr size_t TDS_MAX_PACKET_SIZE = 32767;
 // The most a control answer may hold: PRELOGIN, LOGIN7, FEDAUTH, BEGIN, Ping. They are tens of bytes to a
 // few KB; only a logon trigger's PRINTs make one longer (spec 103 D5).
 constexpr size_t TDS_CONTROL_MESSAGE_MAX = size_t(1) << 20;
+// The most a simple query (DDL, a describe, a catalog read) keeps of its answer: rows, column descriptions, a token
+// that has not ended (spec 103 D15).
+constexpr size_t TDS_HELD_ANSWER_MAX = size_t(64) << 20;
 
 // Frame size the extension asks for at login (spec 055). Distinct from
 // TDS_DEFAULT_PACKET_SIZE, which stays 4096: that is the pre-negotiation framing
