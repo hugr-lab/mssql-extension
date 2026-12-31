@@ -76,7 +76,8 @@ HttpResponse HttpPlainPost(const std::string &address, int port, const std::stri
 
 //! GET over HTTPS from the server whose certificate has the SHA-1 fingerprint `thumbprint`, 40 hex digits in either
 //! case: Service Fabric's (§ D1). That replaces the checks of the chain and of the name, which its certificate cannot
-//! pass, and is made before the request is sent. Otherwise as HttpGet, but `host` may be any.
+//! pass, and is made before the request is sent. A `thumbprint` of another form is an error, and nothing is dialled.
+//! Otherwise as HttpGet, but `host` may be any.
 HttpResponse HttpPinnedGet(const std::string &host, int port, const std::string &path,
 						   const std::map<std::string, std::string> &headers, const std::string &thumbprint,
 						   std::chrono::steady_clock::time_point deadline);

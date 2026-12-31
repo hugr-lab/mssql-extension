@@ -631,8 +631,9 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
     to record, and until then only a request with no answer is retried there.
   - **App Service's** (PR 3, the review of #987): 408, 429, 500, 502, 503 and 504, which Microsoft's
     MSAL for Go retries at every endpoint but the VM's (`retryStatusCodes`); M5 met none of them.
-  - **Service Fabric's** (PR 8): App Service's without 500, its answer to a resource it refuses (M10). A
-    certificate other than the pinned one is final.
+  - **Service Fabric's** (PR 8): App Service's without 500, its answer to a resource it refuses (M10). M10 met
+    none of the others and proposed to retry only a request with no answer; they are kept because MSAL for Go
+    retries them there too (`retryStatusCodes`). A certificate other than the pinned one is final.
   - A POST to Azure AD -- a service principal's, `env`'s, the workload-identity exchange -- is sent
     once, as today: retrying those would be a change of behaviour no PR here lists.
 

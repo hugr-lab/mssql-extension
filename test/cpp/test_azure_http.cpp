@@ -507,6 +507,14 @@ static void TestServiceFabric(const ServerIdentity &trusted) {
 			  "another certificate ends a chain: " + exchange.outcome.reason);
 	}
 
+	// A pin that no certificate can have is an error of its own: port 1 would answer "refused" if it were dialled.
+	for (const auto &malformed : {std::string(), pin.substr(1), pin + "0", "g" + pin.substr(1)}) {
+		const auto response = HttpPinnedGet("127.0.0.1", 1, "/", {}, malformed,
+											std::chrono::steady_clock::now() + std::chrono::seconds(10));
+		Check(response.status == 0 && !response.not_connected && Has(response.error, "is not a SHA-1, 40 hex digits"),
+			  "a malformed pin '" + malformed + "': " + response.error);
+	}
+
 	auto refused = RunFabric(fabric, pin, "401 Unauthorized", "");
 	Check(refused.outcome.kind == TokenOutcomeKind::Failed &&
 			  Has(refused.outcome.reason, "HTTP 401; the endpoint did not take IDENTITY_HEADER"),

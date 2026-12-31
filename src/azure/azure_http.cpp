@@ -268,8 +268,18 @@ HttpResponse HttpPinnedGet(const std::string &host, int port, const std::string 
 	for (char &c : expected) {
 		c = c >= 'A' && c <= 'F' ? static_cast<char>(c - 'A' + 'a') : c;
 	}
+	if (expected.size() != 40 || expected.find_first_not_of("0123456789abcdef") != std::string::npos) {
+		HttpResponse response;
+		response.status = 0;
+		response.error = "the certificate's thumbprint is not a SHA-1, 40 hex digits";
+		return response;
+	}
 	httplib::SSLClient client(host, port);
 	SetDeadline(client, left);
+	// As the TDS connections: a session accepted once is not negotiated again.
+	if (auto *context = static_cast<SSL_CTX *>(client.tls_context())) {
+		SSL_CTX_set_options(context, SSL_OP_NO_RENEGOTIATION);
+	}
 	// httplib's own checks are off for the verifier's: it is asked in every handshake, and refuses what it cannot read.
 	client.enable_server_certificate_verification(false);
 	std::string presented;
@@ -283,7 +293,9 @@ HttpResponse HttpPinnedGet(const std::string &host, int port, const std::string 
 	HttpResponse response = IdentityRequest(client, path, nullptr, headers, deadline);
 	if (refused) {
 		response.wrong_certificate = true;
-		response.error = "the server's certificate has the thumbprint '" + presented + "', not '" + expected + "'";
+		response.error = presented.empty() ? "the server presented no certificate that can be read"
+										   : "the server's certificate has the thumbprint '" + presented + "', not '" +
+												 expected + "'";
 	}
 	return response;
 }
