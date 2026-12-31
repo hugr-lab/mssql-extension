@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -50,6 +51,41 @@ namespace {
 
 //! How often a running command is looked at.
 constexpr int POLL_MILLISECONDS = 20;
+
+//! How long the output of a command that has ended is still read. All it wrote is there by then; the pipe ends later,
+//! or never, where a process it left behind holds it.
+constexpr std::chrono::milliseconds AFTER_ITS_END(500);
+//! What is waiting then is read whatever the time, up to this: more than a pipe holds, so none of the command's is
+//! lost.
+constexpr size_t AFTER_ITS_END_BYTES = 2 * 1024 * 1024;
+
+//! Reading after the command's end. Neither the limit nor an interrupt is asked by then: the result is there, and this
+//! is short.
+class LastOutput {
+public:
+	void Begin(size_t size) {
+		begun_ = true;
+		until_ = std::chrono::steady_clock::now() + AFTER_ITS_END;
+		size_ = size;
+	}
+	bool Begun() const {
+		return begun_;
+	}
+	//! Only what is waiting is read now: a process that writes a little now and then would hold a wait for more for
+	//! good.
+	bool IsLate() const {
+		return begun_ && std::chrono::steady_clock::now() >= until_;
+	}
+	//! `size`: the output's; `late`: what IsLate() said before the last read, which found nothing if `idle`.
+	bool IsDone(size_t size, bool late, bool idle) const {
+		return size - size_ > AFTER_ITS_END_BYTES || (late && idle);
+	}
+
+private:
+	bool begun_ = false;
+	std::chrono::steady_clock::time_point until_;
+	size_t size_ = 0;
+};
 
 //! Why a running command is to be stopped: 0 while it is not.
 class StopRule {
@@ -238,7 +274,9 @@ bool RunInSystemDirectory(const std::string &command, std::chrono::milliseconds 
 	std::array<char, 4096> buffer;
 	int stopped = 0;
 	bool open = true;
-	while (stopped == 0) {
+	LastOutput last;
+	while (open || !last.Begun()) {
+		const bool late = last.IsLate();
 		DWORD available = 0;
 		DWORD count = 0;
 		if (open && !PeekNamedPipe(read_end.handle, nullptr, 0, nullptr, &available, nullptr)) {
@@ -247,17 +285,28 @@ bool RunInSystemDirectory(const std::string &command, std::chrono::milliseconds 
 		if (available > 0) {
 			open = ReadFile(read_end.handle, buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr) != 0;
 			output.append(buffer.data(), count);
-		} else if (open) {
+		} else if (open || WaitForSingleObject(process.handle, POLL_MILLISECONDS) == WAIT_FAILED) {
 			Sleep(POLL_MILLISECONDS);
-		} else if (WaitForSingleObject(process.handle, POLL_MILLISECONDS) != WAIT_TIMEOUT) {
-			break;
 		}
-		stopped = stop.Reason();
+		if (last.Begun()) {
+			open = open && !last.IsDone(output.size(), late, available == 0);
+		} else if (WaitForSingleObject(process.handle, 0) == WAIT_OBJECT_0) {
+			last.Begin(output.size());
+		} else {
+			stopped = stop.Reason();
+			if (stopped != 0) {
+				break;
+			}
+		}
 	}
 	// Lines end in \n, as in a pipe read as text.
-	for (size_t at = output.find("\r\n"); at != std::string::npos; at = output.find("\r\n", at)) {
-		output.erase(at, 1);
+	size_t kept = 0;
+	for (size_t at = 0; at < output.size(); at++) {
+		if (output[at] != '\r' || at + 1 == output.size() || output[at + 1] != '\n') {
+			output[kept++] = output[at];
+		}
 	}
+	output.resize(kept);
 	if (stopped != 0) {
 		if (!in_job || !TerminateJobObject(job.handle, 1)) {
 			TerminateProcess(process.handle, 1);
@@ -353,7 +402,16 @@ bool StartShell(const std::string &command, int write_end, pid_t &child) {
 		posix_spawn_file_actions_destroy(&actions);
 		return false;
 	}
-	short flags = POSIX_SPAWN_SETPGROUP;
+	short flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+	// No signal the host blocks is blocked in the command, and these four are not ignored there: SIGTERM has to reach
+	// it, and `az` waits for children of its own. An ignored SIGHUP stays so: `nohup` means it for all under it.
+	sigset_t blocked;
+	sigset_t defaults;
+	sigemptyset(&blocked);
+	sigemptyset(&defaults);
+	for (const int number : {SIGTERM, SIGINT, SIGPIPE, SIGCHLD}) {
+		sigaddset(&defaults, number);
+	}
 	// stdin is empty: nobody answers a prompt here, and a group in the background that read the terminal would be
 	// stopped by it.
 	bool ready = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0 &&
@@ -366,8 +424,9 @@ bool StartShell(const std::string &command, int write_end, pid_t &child) {
 		ready = ready && posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO) == 0;
 	}
 #endif
-	ready =
-		ready && posix_spawnattr_setflags(&attributes, flags) == 0 && posix_spawnattr_setpgroup(&attributes, 0) == 0;
+	ready = ready && posix_spawnattr_setflags(&attributes, flags) == 0 &&
+			posix_spawnattr_setpgroup(&attributes, 0) == 0 && posix_spawnattr_setsigmask(&attributes, &blocked) == 0 &&
+			posix_spawnattr_setsigdefault(&attributes, &defaults) == 0;
 	const char *const arguments[] = {"sh", "-c", command.c_str(), nullptr};
 	const bool started = ready && posix_spawn(&child, "/bin/sh", &actions, &attributes,
 											  const_cast<char *const *>(arguments), ProcessEnvironment()) == 0;
@@ -376,12 +435,12 @@ bool StartShell(const std::string &command, int write_end, pid_t &child) {
 	return started;
 }
 
-//! Reads what there is, waiting for it for a moment. False once the pipe has ended.
-bool ReadSome(int fd, std::string &output) {
+//! Reads what there is, waiting for it for so long. False once the pipe has ended.
+bool ReadSome(int fd, std::string &output, int wait_milliseconds = POLL_MILLISECONDS) {
 	struct pollfd waited = {};
 	waited.fd = fd;
 	waited.events = POLLIN;
-	const int ready = poll(&waited, 1, POLL_MILLISECONDS);
+	const int ready = poll(&waited, 1, wait_milliseconds);
 	if (ready == 0 || (ready < 0 && errno == EINTR)) {
 		return true;
 	}
@@ -397,8 +456,17 @@ bool ReadSome(int fd, std::string &output) {
 	return count < 0 && errno == EINTR;
 }
 
-//! Whether the child has ended, and its exit code. Unknown for a host that ignores SIGCHLD or reaps every child
-//! itself, which leaves waitpid() with ECHILD: az may have succeeded.
+//! Whether the child has ended. It is not collected: its number, and its group's, stay its own.
+bool IsOver(pid_t child) {
+	siginfo_t ended = {};
+	if (waitid(P_PID, static_cast<id_t>(child), &ended, WEXITED | WNOHANG | WNOWAIT) != 0) {
+		return errno != EINTR;
+	}
+	return ended.si_pid != 0;
+}
+
+//! Collects the child if it has ended: whether it has, and its exit code. Unknown for a host that ignores SIGCHLD or
+//! reaps every child itself, which leaves waitpid() with ECHILD: az may have succeeded.
 bool HasEnded(pid_t child, int &exit_code) {
 	int status = 0;
 	const pid_t ended = waitpid(child, &status, WNOHANG);
@@ -413,6 +481,36 @@ bool HasEnded(pid_t child, int &exit_code) {
 	return true;
 }
 
+//! Children that had not ended a second after SIGKILL (one in a system call that cannot be interrupted, on a file
+//! system that does not answer): waiting for them would hang the statement, so a later command collects them.
+class LeftBehind {
+public:
+	static void Add(pid_t child) {
+		std::lock_guard<std::mutex> guard(Lock());
+		Children().push_back(child);
+	}
+	static void Collect() {
+		std::lock_guard<std::mutex> guard(Lock());
+		auto &children = Children();
+		children.erase(std::remove_if(children.begin(), children.end(),
+									  [](pid_t child) {
+										  int exit_code = 0;
+										  return HasEnded(child, exit_code);
+									  }),
+					   children.end());
+	}
+
+private:
+	static std::mutex &Lock() {
+		static std::mutex lock;
+		return lock;
+	}
+	static std::vector<pid_t> &Children() {
+		static std::vector<pid_t> children;
+		return children;
+	}
+};
+
 //! Ends the child's group: asked first, for `az` may be writing its token cache, then killed. The child is collected
 //! last: until then its number is nobody else's.
 void StopGroup(pid_t child, int read_end) {
@@ -424,15 +522,17 @@ void StopGroup(pid_t child, int read_end) {
 		ignored.clear();
 	}
 	// It may have closed its output long before: looked at, not collected.
-	siginfo_t ended = {};
-	while (waitid(P_PID, static_cast<id_t>(child), &ended, WEXITED | WNOHANG | WNOWAIT) == 0 && ended.si_pid == 0 &&
-		   std::chrono::steady_clock::now() < until) {
+	while (!IsOver(child) && std::chrono::steady_clock::now() < until) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}
 	kill(-child, SIGKILL);
 	int exit_code = 0;
 	until = std::chrono::steady_clock::now() + patience;
-	while (!HasEnded(child, exit_code) && std::chrono::steady_clock::now() < until) {
+	while (!HasEnded(child, exit_code)) {
+		if (std::chrono::steady_clock::now() >= until) {
+			LeftBehind::Add(child);
+			return;
+		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}
 }
@@ -441,6 +541,7 @@ bool RunInGroup(const std::string &command, std::chrono::milliseconds limit, con
 				std::string &output, int &exit_code) {
 	const StopRule stop(limit, interrupted);
 	output.clear();
+	LeftBehind::Collect();
 	OwnedDescriptor read_end;
 	OwnedDescriptor write_end;
 	pid_t child = 0;
@@ -451,15 +552,26 @@ bool RunInGroup(const std::string &command, std::chrono::milliseconds limit, con
 	write_end.Close();
 
 	bool open = true;
+	LastOutput last;
 	std::chrono::milliseconds pause(1);
 	while (true) {
+		const size_t before = output.size();
+		const bool late = last.IsLate();
 		if (open) {
-			open = ReadSome(read_end.fd, output);
+			open = ReadSome(read_end.fd, output, late ? 0 : POLL_MILLISECONDS);
 		} else if (HasEnded(child, exit_code)) {
 			return true;
 		} else {
 			std::this_thread::sleep_for(pause);
 			pause = std::min(pause * 2, std::chrono::milliseconds(int(POLL_MILLISECONDS)));
+		}
+		if (last.Begun()) {
+			open = open && !last.IsDone(output.size(), late, output.size() == before);
+			continue;
+		}
+		if (IsOver(child)) {
+			last.Begin(output.size());
+			continue;
 		}
 		const int stopped = stop.Reason();
 		if (stopped != 0) {

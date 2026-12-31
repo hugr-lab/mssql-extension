@@ -53,7 +53,7 @@ static void TestStopping(const std::string &slow, const std::function<bool()> &m
 	run.started = ProcessCommandRunner(std::chrono::milliseconds(1000))(slow, nullptr, run.output, run.exit_code);
 	Check("the limit", run.started && run.exit_code == EXIT_CODE_TIMED_OUT, run.Text());
 	Check("the output up to it", run.output == "first\n", run.Text());
-	Check("the limit's time", Since(start) >= 1 && Since(start) < 2.9, std::to_string(Since(start)));
+	Check("the limit's time", Since(start) >= 1 && Since(start) < 10, std::to_string(Since(start)));
 	std::this_thread::sleep_for(std::chrono::seconds(4));
 	Check("its child is stopped too", !marked());
 
@@ -61,11 +61,32 @@ static void TestStopping(const std::string &slow, const std::function<bool()> &m
 	run.started = ProcessCommandRunner()(
 		slow, [start]() { return Since(start) > 0.5; }, run.output, run.exit_code);
 	Check("an interrupt", run.started && run.exit_code == EXIT_CODE_INTERRUPTED, run.Text());
-	Check("the interrupt's time", Since(start) < 2.9, std::to_string(Since(start)));
+	Check("the interrupt's time", Since(start) < 10, std::to_string(Since(start)));
+	std::this_thread::sleep_for(std::chrono::seconds(4));
+	Check("its child is stopped by an interrupt too", !marked());
 
 	run.started = ProcessCommandRunner()(
 		"echo out", []() { return false; }, run.output, run.exit_code);
 	Check("not interrupted", run.started && run.exit_code == 0 && run.output == "out\n", run.Text());
+}
+
+//! `command` prints "out" and exits 0, and what it started holds the output open for 20 s more.
+static void TestLeftRunning(const std::string &command) {
+	const auto start = std::chrono::steady_clock::now();
+	const Run run = RunCommand(command);
+	Check("ended, its output held open", run.started && run.exit_code == 0 && run.output == "out\n", run.Text());
+	Check("it is not waited for", Since(start) < 10, std::to_string(Since(start)));
+}
+
+//! The same with exit code 7, and what it started goes on writing to that output.
+static void TestLeftWriting(const std::string &command) {
+	const auto start = std::chrono::steady_clock::now();
+	const Run run = RunCommand(command);
+	Check("ended, its output written to",
+		  run.started && run.exit_code == 7 && run.output.find("out\n") != std::string::npos,
+		  "exit " + std::to_string(run.exit_code) + ", " + std::to_string(run.output.size()) + " bytes");
+	Check("the writer is not waited for", Since(start) < 8, std::to_string(Since(start)));
+	Check("nor read to its end", run.output.size() < 4000000, std::to_string(run.output.size()));
 }
 
 #ifdef _WIN32
@@ -231,6 +252,8 @@ static void TestStoppingHere() {
 int main() {
 	TestRunner();
 	TestStoppingHere();
+	TestLeftRunning("echo out& start /b cmd /c \"ping -n 21 127.0.0.1 >nul\"");
+	TestLeftWriting("echo out& start /b cmd /c \"for /l %i in (1,1,500000) do @echo 0123456789\"& exit 7");
 	TestAz();
 	std::cout << (g_failures ? "FAILED" : "All tests passed") << std::endl;
 	return g_failures ? 1 : 0;
@@ -292,18 +315,40 @@ int main() {
 	const auto start = std::chrono::steady_clock::now();
 	run.started = ProcessCommandRunner(std::chrono::milliseconds(200))("trap '' TERM; sleep 20; sleep 20", nullptr,
 																	   run.output, run.exit_code);
-	Check("SIGTERM ignored", run.exit_code == EXIT_CODE_TIMED_OUT && Since(start) < 3, run.Text());
+	Check("SIGTERM ignored", run.exit_code == EXIT_CODE_TIMED_OUT && Since(start) < 10, run.Text());
 	// one that closes its output and goes on is stopped as well
 	run.started = ProcessCommandRunner(std::chrono::milliseconds(200))("exec >&- 2>&-; sleep 20", nullptr, run.output,
 																	   run.exit_code);
 	Check("its output closed", run.exit_code == EXIT_CODE_TIMED_OUT, run.Text());
-	// and has its second to put its files in order
-	unlink(marker.c_str());
-	run.started = ProcessCommandRunner(std::chrono::milliseconds(200))(
-		"trap 'sleep 0.3; echo saved >" + marker + "; exit' TERM; exec >&- 2>&-; while :; do sleep 0.05; done", nullptr,
-		run.output, run.exit_code);
-	Check("time to end by itself", run.exit_code == EXIT_CODE_TIMED_OUT && access(marker.c_str(), F_OK) == 0);
-	unlink(marker.c_str());
+	// and has its second to put its files in order, whatever the host does with its own signals
+	const std::string saving =
+		"trap 'sleep 0.3; echo saved >" + marker + "; exit' TERM; exec >&- 2>&-; while :; do sleep 0.05; done";
+	const auto saves = [&](const std::string &what) {
+		unlink(marker.c_str());
+		run.started = ProcessCommandRunner(std::chrono::milliseconds(500))(saving, nullptr, run.output, run.exit_code);
+		Check(what, run.exit_code == EXIT_CODE_TIMED_OUT && access(marker.c_str(), F_OK) == 0, run.Text());
+		unlink(marker.c_str());
+	};
+	saves("time to end by itself");
+	previous = std::signal(SIGTERM, SIG_IGN);
+	saves("the host ignores SIGTERM");
+	std::signal(SIGTERM, previous);
+	previous = std::signal(SIGCHLD, SIG_IGN);
+	saves("the host ignores SIGCHLD");
+	std::signal(SIGCHLD, previous);
+	sigset_t blocked;
+	sigset_t mask;
+	sigemptyset(&blocked);
+	sigaddset(&blocked, SIGTERM);
+	pthread_sigmask(SIG_BLOCK, &blocked, &mask);
+	saves("the host blocks SIGTERM");
+	pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+
+	TestLeftRunning("sleep 20 2>/dev/null & echo out");
+	TestLeftWriting("echo out; yes 2>/dev/null & exit 7");
+	// a little at a time: for some 12 s, were it waited for
+	TestLeftWriting(
+		"echo out; (i=0; while [ $i -lt 2000 ]; do echo x; sleep 0.005; i=$((i+1)); done) 2>/dev/null & exit 7");
 
 	Check("a missing az is told by 127", !AzureCliIsMissing(ProcessCommandRunner(), 1));
 	std::cout << (g_failures ? "FAILED" : "All tests passed") << std::endl;

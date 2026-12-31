@@ -591,8 +591,13 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
     - POSIX: `/bin/sh` through `posix_spawn`, in a process group of its own: `az` is a script that starts Python, and
       killing the shell alone would leave that running. SIGTERM, and SIGKILL once it has ended or a second later. A Ctrl-C at the terminal
       does not reach that group; the interrupt does the same. A child that leaves the group (`setsid`) is not
-      stopped, and an `az` that hangs outlives a host that dies meanwhile.
+      stopped, and an `az` that hangs outlives a host that dies meanwhile. It starts with no signal
+      blocked, and with SIGTERM, SIGINT, SIGPIPE and SIGCHLD at their defaults, whatever the host does with them (an
+      ignored SIGHUP stays ignored: `nohup`). One that has not ended a second after SIGKILL is
+      collected by a later command: waiting for it would hang the statement.
     - Windows: a job object, where one can be made; else `cmd.exe` alone is stopped.
+    - Once `az` has ended, its output is waited for half a second more at most, and then only what is there already is
+      read (up to 2 MiB): a process it left behind may hold it open, or go on writing to it. That process is not killed; the output it held is closed.
 - **Plain HTTP goes to one fixed place per endpoint (derived).** Not to any loopback or link-local host:
   off Azure a link-local address can be a neighbour on the same segment, and the request carries
   `X-IDENTITY-HEADER` or the Arc key.
