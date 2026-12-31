@@ -404,7 +404,7 @@ The extension supports Azure AD authentication for Azure SQL Database and Micros
 - **Azure CLI**: Uses `az account get-access-token` for developers with `az login`
 - **Device Code Flow**: Interactive authentication for MFA-enabled accounts
 - **Workload identity**: an AKS pod's federated token, exchanged as a client assertion (the chain's `workload_identity`, and `env` with no client secret)
-- **Managed identity**: an Azure VM's, from its metadata service (spec 096 PR 2), an App Service / Functions / Container Apps app's, from `IDENTITY_ENDPOINT` (PR 3), an Azure Arc-enabled server's, from its agent (PR 6), an Azure ML compute's and Cloud Shell's, from `MSI_ENDPOINT` (PR 7); Service Fabric is refused by name until its PR
+- **Managed identity**: an Azure VM's, from its metadata service (spec 096 PR 2), an App Service / Functions / Container Apps app's, from `IDENTITY_ENDPOINT` (PR 3), an Azure Arc-enabled server's, from its agent (PR 6), an Azure ML compute's and Cloud Shell's, from `MSI_ENDPOINT` (PR 7), a Service Fabric application's, over HTTPS to the certificate `IDENTITY_SERVER_THUMBPRINT` names (PR 8)
 
 **Implementation files:**
 - `src/azure/azure_http.cpp` - HTTP client wrapper (single httplib compilation unit)
@@ -412,7 +412,7 @@ The extension supports Azure AD authentication for Azure SQL Database and Micros
 - `src/azure/azure_token_source.cpp` - The token sources, their factory and the loop (spec 096 § D0)
 - `src/azure/azure_command_runner.cpp` - How the `cli` source starts `az`: popen, on Windows cmd.exe in the system directory (spec 103 D12; DuckDB-free, its test in ci.yml's `windows-sspi-test`)
 - `src/azure/azure_catalog_token.cpp` - A catalog's own token (spec 096 § D0b)
-- `src/azure/azure_managed_identity.cpp` - Which managed identity endpoint the environment names, and the VM's, App Service's, Arc's, Azure ML's and Cloud Shell's as a token source
+- `src/azure/azure_managed_identity.cpp` - Which managed identity endpoint the environment names, and the VM's, App Service's, Arc's, Azure ML's, Cloud Shell's and Service Fabric's as a token source
 - `src/azure/azure_arc.cpp` - Azure Arc's challenge: the agent's key file, read as this process may (spec 096 § D4)
 - `src/azure/azure_workload_identity.cpp` - An AKS pod's federated token and the request that exchanges it (spec 096 § D5)
 - `src/azure/azure_url.cpp` - The URLs the environment names, parsed; their text in a message

@@ -3,11 +3,10 @@
 //
 // azure_managed_identity.hpp
 //
-// Spec 096 PR 2, 3, 6 and 7: a token from a managed identity. § D2 decides from the
+// Spec 096 PR 2, 3 and 6 to 8: a token from a managed identity. § D2 decides from the
 // environment which platform's endpoint would answer; the VM's metadata service,
 // App Service's (Functions and Container Apps too), Azure Arc's agent, an Azure
-// Machine Learning compute's and Cloud Shell's are served; Service Fabric is
-// refused by name until its PR.
+// Machine Learning compute's, Cloud Shell's and Service Fabric's are served.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -40,18 +39,20 @@ struct ManagedIdentityEndpoint {
 	ManagedIdentityPlatform platform = ManagedIdentityPlatform::VirtualMachine;
 	//! Not empty: no request is made, and this is why.
 	std::string refusal;
-	//! With a refusal: this source has nothing to ask here (rule 4, and a platform not supported yet), so a chain
-	//! still choosing goes on to its next step. Not where the refusal is the point (rules 6 and 6b) or the platform's
-	//! endpoint is there and its variables cannot be used.
+	//! With a refusal: this source has nothing to ask here (rule 4, and 6c where the setting keeps it from the agent),
+	//! so a chain still choosing goes on to its next step. Not where the refusal is the point (rules 6 and 6b) or the
+	//! platform's endpoint is there and its variables cannot be used.
 	bool nothing_here = false;
 	//! The VM's metadata service: 169.254.169.254, or AZURE_POD_IDENTITY_AUTHORITY_HOST.
 	//! The others: IDENTITY_ENDPOINT's, or MSI_ENDPOINT's for Azure ML and Cloud Shell, where `localhost` may stand.
 	std::string host;
 	int port = 80;
 	//! That variable's path, and the secret sent with the request, which no message shows: App Service's
-	//! IDENTITY_HEADER, Azure ML's MSI_SECRET.
+	//! and Service Fabric's IDENTITY_HEADER, Azure ML's MSI_SECRET.
 	std::string path;
 	std::string header;
+	//! Service Fabric's IDENTITY_SERVER_THUMBPRINT: its endpoint is HTTPS, and this certificate alone is trusted.
+	std::string thumbprint;
 	//! Rule 6c: no variable names this endpoint, so a chain passes over it where nothing answers.
 	bool guessed = false;
 
@@ -59,9 +60,9 @@ struct ManagedIdentityEndpoint {
 };
 
 //! § D2: the first rule the environment matches. An empty variable counts as
-//! not set. An endpoint the environment names must be on a host of `allowed`
-//! (mssql_azure_identity_hosts). Asks nothing of the network;
-//! of the file system, whether Arc's agent is installed.
+//! not set, but for MSI_SECRET beside MSI_ENDPOINT, which is refused. An endpoint the environment names must be on a
+//! host of `allowed` (mssql_azure_identity_hosts), but for Service Fabric's, which is HTTPS. Asks nothing of the
+//! network; of the file system, whether Arc's agent is installed.
 ManagedIdentityEndpoint ChooseManagedIdentityEndpoint(const Environment &environment, const IdentityHosts &allowed);
 
 //! § D3: which identity a secret names, of the ids it was given (key, value):

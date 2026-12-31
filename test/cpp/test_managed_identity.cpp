@@ -1,11 +1,11 @@
 // test/cpp/test_managed_identity.cpp
 //
-// Spec 096 PR 2, 3, 6 and 7: PROVIDER managed_identity. § D2's choice of the endpoint,
+// Spec 096 PR 2, 3 and 6 to 8: PROVIDER managed_identity. § D2's choice of the endpoint,
 // the plain-HTTP rule, and the source against servers on loopback that answer as
 // the VM's metadata service, App Service's endpoint, Azure Arc's agent and an
 // Azure ML compute were measured to (measured/M2.md, M4.md, M5.md, M8.md, M12.md),
-// and as Cloud Shell does by its libraries' source (M11.md). The source reaches them through
-// AZURE_POD_IDENTITY_AUTHORITY_HOST and IDENTITY_ENDPOINT in the Environment it is
+// and as Cloud Shell does by its libraries' source (M11.md). Service Fabric's endpoint is HTTPS: test_azure_http.cpp.
+// The source reaches them through AZURE_POD_IDENTITY_AUTHORITY_HOST and IDENTITY_ENDPOINT in the Environment it is
 // given; the process's own environment is not touched. What this does not cover:
 // the dial to 169.254.169.254 itself, and Arc's key file on Windows (test_azure_arc.cpp).
 
@@ -340,6 +340,12 @@ static ManagedIdentityEndpoint Choose(const std::map<std::string, std::string> &
 
 //===----------------------------------------------------------------------===//
 
+static std::map<std::string, std::string> Fabric(
+	const std::string &url, const std::string &thumbprint = "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
+	const std::string &header = "h") {
+	return {{"IDENTITY_SERVER_THUMBPRINT", thumbprint}, {"IDENTITY_ENDPOINT", url}, {"IDENTITY_HEADER", header}};
+}
+
 static void TestRules() {
 	using P = ManagedIdentityPlatform;
 	struct Case {
@@ -351,11 +357,14 @@ static void TestRules() {
 		{{}, P::VirtualMachine, ""},
 		{{{"IDENTITY_ENDPOINT", ""}, {"MSI_ENDPOINT", ""}, {"AZURE_FEDERATED_TOKEN_FILE", ""}}, P::VirtualMachine, ""},
 		// rule 1 before rule 2: Service Fabric sets rule 2's pair as well
-		{{{"IDENTITY_SERVER_THUMBPRINT", "ab"},
-		  {"IDENTITY_ENDPOINT", "https://10.0.0.4:2377/x"},
-		  {"IDENTITY_HEADER", "h"}},
-		 P::ServiceFabric,
-		 "Service Fabric is not supported yet"},
+		{Fabric("https://10.0.0.4:2377/x"), P::ServiceFabric, ""},
+		{Fabric("https://10.0.0.4:2377/x", "AB12AB12AB12AB12AB12AB12AB12AB12AB12AB12"), P::ServiceFabric, ""},
+		{Fabric("http://10.0.0.4:2377/x"), P::ServiceFabric, "on Service Fabric it must be https://"},
+		{Fabric("https://10.0.0.4:2377/x", "ab"), P::ServiceFabric, "IDENTITY_SERVER_THUMBPRINT is not usable"},
+		{Fabric("https://10.0.0.4:2377/x", "zb12ab12ab12ab12ab12ab12ab12ab12ab12ab12"), P::ServiceFabric,
+		 "IDENTITY_SERVER_THUMBPRINT is not usable"},
+		{Fabric("https://10.0.0.4:2377/x", "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12", "h\r\nX: y"), P::ServiceFabric,
+		 "IDENTITY_HEADER is not usable"},
 		{{{"IDENTITY_SERVER_THUMBPRINT", "ab"}, {"IDENTITY_HEADER", "h-value"}},
 		 P::ServiceFabric,
 		 "set: IDENTITY_HEADER, IDENTITY_SERVER_THUMBPRINT"},
@@ -382,6 +391,7 @@ static void TestRules() {
 		{{{"MSI_ENDPOINT", "http://127.0.0.1/x"}, {"MSI_SECRET", "h-value\r\nX: y"}},
 		 P::AzureML,
 		 "MSI_SECRET is not usable"},
+		{{{"MSI_ENDPOINT", "http://127.0.0.1/x"}, {"MSI_SECRET", ""}}, P::AzureML, "MSI_SECRET is set beside"},
 		{{{"MSI_ENDPOINT", "http://localhost:50342/oauth2/token"}}, P::CloudShell, ""},
 		{{{"MSI_ENDPOINT", "https://localhost/x"}}, P::CloudShell, "MSI_ENDPOINT is not usable"},
 		// a Service Fabric application with no identity (M10), and its exception
@@ -784,19 +794,19 @@ static void TestProbeConnect() {
 	close(full);
 }
 
-//! § D2 inside a chain: a platform not served yet has nothing to ask; a pod's identity and a refused host end it.
+//! § D2 inside a chain: an app with no identity has nothing to ask; a pod's identity and a refused host end it.
 static void TestRulesInChain() {
 	const std::string url = "http://localhost:1/x";
-	const std::vector<std::map<std::string, std::string>> nothing = {
-		{{"IDENTITY_SERVER_THUMBPRINT", "t"}, {"IDENTITY_ENDPOINT", url}, {"IDENTITY_HEADER", "h"}},
-		{{"IDENTITY_ENDPOINT", url}}};
+	const std::vector<std::map<std::string, std::string>> nothing = {{{"IDENTITY_ENDPOINT", url}}};
 	const std::vector<std::map<std::string, std::string>> refused = {
 		{{"AZURE_FEDERATED_TOKEN_FILE", "/f"}},
 		{{"Fabric_ApplicationName", "a"}},
 		{{"IDENTITY_SERVER_THUMBPRINT", "t"}},
+		Fabric(url),
 		{{"IDENTITY_ENDPOINT", "http://10.0.0.1/x"}, {"IDENTITY_HEADER", "h"}},
 		{{"MSI_ENDPOINT", "http://10.0.0.1/x"}, {"MSI_SECRET", "s"}},
 		{{"MSI_ENDPOINT", "http://10.0.0.1/x"}},
+		{{"MSI_ENDPOINT", url}, {"MSI_SECRET", ""}},
 		{{"AZURE_POD_IDENTITY_AUTHORITY_HOST", "http://10.0.0.1"}}};
 	for (const auto &variables : nothing) {
 		auto asked = AskInChain(variables);
@@ -1400,7 +1410,8 @@ static void TestMachineLearning() {
 		Check(request.compare(0, 16, "GET /MSI/token?a") == 0 && QueryValue(request, "api-version") == "2017-09-01" &&
 				  Has(QueryValue(request, "resource"), "database.windows.net") && !Has(request, "Metadata:"),
 			  "the request: " + request);
-		Check(asked.log.size() == 1 && Has(asked.log[0], "Azure Machine Learning compute's identity endpoint at ") &&
+		Check(asked.log.size() == 1 &&
+				  Has(asked.log[0], "Azure Machine Learning compute (or App Service's older one) at ") &&
 				  !Has(asked.log[0], "m-secret"),
 			  "one INFO line, without the secret");
 		asked = Ask(MlVariables(service), "client_id", "u1-c");
@@ -1460,6 +1471,9 @@ static void TestMachineLearning() {
 			Check(asked.outcome.kind == TokenOutcomeKind::Failed && service.Requests().size() == before &&
 					  Has(asked.outcome.reason, "Managed identity: mssql_azure_identity_hosts: "),
 				  "a setting that cannot be read: " + asked.outcome.reason);
+			asked = AskInChain(variables, SourceMode::Choosing, "managed_identity;cli", "nonsense");
+			Check(asked.outcome.kind == TokenOutcomeKind::Failed && service.Requests().size() == before,
+				  "it ends a chain: " + asked.outcome.reason);
 		}
 	}
 }

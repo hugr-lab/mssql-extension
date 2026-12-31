@@ -254,7 +254,7 @@ static void test_chain_falls_through() {
 
 static void test_factory_refusals_keep_today_s_messages() {
 	auto none = StubRunner(std::make_shared<StubRun>());
-	// a platform not served yet: refused by name, nothing asked (test_managed_identity.cpp has the rest)
+	// variables that cannot be used: refused by name, nothing asked (test_managed_identity.cpp has the rest)
 	auto run = RunOne(Secret("managed_identity"),
 					  MapEnvironment({{"IDENTITY_SERVER_THUMBPRINT", "t"},
 									  {"IDENTITY_ENDPOINT", "https://localhost:2377/x"},
@@ -262,7 +262,7 @@ static void test_factory_refusals_keep_today_s_messages() {
 					  none);
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
 	ASSERT_EQ(run.step, std::string("managed_identity"));
-	ASSERT_TRUE(Contains(run.outcome.reason, "managed identity on Service Fabric is not supported yet"));
+	ASSERT_TRUE(Contains(run.outcome.reason, "IDENTITY_SERVER_THUMBPRINT is not usable"));
 
 	run = RunOne(Secret("something_else"), MapEnvironment({}), none);
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
