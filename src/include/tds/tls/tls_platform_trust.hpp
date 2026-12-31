@@ -14,7 +14,8 @@
 // Not covered:
 //  - Microsoft's automatic disallowed list (disallowedcert.stl), a list of thumbprints and no certificate store, and
 //    what Apple blocks inside macOS;
-//  - a Windows store that does not open, which is taken for an empty one;
+//  - a Windows ROOT or CA store that does not open, which is taken for an empty one (without Disallowed there are no
+//    anchors here at all; httplib still adds its own to a token request, which Windows then checks itself);
 //  - macOS settings bound to one application, and a whole domain of settings that macOS fails to read;
 //  - two issuers of one name and key, one trusted and one restricted (for some hosts, until a date) or, in a file of
 //    OpenSSL's own, distrusted: OpenSSL takes either, and the server can be refused;

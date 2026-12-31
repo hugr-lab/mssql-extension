@@ -15,6 +15,9 @@
 
 #include "azure/azure_http.hpp"
 #include "tds/tls/tls_ca_bundle.hpp"
+#ifdef _WIN32
+#include "tds/tls/tls_platform_trust.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -98,9 +101,15 @@ static void SetDeadline(httplib::SSLClient &client, std::chrono::microseconds le
 // default paths alone, which a distribution keeping neither /etc/ssl/cert.pem nor hashed links (Azure Linux, the RHEL
 // family) leaves empty (spec 096's lab). The bundle is added to them (enable_system_ca: else a CA file replaces them),
 // so the token requests trust what the TDS tunnel trusts; SSL_CERT_FILE / SSL_CERT_DIR, when set, are httplib's to
-// honour as before.
+// honour as before, which it does not on Windows. There the TDS tunnel's anchors and rules are added: httplib opens the
+// certificate stores for writing too, which App Service's sandbox denies, and was left with none (spec 096's lab).
 static void Configure(httplib::SSLClient &client, std::chrono::microseconds left) {
 	SetDeadline(client, left);
+#ifdef _WIN32
+	if (auto *ctx = static_cast<SSL_CTX *>(client.tls_context())) {
+		duckdb::tds::tls::UsePlatformTrust(ctx, duckdb::tds::tls::ReadPlatformTrust());
+	}
+#endif
 	const std::string bundle = duckdb::tds::tls::SystemCaBundle();
 	if (!bundle.empty()) {
 		client.set_ca_cert_path(bundle);
