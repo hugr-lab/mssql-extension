@@ -111,13 +111,18 @@ SimpleQueryResult MSSQLSimpleQuery::ExecuteControl(tds::TdsConnection &connectio
 }
 
 SimpleQueryResult MSSQLSimpleQuery::ExecuteForCount(tds::TdsConnection &connection, const tds::Request &sql,
-													int timeout_ms, InfoCallback on_info, mssql::MemoryHook *memory) {
+													const CountOptions &count_options) {
 	Options options;
-	options.timeout_ms = timeout_ms;
+	static_cast<CountOptions &>(options) = count_options;
 	options.count_only = true;
-	options.on_info = std::move(on_info);
-	options.memory = memory;
 	return Run(connection, sql, options);
+}
+
+SimpleQueryResult MSSQLSimpleQuery::ExecuteForCount(tds::TdsConnection &connection, const tds::Request &sql,
+													int timeout_ms) {
+	CountOptions options;
+	options.timeout_ms = timeout_ms;
+	return ExecuteForCount(connection, sql, options);
 }
 
 std::string MSSQLSimpleQuery::ExecuteScalar(tds::TdsConnection &connection, const tds::Request &sql, int timeout_ms) {
@@ -150,6 +155,17 @@ static void Cancel(tds::TdsConnection &connection) {
 	if (connection.GetState() == tds::ConnectionState::Executing) {
 		connection.TransitionState(tds::ConnectionState::Executing, tds::ConnectionState::Disconnected);
 	}
+}
+
+//! The answer was not read to its end. An error the server had sent does not say how the statement ended, so it is
+//! kept in the message alone: error_number 0 is what a COMMIT's caller reads as "may have committed".
+static void FailUnfinished(SimpleQueryResult &result, std::string why) {
+	if (!result.success) {
+		why += "; before that: " + result.DescribeError();
+	}
+	result.success = false;
+	result.error_number = 0;
+	result.error_message = std::move(why);
 }
 
 //! TryParseNext, with a row whose lengths cannot be read as the parse error it is: a row passed over is measured
@@ -245,12 +261,14 @@ void MSSQLSimpleQuery::ReadAnswer(tds::TdsConnection &connection, const Options 
 	// Read and parse response using proper TDS packet framing
 	bool done = false;
 	while (!done) {
+		if (options.on_wait) {
+			options.on_wait();
+		}
 		// Check timeout (only if timeout is configured)
 		if (has_timeout) {
 			auto now = std::chrono::steady_clock::now();
 			if (now >= deadline) {
-				result.success = false;
-				result.error_message = "Query timeout";
+				FailUnfinished(result, "Query timeout");
 				SIMPLE_QUERY_DEBUG(1, "Run: TIMEOUT after %dms", timeout_ms);
 				Cancel(connection);
 				return;
@@ -271,6 +289,9 @@ void MSSQLSimpleQuery::ReadAnswer(tds::TdsConnection &connection, const Options 
 			// server-side queries issued via mssql_exec (#90/#145).
 			recv_timeout = INT_MAX;
 		}
+		if (options.on_wait) {
+			recv_timeout = std::min(recv_timeout, 1000);
+		}
 
 		// Read TDS packet (properly framed with 8-byte header)
 		tds::TdsPacket packet;
@@ -284,15 +305,17 @@ void MSSQLSimpleQuery::ReadAnswer(tds::TdsConnection &connection, const Options 
 			// the server-side statement with ATTENTION and keep the connection reusable,
 			// instead of reporting a hard "Failed to receive TDS packet" and dropping the
 			// connection (#90/#145).
+			if (options.on_wait && socket->IsConnected() &&
+				!(has_timeout && std::chrono::steady_clock::now() >= deadline)) {
+				continue;  // a slice of the wait
+			}
 			if (has_timeout && socket->IsConnected()) {
-				result.success = false;
-				result.error_message = "Query timeout";
+				FailUnfinished(result, "Query timeout");
 				SIMPLE_QUERY_DEBUG(1, "Run: query TIMEOUT after %dms", timeout_ms);
 				Cancel(connection);
 				return;
 			}
-			result.success = false;
-			result.error_message = "Failed to receive TDS packet: " + socket->GetLastError();
+			FailUnfinished(result, "Failed to receive TDS packet: " + socket->GetLastError());
 			// Mark connection as disconnected since we can't trust it after a receive error
 			connection.TransitionState(tds::ConnectionState::Executing, tds::ConnectionState::Disconnected);
 			return;
@@ -429,16 +452,13 @@ void MSSQLSimpleQuery::ReadAnswer(tds::TdsConnection &connection, const Options 
 		}
 
 		// Spec 103 D15: a server that goes on without end must not take the memory with it, nor, for a control
-		// statement, the time. A row passed over (count_only) is bounded by memory_limit instead: a value may be 2 GB.
+		// statement, the time. A row in DuckDB's memory is bounded by memory_limit instead: a value may be 2 GB.
 		// Not cancelled: the drain would read on.
 		const bool too_long = received > options.answer_max;
-		if (!done && (too_long || (!options.count_only && held + unparsed > tds::TDS_HELD_ANSWER_MAX))) {
-			if (result.success) {
-				result.success = false;
-				result.error_message = "The server's answer is longer than " +
+		if (!done && (too_long || (!options.memory && held + unparsed > tds::TDS_HELD_ANSWER_MAX))) {
+			FailUnfinished(result, "The server's answer is longer than " +
 									   std::to_string(too_long ? options.answer_max : tds::TDS_HELD_ANSWER_MAX) +
-									   " bytes";
-			}
+									   " bytes");
 			connection.TransitionState(tds::ConnectionState::Executing, tds::ConnectionState::Disconnected);
 			return;
 		}

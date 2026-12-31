@@ -146,11 +146,6 @@ public:
 		return errors_;
 	}
 
-	// Get accumulated info messages
-	const std::vector<tds::TdsInfo> &GetInfoMessages() const {
-		return info_messages_;
-	}
-
 	// Get total rows read
 	uint64_t GetRowsRead() const {
 		return rows_read_;
@@ -201,6 +196,11 @@ public:
 	//! reached it -- so the shape most likely to meet a code-page column for the
 	//! first time was the one shape that said nothing.
 	void SurfaceWarnings(ClientContext &context);
+
+	//! For tests: another limit than TDS_HELD_ANSWER_MAX on the messages held, set before Initialize.
+	void SetMessageLimit(size_t bytes) {
+		message_limit_ = bytes;
+	}
 
 	//! A warning the stream found while filling a chunk and has not logged yet (spec 093 D8: a
 	//! datetime2 value read as NULL for not fitting TIMESTAMP_NS; T1: a sql_variant value read as its
@@ -361,11 +361,15 @@ private:
 
 	// Accumulated messages
 	std::vector<tds::TdsError> errors_;
-	std::vector<tds::TdsInfo> info_messages_;
+	std::vector<tds::TdsInfo> info_messages_;  // since SurfaceWarnings last logged them
+	//! What both hold, at most message_limit_ (spec 103 D15); a message past it is counted, not kept.
+	size_t message_bytes_ = 0;
+	size_t message_limit_ = tds::TDS_HELD_ANSWER_MAX;
+	size_t messages_dropped_ = 0;
+	bool KeepMessage(size_t bytes);
+	void KeepInfo();
 
-	// SurfaceWarnings bookkeeping: how many info_messages_ have been logged
-	// already, and whether the one-shot column warnings have been emitted.
-	size_t info_surfaced_ = 0;
+	// Whether the one-shot column warnings have been emitted.
 	bool collations_warned_ = false;
 	//! Spec 093 D8: per column, 1 once a datetime2 value of it was read as NULL (not fitting
 	//! TIMESTAMP_NS), 2 once that was logged; and whether any is still to be logged. Never reset: a

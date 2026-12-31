@@ -772,6 +772,9 @@ static void MaterializeScan(ClientContext &context, const MSSQLCatalogScanBindDa
 		if (rows == 0) {
 			break;
 		}
+		if (result.result_stream->HasPendingWarnings()) {
+			result.result_stream->SurfaceWarnings(context);	 // the messages: what is held of them is bounded
+		}
 		PopulateRowIdVector(result, chunk, rows);
 		// The filters the encoder did not push run here, as in Execute: the
 		// collection is served as it stands, and DuckDB does not re-check a

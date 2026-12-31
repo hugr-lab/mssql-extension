@@ -1244,6 +1244,9 @@ static void BindDescribedScan(ClientContext &context, const char *function, MSSQ
 			if (rows == 0) {
 				break;
 			}
+			if (result_stream->HasPendingWarnings()) {
+				result_stream->SurfaceWarnings(context);  // the messages: what is held of them is bounded
+			}
 			collection.Append(chunk);
 			total += rows;
 		}
@@ -1556,6 +1559,9 @@ unique_ptr<GlobalTableFunctionState> MSSQLScanInitGlobal(ClientContext &context,
 				const idx_t rows = stream->FillChunk(chunk);
 				if (rows == 0) {
 					break;
+				}
+				if (stream->HasPendingWarnings()) {
+					stream->SurfaceWarnings(context);  // the messages: what is held of them is bounded
 				}
 				collection.Append(chunk);
 				total += rows;
@@ -1882,8 +1888,16 @@ static int64_t RunExecBatch(ClientContext &client_context, const string &context
 		// of a batch that fails in the end too: that is exactly when they are worth reading.
 		mssql::StatementMemory memory(BufferManager::GetBufferManager(client_context).GetBufferAllocator(),
 									  context_name);
-		auto query_result = MSSQLSimpleQuery::ExecuteForCount(
-			*connection, sql, timeout_ms, [&](const tds::TdsInfo &info) { LogTdsInfo(client_context, info); }, &memory);
+		MSSQLSimpleQuery::CountOptions options;
+		options.timeout_ms = timeout_ms;
+		options.on_info = [&](const tds::TdsInfo &info) { LogTdsInfo(client_context, info); };
+		options.on_wait = [&]() {
+			if (client_context.IsInterrupted()) {
+				throw InterruptException();
+			}
+		};
+		options.memory = &memory;
+		auto query_result = MSSQLSimpleQuery::ExecuteForCount(*connection, sql, options);
 
 		// Release connection via ConnectionProvider (no-op if in transaction)
 		ConnectionProvider::ReleaseConnection(client_context, catalog, std::move(connection));

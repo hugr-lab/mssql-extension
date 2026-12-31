@@ -37,6 +37,8 @@ int main() {
 
 #include "copy/load_transaction.hpp"
 #include "duckdb.hpp"
+#include "mssql_extension.hpp"
+#include "query/mssql_result_stream.hpp"
 #include "query/mssql_simple_query.hpp"
 #include "tds/tds_connection.hpp"
 #include "tds/tds_protocol.hpp"
@@ -392,16 +394,28 @@ Bytes TextRow() {
 	return row;
 }
 
-Bytes Info(const std::string &text) {
+//! `name` stands for the server's and the procedure's.
+Bytes Info(const std::string &text, uint8_t token = 0xAB, const std::string &name = std::string()) {
 	Bytes body = {1, 0, 0, 0, 1, 0, static_cast<uint8_t>(text.size()), static_cast<uint8_t>(text.size() >> 8)};
 	for (const char c : text) {
 		body.push_back(static_cast<uint8_t>(c));
 		body.push_back(0);
 	}
-	body.insert(body.end(), {0, 0, 1, 0, 0, 0});  // no server name, no procedure, line 1
-	Bytes info = {0xAB, static_cast<uint8_t>(body.size()), static_cast<uint8_t>(body.size() >> 8)};
+	for (int i = 0; i < 2; i++) {
+		body.push_back(static_cast<uint8_t>(name.size()));
+		for (const char c : name) {
+			body.push_back(static_cast<uint8_t>(c));
+			body.push_back(0);
+		}
+	}
+	body.insert(body.end(), {1, 0, 0, 0});	// line 1
+	Bytes info = {token, static_cast<uint8_t>(body.size()), static_cast<uint8_t>(body.size() >> 8)};
 	Add(info, body);
 	return info;
+}
+
+Bytes ServerError(const std::string &text) {
+	return Info(text, 0xAA);
 }
 
 //! `first`, then packets of `token` until there are `size` bytes, then a DONE.
@@ -464,9 +478,9 @@ void TestWhatIsKeptIsBounded() {
 		size_t messages = 0;
 		largest_allocation = 0;
 		watched = true;
-		const auto result = MSSQLSimpleQuery::ExecuteForCount(
-			*peer.connection, "x", 30000,
-			[&](const duckdb::tds::TdsInfo &info) { messages += info.message == "50 percent"; }, nullptr);
+		MSSQLSimpleQuery::CountOptions options;
+		options.on_info = [&](const duckdb::tds::TdsInfo &info) { messages += info.message == "50 percent"; };
+		const auto result = MSSQLSimpleQuery::ExecuteForCount(*peer.connection, "x", options);
 		watched = false;
 		Check(result.success && result.rows.empty() && result.result_sets.empty() && messages > 18000 &&
 				  peer.connection->GetState() == ConnectionState::Idle,
@@ -479,7 +493,7 @@ void TestWhatIsKeptIsBounded() {
 		Bytes payload = {0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x62, 0x49, 0x1F, 0, 0, 1, 'a', 0, 0xD1, 0xFF, 0xFF, 0xFF, 0x7F};
 		Add(payload, Done(DONE_COUNT));
 		Peer peer(Message(payload, {32000}), {});
-		const auto result = MSSQLSimpleQuery::ExecuteForCount(*peer.connection, "x", 5000, nullptr, nullptr);
+		const auto result = MSSQLSimpleQuery::ExecuteForCount(*peer.connection, "x", 5000);
 		Check(!result.success && result.error_message.find("TDS parse error: ROW parse error") == 0 &&
 				  peer.connection->GetState() == ConnectionState::Idle,
 			  "a row passed over whose length is impossible is a parse error: " + result.error_message);
@@ -489,15 +503,88 @@ void TestWhatIsKeptIsBounded() {
 		Peer peer(Packet(Info("m"), false), Message(Done(DONE_ATTN), {13}));
 		bool thrown = false;
 		try {
-			MSSQLSimpleQuery::ExecuteForCount(
-				*peer.connection, "x", 5000,
-				[](const duckdb::tds::TdsInfo &) { throw std::runtime_error("the log is full"); }, nullptr);
+			MSSQLSimpleQuery::CountOptions options;
+			options.on_info = [](const duckdb::tds::TdsInfo &) { throw std::runtime_error("the log is full"); };
+			MSSQLSimpleQuery::ExecuteForCount(*peer.connection, "x", options);
 		} catch (const std::runtime_error &) {
 			thrown = true;
 		}
 		Check(thrown && peer.connection->GetState() == ConnectionState::Idle,
 			  "an error of the message's callback cancels the statement, the connection Idle");
 	}
+	{
+		// An error, then messages past the limit: how the COMMIT ended is not known.
+		Peer peer(Repeated(ServerError("no"), Info(std::string(1000, 'm')), 2 * MB), {});
+		const auto result = MSSQLSimpleQuery::ExecuteControl(*peer.connection, "commit");
+		Check(!result.success && result.error_number == 0 &&
+				  result.error_message.find("The server's answer is longer than 1048576 bytes; before that: ") == 0 &&
+				  result.error_message.find("no", 60) != std::string::npos,
+			  "an error before the limit does not say how the statement ended: " + result.error_message);
+	}
+	{
+		// No answer and no timeout: the wait asks once a second, and ends when told to.
+		Peer peer(Bytes(), Message(Done(DONE_ATTN), {13}));
+		MSSQLSimpleQuery::CountOptions options;
+		options.timeout_ms = 0;
+		int asked = 0;
+		options.on_wait = [&]() {
+			if (++asked == 3) {
+				throw duckdb::InterruptException();
+			}
+		};
+		bool interrupted = false;
+		const auto start = std::chrono::steady_clock::now();
+		try {
+			MSSQLSimpleQuery::ExecuteForCount(*peer.connection, "waitfor", options);
+		} catch (const duckdb::InterruptException &) {
+			interrupted = true;
+		}
+		Check(interrupted && std::chrono::steady_clock::now() - start < std::chrono::seconds(5) &&
+				  peer.connection->GetState() == ConnectionState::Idle,
+			  "a wait with no timeout is interrupted, the connection Idle");
+	}
+	{
+		// The wait's slices do not move the timeout.
+		Peer peer(Bytes(), Message(Done(DONE_ATTN), {13}));
+		MSSQLSimpleQuery::CountOptions options;
+		options.timeout_ms = 1500;
+		options.on_wait = []() {};
+		const auto start = std::chrono::steady_clock::now();
+		const auto result = MSSQLSimpleQuery::ExecuteForCount(*peer.connection, "waitfor", options);
+		const auto took = std::chrono::steady_clock::now() - start;
+		Check(result.error_message == "Query timeout" && took >= std::chrono::milliseconds(1400) &&
+				  took < std::chrono::seconds(4) && peer.connection->GetState() == ConnectionState::Idle,
+			  "a wait in slices ends at its timeout: " + result.error_message);
+	}
+}
+
+//! A scan's messages wait for the next chunk, which a server may never send.
+void TestScanMessagesAreBounded() {
+	std::cout << "What a scan keeps of the messages" << std::endl;
+	duckdb::DuckDB db(nullptr);
+	db.LoadStaticExtension<duckdb::MssqlExtension>();
+	duckdb::Connection conn(db);
+	conn.Query("CALL enable_logging(level := 'info')");
+	Peer peer(Repeated(TEXT_COLUMN, Info(std::string(200, 'm'), 0xAB, std::string(200, 'n')), size_t(3) << 20), {});
+	{
+		duckdb::MSSQLResultStream stream(peer.connection, duckdb::tds::Request("select a from t"), "ctx", true,
+										 duckdb::tds::GeometryAs::Geometry);
+		stream.SetMessageLimit(size_t(1) << 20);
+		stream.Initialize();
+		duckdb::DataChunk chunk;
+		chunk.Initialize(duckdb::Allocator::DefaultAllocator(), stream.GetColumnTypes());
+		Check(stream.FillChunk(chunk) == 0 && stream.HasPendingWarnings(), "the stream ends with no row");
+		conn.BeginTransaction();
+		stream.SurfaceWarnings(*conn.context);
+		conn.Commit();
+	}
+	const auto count = [&](const std::string &like) {
+		auto result = conn.Query("SELECT count(*) FROM duckdb_logs WHERE message LIKE '" + like + "'");
+		return result->HasError() ? int64_t(-1) : result->Fetch()->GetValue(0, 0).GetValue<int64_t>();
+	};
+	const int64_t kept = count("%mmmm%");
+	Check(kept > 1000 && kept * 600 <= (int64_t(1) << 20), "at most the limit is kept: " + std::to_string(kept));
+	Check(count("%more messages of the server were not kept%") == 1, "the rest is counted in one warning");
 }
 
 void TestBeginNamesTheCause() {
@@ -532,6 +619,7 @@ int main() {
 	TestLargeRemainder();
 	TestThroughTheCallers();
 	TestWhatIsKeptIsBounded();
+	TestScanMessagesAreBounded();
 	TestBeginNamesTheCause();
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) : std::string("all passed")) << std::endl;
 	return failures ? 1 : 0;

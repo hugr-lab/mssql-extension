@@ -713,8 +713,9 @@ protected:
 
 private:
 	//! ExecuteDDL's choice of connection (the transaction's on a pool of one, else a pool connection), the
-	//! batch run on it.
-	SimpleQueryResult RunOnDDLConnection(ClientContext &context, const string &tsql, bool on_transaction_connection);
+	//! batch run on it. Without keep_rows, what a DDL trigger returns is passed over.
+	SimpleQueryResult RunOnDDLConnection(ClientContext &context, const string &tsql, bool on_transaction_connection,
+										 bool keep_rows);
 	//! The cache whose schema list a lookup reads and loads: the shared one, or
 	//! inside a transaction the transaction's own when the shared list is not
 	//! loaded or the transaction changed everything (issue #380).

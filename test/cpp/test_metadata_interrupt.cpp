@@ -11,6 +11,9 @@
 // fires after 2 s; a watchdog releases the hold after 30 s, so a regression fails here
 // instead of hanging the job.
 //
+// mssql_exec waits on the statement itself, and a staged UPDATE on its JOIN,
+// with no limit at mssql_query_timeout = 0: cases [3] to [5].
+//
 // Skips (exit 0) when MSSQL_TEST_PASS is unset, like the other live C++ tests.
 
 #include <chrono>
@@ -70,8 +73,9 @@ std::string Dsn() {
 		   ";Password=" + getenv_or("MSSQL_TEST_PASS", "") + ";TrustServerCertificate=yes";
 }
 
-//! The listing under the hold, interrupted after 2 s. `label` names the case.
-void InterruptedListing(Connection &conn, Connection &hold, const std::string &catalog, const std::string &label) {
+//! `sql`, interrupted after 2 s. The watchdog ends the hold's transaction if that does not help. `label` names the
+//! case.
+void Interrupted(Connection &conn, Connection &hold, const std::string &sql, const std::string &label) {
 	std::mutex m;
 	std::condition_variable cv;
 	bool finished = false;
@@ -90,7 +94,7 @@ void InterruptedListing(Connection &conn, Connection &hold, const std::string &c
 		}
 	});
 	const auto started = std::chrono::steady_clock::now();
-	auto result = conn.Query("SELECT count(*) FROM duckdb_tables() WHERE database_name = '" + catalog + "'");
+	auto result = conn.Query(sql);
 	const double seconds =
 		std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count() /
 		1000.0;
@@ -102,13 +106,18 @@ void InterruptedListing(Connection &conn, Connection &hold, const std::string &c
 	interrupter.join();
 	watchdog.join();
 
-	Check(result->HasError(), label + ": the listing fails");
+	Check(result->HasError(), label + ": it fails");
 	Check(result->HasError() && result->GetError().find("Interrupt") != std::string::npos, label + ": as interrupted");
 	Check(!watchdog_fired && seconds < 10,
 		  label + ": soon after the interrupt, not when the hold ends (" + std::to_string(seconds) + " s)");
 	if (result->HasError()) {
 		std::cout << "       " << result->GetError().substr(0, 160) << std::endl;
 	}
+}
+
+//! The listing under the hold.
+void InterruptedListing(Connection &conn, Connection &hold, const std::string &catalog, const std::string &label) {
+	Interrupted(conn, hold, "SELECT count(*) FROM duckdb_tables() WHERE database_name = '" + catalog + "'", label);
 }
 
 }  // namespace
@@ -126,8 +135,9 @@ int main() {
 	if (!Run(hold, "ATTACH '" + Dsn() + "' AS mi_hold (TYPE mssql)") ||
 		!Run(hold, "SELECT mssql_exec('mi_hold', 'DROP TABLE IF EXISTS dbo.mi_held, dbo.mi_seen')") ||
 		// The concurrency job's TestDB is created empty: the listing at the end looks for this one.
-		!Run(hold, "SELECT mssql_exec('mi_hold', 'CREATE TABLE dbo.mi_seen (id int)')") || !Run(hold, "BEGIN") ||
-		!Run(hold, "SELECT mssql_exec('mi_hold', 'CREATE TABLE dbo.mi_held (id int)')")) {
+		!Run(hold,
+			 "SELECT mssql_exec('mi_hold', 'CREATE TABLE dbo.mi_seen (id int); INSERT dbo.mi_seen VALUES (1)')") ||
+		!Run(hold, "BEGIN") || !Run(hold, "SELECT mssql_exec('mi_hold', 'CREATE TABLE dbo.mi_held (id int)')")) {
 		std::cout << "FAIL: could not set up the hold" << std::endl;
 		return 1;
 	}
@@ -145,7 +155,38 @@ int main() {
 	InterruptedListing(conn, hold, "mi_tx", "transaction");
 	Check(Run(conn, "ROLLBACK"), "transaction: ROLLBACK after the interrupt");
 
+	std::cout << "[3] mssql_exec with no timeout" << std::endl;
+	Run(conn, "SET mssql_query_timeout = 0");
+	const std::string wait = "SELECT mssql_exec('mi_tx', 'WAITFOR DELAY ''00:00:40''')";
+	const std::string created = "SELECT connections_created FROM mssql_pool_stats('mi_tx')";
+	Check(Scalar(conn, "SELECT mssql_exec('mi_tx', 'SELECT 1 AS one')") >= 0, "mssql_exec: one runs");
+	const int64_t connections = Scalar(conn, created);
+	Interrupted(conn, hold, wait, "mssql_exec");
+	Check(Scalar(conn, "SELECT mssql_exec('mi_tx', 'SELECT 1 AS one')") >= 0, "mssql_exec: the next one runs");
+	Check(connections > 0 && Scalar(conn, created) == connections, "mssql_exec: on the connection it was cancelled on");
+
+	std::cout << "[4] mssql_exec in a transaction" << std::endl;
+	Run(conn, "BEGIN");
+	Check(Run(conn, "SELECT mssql_exec('mi_tx', 'INSERT dbo.mi_seen VALUES (2)')"), "mssql_exec: a row is written");
+	Interrupted(conn, hold, wait, "mssql_exec in a transaction");
+	Check(Run(conn, "ROLLBACK"), "mssql_exec in a transaction: ROLLBACK after the interrupt");
+	Check(Scalar(conn, "SELECT n FROM mssql_scan('mi_tx', 'SELECT count_big(*) AS n FROM dbo.mi_seen')") == 1,
+		  "mssql_exec in a transaction: the row is gone, the catalog usable");
+
+	std::cout << "[5] a staged UPDATE waiting for a lock" << std::endl;
+	// The hold lets the table be read, so the wait is the UPDATE's own, not its scan's.
+	Check(Run(hold, "SELECT mssql_exec('mi_hold', 'SELECT id FROM dbo.mi_seen WITH (TABLOCK, HOLDLOCK)')"),
+		  "the hold locks the table");
+	Run(conn, "SET mssql_dml_pushdown = false");
+	const std::string update = "UPDATE mi_tx.dbo.mi_seen SET id = id + 10";
+	Interrupted(conn, hold, update, "UPDATE");
 	Run(hold, "ROLLBACK");
+	Check(Scalar(conn, "SELECT n FROM mssql_scan('mi_tx', 'SELECT max(id) AS n FROM dbo.mi_seen')") == 1,
+		  "UPDATE: nothing is written");
+	Check(Run(conn, update), "UPDATE: runs once the lock is gone");
+	Run(conn, "RESET mssql_dml_pushdown");
+	Run(conn, "RESET mssql_query_timeout");
+
 	Run(conn, "RESET mssql_metadata_timeout");
 	Check(Scalar(conn,
 				 "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'mi_tx' AND table_name = 'mi_seen'") == 1,

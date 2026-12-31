@@ -250,7 +250,10 @@ reported, not hidden.
   - **Everything else:** 64 MiB of what is kept (`TDS_HELD_ANSWER_MAX`): rows, descriptions, a token that has not
     ended. The catalog reads take their rows one at a time and keep none here, so a large catalog is not refused.
   - **Past a limit** the statement fails by name and the connection is disconnected, not drained. A COMMIT then says
-    that the server may or may not have committed.
+    that the server may or may not have committed, also when an error came before the limit.
+  - **After the review of #1000:** DDL, COPY's and CTAS's own statements and the staged UPDATE / DELETE / MERGE pass
+    over rows as `mssql_exec` does: only a trigger returns any. `mssql_exec` and the staged statements wait in slices
+    of a second and stop when the query is interrupted. A scan holds at most 64 MiB of messages between two chunks; more are counted, not kept.
 
 ### PR 6: the platform's distrust is kept (after 0.4.0)
 

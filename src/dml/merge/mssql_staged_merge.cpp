@@ -82,8 +82,8 @@ idx_t MSSQLStagedMerge::Finalize(ClientContext &context) {
 												   target_.table_name, response.DescribeError(), executed));
 		}
 		rows = response.rows_affected;
-		auto dropped = MSSQLSimpleQuery::Execute(
-			stage_.GetConnection(), "DROP TABLE " + mssql::QuoteIdentifier(target_.src_name), QueryTimeoutMs(target_));
+		auto dropped =
+			stage_.Execute(context, "DROP TABLE " + mssql::QuoteIdentifier(target_.src_name), QueryTimeoutMs(target_));
 		if (!dropped.success) {
 			stage_.FailAndThrow(context,
 								StringUtil::Format("MSSQL MERGE INTO '%s.%s': dropping the stage failed: %s",

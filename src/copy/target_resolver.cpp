@@ -624,7 +624,7 @@ void TargetResolver::ValidateTarget(ClientContext &context, tds::TdsConnection &
 			if (config.truncate) {
 				const string truncate_sql = "TRUNCATE TABLE " + target.GetFullyQualifiedName();
 				DebugLog(1, "ValidateTarget: TRUNCATE=true, emptying %s", target.GetFullyQualifiedName().c_str());
-				auto truncate_result = MSSQLSimpleQuery::Execute(conn, truncate_sql);
+				auto truncate_result = MSSQLSimpleQuery::ExecuteForCount(conn, truncate_sql);
 				if (!truncate_result.success) {
 					throw InvalidInputException(
 						"MSSQL COPY: Failed to truncate '%s': %s. TRUNCATE needs ALTER on the table and is refused "
@@ -688,7 +688,7 @@ void TargetResolver::CreateTable(tds::TdsConnection &conn, const BCPCopyTarget &
 								 const MSSQLTableOptions &table_options) {
 	DebugLog(2, "CreateTable SQL: %s", create_sql.c_str());
 
-	auto result = MSSQLSimpleQuery::Execute(conn, create_sql);
+	auto result = MSSQLSimpleQuery::ExecuteForCount(conn, create_sql);
 	if (!result.success) {
 		throw InvalidInputException("MSSQL COPY: Failed to create table '%s': %s", target.GetFullyQualifiedName(),
 									result.error_message);
@@ -701,7 +701,7 @@ void TargetResolver::CreateTable(tds::TdsConnection &conn, const BCPCopyTarget &
 	const string post_create = table_options.PostCreateStatement(target.schema_name, target.table_name);
 	if (!post_create.empty()) {
 		DebugLog(2, "CreateTable post-create SQL: %s", post_create.c_str());
-		auto index_result = MSSQLSimpleQuery::Execute(conn, post_create);
+		auto index_result = MSSQLSimpleQuery::ExecuteForCount(conn, post_create);
 		if (!index_result.success) {
 			throw InvalidInputException("MSSQL COPY: Failed to create index on '%s': %s",
 										target.GetFullyQualifiedName(), index_result.error_message);
@@ -720,7 +720,7 @@ void TargetResolver::DropTable(tds::TdsConnection &conn, const BCPCopyTarget &ta
 
 	DebugLog(2, "DropTable SQL: %s", sql.c_str());
 
-	auto result = MSSQLSimpleQuery::Execute(conn, sql);
+	auto result = MSSQLSimpleQuery::ExecuteForCount(conn, sql);
 	if (!result.success) {
 		throw InvalidInputException("MSSQL COPY: Failed to drop table '%s': %s", target.GetFullyQualifiedName(),
 									result.error_message);
