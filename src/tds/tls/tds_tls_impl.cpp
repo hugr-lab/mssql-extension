@@ -10,6 +10,7 @@
 
 #include "tds/tls/tds_tls_impl.hpp"
 #include "tds/tls/tls_ca_bundle.hpp"
+#include "tds/tls/tls_platform_trust.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
@@ -33,10 +34,6 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
-
-// After winsock2.h (the blank line keeps clang-format from sorting it first):
-// wincrypt.h is where the ROOT / CA store enumeration for spec 074 lives.
-#include <wincrypt.h>
 #else
 #include <fcntl.h>
 #include <poll.h>
@@ -47,12 +44,6 @@
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
-#endif
-
-#ifdef __APPLE__
-// After the OpenSSL headers, as cpp-httplib orders them.
-#include <CoreFoundation/CoreFoundation.h>
-#include <Security/Security.h>
 #endif
 
 namespace duckdb {
@@ -437,32 +428,16 @@ static void ClearOpenSSLErrors() {
 // =============================================================================
 // Platform trust store (spec 074 D4)
 // =============================================================================
-// The routine cpp-httplib uses for the Azure OAuth client, so the TDS tunnel
-// trusts what the token request trusts: the Windows ROOT + CA system stores,
-// the macOS keychain trust settings, and OpenSSL's own default paths -- on
+// What cpp-httplib reads for the Azure OAuth client: the Windows ROOT + CA
+// system stores, the macOS keychain trust settings, and OpenSSL's own default
+// paths -- with what the platform distrusts refused (tls_platform_trust.hpp,
+// spec 103 D13; httplib has Windows check the chain too, and on macOS ignores
+// distrust before 0.73), and on
 // macOS in ADDITION to the keychain, so SSL_CERT_FILE / SSL_CERT_DIR are
 // honoured there too (httplib skips the paths once the keychain yields
 // anything). Nothing is reported from here: an empty store is not an error at
 // this point, and the handshake's "unable to get local issuer certificate"
 // names the problem better than a failure here could.
-
-// Only the Windows and macOS stores hand us DER; elsewhere OpenSSL's default
-// paths do the loading and GCC would flag this as unused.
-#if defined(_WIN32) || defined(__APPLE__)
-static void AddDerCertificate(X509_STORE *store, const unsigned char *der, long der_len) {
-	const unsigned char *p = der;
-	X509 *x509 = d2i_X509(nullptr, &p, der_len);
-	if (!x509) {
-		ERR_clear_error();
-		return;
-	}
-	// The same root can sit in more than one store or domain. OpenSSL 1.x
-	// reported the duplicate as an error and 3.x accepts it; neither matters.
-	X509_STORE_add_cert(store, x509);
-	ERR_clear_error();
-	X509_free(x509);
-}
-#endif
 
 // The bundle's certificates, parsed once per process (a context per connection would parse its ~140 roots again:
 // measured 2.7 ms and 0.75 MB each) and shared by every context's store. Kept for the process's life; a bundle at
@@ -501,49 +476,13 @@ static const std::vector<X509 *> &BundleCertificates(const std::string &path) {
 	return other;
 }
 
-static void LoadPlatformTrustStore(SSL_CTX *ssl_ctx) {
+static void LoadPlatformTrustStore(SSL_CTX *ssl_ctx, bool windows_roots_only) {
 	X509_STORE *store = SSL_CTX_get_cert_store(ssl_ctx);
 	if (!store) {
 		return;
 	}
-#ifdef _WIN32
-	static const wchar_t *store_names[] = {L"ROOT", L"CA"};
-	for (const wchar_t *store_name : store_names) {
-		HCERTSTORE system_store = CertOpenSystemStoreW(0, store_name);
-		if (!system_store) {
-			continue;
-		}
-		PCCERT_CONTEXT cert = nullptr;
-		while ((cert = CertEnumCertificatesInStore(system_store, cert)) != nullptr) {
-			AddDerCertificate(store, cert->pbCertEncoded, static_cast<long>(cert->cbCertEncoded));
-		}
-		CertCloseStore(system_store, 0);
-	}
-#endif
-#ifdef __APPLE__
-	const SecTrustSettingsDomain domains[] = {kSecTrustSettingsDomainSystem, kSecTrustSettingsDomainAdmin,
-											  kSecTrustSettingsDomainUser};
-	for (SecTrustSettingsDomain domain : domains) {
-		CFArrayRef certs = nullptr;
-		if (SecTrustSettingsCopyCertificates(domain, &certs) != errSecSuccess || !certs) {
-			if (certs) {
-				CFRelease(certs);
-			}
-			continue;
-		}
-		const CFIndex count = CFArrayGetCount(certs);
-		for (CFIndex i = 0; i < count; i++) {
-			auto cert = reinterpret_cast<SecCertificateRef>(const_cast<void *>(CFArrayGetValueAtIndex(certs, i)));
-			CFDataRef der = SecCertificateCopyData(cert);
-			if (!der) {
-				continue;
-			}
-			AddDerCertificate(store, CFDataGetBytePtr(der), static_cast<long>(CFDataGetLength(der)));
-			CFRelease(der);
-		}
-		CFRelease(certs);
-	}
-#endif
+	// Its anchors, and what it says against a certificate, asked of the chain wherever that certificate comes from.
+	tls::UsePlatformTrust(ssl_ctx, tls::ReadPlatformTrust(), windows_roots_only);
 	// OpenSSL's own paths on every platform: the OPENSSLDIR the library was
 	// built with (/etc/ssl on the vcpkg build), or SSL_CERT_FILE / SSL_CERT_DIR.
 	if (SSL_CTX_set_default_verify_paths(ssl_ctx) != 1) {
@@ -611,7 +550,7 @@ static void ApplyCertificatePolicy(TlsImplContext &ctx, const TlsOptions &option
 	ctx.expected_host = options.expected_host;
 	if (ctx.verify_certificate) {
 		SSL_CTX_set_verify(ctx.ssl_ctx, SSL_VERIFY_PEER, nullptr);
-		LoadPlatformTrustStore(ctx.ssl_ctx);
+		LoadPlatformTrustStore(ctx.ssl_ctx, options.windows_roots_only);
 	} else {
 		SSL_CTX_set_verify(ctx.ssl_ctx, SSL_VERIFY_NONE, nullptr);
 	}

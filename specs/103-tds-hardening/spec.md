@@ -258,15 +258,29 @@ reported, not hidden.
   shares it, as the Linux bundle is shared (`BundleCertificates`). Today it is called for every `SSL_CTX`, so for
   every connection that verifies (`ApplyCertificatePolicy`, `tds_tls_impl.cpp:610`). Once per process also makes
   opening a connection cheaper than now. A changed platform store is seen after a restart, which is accepted.
-  - **Windows** does not add a certificate at all if it is in the `Disallowed` store, or carries
-    `CERT_DISALLOWED_FILETIME_PROP_ID` or `CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID`. A certificate whose
-    `CERT_ENHKEY_USAGE_PROP_ID` lacks server authentication is added with `X509_add1_reject_object(NID_server_auth)`.
-    Leaving the trust object out would change nothing: OpenSSL trusts a self-signed certificate that carries no trust
-    settings.
-  - **macOS** reads `SecTrustSettingsCopyTrustSettings` for each certificate. It adds only those whose effective result
-    for the SSL policy is `TrustRoot` or `TrustAsRoot`, and leaves out every certificate that the Admin or User domain
-    denies, even when the System domain lists it, as Go's `crypto/x509` did.
-  - The Azure token requests use httplib's own import, whose same gap is reported upstream, not patched here.
+  - **How it is refused** (changed while it was built, 2026-12-30). The first design left a distrusted certificate out
+    of the anchors, or added it with a reject object. Neither holds. Left out, it comes back from OpenSSL's own paths
+    (macOS keeps `/etc/ssl/cert.pem`) or from the server. With a reject object it hides a trusted certificate of the
+    same name and key, since OpenSSL takes the first issuer it finds: measured, a distrusted cross-certificate made
+    the servers under its trusted root fail, and US government machines are told to keep such a one in `Disallowed`.
+    So OpenSSL gets the trusted anchors, and the platform's rules are asked of the chain it has built and accepted
+    (`tls_platform_trust`, a certificate verify callback): the root, the intermediates and the server's own certificate.
+  - **Windows** refuses a certificate in `Disallowed`; one whose `CERT_ENHKEY_USAGE_PROP_ID` lacks server
+    authentication; one disabled (`CERT_DISALLOWED_FILETIME_PROP_ID`, `CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID`), unless
+    for other usages alone, as Microsoft disables some roots for code signing; and what a root issued after
+    `CERT_NOT_BEFORE_FILETIME_PROP_ID`. A property that cannot be read counts against the certificate.
+    A self-signed certificate that is only in `CA` is no root, as for Windows; `mssql_windows_roots_only = false`
+    brings it back (owner, 2026-12-30).
+  - **macOS** reads `SecTrustSettingsCopyTrustSettings` for the User and Admin domains. A denial for SSL in either
+    refuses, also for a root of the System domain. A self-signed certificate trusted for one
+    host name is an anchor for that host.
+  - A rule is found by the SHA-256 of the certificate's signed part: of the whole it would miss a certificate whose
+    ECDSA signature was rewritten, which needs no key.
+  - **Not covered:** see the header of `tls_platform_trust.hpp`.
+  - The Azure token requests use httplib's own import. On Windows it also has the system check the chain
+    (`CertGetCertificateChain`), so nothing is missing there. On macOS DuckDB's copy (0.53.1) ignores a denial; httplib
+    0.73.0 reads the trust settings (checked 2026-12-30), so there is nothing to report upstream, and it comes when
+    DuckDB updates its copy.
 
 ### PR 7: channel bindings (after 0.4.0)
 
@@ -349,8 +363,8 @@ repository's standalone programs (`STANDALONE_TEST_SOURCES`, run by `make test-c
     share no cache entry; a routed IP target under krb5 with no SPN is refused.
 - **PR 5:** (Windows CI) with an `az.cmd` that writes a marker file in the working directory, the `cli` source runs and
   the marker is never written.
-- **PR 6:** (each platform's CI) a test CA in `Disallowed`, one with the FILETIME property, and one whose EKU lacks
-  server auth (Windows), or one set to Deny (a temporary macOS keychain), is not an anchor. The store is built once.
+- **PR 6:** (`test_tls_platform_trust`) a server under a test CA in `Disallowed`, one with a restricting property (Windows,
+  stores in memory), or one denied by trust settings (macOS, made in memory) is refused. The store is read once.
 - **PR 7:** (a SQL Server on Windows: T061) with Extended Protection `Required`, a krb5 login succeeds and a relayed
   one through a TLS-terminating proxy is refused.
 
@@ -393,7 +407,7 @@ VGSML answered all five on #981 (2026-12-29). The owner confirmed all five as an
 - **D9:** decimal / numeric only.
 - **D11:** what forward confirmation does not stop.
 - **D12:** one way, `cmd.exe` by full path from System32.
-- **D13:** reject, not omit; once per process.
+- **D13:** reject, not omit; once per process. (Changed when built: the rules are asked of the built chain.)
 - **D14:** the proxy refusal stated; R9 checks the Linux server first.
 - **Also:** benchmarks for the changed paths; the C++ test runner corrected; the split, the release-blocking set and
   VGSML's answers to DQ-1 to DQ-5.

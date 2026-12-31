@@ -62,6 +62,10 @@ struct TlsOptions {
 	// the user wrote, for messages.
 	std::string pinned_certificate_der;
 	std::string pinned_certificate_source;
+
+	// mssql_windows_roots_only (spec 103): a self-signed certificate that is only in Windows' store of
+	// intermediate certificates (CA) is no root, as for Windows itself. No effect elsewhere.
+	bool windows_roots_only = true;
 };
 
 // Read a certificate file -- PEM, or DER (.cer / .der) -- for TlsOptions::pinned_certificate_der. False with

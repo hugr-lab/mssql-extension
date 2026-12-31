@@ -462,6 +462,7 @@ static void ApplyLoginSettings(const MSSQLPoolConfig &pool_config, MSSQLConnecti
 	// Issue #225: ask for UTF-8 unless the user turned the request off.
 	connection_info.utf8_support = pool_config.utf8_support;
 	connection_info.vector_support = pool_config.vector_support;
+	connection_info.windows_roots_only = pool_config.windows_roots_only;
 }
 
 //! The FEDAUTH token the pool's logins send, pre-encoded, for a manual ACCESS_TOKEN only (validated

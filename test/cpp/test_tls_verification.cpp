@@ -39,6 +39,7 @@ int main() {
 #include <thread>
 
 #include "tds/tls/tds_tls_context.hpp"
+#include "tds/tls/tls_platform_trust.hpp"
 
 using duckdb::tds::TlsErrorCode;
 using duckdb::tds::TlsOptions;
@@ -322,6 +323,26 @@ int main() {
 		trust.expected_host = "other.test.invalid";
 		auto out = Connect(server, trust, kName, "");
 		Check(out.ok, "trust/other name: still accepted (" + out.error + ")");
+	}
+
+	// Spec 103 D13: the platform's rules are asked of a chain OpenSSL accepts. Last: the rule stays for the process.
+	{
+		std::cerr << "case: verify, trusted, denied by the platform" << std::endl;
+		FILE *pem = std::fopen(id.pem_path.c_str(), "r");
+		X509 *cert = pem ? PEM_read_X509(pem, nullptr, nullptr, nullptr) : nullptr;
+		if (pem) {
+			std::fclose(pem);
+		}
+		Check(cert != nullptr, "the test certificate is read back");
+		auto &platform = const_cast<duckdb::tds::tls::PlatformTrust &>(duckdb::tds::tls::ReadPlatformTrust());
+		platform.rules[duckdb::tds::tls::TrustKey(cert)].denied = true;
+		X509_free(cert);
+		TlsOptions verify;
+		auto out = Connect(server, verify, kName, id.pem_path);
+		Check(!out.ok, "verify/denied by the platform: rejected");
+		Check(out.code == TlsErrorCode::CERT_VERIFY_FAILED, "verify/denied by the platform: CERT_VERIFY_FAILED");
+		Check(Contains(out.error, "certificate rejected"),
+			  "verify/denied by the platform: 'certificate rejected' (" + out.error + ")");
 	}
 
 	if (g_failures > 0) {

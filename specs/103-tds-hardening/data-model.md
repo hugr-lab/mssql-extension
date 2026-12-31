@@ -113,10 +113,9 @@ encode(input):
 ## 7. Trust and bindings (D13, D14)
 
 - **Trust anchors:** built once per process and shared, as the Linux bundle is.
-  - **Windows:** a certificate is not added if it is distrusted (in `Disallowed`, or carrying either disallowed
-    property). One whose EKU lacks server auth is added with `X509_add1_reject_object(NID_server_auth)`.
-  - **macOS:** a certificate is added only if its SSL-policy trust setting is `TrustRoot` or `TrustAsRoot` and no
-    Admin or User domain denies it.
+  - `PlatformTrust` holds the anchors and, by the SHA-256 of a certificate's signed part, what the platform says against it: denied, trusted
+    for what it issued until a date (Windows), denied or trusted for some hosts (macOS). The rules are asked of the
+    chain OpenSSL has built (spec D13).
   - A changed platform store is seen after a restart.
 - **`ChannelBindings`** (`iauthenticator.hpp`): `{ kind: "tls-server-end-point" (or as R9 measures), data: hash }`,
   set per hop after the TLS handshake and before `InitialBytes`.

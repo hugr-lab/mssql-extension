@@ -362,6 +362,16 @@ void RegisterMSSQLSettings(DBConfig &config) {
 						"(default: 'localhost, 169.254.0.0/16')",
 						LogicalType::VARCHAR, Value(mssql::azure::DEFAULT_IDENTITY_HOSTS), ValidateIdentityHosts);
 
+	// mssql_windows_roots_only - Spec 103: a self-signed certificate that is only in Windows' store of intermediate
+	// certificates (CA) is no root, as for Windows itself; until then OpenSSL took it for one. False brings that back
+	// for a server that depends on it. GLOBAL only: a session does not decide whom the process trusts. Registered on
+	// every platform, so a script is portable; read at ATTACH.
+	AddGlobalOnlyOption(
+		config, "mssql_windows_roots_only",
+		"On Windows, take root certificates from the Trusted Root store only, not a self-signed one from "
+		"the store of intermediate certificates (read at ATTACH; default: true)",
+		LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr);
+
 	// mssql_query_timeout - Query execution timeout in seconds (0 = no timeout)
 	config.AddExtensionOption("mssql_query_timeout", "Query execution timeout in seconds (0 = no timeout, default: 30)",
 							  LogicalType::BIGINT, Value::BIGINT(tds::DEFAULT_QUERY_TIMEOUT), ValidateNonNegative,
@@ -953,6 +963,8 @@ MSSQLPoolConfig LoadPoolConfig(ClientContext &context) {
 	config.utf8_support = MSSQLSettingBool(context, "mssql_utf8_support");
 
 	config.vector_support = MSSQLSettingBool(context, "mssql_vector_support");
+
+	config.windows_roots_only = MSSQLSettingBool(context, "mssql_windows_roots_only");
 
 	return config;
 }

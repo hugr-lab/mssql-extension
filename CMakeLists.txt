@@ -316,6 +316,7 @@ set(EXTENSION_SOURCES
     src/tds/tls/tds_tls_impl.cpp
     src/tds/tls/tds_tls_context.cpp
     src/tds/tls/tls_ca_bundle.cpp
+    src/tds/tls/tls_platform_trust.cpp
     # Query execution layer (DuckDB integration)
     src/query/mssql_query_executor.cpp
     src/query/mssql_result_stream.cpp

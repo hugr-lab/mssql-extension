@@ -1,0 +1,31 @@
+# name: test/sql/attach/windows_roots_only_setting.test
+# description: mssql_windows_roots_only: its default and GLOBAL only (spec 103); what it does is in test_tls_platform_trust.cpp
+# group: [sql]
+
+require mssql
+
+query I
+SELECT current_setting('mssql_windows_roots_only');
+----
+true
+
+statement ok
+SET GLOBAL mssql_windows_roots_only = false;
+
+query I
+SELECT current_setting('mssql_windows_roots_only');
+----
+false
+
+statement error
+SET SESSION mssql_windows_roots_only = true;
+----
+global
+
+statement ok
+RESET GLOBAL mssql_windows_roots_only;
+
+query I
+SELECT current_setting('mssql_windows_roots_only');
+----
+true

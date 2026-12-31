@@ -26,6 +26,7 @@ timeout (`current_setting()` still shows the `NULL`).
 | `mssql_exec_invalidate_cache` | BOOLEAN | false | true/false | Auto-invalidate the catalog cache after DDL run via `mssql_exec()`. Default `false` (like the Postgres extension's `postgres_execute`): invalidate manually with `mssql_invalidate_cache()` after schema-changing DDL. Set `true` to auto-invalidate. |
 | `mssql_attach_validation_timeout` | BIGINT | 0 | ≥0 | ATTACH-time eager-validation timeout (seconds). `0` inherits `mssql_connection_timeout`. Also the budget of the ATTACH's Azure AD token request, at least 10 s. Spec 047 FR-011. |
 | `mssql_azure_identity_hosts` | VARCHAR | `localhost, 169.254.0.0/16` | `localhost`, IPv4 addresses and subnets, separated by commas | Hosts a managed identity's endpoint may have when the platform names it in the environment (App Service, Functions, Container Apps). Its request carries a secret header over plain HTTP, so an endpoint on any other host is refused. `SET GLOBAL` only. A virtual machine's metadata service does not depend on it. |
+| `mssql_windows_roots_only` | BOOLEAN | true | true/false | On Windows, take root certificates from the Trusted Root store only. `false`: also a self-signed certificate from the store of intermediate certificates, which Windows itself does not trust. Read at ATTACH, `SET GLOBAL` only, no effect on other platforms. |
 
 ### Filter Pushdown Settings
 

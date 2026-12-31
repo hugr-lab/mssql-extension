@@ -234,22 +234,24 @@ test-login-routing-hops` pass; `test/named-instance/` still connects by `host\in
 
 ## Phase 9: User Story 6, the platform's distrust is kept (P3, after 0.4.0)
 
-**Goal**: a CA that Windows or macOS distrusts for TLS is not an OpenSSL anchor, and the anchor list is built once
-per process (spec D13).
+**Goal**: a certificate that Windows or macOS distrusts for TLS is refused, and the platform's trust is read once per
+process (spec D13).
 
-**Independent test**: the platform CI jobs' trust-store cases in `test_tls_verification` pass.
+**As built**: in `src/tds/tls/tls_platform_trust.cpp`, with its own `test/cpp/test_tls_platform_trust.cpp` (settings and
+stores made in memory, so no trust setting of the machine is changed), and by the chain, not by the anchor list: see
+D13. The user's real Windows stores are used by the hand-started MSVC build alone.
 
-- [ ] T055 [P] [US6] In `test/cpp/test_tls_verification.cpp` (Windows), each of these test CAs is not an anchor in the list `LoadPlatformTrustStore` builds, with cleanup after:
-  - one in `CurrentUser\Disallowed`;
+**Independent test**: `test_tls_platform_trust` passes on macOS, Linux and, in the hand-started build, Windows.
+
+- [x] T055 [P] [US6] In `test/cpp/test_tls_platform_trust.cpp` (Windows, stores in memory; the user's real ones in CI, with cleanup), a server is refused under each of these test CAs:
+  - one in `Disallowed`;
   - one carrying `CERT_DISALLOWED_FILETIME_PROP_ID`;
   - one whose `CERT_ENHKEY_USAGE_PROP_ID` lacks server authentication.
-- [ ] T056 [P] [US6] Same file (macOS): a test CA in a temporary keychain set to Deny for SSL is absent; one set to TrustRoot for SSL is present
-- [ ] T057 [P] [US6] Same file: two connections share one anchor list (it is built once per process, not per `SSL_CTX`)
-- [ ] T058 [US6] In `src/tds/tls/tds_tls_impl.cpp`, build the filtered list once per process and share it, as `BundleCertificates` is shared, instead of calling `LoadPlatformTrustStore` per `ApplyCertificatePolicy` (~610) (T057 passes). In the Windows branch:
-  - do not add a certificate in `Disallowed` or one carrying either disallowed property;
-  - add one whose EKU lacks server auth with `X509_add1_reject_object(NID_server_auth)` (T055 passes).
-- [ ] T059 [US6] In the macOS branch (~524), read `SecTrustSettingsCopyTrustSettings` and add only SSL-policy `TrustRoot` / `TrustAsRoot`. Drop any certificate the Admin or User domain denies, even if System lists it (T056 passes)
-- [ ] T060 [P] [US6] Update `CHANGELOG.md` (a changed platform store is seen after a restart); file the matching gap upstream for httplib's import
+- [x] T056 [P] [US6] Same file (macOS, trust settings made in memory): a server under a CA denied for SSL is refused; one under a CA set to TrustRoot for SSL is not
+- [x] T057 [P] [US6] Same file: two connections share one anchor list (it is built once per process, not per `SSL_CTX`)
+- [x] T058 [US6] In `src/tds/tls/tls_platform_trust.cpp`, read the platform's trust once per process and ask its rules of the verified chain (D13), the Windows stores and properties (T055, T057 pass); `mssql_windows_roots_only`
+- [x] T059 [US6] The same for macOS, from `SecTrustSettingsCopyTrustSettings` of the User and Admin domains (T056 passes)
+- [x] T060 [P] [US6] Update `CHANGELOG.md` (a changed platform store is seen after a restart); ~~file the matching gap upstream for httplib's import~~ (fixed there by 0.73.0, D13)
 
 ---
 

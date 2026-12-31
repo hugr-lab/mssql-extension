@@ -91,6 +91,7 @@ struct MSSQLConnectionInfo {
 		tds::ApplyKeyExchangePolicy(tls_key_exchange, options);
 		options.pinned_certificate_der = server_certificate_der;
 		options.pinned_certificate_source = server_certificate;
+		options.windows_roots_only = windows_roots_only;
 		return options;
 	}
 	// How every TdsConnection this info opens secures its transport (spec 098 D2a): the mode and the
@@ -178,6 +179,9 @@ struct MSSQLConnectionInfo {
 	// Spec 093 D4: ask for VECTORSUPPORT in LOGIN7, from mssql_vector_support at ATTACH; for the same
 	// reason as utf8_support -- one catalog's logins ask alike.
 	bool vector_support = true;
+
+	// Spec 103: mssql_windows_roots_only at ATTACH (TlsOptions).
+	bool windows_roots_only = true;
 
 	//===----------------------------------------------------------------------===//
 	// Catalog Visibility Filters (Spec 033: regex-based object filtering)
