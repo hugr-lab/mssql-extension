@@ -6,7 +6,7 @@ name: Distribution build
 #
 # Built by the reusable workflow community-extensions calls, for the platforms it publishes mssql on. Its Linux
 # image is manylinux_2_28, so the binaries load on older distributions than ci.yml's and release.yml's, which are
-# built on ubuntu-22.04. No tests here: ci.yml runs them.
+# built on ubuntu-22.04. ci.yml runs the tests; here the Windows file is loaded once.
 
 on:
   workflow_dispatch:
@@ -108,3 +108,19 @@ jobs:
             fi
             echo "OK: $ext"
           done
+
+  # Nothing else opens this file before it is published: release.yml loads its own builds, and hugr-lab/extensions
+  # installs the Linux one. MinGW's has no released DuckDB to load it into. A failure here fails the run, as above.
+  smoke-windows:
+    name: The Windows build loads into the released DuckDB
+    needs: [pins, build]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: mssql-${{ needs.pins.outputs.duckdb_version }}-extension-windows_amd64
+          path: extension
+      - shell: bash
+        run: scripts/ci/smoke_test.sh windows_amd64 extension/mssql.duckdb_extension
