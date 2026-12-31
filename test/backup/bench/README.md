@@ -11,7 +11,7 @@ make bench-backup                                     # local files; the backups
 make backup-oracle-build                              # a build with httpfs, which the next needs
 make bench-backup-remote BENCH_DELAYS="20"            # the same over S3, 20 ms each way (0, 20 or 100, or several)
 
-make bench-backup BENCH_ARGS="--suite depth"          # tables | chain | depth | scale
+make bench-backup BENCH_ARGS="--suite depth"          # tables | chain | depth | scale | encrypted
 make bench-backup BENCH_ARGS="--suite scale --threads 8"          # GB/s: 7 GB of tables, 15.5 GB of backups made the first time
 make bench-backup BENCH_ARGS="--only 'attach' --repeats 5"
 make bench-backup BENCH_ARGS="--duckdb /tmp/duckdb-main"          # that build against this one, run in turn
@@ -27,6 +27,7 @@ In `BENCH_ARGS` a `$` is written `$$` (make).
 | `chain` | a full, two busy steps, a one-row step, a differential between: a table under recovery, with the differential, at a version; the changed tables and a table's changes of a step |
 | `depth` | a full with 1, 4, 16 and 64 log backups, and the 64 with a differential after every 16th: ATTACH, the last version of a table changed never / once / at every step / a columnstore, the last step's changes, all steps' at once, and each step in turn, as an applier goes |
 | `scale` | GB/s and rows a second: 7 GB in five tables (numbers, strings, a heap, a columnstore, values off row), each and all, with no compression, MS_XPRESS and ZSTD. Not in a run of all suites |
+| `encrypted` | `scale`'s cases over nine backups of that one database: each container plain, encrypted (AES 256) and under TDE, by the committed test-only certificates. An answer that is not the plain backup's fails the run. 46 GB of backups made the first time. Not in a run of all suites either |
 
 `speed.sh` makes the backups (`speed.sql`, `speed_depth.sql`), `speed_bench.py` measures, `speed_remote.sh` puts
 `latency_lab.sh` around it. What a run says:
@@ -48,7 +49,8 @@ In `BENCH_ARGS` a `$` is written `$$` (make).
   tables no statement of the step changed, and the reader takes those for touched.
 
 The full local run takes about 6 minutes, most of it `depth`'s steps in turn; `--suite tables` about one.
-The last results: [2026-12-28](../../../specs/097-backup-targeted-reads/measured/2026-12-28-speed.md).
+The last results: [2026-12-28](../../../specs/097-backup-targeted-reads/measured/2026-12-28-speed.md); `encrypted`:
+[2026-12-31](../../../specs/097-backup-targeted-reads/measured/2026-12-31-encrypted-speed.md).
 
 ## The others
 

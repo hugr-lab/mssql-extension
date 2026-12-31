@@ -26,6 +26,10 @@ case " $* " in
 	"${HERE}/latency_lab.sh" up "${DIR}/scale"
 	set -- "$@" --sizes "${DIR}/scale/sizes.csv"
 	;;
+*" --suite encrypted "* | *" --suite=encrypted "*)
+	"${HERE}/latency_lab.sh" up "${DIR}"/{scale,encrypted}
+	set -- "$@" --sizes "${DIR}/scale/sizes.csv"
+	;;
 *) "${HERE}/latency_lab.sh" up "${DIR}"/{full,chain,logs01,logs04,logs16,logs64,diffs64} ;;
 esac
 status=0
