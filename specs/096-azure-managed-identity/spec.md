@@ -1336,7 +1336,11 @@ None.
 
 ## Revisions
 
-**Twenty-sixth (this one).** With PR 8, what M10 left to it:
+**Twenty-seventh (this one).** After every PR, the run on real Azure: `measured/final-run.md`.
+- Every platform gave a login to Azure SQL but Cloud Shell, which was not tried (M11 stays as read from source).
+- Found by it: no certificate could be verified in App Service's sandbox on Windows. Fixed in #1007.
+
+**Twenty-sixth.** With PR 8, what M10 left to it:
 - the pinned GET is a function of its own, `HttpPinnedGet` (§ D1);
 - Service Fabric's 500 is final, its other busy statuses are retried as App Service's are (§ D1);
 - no platform is refused as "not supported yet" any more; rule 4 stays;
