@@ -288,20 +288,18 @@ reported, not hidden.
 
 ### PR 7: channel bindings (after 0.4.0)
 
-- **D14. Integrated authentication carries channel bindings**, `tls-server-end-point` (RFC 5929) unless research R9
-  measures another.
-  - **The binding:** after the TLS handshake, `TlsImpl` exposes the peer certificate's hash (its signature algorithm's
-    hash, SHA-256 for MD5 / SHA-1). `IAuthenticator::SetChannelBinding` (a no-op today, `iauthenticator.hpp:89`) is
-    given it before `InitialBytes`, on every routing hop.
+- **D14. Integrated authentication carries channel bindings**, `tls-unique`: the only kind SQL Server 2025 takes
+  ([measured](measured/channel_binding.md); `tls-server-end-point`, planned first, is refused).
+  - **The binding:** after the TLS handshake, `TlsImpl` exposes the first Finished message, whole: the client's under TLS 1.2,
+    the server's under TLS 1.3. `IAuthenticator::SetChannelBinding` (a no-op today, `iauthenticator.hpp:89`) is given
+    `tls-unique:` and it before `InitialBytes`, on every routing hop. No TLS, no binding.
   - **Krb5** passes a `gss_channel_bindings_struct`.
   - **SSPI** passes a `SECBUFFER_CHANNEL_BINDINGS` buffer on every `InitializeSecurityContextW` call, the first
     included.
   - **Effect:** a server with Extended Protection `Required` accepts the client, and a relayed login is refused.
-  - **A new refusal:** a client that sends bindings can be refused behind a proxy that terminates TLS, where it logs in
-    today. The CHANGELOG and `Kerberos.md` say so.
-  - **Measured first:** SQL Server on Linux gives no way to turn Extended Protection on
-    ([T061](measured/channel_binding.md)), so the binding is measured on a SQL Server on Windows before PR 7 is
-    written. It may be `tls-unique`, and D14 then changes.
+  - **A new refusal:** behind a proxy that terminates TLS, a server with Extended Protection `Allowed` refuses the client,
+    where it logs in today. With `Off`, the default, nothing changes. The CHANGELOG and `Kerberos.md` say so.
+  - **A wrong binding is worse than none** (same refusal), so the tests cover both TLS versions.
   - **Now, apart from PR 7:** `Kerberos.md:826-828` is corrected in a small docs PR. It says that
     `TrustServerCertificate=yes` "does not weaken Kerberos", and without channel bindings it does.
 
@@ -315,7 +313,7 @@ reported, not hidden.
 | 4 | D10, D11 | F2, F8, F23 | `mssql_connection_info`, `auth_strategy_factory`, `tds_connection`, the pool factories | VGSML | the 096 stack |
 | 5 | D12 | F10 | `azure_token_source.cpp` | VGSML | #888 |
 | 6 | D13 | F6, F7 | `tds_tls_impl` | -- | after 0.4.0 |
-| 7 | D14 | F12, F13 | `tds_tls_impl`, `krb5_authenticator`, `winsspi_authenticator`, `Kerberos.md` | -- | after 0.4.0, R9 |
+| 7 | D14 | F12, F13 | `tds_tls_impl`, `krb5_authenticator`, `winsspi_authenticator`, `Kerberos.md` | -- | after 0.4.0 |
 | docs | -- | F12, F13 (the claim) | `Kerberos.md:826-828` | VGSML | -- |
 
 F9 and F11 close with #890, which removes the `TokenCache`.
@@ -369,8 +367,8 @@ repository's standalone programs (`STANDALONE_TEST_SOURCES`, run by `make test-c
   the marker is never written.
 - **PR 6:** (`test_tls_platform_trust`) a server under a test CA in `Disallowed`, one with a restricting property (Windows,
   stores in memory), or one denied by trust settings (macOS, made in memory) is refused. The store is read once.
-- **PR 7:** (a SQL Server on Windows: T061) with Extended Protection `Required`, a krb5 login succeeds and a relayed
-  one through a TLS-terminating proxy is refused.
+- **PR 7:** (a SQL Server on Windows: T061) with Extended Protection `Allowed` and `Required`, over TLS 1.2
+  and strict, a krb5 login succeeds and a relayed one through a TLS-terminating proxy is refused.
 
 ## Questions
 
@@ -412,7 +410,7 @@ VGSML answered all five on #981 (2026-12-29). The owner confirmed all five as an
 - **D11:** what forward confirmation does not stop.
 - **D12:** one way, `cmd.exe` by full path from System32.
 - **D13:** reject, not omit; once per process. (Changed when built: the rules are asked of the built chain.)
-- **D14:** the proxy refusal stated; R9 checks the Linux server first.
+- **D14:** the proxy refusal stated; R9 checks the Linux server first. (Changed when measured, 2026-12-31: `tls-unique`.)
 - **Also:** benchmarks for the changed paths; the C++ test runner corrected; the split, the release-blocking set and
   VGSML's answers to DQ-1 to DQ-5.
 

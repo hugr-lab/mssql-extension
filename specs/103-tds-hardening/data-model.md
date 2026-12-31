@@ -117,5 +117,5 @@ encode(input):
     for what it issued until a date (Windows), denied or trusted for some hosts (macOS). The rules are asked of the
     chain OpenSSL has built (spec D13).
   - A changed platform store is seen after a restart.
-- **`ChannelBindings`** (`iauthenticator.hpp`): `{ kind: "tls-server-end-point" (or as R9 measures), data: hash }`,
+- **`ChannelBindings`** (`iauthenticator.hpp`): `"tls-unique:"` and the handshake's first Finished message (R9),
   set per hop after the TLS handshake and before `InitialBytes`.

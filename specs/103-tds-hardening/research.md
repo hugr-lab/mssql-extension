@@ -116,20 +116,18 @@ Read on main `5cbe38ab` (2026-12-29). Each entry gives a decision, why, and what
 
 ## R9. Channel bindings for TDS (D14)
 
-- **Half answered** ([T061](measured/channel_binding.md)): SQL Server on Linux gives no way to turn Extended Protection
-  on, so question 2 is still open and needs a SQL Server on Windows. The questions, on the Kerberos compose stack
-  (`test/kerberos/`, SQL Server on Linux):
-  1. Does SQL Server on Linux support Extended Protection `Required` at all?
-  2. If so, which binding does it check: `tls-server-end-point` (RFC 5929 § 4, defined for TLS 1.3 too) or
-     `tls-unique` (undefined in TLS 1.3)?
-  The result is recorded under `measured/`, and D14 follows it. If Linux has no EPA, PR 7's server test moves to a
-  Windows SQL Server.
-- **Known either way:**
-  - OpenSSL gives the peer certificate (`SSL_get0_peer_certificate`) and its signature digest
-    (`X509_get_signature_info`).
+- **Decision:** `tls-unique`, over the first Finished message of the handshake, in TLS 1.3 too: SQL Server 2025 on Windows
+  takes nothing else ([measured](measured/channel_binding.md), 2026-12-31). SQL Server on Linux gives no way to turn
+  Extended Protection on.
+- **Rejected:** `tls-server-end-point` (RFC 5929 § 4) and `tls-exporter` (RFC 9266), both refused at `Required`. At
+  `Allowed`, where a client with no binding logs in, `tls-server-end-point` is refused too.
+- **How:**
+  - OpenSSL gives both messages whole: `SSL_get_finished` (ours: TLS 1.2) and `SSL_get_peer_finished` (the server's: TLS
+    1.3, or a resumed TLS 1.2 session, which the extension never has).
   - MIT GSSAPI takes a `gss_channel_bindings_struct`; SSPI takes a `SEC_CHANNEL_BINDINGS` in a
     `SECBUFFER_CHANNEL_BINDINGS` buffer.
-- **Cost to users:** a client that binds can be refused behind a TLS-terminating proxy where it logs in today.
+- **Cost to users:** behind a TLS-terminating proxy a client that binds is refused by a server whose Extended Protection is
+  `Allowed`, where it logs in today. With `Off`, the default, a wrong binding is not looked at.
 
 ## R10. What waits for what
 
@@ -137,4 +135,4 @@ Read on main `5cbe38ab` (2026-12-29). Each entry gives a decision, why, and what
 - **PR 1 and PR 3:** depend on none of them.
 - **PR 2:** after #925, which touches the same socket code.
 - **PR 4:** after the spec 096 stack (`auth_strategy_factory`). **PR 5:** after #888.
-- **PR 6 and PR 7:** after 0.4.0; PR 7 also after R9.
+- **PR 6 and PR 7:** after 0.4.0; R9 is answered.
