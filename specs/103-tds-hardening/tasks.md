@@ -14,14 +14,14 @@ except where a task says the case already holds on main.
 
 | story | spec PR | decisions | findings | who | when |
 |---|---|---|---|---|---|
-| US1 | PR 1 | D1, D2, D3, D9 | F1, F17, F14, F25, F15, F16 | VGSML (started) | before 0.4.0, first |
-| US2 | PR 2 | D4, D5, D6 | F4, F5 | VGSML | before 0.4.0, after #925 |
-| US3 | PR 3 | D7, D8 | F3 | VGSML | before 0.4.0 |
-| US4 | PR 4 | D10, D11 | F2, F8, F23 | VGSML | before 0.4.0 (D10 release-blocking), after the 096 stack |
-| US5 | PR 5 | D12 | F10 | VGSML | after #888; before 0.4.0 if it fits |
-| US6 | PR 6 | D13 | F6, F7 | VGSML (session 089) | after 0.4.0 |
+| US1 | PR 1 | D1, D2, D3, D9 | F1, F17, F14, F25, F15, F16 | VGSML (#984) | before 0.4.0, first |
+| US2 | PR 2 | D4, D5, D6 | F4, F5 | VGSML (#989) | before 0.4.0, after #925 |
+| US3 | PR 3 | D7, D8 | F3 | VGSML (#988) | before 0.4.0 |
+| US4 | PR 4 | D10, D11 | F2, F8, F23 | VGSML (#993) | before 0.4.0 (D10 release-blocking), after the 096 stack |
+| US5 | PR 5 | D12 | F10 | VGSML (#992) | after #888; before 0.4.0 if it fits |
+| US6 | PR 6 | D13 | F6, F7 | VGSML (#1001) | before 0.4.0 |
 | US7 | PR 7 | D14 | F12, F13 | VGSML (session 097) | after 0.4.0, after R9 |
-| docs | -- | D14's note | the `Kerberos.md` claim | VGSML | now |
+| docs | -- | D14's note | the `Kerberos.md` claim | VGSML (#991) | now |
 
 ## Conventions for every task
 

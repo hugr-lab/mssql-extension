@@ -307,18 +307,18 @@ reported, not hidden.
 
 ## PRs
 
-| PR | decisions | findings | touches | who | needs |
-|---|---|---|---|---|---|
-| 1 | D1, D2, D3, D9 | F1, F17, F14, F25, F15, F16 | `type_converter`, `mssql_returning_parser`, `mssql_result_stream`, `column_ops`, `row_stager` (wording), `tds_column_metadata`, the integer / float / money / datetime codecs, `mssql_column_info`, `target_resolver` | VGSML | -- |
-| 2 | D4, D5, D6 | F4, F5 | `tds_socket`, `tds_connection`, `mssql_result_stream`, `mssql_functions`, `bcp_writer`, the callers of `ReceiveMessage` | VGSML | #925 (same files) |
-| 3 | D7, D8 | F3 | `utf16`, `mssql_identifier.hpp` | VGSML | -- |
-| 4 | D10, D11 | F2, F8, F23 | `mssql_connection_info`, `auth_strategy_factory`, `tds_connection`, the pool factories | VGSML | the 096 stack |
-| 5 | D12 | F10 | `azure_token_source.cpp` | VGSML | #888 |
-| 6 | D13 | F6, F7 | `tds_tls_impl` | -- | after 0.4.0 |
-| 7 | D14 | F12, F13 | `tds_tls_impl`, `krb5_authenticator`, `winsspi_authenticator`, `Kerberos.md` | -- | after 0.4.0, R9 |
-| docs | -- | F12, F13 (the claim) | `Kerberos.md:826-828` | VGSML | -- |
+| PR | decisions | findings | touches | who | needs | built |
+|---|---|---|---|---|---|---|
+| 1 | D1, D2, D3, D9 | F1, F17, F14, F25, F15, F16 | `type_converter`, `mssql_returning_parser`, `mssql_result_stream`, `column_ops`, `row_stager` (wording), `tds_column_metadata`, the integer / float / money / datetime codecs, `mssql_column_info`, `target_resolver` | VGSML | -- | #984 |
+| 2 | D4, D5, D6 | F4, F5 | `tds_socket`, `tds_connection`, `mssql_result_stream`, `mssql_functions`, `bcp_writer`, the callers of `ReceiveMessage` | VGSML | #925 (same files) | #989 |
+| 3 | D7, D8 | F3 | `utf16`, `mssql_identifier.hpp` | VGSML | -- | #988 |
+| 4 | D10, D11 | F2, F8, F23 | `mssql_connection_info`, `auth_strategy_factory`, `tds_connection`, the pool factories | VGSML | the 096 stack | #993, #999 |
+| 5 | D12 | F10 | `azure_token_source.cpp` | VGSML | #888 | #992, #995 |
+| 6 | D13 | F6, F7 | `tds_tls_impl`, `tls_platform_trust` | VGSML | -- | #1001, #1005, #1007 |
+| 7 | D14 | F12, F13 | `tds_tls_impl`, `krb5_authenticator`, `winsspi_authenticator`, `Kerberos.md` | VGSML | R9's binding, measured on a SQL Server on Windows (T062) | not yet |
+| docs | -- | F12, F13 (the claim) | `Kerberos.md:826-828` | VGSML | -- | #991 |
 
-F9 and F11 close with #890, which removes the `TokenCache`.
+F9 and F11 close with #890, which removes the `TokenCache`. D15, beyond the scan's findings, is #1000 and #1003.
 
 ## Tests
 
