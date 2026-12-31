@@ -315,7 +315,7 @@ reported, not hidden.
 | 4 | D10, D11 | F2, F8, F23 | `mssql_connection_info`, `auth_strategy_factory`, `tds_connection`, the pool factories | VGSML | the 096 stack | #993, #999 |
 | 5 | D12 | F10 | `azure_token_source.cpp` | VGSML | #888 | #992, #995 |
 | 6 | D13 | F6, F7 | `tds_tls_impl`, `tls_platform_trust` | VGSML | -- | #1001, #1005, #1007 |
-| 7 | D14 | F12, F13 | `tds_tls_impl`, `krb5_authenticator`, `winsspi_authenticator`, `Kerberos.md` | VGSML | R9's binding, measured on a SQL Server on Windows (T062) | not yet |
+| 7 | D14 | F12, F13 | `tds_tls_impl`, `krb5_authenticator`, `winsspi_authenticator`, `Kerberos.md` | VGSML | -- (R9 measured, #1012) | not yet |
 | docs | -- | F12, F13 (the claim) | `Kerberos.md:826-828` | VGSML | -- | #991 |
 
 F9 and F11 close with #890, which removes the `TokenCache`. D15, beyond the scan's findings, is #1000 and #1003.
