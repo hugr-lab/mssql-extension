@@ -1,0 +1,14 @@
+#!/bin/sh
+# A stand-in for the Azure CLI (test/sql/azure/azure_renew_token_cli.test, run with this directory first in PATH).
+# Answers `az account get-access-token` with an unsigned JWT that no server takes; each one expires a second later than
+# the one before it, so that a renewal can be told from the token it replaces. The count is in $MSSQL_TEST_STUB_AZ.
+set -e
+[ "$1 $2" = "account get-access-token" ] || { echo "ERROR: the stub az knows no '$*'" >&2; exit 2; }
+echo call >>"$MSSQL_TEST_STUB_AZ"
+calls=$(wc -l <"$MSSQL_TEST_STUB_AZ")
+b64() { printf '%s' "$1" | base64 | tr -d '\n=' | tr '+/' '-_'; }
+exp=$((4102444800 + calls)) # 2100-01-01 and that many seconds
+# In variables: macOS's sh expands braces in a nested "$(... "{...}")".
+header='{"alg":"none"}'
+claims=$(printf '{"aud":"https://database.windows.net","oid":"stub-oid","tid":"stub-tenant","exp":%s}' "$exp")
+printf '%s.%s.%s\n' "$(b64 "$header")" "$(b64 "$claims")" stub

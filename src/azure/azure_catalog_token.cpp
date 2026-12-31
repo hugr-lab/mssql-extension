@@ -270,7 +270,7 @@ void CatalogToken::RefillEnd::End() {
 	token_.refill_done_.notify_all();
 }
 
-TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
+TokenResult CatalogToken::Get(std::chrono::milliseconds budget, const std::function<bool()> &interrupted) {
 	std::unique_lock<std::mutex> lock(mutex_);
 	auto now = Now();
 
@@ -292,14 +292,31 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 		const std::shared_ptr<Refill> refill = refill_;
 		const auto deadline =
 			std::chrono::steady_clock::now() + budget + std::chrono::milliseconds(int(WAIT_GRACE_MILLISECONDS));
-		refill_done_.wait_until(
-			lock, deadline, [this, &refill]() { return refill->done || HasTokenLocked(Now(), LAST_MINUTE_SECONDS); });
+		const auto over = [this, &refill]() { return refill->done || HasTokenLocked(Now(), LAST_MINUTE_SECONDS); };
+		if (!interrupted) {
+			refill_done_.wait_until(lock, deadline, over);
+		}
+		while (interrupted && !over() && std::chrono::steady_clock::now() < deadline) {
+			if (interrupted()) {
+				return TokenResult::Failure("interrupted");
+			}
+			refill_done_.wait_until(
+				lock, std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(50)), over);
+		}
 		// Look at the held token now: the refill, or another acquisition meanwhile, may have stored one.
 		if (HasTokenLocked(Now(), LAST_MINUTE_SECONDS)) {
 			return TokenResult::Success(token_, expires_at_);
 		}
 		if (!refill->done) {
-			return GetOutsideLane(lock, budget);
+			return GetOutsideLane(lock, budget, interrupted);
+		}
+		if (refill->interrupted) {
+			if (interrupted && interrupted()) {
+				return TokenResult::Failure("interrupted");
+			}
+			// Another statement's Ctrl-C: this login begins again, and leads or waits.
+			lock.unlock();
+			return Get(budget, interrupted);
 		}
 		if (refill->success) {
 			// The refill's token, whatever is left of it, as its leader gets it: a fixed token has no other.
@@ -313,6 +330,7 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 	const Binding binding = binding_;
 	AcquireRequest request;
 	request.budget = budget;
+	request.interrupted = interrupted;
 	request.allow_interactive = false;
 	auto outcome = std::make_shared<Refill>();
 	RefillEnd refill(*this, lock, outcome);	 // ends it on every way out, an exception too
@@ -320,8 +338,10 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 
 	Attempt attempt = Run(request, binding);
 
+	const bool stopped = !attempt.result.success && interrupted && interrupted();
 	lock.lock();
 	StoreRefilledLocked(attempt, binding);
+	outcome->interrupted = stopped;
 	if (attempt.result.success) {
 		outcome->success = true;
 	} else {
@@ -336,6 +356,10 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 		lock.unlock();
 		LogBinding(attempt);
 		return held;
+	}
+	if (stopped) {
+		// No failure of the source: nothing to pause for or to warn of.
+		return attempt.result;
 	}
 	// Judged by the table again at the moment the refill ends (§ D0b).
 	now = Now();
@@ -367,10 +391,12 @@ TokenResult CatalogToken::Get(std::chrono::milliseconds budget) {
 	return attempt.result;
 }
 
-TokenResult CatalogToken::GetOutsideLane(std::unique_lock<std::mutex> &lock, std::chrono::milliseconds budget) {
+TokenResult CatalogToken::GetOutsideLane(std::unique_lock<std::mutex> &lock, std::chrono::milliseconds budget,
+										 const std::function<bool()> &interrupted) {
 	const Binding binding = binding_;
 	AcquireRequest request;
 	request.budget = budget;
+	request.interrupted = interrupted;
 	request.allow_interactive = false;
 	lock.unlock();
 
@@ -384,6 +410,9 @@ TokenResult CatalogToken::GetOutsideLane(std::unique_lock<std::mutex> &lock, std
 		lock.unlock();
 		LogBinding(attempt);
 		return held;
+	}
+	if (interrupted && interrupted()) {
+		return attempt.result;
 	}
 	if (attempt.superseded && HasTokenLocked(Now(), LAST_MINUTE_SECONDS)) {
 		return TokenResult::Success(token_, expires_at_);

@@ -315,20 +315,29 @@ public:
 	const char *Name() const override {
 		return "cli";
 	}
-	//! `az` is a child process read to its end, which cannot be cut off
-	//! portably; a token it returns late is a good token (§ D1).
+	//! `az` can take seconds, and a token it returns late is a good token: it has the runner's own limit (§ D1).
 	bool OutsideBudget() const override {
 		return true;
 	}
-	TokenOutcome Acquire(const SourceCall &) override {
+	TokenOutcome Acquire(const SourceCall &call) override {
 		// az uses --resource (not --scope) and does not want the /.default suffix
 		const std::string command =
 			"az account get-access-token --resource https://database.windows.net "
 			"--query accessToken -o tsv 2>&1";
 		std::string result;
 		int exit_code = 0;
-		if (!run_command_ || !run_command_(command, result, exit_code)) {
+		if (!run_command_ || !run_command_(command, call.interrupted, result, exit_code)) {
 			return TokenOutcome::Failed("Failed to execute az command");
+		}
+		if (exit_code == EXIT_CODE_INTERRUPTED) {
+			return TokenOutcome::Failed("interrupted");
+		}
+		if (exit_code == EXIT_CODE_TIMED_OUT) {
+			// What it printed is not shown, nor used: it may hold a part of a token.
+			return TokenOutcome::Failed(
+				"Azure CLI did not finish within " + std::to_string(COMMAND_LIMIT_SECONDS) +
+				" s and was stopped; to see what it waits for, run: az account get-access-token --resource "
+				"https://database.windows.net --query expiresOn");
 		}
 
 		const std::string token = FindJwt(result);
@@ -354,7 +363,7 @@ public:
 		}
 
 		// az failed, and what it printed is its error, not a token.
-		if (not_found || (!reads_as_error && AzureCliIsMissing(run_command_, exit_code))) {
+		if (not_found || (!reads_as_error && AzureCliIsMissing(run_command_, exit_code, call.interrupted))) {
 			return TokenOutcome::Unavailable(
 				"Azure CLI not found: install it, or add az to the PATH of this process (" + result + ")");
 		}

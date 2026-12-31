@@ -74,10 +74,11 @@ public:
 	//! that may prompt. The first acquisition that succeeds sets the binding.
 	TokenResult Acquire(const AcquireRequest &request);
 
-	//! A pool login: the refill lane, no interrupt, no prompt (Get's table, § D0b).
+	//! A pool login: the refill lane, no prompt (Get's table, § D0b). `interrupted` is that of the statement the login
+	//! is for, where it has one; it ends this login's own acquisition or wait, and no other's.
 	//! With no usable token it waits for a refill that runs for `budget` and a
 	//! little more at most, then acquires for itself: a refill that hangs does not hold the catalog.
-	TokenResult Get(std::chrono::milliseconds budget);
+	TokenResult Get(std::chrono::milliseconds budget, const std::function<bool()> &interrupted = nullptr);
 
 	//! mssql_azure_renew_token (§ D0c): an acquisition now, whatever the held
 	//! token's age, in a lane of its own that never waits for or takes a
@@ -127,6 +128,7 @@ private:
 	struct Refill {
 		bool done = false;
 		bool success = false;
+		bool interrupted = false;  //! by its leader's statement: says nothing to its waiters
 		std::string error;
 	};
 
@@ -167,7 +169,8 @@ private:
 	//! § D0c: the refusal a pool login of an interactive catalog meets names the way back.
 	void NameRenewal(Attempt &attempt) const;
 	//! A login whose wait for the running refill is over: one acquisition of its own.
-	TokenResult GetOutsideLane(std::unique_lock<std::mutex> &lock, std::chrono::milliseconds budget);
+	TokenResult GetOutsideLane(std::unique_lock<std::mutex> &lock, std::chrono::milliseconds budget,
+							   const std::function<bool()> &interrupted);
 	std::chrono::system_clock::time_point Now() const;
 	bool HasTokenLocked(std::chrono::system_clock::time_point now, int more_than_seconds) const;
 	void WipeLocked();

@@ -21,19 +21,54 @@
 
 #include "azure/azure_command_runner.hpp"
 
+#include <algorithm>
 #include <array>
 #include <utility>
 #include <vector>
 
 #ifndef _WIN32
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #include <cerrno>
-#include <cstdio>
+#include <thread>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
+extern char **environ;
+#endif
 #endif
 
 namespace duckdb {
 namespace mssql {
 namespace azure {
+
+namespace {
+
+//! How often a running command is looked at.
+constexpr int POLL_MILLISECONDS = 20;
+
+//! Why a running command is to be stopped: 0 while it is not.
+class StopRule {
+public:
+	StopRule(std::chrono::milliseconds limit, const std::function<bool()> &interrupted)
+		: deadline_(std::chrono::steady_clock::now() + limit), interrupted_(interrupted) {}
+	int Reason() const {
+		if (interrupted_ && interrupted_()) {
+			return EXIT_CODE_INTERRUPTED;
+		}
+		return std::chrono::steady_clock::now() >= deadline_ ? EXIT_CODE_TIMED_OUT : 0;
+	}
+
+private:
+	std::chrono::steady_clock::time_point deadline_;
+	const std::function<bool()> &interrupted_;
+};
+
+}  // namespace
 
 #ifdef _WIN32
 
@@ -122,7 +157,22 @@ bool Widen(const std::string &text, std::wstring &wide) {
 	return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), size, &wide[0], length) == length;
 }
 
-bool RunInSystemDirectory(const std::string &command, std::string &output, int &exit_code) {
+//! A job for the command and all it starts. Not one that ends them when it is closed: `az` may leave a process of its
+//! own behind, as it could before. Null where there can be none.
+HANDLE CreateCommandJob() {
+	HANDLE job = CreateJobObjectW(nullptr, nullptr);
+	if (job) {
+		JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+		// A child that asks to leave the job may, or its start would fail.
+		limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+		SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+	}
+	return job;
+}
+
+bool RunInSystemDirectory(const std::string &command, std::chrono::milliseconds limit,
+						  const std::function<bool()> &interrupted, std::string &output, int &exit_code) {
+	const StopRule stop(limit, interrupted);
 	output.clear();
 	std::wstring directory;
 	std::wstring wide_command;
@@ -163,7 +213,7 @@ bool RunInSystemDirectory(const std::string &command, std::string &output, int &
 	const std::wstring shell = directory + L"\\cmd.exe";
 	std::wstring command_line = L"\"" + shell + L"\" /d /s /c \"" + wide_command + L"\"";
 	// A host with no console gets no window; one that has a console shares it, so Ctrl-C reaches the command.
-	const DWORD flags = EXTENDED_STARTUPINFO_PRESENT | (GetConsoleCP() == 0 ? CREATE_NO_WINDOW : 0);
+	const DWORD flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | (GetConsoleCP() == 0 ? CREATE_NO_WINDOW : 0);
 	PROCESS_INFORMATION started = {};
 	if (!CreateProcessW(shell.c_str(), &command_line[0], nullptr, nullptr, TRUE, flags, nullptr, directory.c_str(),
 						&startup.StartupInfo, &started)) {
@@ -173,78 +223,263 @@ bool RunInSystemDirectory(const std::string &command, std::string &output, int &
 	OwnedHandle thread;
 	process.handle = started.hProcess;
 	thread.handle = started.hThread;
-	// The child holds the only write end now: the read below ends when it, and what it started, are done.
+	// Before it runs: what it starts is in the job too. Without a job cmd.exe alone can be stopped.
+	OwnedHandle job;
+	job.handle = CreateCommandJob();
+	const bool in_job = job.IsValid() && AssignProcessToJobObject(job.handle, process.handle) != 0;
+	if (ResumeThread(thread.handle) == static_cast<DWORD>(-1)) {
+		TerminateProcess(process.handle, 1);
+		return false;
+	}
+	// The child holds the only write end now: the pipe ends when it, and what it started, are done.
 	write_end.Close();
 
+	// The pipe is asked first: a read of an anonymous pipe cannot be given up.
 	std::array<char, 4096> buffer;
-	DWORD count = 0;
-	while (ReadFile(read_end.handle, buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr) && count > 0) {
-		output.append(buffer.data(), count);
+	int stopped = 0;
+	bool open = true;
+	while (stopped == 0) {
+		DWORD available = 0;
+		DWORD count = 0;
+		if (open && !PeekNamedPipe(read_end.handle, nullptr, 0, nullptr, &available, nullptr)) {
+			open = false;
+		}
+		if (available > 0) {
+			open = ReadFile(read_end.handle, buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr) != 0;
+			output.append(buffer.data(), count);
+		} else if (open) {
+			Sleep(POLL_MILLISECONDS);
+		} else if (WaitForSingleObject(process.handle, POLL_MILLISECONDS) != WAIT_TIMEOUT) {
+			break;
+		}
+		stopped = stop.Reason();
 	}
 	// Lines end in \n, as in a pipe read as text.
 	for (size_t at = output.find("\r\n"); at != std::string::npos; at = output.find("\r\n", at)) {
 		output.erase(at, 1);
 	}
+	if (stopped != 0) {
+		if (!in_job || !TerminateJobObject(job.handle, 1)) {
+			TerminateProcess(process.handle, 1);
+		}
+		exit_code = stopped;
+		return true;
+	}
 	DWORD status = 0;
-	const bool known = WaitForSingleObject(process.handle, INFINITE) == WAIT_OBJECT_0 &&
-					   GetExitCodeProcess(process.handle, &status) != 0;
-	if (!known) {
+	if (!GetExitCodeProcess(process.handle, &status)) {
 		exit_code = EXIT_CODE_UNKNOWN;
-	} else if (status == static_cast<DWORD>(EXIT_CODE_UNKNOWN)) {
+		return true;
+	}
+	exit_code = static_cast<int>(status);
+	if (exit_code == EXIT_CODE_UNKNOWN || exit_code == EXIT_CODE_TIMED_OUT || exit_code == EXIT_CODE_INTERRUPTED) {
 		// exit(-1) is a failure whose code is known: 255, as POSIX has it.
 		exit_code = 255;
-	} else {
-		exit_code = static_cast<int>(status);
 	}
 	return true;
 }
 
 }  // namespace
 
-CommandRunner ProcessCommandRunner() {
-	return RunInSystemDirectory;
+CommandRunner ProcessCommandRunner(std::chrono::milliseconds limit) {
+	return [limit](const std::string &command, const std::function<bool()> &interrupted, std::string &output,
+				   int &exit_code) { return RunInSystemDirectory(command, limit, interrupted, output, exit_code); };
 }
 
 #else
 
-//! What pclose() returned as CommandRunner's exit code.
-static int ExitCodeOf(int status) {
-	if (status == -1) {
-		// The child's status could not be collected: a host that ignores SIGCHLD
-		// or reaps every child itself leaves pclose() with ECHILD. az may have succeeded.
-		return EXIT_CODE_UNKNOWN;
-	}
-	return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-}
+namespace {
 
-CommandRunner ProcessCommandRunner() {
-	return [](const std::string &command, std::string &output, int &exit_code) {
-		FILE *pipe = popen(command.c_str(), "r");
-		if (!pipe) {
+struct OwnedDescriptor {
+	int fd = -1;
+
+	OwnedDescriptor() = default;
+	OwnedDescriptor(const OwnedDescriptor &) = delete;
+	OwnedDescriptor &operator=(const OwnedDescriptor &) = delete;
+	~OwnedDescriptor() {
+		Close();
+	}
+	void Close() {
+		if (fd >= 0) {
+			close(fd);
+		}
+		fd = -1;
+	}
+};
+
+//! A pipe no other child of the process inherits, its ends above 2: a host may have closed its own stdin or stdout,
+//! whose number an end would get.
+bool OpenPipe(OwnedDescriptor &read_end, OwnedDescriptor &write_end) {
+	int ends[2];
+#ifdef __linux__
+	if (pipe2(ends, O_CLOEXEC) != 0) {
+		return false;
+	}
+#else
+	if (pipe(ends) != 0) {
+		return false;
+	}
+#endif
+	read_end.fd = ends[0];
+	write_end.fd = ends[1];
+	for (OwnedDescriptor *end : {&read_end, &write_end}) {
+		if (end->fd <= STDERR_FILENO) {
+			const int moved = fcntl(end->fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+			end->Close();
+			end->fd = moved;
+		}
+		if (end->fd < 0 || fcntl(end->fd, F_SETFD, FD_CLOEXEC) != 0) {
 			return false;
 		}
-		std::array<char, 4096> buffer;
-		output.clear();
-		while (true) {
-			// fread, not fgets: it says how much it read before a signal cut it short
-			errno = 0;
-			const size_t count = fread(buffer.data(), 1, buffer.size(), pipe);
-			const bool interrupted = ferror(pipe) && errno == EINTR;
-			output.append(buffer.data(), count);
-			if (interrupted) {
-				clearerr(pipe);
-			} else if (count < buffer.size()) {
-				break;
-			}
-		}
-		exit_code = ExitCodeOf(pclose(pipe));
+	}
+	return true;
+}
+
+char **ProcessEnvironment() {
+#ifdef __APPLE__
+	return *_NSGetEnviron();  // a loaded library has no `environ` there
+#else
+	return environ;
+#endif
+}
+
+//! Starts `sh -c command` as the leader of a process group of its own, its stdout the pipe. False when it cannot.
+bool StartShell(const std::string &command, int write_end, pid_t &child) {
+	posix_spawn_file_actions_t actions;
+	posix_spawnattr_t attributes;
+	if (posix_spawn_file_actions_init(&actions) != 0) {
+		return false;
+	}
+	if (posix_spawnattr_init(&attributes) != 0) {
+		posix_spawn_file_actions_destroy(&actions);
+		return false;
+	}
+	short flags = POSIX_SPAWN_SETPGROUP;
+	// stdin is empty: nobody answers a prompt here, and a group in the background that read the terminal would be
+	// stopped by it.
+	bool ready = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0 &&
+				 posix_spawn_file_actions_adddup2(&actions, write_end, STDOUT_FILENO) == 0;
+#ifdef __APPLE__
+	// There is no pipe2: a child started between pipe() and fcntl() would hold this one's pipe. Ours take nothing they
+	// are not given.
+	flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+	if (fcntl(STDERR_FILENO, F_GETFD) != -1) {
+		ready = ready && posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO) == 0;
+	}
+#endif
+	ready =
+		ready && posix_spawnattr_setflags(&attributes, flags) == 0 && posix_spawnattr_setpgroup(&attributes, 0) == 0;
+	const char *const arguments[] = {"sh", "-c", command.c_str(), nullptr};
+	const bool started = ready && posix_spawn(&child, "/bin/sh", &actions, &attributes,
+											  const_cast<char *const *>(arguments), ProcessEnvironment()) == 0;
+	posix_spawnattr_destroy(&attributes);
+	posix_spawn_file_actions_destroy(&actions);
+	return started;
+}
+
+//! Reads what there is, waiting for it for a moment. False once the pipe has ended.
+bool ReadSome(int fd, std::string &output) {
+	struct pollfd waited = {};
+	waited.fd = fd;
+	waited.events = POLLIN;
+	const int ready = poll(&waited, 1, POLL_MILLISECONDS);
+	if (ready == 0 || (ready < 0 && errno == EINTR)) {
 		return true;
-	};
+	}
+	if (ready < 0) {
+		return false;
+	}
+	std::array<char, 4096> buffer;
+	const ssize_t count = read(fd, buffer.data(), buffer.size());
+	if (count > 0) {
+		output.append(buffer.data(), static_cast<size_t>(count));
+		return true;
+	}
+	return count < 0 && errno == EINTR;
+}
+
+//! Whether the child has ended, and its exit code. Unknown for a host that ignores SIGCHLD or reaps every child
+//! itself, which leaves waitpid() with ECHILD: az may have succeeded.
+bool HasEnded(pid_t child, int &exit_code) {
+	int status = 0;
+	const pid_t ended = waitpid(child, &status, WNOHANG);
+	if (ended == 0 || (ended < 0 && errno == EINTR)) {
+		return false;
+	}
+	if (ended < 0) {
+		exit_code = EXIT_CODE_UNKNOWN;
+	} else {
+		exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+	}
+	return true;
+}
+
+//! Ends the child's group: asked first, for `az` may be writing its token cache, then killed. The child is collected
+//! last: until then its number is nobody else's.
+void StopGroup(pid_t child, int read_end) {
+	const std::chrono::seconds patience(1);
+	kill(-child, SIGTERM);
+	std::string ignored;
+	auto until = std::chrono::steady_clock::now() + patience;
+	while (ReadSome(read_end, ignored) && std::chrono::steady_clock::now() < until) {
+		ignored.clear();
+	}
+	// It may have closed its output long before: looked at, not collected.
+	siginfo_t ended = {};
+	while (waitid(P_PID, static_cast<id_t>(child), &ended, WEXITED | WNOHANG | WNOWAIT) == 0 && ended.si_pid == 0 &&
+		   std::chrono::steady_clock::now() < until) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	kill(-child, SIGKILL);
+	int exit_code = 0;
+	until = std::chrono::steady_clock::now() + patience;
+	while (!HasEnded(child, exit_code) && std::chrono::steady_clock::now() < until) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+}
+
+bool RunInGroup(const std::string &command, std::chrono::milliseconds limit, const std::function<bool()> &interrupted,
+				std::string &output, int &exit_code) {
+	const StopRule stop(limit, interrupted);
+	output.clear();
+	OwnedDescriptor read_end;
+	OwnedDescriptor write_end;
+	pid_t child = 0;
+	if (!OpenPipe(read_end, write_end) || !StartShell(command, write_end.fd, child)) {
+		return false;
+	}
+	// The child holds the only write end now: the pipe ends when it, and what it started, are done.
+	write_end.Close();
+
+	bool open = true;
+	std::chrono::milliseconds pause(1);
+	while (true) {
+		if (open) {
+			open = ReadSome(read_end.fd, output);
+		} else if (HasEnded(child, exit_code)) {
+			return true;
+		} else {
+			std::this_thread::sleep_for(pause);
+			pause = std::min(pause * 2, std::chrono::milliseconds(int(POLL_MILLISECONDS)));
+		}
+		const int stopped = stop.Reason();
+		if (stopped != 0) {
+			StopGroup(child, read_end.fd);
+			exit_code = stopped;
+			return true;
+		}
+	}
+}
+
+}  // namespace
+
+CommandRunner ProcessCommandRunner(std::chrono::milliseconds limit) {
+	return [limit](const std::string &command, const std::function<bool()> &interrupted, std::string &output,
+				   int &exit_code) { return RunInGroup(command, limit, interrupted, output, exit_code); };
 }
 
 #endif
 
-bool AzureCliIsMissing(const CommandRunner &run_command, int exit_code) {
+bool AzureCliIsMissing(const CommandRunner &run_command, int exit_code, const std::function<bool()> &interrupted) {
 #ifdef _WIN32
 	if (exit_code != 1 && exit_code != 9009) {
 		return false;
@@ -252,9 +487,10 @@ bool AzureCliIsMissing(const CommandRunner &run_command, int exit_code) {
 	// 1 with no text: no such file. With one, it is cmd.exe's, which found no where.exe.
 	std::string output;
 	int where_code = 0;
-	return run_command("where /q az 2>&1", output, where_code) && where_code == 1 && output.empty();
+	return run_command("where /q az 2>&1", interrupted, output, where_code) && where_code == 1 && output.empty();
 #else
 	(void)run_command;
+	(void)interrupted;
 	(void)exit_code;
 	return false;
 #endif

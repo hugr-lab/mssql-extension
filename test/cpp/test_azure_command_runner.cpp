@@ -5,8 +5,11 @@
 // That part is built and run by the `windows-sspi-test` job of ci.yml, on every pull request; the rest by
 // `make test-cpp`. No Azure CLI and no network: `az` is a script the test writes.
 
+#include <chrono>
+#include <functional>
 #include <iostream>
 #include <string>
+#include <thread>
 
 #include "azure/azure_command_runner.hpp"
 
@@ -34,8 +37,35 @@ struct Run {
 
 static Run RunCommand(const std::string &command) {
 	Run run{false, "what was there before", 99};
-	run.started = ProcessCommandRunner()(command, run.output, run.exit_code);
+	run.started = ProcessCommandRunner()(command, nullptr, run.output, run.exit_code);
 	return run;
+}
+
+static double Since(std::chrono::steady_clock::time_point start) {
+	return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+//! `slow` prints "first", and would take many seconds more, in it and in a child of its own that would then write
+//! `marker`, some 3 s after its start.
+static void TestStopping(const std::string &slow, const std::function<bool()> &marked) {
+	auto start = std::chrono::steady_clock::now();
+	Run run{false, "", 99};
+	run.started = ProcessCommandRunner(std::chrono::milliseconds(1000))(slow, nullptr, run.output, run.exit_code);
+	Check("the limit", run.started && run.exit_code == EXIT_CODE_TIMED_OUT, run.Text());
+	Check("the output up to it", run.output == "first\n", run.Text());
+	Check("the limit's time", Since(start) >= 1 && Since(start) < 2.9, std::to_string(Since(start)));
+	std::this_thread::sleep_for(std::chrono::seconds(4));
+	Check("its child is stopped too", !marked());
+
+	start = std::chrono::steady_clock::now();
+	run.started = ProcessCommandRunner()(
+		slow, [start]() { return Since(start) > 0.5; }, run.output, run.exit_code);
+	Check("an interrupt", run.started && run.exit_code == EXIT_CODE_INTERRUPTED, run.Text());
+	Check("the interrupt's time", Since(start) < 2.9, std::to_string(Since(start)));
+
+	run.started = ProcessCommandRunner()(
+		"echo out", []() { return false; }, run.output, run.exit_code);
+	Check("not interrupted", run.started && run.exit_code == 0 && run.output == "out\n", run.Text());
 }
 
 #ifdef _WIN32
@@ -45,12 +75,10 @@ static Run RunCommand(const std::string &command) {
 #endif
 #include <windows.h>
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <thread>
 #include <vector>
 
 static bool Contains(const std::string &text, const std::string &part) {
@@ -138,13 +166,14 @@ static void TestAz() {
 	Check("both codes of cmd.exe",
 		  AzureCliIsMissing(ProcessCommandRunner(), 1) && AzureCliIsMissing(ProcessCommandRunner(), 9009));
 	Check("another code is az's own", !AzureCliIsMissing(ProcessCommandRunner(), 3));
-	Check("no where.exe either: not known", !AzureCliIsMissing(
-												[](const std::string &, std::string &output, int &code) {
-													output = "'where' is not recognized";
-													code = 1;
-													return true;
-												},
-												1));
+	Check("no where.exe either: not known",
+		  !AzureCliIsMissing(
+			  [](const std::string &, const std::function<bool()> &, std::string &output, int &code) {
+				  output = "'where' is not recognized";
+				  code = 1;
+				  return true;
+			  },
+			  1));
 	_putenv_s("PATH", path.c_str());
 
 	SetCurrentDirectoryA(buffer);
@@ -163,6 +192,8 @@ static void TestRunner() {
 	Check("an exit code", run.started && run.exit_code == 3 && run.output.empty(), run.Text());
 	run = RunCommand("exit -1");
 	Check("exit(-1) is a failure, not an unknown end", run.started && run.exit_code == 255, run.Text());
+	run = RunCommand("exit -2");
+	Check("exit(-2) is a failure, not the limit", run.started && run.exit_code == 255, run.Text());
 	run = RunCommand("echo \"a b\" & echo hidden 1>&2");
 	Check("quotes are kept, stderr is not read", run.exit_code == 0 && run.output == "\"a b\" \n", run.Text());
 	run = RunCommand("for /l %i in (1,1,5000) do @echo 0123456789");
@@ -186,8 +217,20 @@ static void TestRunner() {
 	}
 }
 
+static void TestStoppingHere() {
+	char buffer[MAX_PATH + 1];
+	GetTempPathA(sizeof(buffer), buffer);
+	const std::string marker = std::string(buffer) + "mssql_az_stop_" + std::to_string(GetCurrentProcessId());
+	const std::string script = marker + ".cmd";
+	WriteScript(script, "ping -n 4 127.0.0.1 >nul\r\necho ran> \"" + marker + "\"\r\nping -n 20 127.0.0.1 >nul\r\n");
+	TestStopping("echo first& cmd /c \"" + script + "\"", [marker]() { return Exists(marker); });
+	DeleteFileA(script.c_str());
+	DeleteFileA(marker.c_str());
+}
+
 int main() {
 	TestRunner();
+	TestStoppingHere();
 	TestAz();
 	std::cout << (g_failures ? "FAILED" : "All tests passed") << std::endl;
 	return g_failures ? 1 : 0;
@@ -195,8 +238,10 @@ int main() {
 
 #else
 
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/time.h>
+#include <unistd.h>
 #include <csignal>
 
 int main() {
@@ -225,6 +270,40 @@ int main() {
 	run = RunCommand("printf AAAA; sleep 0.4; printf BBBB");
 	sigaction(SIGALRM, &before, nullptr);
 	Check("an interrupted read", run.exit_code == 0 && run.output == "AAAABBBB", run.Text());
+
+	// a question gets no answer, and a host without a stdin and a stdout loses nothing
+	run = RunCommand("cat; echo asked");
+	Check("stdin is empty", run.exit_code == 0 && run.output == "asked\n", run.Text());
+	const int kept_in = dup(STDIN_FILENO);
+	const int kept_out = dup(STDOUT_FILENO);
+	close(STDIN_FILENO);
+	close(STDOUT_FILENO);
+	run = RunCommand("echo out");
+	dup2(kept_in, STDIN_FILENO);
+	dup2(kept_out, STDOUT_FILENO);
+	close(kept_in);
+	close(kept_out);
+	Check("no stdin and no stdout", run.exit_code == 0 && run.output == "out\n", run.Text());
+
+	const std::string marker = "/tmp/mssql_az_stop_" + std::to_string(getpid());
+	TestStopping("echo first; (sleep 3; echo ran >" + marker + "; sleep 20) & sleep 20",
+				 [marker]() { return access(marker.c_str(), F_OK) == 0; });
+	// one that does not listen is killed a second later
+	const auto start = std::chrono::steady_clock::now();
+	run.started = ProcessCommandRunner(std::chrono::milliseconds(200))("trap '' TERM; sleep 20; sleep 20", nullptr,
+																	   run.output, run.exit_code);
+	Check("SIGTERM ignored", run.exit_code == EXIT_CODE_TIMED_OUT && Since(start) < 3, run.Text());
+	// one that closes its output and goes on is stopped as well
+	run.started = ProcessCommandRunner(std::chrono::milliseconds(200))("exec >&- 2>&-; sleep 20", nullptr, run.output,
+																	   run.exit_code);
+	Check("its output closed", run.exit_code == EXIT_CODE_TIMED_OUT, run.Text());
+	// and has its second to put its files in order
+	unlink(marker.c_str());
+	run.started = ProcessCommandRunner(std::chrono::milliseconds(200))(
+		"trap 'sleep 0.3; echo saved >" + marker + "; exit' TERM; exec >&- 2>&-; while :; do sleep 0.05; done", nullptr,
+		run.output, run.exit_code);
+	Check("time to end by itself", run.exit_code == EXIT_CODE_TIMED_OUT && access(marker.c_str(), F_OK) == 0);
+	unlink(marker.c_str());
 
 	Check("a missing az is told by 127", !AzureCliIsMissing(ProcessCommandRunner(), 1));
 	std::cout << (g_failures ? "FAILED" : "All tests passed") << std::endl;
