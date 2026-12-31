@@ -37,42 +37,18 @@ A small TDS client (TLS 1.2, SPNEGO / Kerberos) logged in to 2022 with no bindin
 every Kerberos login (it is not joined to a domain). So on 2022 the binding did not change this refusal; it does
 not show whether the server looks at the binding. A login that is accepted was not measured: the stack has none.
 
-## What the clients send (read 2026-12-31)
-
-Read in their source, not measured here. Every client that implements Extended Protection against SQL Server sends
-`tls-unique` over TLS 1.2, under TDS 7.x and TDS 8.0 alike, and none sends a binding that works over TLS 1.3.
-
-| client | binding | TLS 1.3 | over |
-|---|---|---|---|
-| [go-mssqldb][go] (#295, merged 2025-11-01; opt-in: `epa enabled` / `MSSQL_USE_EPA`) | `tls-unique` (`integratedauth/channel_binding.go`, `GenerateCBTFromTLSConnState`) | none: `case tls.VersionTLS13: // We don't support generating Channel Bindings from TLS 1.3 yet` | NTLM (`MsvAvChannelBindings`), SSPI (`SEC_CHANNEL_BINDINGS`); not Kerberos (gokrb5), an unticked TODO |
-| [mssql-jdbc][jdbc] (#2977, merged 2026-06-30) | `tls-unique` (`IOBuffer.createChannelBindingInfo`, the JDK's `getTlsUnique…FinishedVerifyData`) | none: "The latest TLS version used for channel bindings ... is TLS 1.2" ([wiki][jdbcw]) | Kerberos (`GSSContext.setChannelBinding`), NTLM |
-| [impacket][imp] (`tds.py`) | `tls-unique` | caps strict encryption at TLS 1.2 when binding: "EPA channel binding requires tls-unique, which TLS 1.3 removed (RFC 8446), SQL Server's SChannel does not appear to accept tls-server-end-point as a substitute" | NTLM |
-| Microsoft.Data.SqlClient | native SNI on Windows takes "the Channel Bindings from the SSL context" (closed source: which attribute is not shown) | -- | Windows only; the managed SNI (Linux, macOS) binds nothing ([ms]: "The only drivers that support Extended Protection are Windows-based") |
-
-- **Measured elsewhere:** [autheris#230][au] logged in with the real `tls-unique` (impacket) and was refused, 18452,
-  with 16 zero bytes. Its claim that TDS 8.0 on TLS 1.3 takes `tls-server-end-point` is marked untested. The
-  [SensePost write-up][sp] saw the token change from login to login, which a certificate hash cannot.
-- **Not found:** what SQL Server takes over TLS 1.3, what Schannel's `SECPKG_ATTR_UNIQUE_BINDINGS` returns on a TLS 1.3
-  context, and any client binding over Kerberos to SQL Server but mssql-jdbc's.
-- **The format** (RFC 5929, RFC 5056): the application data is `tls-unique:` followed by the first Finished message of
-  the latest handshake, 12 bytes under TLS 1.2 (the client's on a full handshake, the server's on a resumed one). GSSAPI
-  takes it in a `gss_channel_bindings_struct` with both address types `GSS_C_AF_UNSPEC`; SSPI in a
-  `SEC_CHANNEL_BINDINGS` whose header is 32 bytes (address types and lengths 0, offsets 32, the data's length, its
-  offset 32). NTLM carries the MD5 of that struct as `MsvAvChannelBindings`.
-
 ## What PR 7 has to settle first
 
-- **TLS 1.3.** On a SQL Server on Windows with `Required` and Force Encryption, under TDS 8.0 on TLS 1.3: `tls-exporter`
-  (RFC 9266: label `EXPORTER-Channel-Binding`, empty context, 32 bytes), then `tls-server-end-point`, then a TLS 1.3
-  Finished passed as `tls-unique`. The server log tells the cases apart: 19206 "do not match", 19207 "are missing or do
-  not match". Until then D14 sends nothing over TLS 1.3.
-- **TLS 1.2, confirmed:** `tls-unique` for Kerberos and for SSPI, under TDS 7.4 and TDS 8.0.
-- Planned as part of a run on Windows like spec 096's Azure lab (T062).
+- **`tls-unique` or `tls-server-end-point`.** [An outside write-up][sp] of SQL Server on Windows (SensePost, July 2025,
+  NTLM) concludes that TDS 7.x checks `tls-unique`: the token `sqlcmd` sends changes from login to login, which a hash of
+  the certificate cannot; their client was refused with `tls-server-end-point` and logged in with `tls-unique`. It does
+  not answer for TDS 8.0. Microsoft's page names neither.
+- **If it is `tls-unique`,** D14 and T063 change: the value is the handshake's first Finished message, not the
+  certificate's hash, and TLS 1.3 does not define it. What a TDS 8.0 server on TLS 1.3 checks is then a second question.
+- **The server:** SQL Server on Windows with `Required` and Force Encryption (Microsoft's page asks for it for channel
+  binding), measured with both bindings, under TDS 7.4 and TDS 8.0. The server log tells the cases apart: 19206 "do not
+  match", 19207 "are missing or do not match".
+  Planned as part of the final run of spec 096's Azure lab.
 
-[go]: https://github.com/microsoft/go-mssqldb/pull/295
-[jdbc]: https://github.com/microsoft/mssql-jdbc/pull/2977
-[jdbcw]: https://github.com/microsoft/mssql-jdbc/wiki/Channel-Binding-Feature-Summary
-[imp]: https://github.com/fortra/impacket/blob/master/impacket/tds.py
-[au]: https://github.com/themulle/autheris/issues/230
 [ms]: https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/connect-to-the-database-engine-using-extended-protection
 [sp]: https://sensepost.com/blog/2025/a-journey-implementing-channel-binding-on-mssqlclient.py/

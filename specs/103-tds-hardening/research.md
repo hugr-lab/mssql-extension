@@ -117,9 +117,7 @@ Read on main `5cbe38ab` (2026-12-29). Each entry gives a decision, why, and what
 ## R9. Channel bindings for TDS (D14)
 
 - **Half answered** ([T061](measured/channel_binding.md)): SQL Server on Linux gives no way to turn Extended Protection
-  on. Question 2 is answered for TLS 1.2 by the sources of every client that binds against SQL Server (go-mssqldb,
-  mssql-jdbc, impacket): `tls-unique` (2026-12-31, `measured/channel_binding.md`). Under TLS 1.3 it is open and needs
-  a SQL Server on Windows (T062). The questions, on the Kerberos compose stack
+  on, so question 2 is still open and needs a SQL Server on Windows. The questions, on the Kerberos compose stack
   (`test/kerberos/`, SQL Server on Linux):
   1. Does SQL Server on Linux support Extended Protection `Required` at all?
   2. If so, which binding does it check: `tls-server-end-point` (RFC 5929 § 4, defined for TLS 1.3 too) or
@@ -127,9 +125,8 @@ Read on main `5cbe38ab` (2026-12-29). Each entry gives a decision, why, and what
   The result is recorded under `measured/`, and D14 follows it. If Linux has no EPA, PR 7's server test moves to a
   Windows SQL Server.
 - **Known either way:**
-  - OpenSSL gives the Finished messages (`SSL_get_finished`, `SSL_get_peer_finished`; which one is `tls-unique` by
-    `SSL_session_reused`), and the peer certificate and its signature digest for `tls-server-end-point`
-    (`SSL_get0_peer_certificate`, `X509_get_signature_info`); `SSL_export_keying_material` for `tls-exporter`.
+  - OpenSSL gives the peer certificate (`SSL_get0_peer_certificate`) and its signature digest
+    (`X509_get_signature_info`).
   - MIT GSSAPI takes a `gss_channel_bindings_struct`; SSPI takes a `SEC_CHANNEL_BINDINGS` in a
     `SECBUFFER_CHANNEL_BINDINGS` buffer.
 - **Cost to users:** a client that binds can be refused behind a TLS-terminating proxy where it logs in today.

@@ -40,9 +40,8 @@ value on the per-value path only, measured. `mssql_identifier.hpp` stays header-
 **Scale/Scope**: about 25 source files across `src/tds`, `src/codec`, `src/query`, `src/dml`, `src/catalog`,
 `src/copy`, `src/azure`, `src/connection`; one new fuzz harness (`fuzz_returning_parser`); about 20 new test cases.
 
-No NEEDS CLARIFICATION remains for PR 1 to PR 3. Research R9 (which channel binding SQL Server checks) is answered
-for TLS 1.2 by the clients' sources (`tls-unique`, spec D14); TLS 1.3 is a measurement PR 7 starts with (T062), and
-it blocks only PR 7.
+No NEEDS CLARIFICATION remains for PR 1 to PR 3. Research R9 (which channel binding SQL Server checks) is open on
+purpose: it is a measurement that PR 7 starts with, and it blocks only PR 7.
 
 ## Constitution Check
 

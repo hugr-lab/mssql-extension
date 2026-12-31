@@ -288,35 +288,22 @@ reported, not hidden.
 
 ### PR 7: channel bindings (after 0.4.0)
 
-- **D14. Integrated authentication carries channel bindings: `tls-unique` (RFC 5929 § 3) over TLS 1.2, none yet over
-  TLS 1.3.** Revised 2026-12-31 from the sources of the clients that bind against SQL Server
-  ([measured/channel_binding.md](measured/channel_binding.md)); it said `tls-server-end-point` before.
-  - **The binding:** after the TLS handshake, `TlsImpl` exposes the first Finished message of the latest handshake:
-    the client's on a full handshake (`SSL_get_finished`), the server's on a resumed one (`SSL_get_peer_finished`,
-    when `SSL_session_reused`). The application data is `tls-unique:` followed by those bytes, 12 under TLS 1.2.
-    `IAuthenticator::SetChannelBinding` (a no-op today, `iauthenticator.hpp:89`) is given it before `InitialBytes`,
-    on every routing hop.
-  - **Over TLS 1.3 nothing is sent** until T062 measures what SQL Server on Windows takes there (`tls-exporter`, RFC
-    9266; `tls-server-end-point`). TLS 1.3 removed `tls-unique`, and no client sends SQL Server a binding there:
-    go-mssqldb sends none, mssql-jdbc stops at TLS 1.2, impacket caps strict encryption at TLS 1.2. Capping is not
-    done here, because it would break `TlsKeyExchange=pq`, which requires TLS 1.3. So under TDS 8.0 on TLS 1.3 a
-    server with Extended Protection `Required` refuses the login; `Kerberos.md` says so.
-  - **Krb5** passes a `gss_channel_bindings_struct`: both address types `GSS_C_AF_UNSPEC`, the addresses empty, the
-    application data as above. No other client sends one over Kerberos to SQL Server (go-mssqldb's krb5 path sends
-    none; mssql-jdbc does through Java GSS), so T062 measures it.
-  - **SSPI** passes a `SEC_CHANNEL_BINDINGS`: the 32-byte header (address types and lengths 0, offsets 32,
-    `cbApplicationDataLength`, `dwApplicationDataOffset` = 32) and then the application data, in a
-    `SECBUFFER_CHANNEL_BINDINGS` buffer on every `InitializeSecurityContextW` call, the first included. It is the
-    struct Schannel's `SECPKG_ATTR_UNIQUE_BINDINGS` gives, built here because the TLS is OpenSSL's.
-  - **Effect:** a server with Extended Protection `Required` accepts the client over TLS 1.2, and a relayed login is
-    refused.
+- **D14. Integrated authentication carries channel bindings**, `tls-server-end-point` (RFC 5929) unless research R9
+  measures another.
+  - **The binding:** after the TLS handshake, `TlsImpl` exposes the peer certificate's hash (its signature algorithm's
+    hash, SHA-256 for MD5 / SHA-1). `IAuthenticator::SetChannelBinding` (a no-op today, `iauthenticator.hpp:89`) is
+    given it before `InitialBytes`, on every routing hop.
+  - **Krb5** passes a `gss_channel_bindings_struct`.
+  - **SSPI** passes a `SECBUFFER_CHANNEL_BINDINGS` buffer on every `InitializeSecurityContextW` call, the first
+    included.
+  - **Effect:** a server with Extended Protection `Required` accepts the client, and a relayed login is refused.
   - **A new refusal:** a client that sends bindings can be refused behind a proxy that terminates TLS, where it logs in
     today. The CHANGELOG and `Kerberos.md` say so.
-  - **Measured:** SQL Server on Linux gives no way to turn Extended Protection on ([T061](measured/channel_binding.md)).
-    Over TLS 1.2 the binding is the one every client that works with Extended Protection sends; T062 confirms it on a
-    SQL Server on Windows, for Kerberos and SSPI, and settles TLS 1.3.
-  - **Done apart from PR 7:** `Kerberos.md:826-828` corrected (#991). It said that `TrustServerCertificate=yes` "does
-    not weaken Kerberos", and without channel bindings it does.
+  - **Measured first:** SQL Server on Linux gives no way to turn Extended Protection on
+    ([T061](measured/channel_binding.md)), so the binding is measured on a SQL Server on Windows before PR 7 is
+    written. It may be `tls-unique`, and D14 then changes.
+  - **Now, apart from PR 7:** `Kerberos.md:826-828` is corrected in a small docs PR. It says that
+    `TrustServerCertificate=yes` "does not weaken Kerberos", and without channel bindings it does.
 
 ## PRs
 
@@ -408,10 +395,6 @@ VGSML answered all five on #981 (2026-12-29). The owner confirmed all five as an
 - **The per-value path onto `RowStager`** (D1, postponed past 0.4.0).
 
 ## Revisions
-
-**Third.** 2026-12-31. D14's binding is `tls-unique` over TLS 1.2 and none yet over TLS 1.3, from the
-sources of go-mssqldb, mssql-jdbc and impacket (`measured/channel_binding.md`); it said `tls-server-end-point`. T062 and
-T063 follow.
 
 **Second.** VGSML's review on #981 and an independent read of the first revision.
 - **D1:** the rowid check moves to `SetTargetVectors` / before the first chunk, and covers `pk_columns_added`'s
