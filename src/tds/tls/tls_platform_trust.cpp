@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <utility>
 
@@ -100,6 +101,9 @@ static bool Allows(const TrustRule &rule, int depth, int size, const X509 *leaf,
 	if (rule.denied || HasHost(rule.denied_hosts, host)) {
 		return false;
 	}
+	if (rule.denied_from_set && std::time(nullptr) >= rule.denied_from) {
+		return false;
+	}
 	if (rule.limited && depth == size - 1 && !HasHost(rule.hosts, host)) {
 		return false;
 	}
@@ -163,14 +167,16 @@ void UsePlatformTrust(SSL_CTX *ssl_ctx, const PlatformTrust &trust, bool roots_o
 
 void DropDenied(PlatformTrust &trust) {
 	for (auto *list : {&trust.anchors, &trust.intermediate_self_signed}) {
+		// The denied go to the end first: TrustKey can throw, and every certificate must then be in the list once.
 		size_t kept = 0;
-		for (X509 *cert : *list) {
-			const auto rule = trust.rules.find(TrustKey(cert));
-			if (rule != trust.rules.end() && rule->second.denied) {
-				X509_free(cert);
-			} else {
-				(*list)[kept++] = cert;
+		for (size_t i = 0; i < list->size(); i++) {
+			const auto rule = trust.rules.find(TrustKey((*list)[i]));
+			if (rule == trust.rules.end() || !rule->second.denied) {
+				std::swap((*list)[kept++], (*list)[i]);
 			}
+		}
+		for (size_t i = kept; i < list->size(); i++) {
+			X509_free((*list)[i]);
 		}
 		list->resize(kept);
 	}
@@ -261,6 +267,19 @@ static bool ReadTicks(const std::vector<BYTE> &value, ULONGLONG &ticks) {
 	return true;
 }
 
+//! Ticks as seconds since 1970, 0 for what is before.
+static time_t ToTime(ULONGLONG ticks) {
+	const ULONGLONG seconds = ticks / 10000000;
+	const ULONGLONG epoch = 11644473600ULL;	 // 1970, in seconds since 1601
+	return seconds > epoch ? static_cast<time_t>(seconds - epoch) : 0;
+}
+
+//! Keeps the earlier of two dates.
+static void KeepEarlier(bool &set, time_t &kept, time_t date) {
+	kept = set && kept < date ? kept : date;
+	set = true;
+}
+
 //! What a certificate's properties in a store say against it. A restriction comes as a date and the usages it is
 //! for, without which it is for all of them: Microsoft's root program restricts some roots for code signing alone,
 //! and those stay good for TLS servers.
@@ -280,22 +299,18 @@ static void ReadProperties(PCCERT_CONTEXT cert, TrustRule &rule) {
 	const bool date_read = dated && ReadTicks(value, ticks);
 	const bool by_usage = ReadProperty(cert, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID, value);
 	if ((dated || by_usage) && applies(CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID)) {
-		FILETIME now;
-		GetSystemTimeAsFileTime(&now);
-		const ULONGLONG now_ticks = (static_cast<ULONGLONG>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
-		if (!date_read || ticks <= now_ticks) {
+		if (!date_read || ToTime(ticks) <= std::time(nullptr)) {
 			rule.denied = true;
+		} else {
+			// The rules are read once: the date may come while the process runs.
+			KeepEarlier(rule.denied_from_set, rule.denied_from, ToTime(ticks));
 		}
 	}
 	// Not trusted for what it issues after a date.
 	if (ReadProperty(cert, CERT_NOT_BEFORE_FILETIME_PROP_ID, value)) {
 		const bool read = ReadTicks(value, ticks);
 		if (applies(CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID)) {
-			const ULONGLONG seconds = ticks / 10000000;
-			const ULONGLONG epoch = 11644473600ULL;	 // 1970, in seconds since 1601
-			const time_t until = read && seconds > epoch ? static_cast<time_t>(seconds - epoch) : 0;
-			rule.issued_until = rule.until_set && rule.issued_until < until ? rule.issued_until : until;
-			rule.until_set = true;
+			KeepEarlier(rule.until_set, rule.issued_until, read ? ToTime(ticks) : 0);
 		}
 	}
 }
@@ -320,12 +335,14 @@ static void ReadTrustedStore(HCERTSTORE store, bool intermediate, PlatformTrust 
 		}
 		TrustRule rule;
 		ReadProperties(cert, rule);
-		if (rule.denied || rule.until_set) {
+		if (rule.denied || rule.denied_from_set || rule.until_set) {
 			auto &kept = trust.rules[TrustKey(x509)];
 			kept.denied = kept.denied || rule.denied;
-			if (rule.until_set && (!kept.until_set || rule.issued_until < kept.issued_until)) {
-				kept.until_set = true;
-				kept.issued_until = rule.issued_until;
+			if (rule.denied_from_set) {
+				KeepEarlier(kept.denied_from_set, kept.denied_from, rule.denied_from);
+			}
+			if (rule.until_set) {
+				KeepEarlier(kept.until_set, kept.issued_until, rule.issued_until);
 			}
 		}
 		if (intermediate && X509_self_signed(x509, 0) == 1) {
@@ -570,10 +587,10 @@ const PlatformTrust &ReadPlatformTrust() {
 	static std::once_flag once;
 	static const PlatformTrust *trust = nullptr;  // never freed: a connection may outlive the static objects
 	std::call_once(once, []() {
-		auto *read = new PlatformTrust();
+		std::unique_ptr<PlatformTrust> read(new PlatformTrust());
 		ReadPlatform(*read);
 		DropDenied(*read);
-		trust = read;
+		trust = read.release();
 	});
 	return *trust;
 }

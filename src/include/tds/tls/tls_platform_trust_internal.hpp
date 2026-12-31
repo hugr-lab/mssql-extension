@@ -44,7 +44,8 @@ void ReadIntermediateStore(HCERTSTORE store, PlatformTrust &trust);
 #ifdef __APPLE__
 //! A certificate by its trust settings in the User and Admin domains (null: none there) and whether macOS ships it as
 //! a root. A denial in either domain wins, also over the other's trust (spec 103 D13; macOS lets the user's settings
-//! override the administrator's).
+//! override the administrator's). Nor is the order of one array's entries kept: a denial that matches wins, where macOS
+//! takes the first entry that matches. Both can only refuse more than macOS does.
 void AddMacCertificate(SecCertificateRef cert, CFArrayRef user, CFArrayRef admin, bool system_root,
 					   PlatformTrust &trust);
 #endif

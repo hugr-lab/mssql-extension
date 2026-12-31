@@ -14,9 +14,11 @@
 // Not covered:
 //  - Microsoft's automatic disallowed list (disallowedcert.stl), a list of thumbprints and no certificate store, and
 //    what Apple blocks inside macOS;
+//  - a Windows store that does not open, which is taken for an empty one;
 //  - macOS settings bound to one application, and a whole domain of settings that macOS fails to read;
 //  - two issuers of one name and key, one trusted and one restricted (for some hosts, until a date) or, in a file of
-//    OpenSSL's own, distrusted: OpenSSL takes either, and the server can be refused.
+//    OpenSSL's own, distrusted: OpenSSL takes either, and the server can be refused;
+//  - the same authority under another certificate: a rule is about one certificate, as in Windows' stores.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -37,6 +39,9 @@ namespace tls {
 struct TrustRule {
 	//! Not trusted, wherever it stands in a chain.
 	bool denied = false;
+	//! Windows: denied from this moment on, one still to come when the store was read.
+	bool denied_from_set = false;
+	time_t denied_from = 0;
 	//! Windows, "NotBefore": what it issued after this moment is not trusted.
 	bool until_set = false;
 	time_t issued_until = 0;
