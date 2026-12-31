@@ -44,7 +44,8 @@ BACKUP LOG sales TO URL = 's3://s3.eu-central-1.amazonaws.com/backups/sales/sale
 The store has to answer over HTTPS. When a store of your own has a certificate from a private CA, SQL Server on Linux trusts
 the CA from `/var/opt/mssql/security/ca-certificates/` after a restart.
 
-An older server backs up to a disk, and a tool of your choice copies the files to the bucket.
+SQL Server 2016 and later write to [Azure Blob Storage](#azure-blob-storage). Without either, back up to a disk and let a
+tool of your choice copy the files to the bucket.
 
 ## 2. DuckDB attaches the folder
 
@@ -70,6 +71,35 @@ CREATE SECRET backups (
 ATTACH 's3://backups/sales/*' AS sales (TYPE mssql_backup, history true, recovery true);
 ```
 
+### Azure Blob Storage
+
+SQL Server writes to a container with a shared access signature, given without its leading `?`:
+
+```sql
+CREATE CREDENTIAL [https://myaccount.blob.core.windows.net/backups]
+    WITH IDENTITY = 'SHARED ACCESS SIGNATURE', SECRET = '<SAS token>';
+BACKUP LOG sales TO URL = 'https://myaccount.blob.core.windows.net/backups/sales/sales_log_20261228_0915.trn'
+    WITH COMPRESSION, CHECKSUM;
+```
+
+DuckDB reads it through its azure extension, here with the machine's managed identity, which needs the role *Storage Blob
+Data Reader* on the container. A secret with a connection string works as well; the azure extension's other secrets were
+not tried:
+
+```sql
+INSTALL azure; LOAD azure;
+CREATE SECRET backups (
+    TYPE azure, PROVIDER managed_identity, ACCOUNT_NAME 'myaccount',
+    SCOPE 'az://backups/sales/'          -- the secret is used for this prefix alone
+);
+ATTACH 'az://backups/sales/*' AS sales (TYPE mssql_backup, history true, recovery true);
+```
+
+Checked on Azure with SQL Server 2025: fulls, differentials and logs, compressed, encrypted, striped and of a TDE
+database, their rows compared with the server's; a backup written with the storage account's key (a page blob) too. All
+of them were finished when they were read. SQL Server may create a file in Azure before it has written the backup's data:
+one met at that moment that does not read as a finished backup is left out with a WARNING and tried again at the next check.
+
 ## 3. New backups come in by themselves
 
 The first query of a transaction looks into the folder again when the last look is older than `cache_ttl` seconds, 300 by
@@ -80,8 +110,8 @@ ATTACH '/backups/sales/*' AS sales (TYPE mssql_backup, history true, recovery tr
 CALL sales.refresh();        -- or look now, when the backup job has just finished
 ```
 
-In a local folder a file counts as finished once nothing has written to it for 60 seconds; an object in a store is
-complete when it is listed. [New backups in the folder](history.md#new-backups-in-the-folder) has the details: gaps in the
+In a local folder a file counts as finished once nothing has written to it for 60 seconds; an object in S3 is
+complete when it is listed (for Azure see [above](#azure-blob-storage)). [New backups in the folder](history.md#new-backups-in-the-folder) has the details: gaps in the
 log, files removed, version numbers that move. Name a state by its time rather than by its number when old files are
 removed on a schedule.
 
@@ -112,8 +142,10 @@ Reading a state takes its full backup, the last differential over it and the log
   `MS_XPRESS`, `ZSTD` (SQL Server 2025) and `QAT_DEFLATE` are read.
 - **`CHECKSUM`** lets SQL Server find a damaged page while the backup is made.
 - **A large database** has to be split over several files in object storage. For S3 a file has at most 10,000 parts of
-  `MAXTRANSFERSIZE` (10 MB unless set, 20 MB at most), so about 100 GB by default, and a backup up to 64 files. Give the
-  files names the glob takes in; a set of files is one version, and is left out until all of them are there.
+  `MAXTRANSFERSIZE` (10 MB unless set, 20 MB at most), so about 100 GB by default, and a backup up to 64 files. In
+  Azure a file has at most 50,000 blocks of `MAXTRANSFERSIZE`: about 49 GB at the default of 1 MB, about 195 GB with
+  `MAXTRANSFERSIZE = 4194304`. Give the files names the glob takes in; a set of files is one version, and is left out
+  until all of them are there.
 - **Keep the reader near the bucket.** Finding what to read takes several requests, one after another, so the distance
   counts more than the bandwidth for a small query.
 

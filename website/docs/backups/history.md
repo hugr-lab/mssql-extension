@@ -122,7 +122,8 @@ SELECT count(*) FROM b.dbo.orders;   -- the latest state, at most a minute behin
   taken once nothing has modified it for 60 seconds, by its time or by the checks themselves (a file whose time is
   ahead of this machine's clock). While a backup is appended to a file, the sets that file held stay versions; those of
   a compressed file are read again once the backup is done, and refused until then. An
-  object store shows an object when it is whole, so one there is taken at once. `ATTACH` and `CALL b.refresh()` take
+  object in a store is taken at once: S3 shows it when it is whole ([Azure](continuous-access.md#azure-blob-storage) may
+  show it before). `ATTACH` and `CALL b.refresh()` take
   every file at once: call the refresh when the backup job is done and you do not want to wait. A copy that stalls for
   longer than that, or one that restores the file's old time before it is done, can still be met half-written: a file
   that does not read as a finished backup is left out with a WARNING and tried again at each check.
@@ -145,7 +146,7 @@ SELECT count(*) FROM b.dbo.orders;   -- the latest state, at most a minute behin
   `CALL b.refresh()` reports the error.
 - A WARNING, in `duckdb_logs`, is given when the problem is first met, and again only when what it says changes.
 - One query makes the check; others running meanwhile read the versions listed before it.
-- **In an object store** a check that finds nothing changed costs one listing (one request per 1000 objects): a file is
+- **In an object store** a check that finds nothing changed costs one listing (in S3 one request per 1000 objects): a file is
   opened again only when its size, ETag or time in the listing is another. A file left out, or read only in part, is
   opened at every check; so is every file where the store's listing has no ETag, or with
   `validate_external_file_cache` off.
