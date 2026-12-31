@@ -362,21 +362,31 @@ void ReadIntermediateStore(HCERTSTORE store, PlatformTrust &trust) {
 	ReadTrustedStore(store, true, trust);
 }
 
-static void ReadPlatform(PlatformTrust &trust) {
-	using Reader = void (*)(HCERTSTORE, PlatformTrust &);
-	const std::pair<const wchar_t *, Reader> stores[] = {
-		{L"Disallowed", ReadDisallowedStore}, {L"ROOT", ReadRootStore}, {L"CA", ReadIntermediateStore}};
-	for (const auto &entry : stores) {
-		// Read-only: CertOpenSystemStoreW asks for write access too, which App Service's sandbox denies.
-		HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
-										 CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_READONLY_FLAG, entry.first);
-		if (store) {
-			entry.second(store, trust);
-			CertCloseStore(store, 0);
-		} else if (entry.second == ReadDisallowedStore) {
-			return;	 // what Windows distrusts is not known: no anchors, rather than one of those
-		}
+void ReadStores(StoreOpener open, PlatformTrust &trust) {
+	HCERTSTORE disallowed = open(L"Disallowed");
+	if (!disallowed) {
+		return;	 // what Windows distrusts is not known: no anchors, rather than one of those
 	}
+	ReadDisallowedStore(disallowed, trust);
+	CertCloseStore(disallowed, 0);
+	if (HCERTSTORE root = open(L"ROOT")) {
+		ReadRootStore(root, trust);
+		CertCloseStore(root, 0);
+	}
+	if (HCERTSTORE intermediate = open(L"CA")) {
+		ReadIntermediateStore(intermediate, trust);
+		CertCloseStore(intermediate, 0);
+	}
+}
+
+//! Read-only: CertOpenSystemStoreW asks for write access too, which App Service's sandbox denies.
+static HCERTSTORE OpenUserStore(const wchar_t *name) {
+	return CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_READONLY_FLAG,
+						 name);
+}
+
+static void ReadPlatform(PlatformTrust &trust) {
+	ReadStores(OpenUserStore, trust);
 }
 
 #elif defined(__APPLE__)
