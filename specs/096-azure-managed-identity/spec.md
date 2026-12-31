@@ -316,14 +316,14 @@ sharing goes.
     is created with a `CatalogToken` that holds no token and no binding. Its first pool login makes the
     first acquisition, in the refill's lane like any login: `Get`'s third row (none held: acquire, and a
     failure is the login's failure), one leader with the other first logins waiting on it, the budget
-    and no interrupt. That acquisition sets the binding (§ D6), and from PR 5 it is the one that runs
+    and its statement's interrupt (§ D1). That acquisition sets the binding (§ D6), and from PR 5 it is the one that runs
     `Choosing`, with the short probe;
   - **the first pool login is usually ATTACH's own** (the owner's answer to Q23). With the catalog
     enabled, which is the default, `MSSQLCatalog::Initialize` reads the database's collation through
     the pool whatever the validation setting says (`mssql_catalog.cpp:456, 510-518`), and a login
     that fails there is dropped without a word (`if (!connection) return;`). So under
     `lazy_validation` that login is the catalog's first: it makes the first acquisition, in the
-    refill's lane -- the token's budget, no interrupt, the binding set when it succeeds. A failure is
+    refill's lane -- the token's budget, the ATTACH's interrupt, the binding set when it succeeds. A failure is
     swallowed, as today, and the first query's login acquires again and reports it. What Q11 asked
     for holds: an identity endpoint not ready at boot does not fail the ATTACH. What it costs is
     stated, not hidden: such an ATTACH waits out the token's budget before it returns (a `cli` step has
@@ -395,7 +395,7 @@ sharing goes.
     minute left and is still running when that token enters its last minute is the one such a login
     waits for; none starts beside it until that wait is over (below).
   - This is sound here, where it was not across catalogs, because the logins are all the same
-    request: the same catalog's pool refills, with the same budget, no interrupt, and
+    request: the same catalog's pool refills, with the same budget and
     `allow_interactive = false`. ATTACH's own acquisition has no waiters; the pool does not exist
     yet. So eight bulk writers past the margin make one metadata request, not eight, and the 429
     that § D1 retries is not self-inflicted.
@@ -565,9 +565,11 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
   a 0 it would read as 30 s. A refill is therefore bounded by the token's budget plus the login's, where
   today the token's part has no bound of this setting at all. A true shared deadline is not taken (Q6).
 - **The interrupt.** `AcquireRequest::interrupted` is `ClientContext::IsInterrupted` where a context
-  exists (ATTACH, `mssql_azure_auth_test`, a renewal), asked between retries, between a chain's steps and between
-  the device code's polls. A pool refill has none and is bounded by the budget alone, except behind
-  `cli`, which is outside the budget (below) and which nothing bounds, today or here.
+  exists (ATTACH, `mssql_azure_auth_test`, a renewal), asked between retries, between a chain's steps, between
+  the device code's polls and while `az` runs. A pool login has its statement's (`LoginContextScope`, issue #481),
+  for its own refill or its wait for another's; the logins that wait for a refill its leader's Ctrl-C ended begin
+  again, and it is neither paused for nor warned of. A login with no statement (the prewarm) is bounded by the
+  budget alone, or behind `cli` by that source's own limit (below).
 - **Two sources are outside the budget,** by one rule, stated here once: a source whose `OutsideBudget()`
   is true is called with a deadline that never comes (the clock's maximum), whatever it returns is taken, and when it returns the loop sets the deadline anew, to that
   moment plus the whole budget, for the chain's later steps. It is a fresh budget, not the remainder of
@@ -578,15 +580,24 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
     interrupt, which today's poll loop does not ask. Its own HTTP calls -- the first, which asks for the
     code, and every poll -- keep the fixed 30 s each has today: the budget is not theirs, and at 3 s the
     first request's TLS handshake alone could fail a sign-in that works now.
-  - **`cli`.** `az` is a child process read through `popen`, which cannot be cut off portably, and it can
-    take seconds (M9). A token it returns late is a good token: discarding it would fail a `CHAIN 'cli'`
-    ATTACH that works today under a lowered timeout, and would end `CHAIN 'cli;interactive'` before the
-    sign-in. So `cli` behaves as it does today. Killing a running `az` is out of scope.
-
-    **Open: a limit on the `az` call itself.** With an `az` that hangs for good, each login past its wait
-    (§ D0b) starts another and hangs on it: one stuck process for each connection the pool opens. Killing
-    the process after a generous limit, and failing the step with a message that says so, would end both
-    the hang and the pile-up. A follow-up, not part of PR 1b (#890).
+  - **`cli`.** `az` can take seconds (M9), and a token it returns late is a good token: discarding it would fail a
+    `CHAIN 'cli'` ATTACH that works today under a lowered timeout, and would end `CHAIN 'cli;interactive'` before the
+    sign-in. So the budget is not its limit.
+  - **`az` has a limit of its own: 60 s,** not a setting (`COMMAND_LIMIT_SECONDS`). Without one, an `az` that hung for
+    good held its login, and each login past its wait (§ D0b) started another: one stuck process for each connection
+    the pool opened. At the limit, or at an interrupt, which is asked while `az` runs, it is stopped with
+    all it started, and the step is `Failed`: it tried. What it had printed is neither used nor shown, since it may be
+    a part of a token.
+    - POSIX: `/bin/sh` through `posix_spawn`, in a process group of its own: `az` is a script that starts Python, and
+      killing the shell alone would leave that running. SIGTERM, and SIGKILL once it has ended or a second later. A Ctrl-C at the terminal
+      does not reach that group; the interrupt does the same. A child that leaves the group (`setsid`) is not
+      stopped, and an `az` that hangs outlives a host that dies meanwhile. It starts with no signal
+      blocked, and with SIGTERM, SIGINT, SIGPIPE and SIGCHLD at their defaults, whatever the host does with them (an
+      ignored SIGHUP stays ignored: `nohup`). One that has not ended a second after SIGKILL is
+      collected by a later command: waiting for it would hang the statement.
+    - Windows: a job object, where one can be made; else `cmd.exe` alone is stopped.
+    - Once `az` has ended, its output is waited for half a second more at most, and then only what is there already is
+      read (up to 2 MiB): a process it left behind may hold it open, or go on writing to it. That process is not killed; the output it held is closed.
 - **Plain HTTP goes to one fixed place per endpoint (derived).** Not to any loopback or link-local host:
   off Azure a link-local address can be a neighbour on the same segment, and the request carries
   `X-IDENTITY-HEADER` or the Arc key.
@@ -936,7 +947,7 @@ relies on each.
 
 - **Refresh.** A pooled connection asks for a token at every login (`mssql_catalog.cpp:211`), and gets
   the held one until five minutes before its expiry. That stays. What changes is who is asked: the
-  catalog's `CatalogToken` (§ D0b), with § D1's budget, no interrupt and `allow_interactive = false`,
+  catalog's `CatalogToken` (§ D0b), with § D1's budget and interrupt and `allow_interactive = false`,
   bound as § D6 says, one acquisition at a time.
 - **DETACH** no longer invalidates anything (`mssql_catalog.cpp:992` goes): the token goes with the
   catalog.
@@ -1031,7 +1042,10 @@ relies on each.
     is asserted on the code ATTACH really runs.
   - **SQL tests that run on every PR,** needing no Azure: the renewal's refusals (below).
   - **A real ATTACH** in `test/sql/azure/`, with an azure secret and Azure SQL, skipped without their
-    environment as the existing ones are: one case per source, and one successful renewal.
+    environment as the existing ones are: one case per source.
+  - **A renewal that succeeds,** with a stand-in for `az` and no Azure (`azure_renew_token_cli.test`, run by the
+    azure lanes through `scripts/ci/azure_stub_cli_test.sh`): the first login takes a token from it and is
+    refused by a port nobody listens on, which leaves the catalog holding the token.
 - **The binding** (`CatalogToken` alone), each case with the PR that brings it:
   - (PR 5) step 1 gives a token, then turns `Unavailable`: the catalog's next acquisition fails naming
     step 1 and does not return step 2's token;
@@ -1324,7 +1338,7 @@ Each answer is recorded here and built into the section named.
   (`mssql_catalog.cpp:456, 510-518`), so its collation login is the first pool login and makes the
   first acquisition. **The query stays at ATTACH:** no change to `Initialize` in spec 096. An
   endpoint not ready at boot does not fail the ATTACH; the ATTACH waits out the token's budget (a
-  `cli` step, which has none, is not bounded there), a wrong client secret is tried once in silence
+  `cli` step has its own limit, § D1), a wrong client secret is tried once in silence
   before the first query reports it, and a collation login that fails leaves the catalog without its
   collation, code page and snapshot state until DETACH (§ D0b). Q16's refusal is
   met only after such a failure, or under `catalog false`. Reading the collation at the catalog's
@@ -1336,7 +1350,10 @@ None.
 
 ## Revisions
 
-**Twenty-seventh (this one).** After every PR, the run on real Azure: `measured/final-run.md`.
+**Twenty-eighth (this one).** The follow-up § D1 had left open: `az` has a limit of 60 s and can be interrupted. A
+renewal that succeeds has an SQL test, with a stand-in for `az` (§ Tests).
+
+**Twenty-seventh.** After every PR, the run on real Azure: `measured/final-run.md`.
 - Every platform gave a login to Azure SQL but Cloud Shell, which was not tried (M11 stays as read from source).
 - Found by it: no certificate could be verified in App Service's sandbox on Windows. Fixed in #1007.
 

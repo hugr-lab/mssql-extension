@@ -258,6 +258,7 @@ and turns a clean skip into a live credential rejection.
 | `AZURE_SQL_DDL_OK` | Second, explicit gate on `azure_lazy_loading.test`, which CREATEs/ALTERs/DROPs tables in `dbo` on the database that DSN points at. Set it only when you are content for that to happen |
 | `AZURE_SQL_DB_HOST` | Azure SQL server hostname (e.g., myserver.database.windows.net) |
 | `AZURE_SQL_DB` | Azure SQL database name |
+| `MSSQL_TEST_STUB_AZ` | Not from `.env`: `scripts/ci/azure_stub_cli_test.sh` sets it, the file where `test/azure/stub/az`, its stand-in for the Azure CLI, counts its calls (`azure_renew_token_cli.test`). `make azure-test` runs the script; it needs no Azure |
 | `AZURE_WH_HOST` | Microsoft Fabric warehouse endpoint (`test/sql/fabric/`) |
 | `AZURE_WH_NAME` | Fabric warehouse name |
 | `AZURE_WH_TOKEN` | Bearer token for the Fabric warehouse (`az account get-access-token --resource https://database.windows.net/`) |

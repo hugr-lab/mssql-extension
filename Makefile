@@ -407,6 +407,8 @@ azure-test:
 	grep -q '(4 assertions' /tmp/mssql_azure_app.out || \
 		{ echo "azure-test: azure_identity_hosts_applied.test did not run" >&2; exit 1; }; \
 	env HOME="$(AZURE_TEST_HOME)" LOCAL_EXTENSION_REPO="$(AZURE_EXT_REPO)" \
+		scripts/ci/azure_stub_cli_test.sh build/release/test/unittest --autoloading available --force-reload || exit 1; \
+	env HOME="$(AZURE_TEST_HOME)" LOCAL_EXTENSION_REPO="$(AZURE_EXT_REPO)" \
 		build/release/test/unittest "[azure],[fabric]" --autoloading available --force-reload \
 		2>&1 | tee /tmp/mssql_azure.out
 	@asserts=$$(grep -oE '[0-9]+ assertions?' /tmp/mssql_azure.out | tail -1 | grep -oE '^[0-9]+'); \

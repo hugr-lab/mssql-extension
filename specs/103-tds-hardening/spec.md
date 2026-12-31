@@ -234,7 +234,8 @@ reported, not hidden.
   `%SystemRoot%\System32`, and reads stdout through a pipe.
   - `cmd.exe` still searches the current directory first, but that directory is now one a user cannot write to.
     This is Azure.Identity's `AzureCliCredential` (research R8).
-  - POSIX keeps `popen` with `PATH`, which never searches the working directory.
+  - POSIX keeps `/bin/sh` with `PATH`, which never searches the working directory (`popen` then, `posix_spawn` since
+    spec 096's limit on `az`).
   - It changes the `cli` `TokenSource` that #888 introduced (`src/azure/azure_token_source.cpp`).
 
 ### The answers of simple queries (before 0.4.0, added 2026-12-30)

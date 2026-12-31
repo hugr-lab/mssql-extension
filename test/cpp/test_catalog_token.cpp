@@ -594,6 +594,61 @@ static void test_waiters_of_back_to_back_refills() {
 	std::cout << "  refill: one after another, each waiter gets its own refill's answer" << std::endl;
 }
 
+//! A statement's Ctrl-C ends its own login's acquisition or wait, and no other's (§ D1).
+static void test_interrupts_of_a_login() {
+	// a login that waits: it leaves, the refill goes on
+	World w;
+	auto token = Make(w);
+	{
+		HungRefill hung(w, token);
+		std::atomic<int> asked{0};
+		auto stopped = WithinTwoSeconds([&]() { return token->Get(BUDGET, [&]() { return ++asked > 2; }); });
+		ASSERT_TRUE(!stopped.success);
+		ASSERT_EQ(stopped.error_message, std::string("interrupted"));
+		ASSERT_EQ(w.calls.load(), 1);
+		w.Answer(Jwt(w.In(600), "o1", "t1"));
+		hung.Release();
+		ASSERT_TRUE(hung.result.success);
+	}
+
+	// the login that leads: the one waiting for it asks for itself, and gets its token
+	w.now += seconds(3600);
+	std::atomic<bool> stop{false};
+	std::atomic<bool> leading{false};
+	w.Set(TokenOutcome::Failed("interrupted"));
+	w.on_acquire = [&]() {
+		if (!leading.exchange(true)) {
+			WaitFor([&]() { return stop.load(); });
+		} else {
+			w.Answer(Jwt(w.In(3600), "o1", "t1", 2));
+		}
+	};
+	TokenResult led = TokenResult::Success("", system_clock::time_point());
+	TokenResult waited = TokenResult::Failure("");
+	std::thread leader([&]() { led = token->Get(BUDGET, [&]() { return stop.load(); }); });
+	WaitFor([&]() { return leading.load(); });
+	std::thread waiter([&]() { waited = token->Get(BUDGET); });
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	stop = true;
+	leader.join();
+	waiter.join();
+	ASSERT_TRUE(!led.success);
+	ASSERT_TRUE(waited.success);
+	ASSERT_EQ(waited.access_token, Jwt(w.In(3600), "o1", "t1", 2));
+
+	// beside a working token: no pause and no warning, the next login asks again
+	w.now += seconds(3600 - 200);
+	const int before = w.calls;
+	w.on_acquire = nullptr;
+	w.Set(TokenOutcome::Failed("interrupted"));
+	ASSERT_TRUE(!token->Get(BUDGET, []() { return true; }).success);
+	ASSERT_TRUE(w.warnings.empty());
+	w.Answer(Jwt(w.In(3600), "o1", "t1", 3));
+	ASSERT_EQ(token->Get(BUDGET).access_token, Jwt(w.In(3600), "o1", "t1", 3));
+	ASSERT_EQ(w.calls.load(), before + 2);
+	std::cout << "  an interrupt ends its own login alone" << std::endl;
+}
+
 //! 90 s left when the refill starts, 50 s when it fails: no longer a token to go on with, for a waiter either.
 static void test_failure_judged_when_the_refill_ends() {
 	World w;
@@ -1233,6 +1288,7 @@ int main() {
 	test_waiters_get_a_last_minute_token();
 	test_waiters_of_back_to_back_refills();
 	test_wait_for_hung_refill_is_bounded();
+	test_interrupts_of_a_login();
 	test_late_refill_is_checked_against_the_binding();
 	test_own_acquisition_failure();
 	test_silent_source_is_asked_once();

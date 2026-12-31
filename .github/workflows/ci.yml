@@ -2085,6 +2085,8 @@ jobs:
             --autoloading available --force-reload 2>&1 | tee azure-app-test.out
           grep -q '(4 assertions' azure-app-test.out ||
             { echo "azure-test: azure_identity_hosts_applied.test did not run" >&2; exit 1; }
+          # A renewal through a stand-in for az: no network either.
+          scripts/ci/azure_stub_cli_test.sh ./test/unittest --autoloading available --force-reload
 
           ./test/unittest "[azure],[fabric]" --autoloading available --force-reload 2>&1 | tee azure-tests.out
 
