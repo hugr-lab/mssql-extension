@@ -367,10 +367,14 @@ static void ReadPlatform(PlatformTrust &trust) {
 	const std::pair<const wchar_t *, Reader> stores[] = {
 		{L"Disallowed", ReadDisallowedStore}, {L"ROOT", ReadRootStore}, {L"CA", ReadIntermediateStore}};
 	for (const auto &entry : stores) {
-		HCERTSTORE store = CertOpenSystemStoreW(0, entry.first);
+		// Read-only: CertOpenSystemStoreW asks for write access too, which App Service's sandbox denies.
+		HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+										 CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_READONLY_FLAG, entry.first);
 		if (store) {
 			entry.second(store, trust);
 			CertCloseStore(store, 0);
+		} else if (entry.second == ReadDisallowedStore) {
+			return;	 // what Windows distrusts is not known: no anchors, rather than one of those
 		}
 	}
 }
