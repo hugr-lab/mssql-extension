@@ -8,7 +8,7 @@ Status: **draft, second revision**, 2026-12-29; nothing is built.
 - **The split** (settled on #981, 2026-12-30):
   - VGSML built every PR before 0.4.0, all merged: PR 1 (#984), PR 2 (#989), PR 3 (#988), PR 4 (#993), PR 5 (#992,
     #995), the `Kerberos.md` correction (T003, #991) and the RETURNING fuzzer (T020-T023, #994);
-  - PR 6 and PR 7 come after 0.4.0;
+  - PR 6 went in before 0.4.0 too (#1001, #1005, #1007); PR 7 comes after it;
   - the owner reviews each of them.
 
 ## Problem
@@ -256,7 +256,7 @@ reported, not hidden.
     over rows as `mssql_exec` does: only a trigger returns any. `mssql_exec` and the staged statements wait in slices
     of a second and stop when the query is interrupted. A scan holds at most 64 MiB of messages between two chunks; more are counted, not kept.
 
-### PR 6: the platform's distrust is kept (after 0.4.0)
+### PR 6: the platform's distrust is kept (before 0.4.0)
 
 - **D13.** `LoadPlatformTrustStore` (`tds_tls_impl.cpp:500`) builds the filtered anchor list **once per process** and
   shares it, as the Linux bundle is shared (`BundleCertificates`). Today it is called for every `SSL_CTX`, so for
@@ -306,18 +306,18 @@ reported, not hidden.
 
 ## PRs
 
-| PR | decisions | findings | touches | who | needs |
-|---|---|---|---|---|---|
-| 1 | D1, D2, D3, D9 | F1, F17, F14, F25, F15, F16 | `type_converter`, `mssql_returning_parser`, `mssql_result_stream`, `column_ops`, `row_stager` (wording), `tds_column_metadata`, the integer / float / money / datetime codecs, `mssql_column_info`, `target_resolver` | VGSML | -- |
-| 2 | D4, D5, D6 | F4, F5 | `tds_socket`, `tds_connection`, `mssql_result_stream`, `mssql_functions`, `bcp_writer`, the callers of `ReceiveMessage` | VGSML | #925 (same files) |
-| 3 | D7, D8 | F3 | `utf16`, `mssql_identifier.hpp` | VGSML | -- |
-| 4 | D10, D11 | F2, F8, F23 | `mssql_connection_info`, `auth_strategy_factory`, `tds_connection`, the pool factories | VGSML | the 096 stack |
-| 5 | D12 | F10 | `azure_token_source.cpp` | VGSML | #888 |
-| 6 | D13 | F6, F7 | `tds_tls_impl` | -- | after 0.4.0 |
-| 7 | D14 | F12, F13 | `tds_tls_impl`, `krb5_authenticator`, `winsspi_authenticator`, `Kerberos.md` | -- | after 0.4.0 |
-| docs | -- | F12, F13 (the claim) | `Kerberos.md:826-828` | VGSML | -- |
+| PR | decisions | findings | touches | who | needs | built |
+|---|---|---|---|---|---|---|
+| 1 | D1, D2, D3, D9 | F1, F17, F14, F25, F15, F16 | `type_converter`, `mssql_returning_parser`, `mssql_result_stream`, `column_ops`, `row_stager` (wording), `tds_column_metadata`, the integer / float / money / datetime codecs, `mssql_column_info`, `target_resolver` | VGSML | -- | #984 |
+| 2 | D4, D5, D6 | F4, F5 | `tds_socket`, `tds_connection`, `mssql_result_stream`, `mssql_functions`, `bcp_writer`, the callers of `ReceiveMessage` | VGSML | #925 (same files) | #989 |
+| 3 | D7, D8 | F3 | `utf16`, `mssql_identifier.hpp` | VGSML | -- | #988 |
+| 4 | D10, D11 | F2, F8, F23 | `mssql_connection_info`, `auth_strategy_factory`, `tds_connection`, the pool factories | VGSML | the 096 stack | #993, #999 |
+| 5 | D12 | F10 | `azure_token_source.cpp` | VGSML | #888 | #992, #995 |
+| 6 | D13 | F6, F7 | `tds_tls_impl`, `tls_platform_trust` | VGSML | -- | #1001, #1005, #1007 |
+| 7 | D14 | F12, F13 | `tds_tls_impl`, `krb5_authenticator`, `winsspi_authenticator`, `Kerberos.md` | VGSML | -- (R9 measured, #1012) | not yet |
+| docs | -- | F12, F13 (the claim) | `Kerberos.md:826-828` | VGSML | -- | #991 |
 
-F9 and F11 close with #890, which removes the `TokenCache`.
+F9 and F11 close with #890, which removes the `TokenCache`. D15, beyond the scan's findings, is #1000 and #1003.
 
 ## Tests
 
@@ -362,8 +362,8 @@ repository's standalone programs (`STANDALONE_TEST_SOURCES`, run by `make test-c
 - **PR 4**
   - (C++, with DuckDB) `ResolveNamedInstance` with a Browser reply naming another host dials the named host at the
     reply's port. It needs a `ClientContext`, so it is not in the DuckDB-free `test-instance-resolver`.
-  - (C++) `ResolveHostForSpn` with a stub resolver: an unconfirmed PTR gives the IP SPN and a WARNING; two catalogs
-    share no cache entry; a routed IP target under krb5 with no SPN is refused.
+  - (C++) `ResolveHostForSpn` with a stub resolver: an unconfirmed PTR name, and a failed lookup, refuse the login
+    (no refusal held, D11); two catalogs share no cache entry; a routed IP target under krb5 with no SPN is refused.
 - **PR 5:** (Windows CI) with an `az.cmd` that writes a marker file in the working directory, the `cli` source runs and
   the marker is never written.
 - **PR 6:** (`test_tls_platform_trust`) a server under a test CA in `Disallowed`, one with a restricting property (Windows,
