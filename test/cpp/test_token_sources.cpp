@@ -109,10 +109,12 @@ struct StubRun {
 	std::string output;
 	int exit_code = 0;
 	int calls = 0;
+	bool interruptible = false;
 };
 
 static CommandRunner StubRunner(const std::shared_ptr<StubRun> &stub) {
-	return [stub](const std::string &, std::string &output, int &exit_code) {
+	return [stub](const std::string &, const std::function<bool()> &interrupted, std::string &output, int &exit_code) {
+		stub->interruptible = static_cast<bool>(interrupted);
 		stub->calls++;
 		output = stub->output;
 		exit_code = stub->exit_code;
@@ -454,6 +456,21 @@ static void test_cli() {
 	run = RunOne(secret, MapEnvironment({}), runner);
 	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
 	ASSERT_EQ(run.outcome.reason, std::string("Azure CLI error: ERROR: The resource is not found"));
+
+	// az stopped at the runner's limit, or by the caller: what it printed is neither used nor shown (§ D1)
+	stub->output = MakeJwt(exp);
+	stub->exit_code = EXIT_CODE_TIMED_OUT;
+	run = RunOne(secret, MapEnvironment({}), runner);
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
+	ASSERT_TRUE(Contains(run.outcome.reason, "Azure CLI did not finish within 60 s and was stopped"));
+	ASSERT_TRUE(!Contains(run.outcome.reason, "eyJ"));
+	ASSERT_TRUE(!stub->interruptible);
+	stub->exit_code = EXIT_CODE_INTERRUPTED;
+	run = RunTokenSources(MakeTokenSources(secret, SourceMode::Choosing, MapEnvironment({}), runner),
+						  Request(true, std::chrono::seconds(30), []() { return false; }));
+	ASSERT_TRUE(run.outcome.kind == TokenOutcomeKind::Failed);
+	ASSERT_EQ(run.outcome.reason, std::string("interrupted"));
+	ASSERT_TRUE(stub->interruptible);
 
 	stub->started = false;
 	run = RunOne(secret, MapEnvironment({}), runner);

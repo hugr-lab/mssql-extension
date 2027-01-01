@@ -231,8 +231,17 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 			// and floored at 10 s. The dial and the login after it keep their
 			// whole timeout; only the time in which a refused login is tried
 			// again (RetryTransientLogin, around this factory) counts the token's.
-			auto token_result = catalog_token->Get(mssql::azure::TokenBudget(connect_timeout->load()));
+			// The statement's Ctrl-C ends it, where the login has a statement (issue #481's scope).
+			auto context = mssql::LoginContextScope::Current();
+			std::function<bool()> interrupted;
+			if (context) {
+				interrupted = [context]() { return context->IsInterrupted(); };
+			}
+			auto token_result = catalog_token->Get(mssql::azure::TokenBudget(connect_timeout->load()), interrupted);
 			if (!token_result.success) {
+				if (interrupted && interrupted()) {
+					throw InterruptException();
+				}
 				throw ConnectionException("Azure AD token for secret '%s': %s", secret_name,
 										  token_result.error_message);
 			}

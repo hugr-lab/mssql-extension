@@ -39,6 +39,12 @@ void ReadDisallowedStore(HCERTSTORE store, PlatformTrust &trust);
 //! The certificates of Windows' ROOT or CA store, with what their properties say against them.
 void ReadRootStore(HCERTSTORE store, PlatformTrust &trust);
 void ReadIntermediateStore(HCERTSTORE store, PlatformTrust &trust);
+
+//! Opens a store by its name, null when it cannot be opened. The caller closes it.
+using StoreOpener = HCERTSTORE (*)(const wchar_t *name);
+
+//! Disallowed, ROOT and CA. Without Disallowed nothing is read; ROOT or CA that does not open counts as empty.
+void ReadStores(StoreOpener open, PlatformTrust &trust);
 #endif
 
 #ifdef __APPLE__

@@ -1,0 +1,57 @@
+# name: test/sql/azure/azure_renew_token_cli.test
+# description: Spec 096 § D0c -- mssql_azure_renew_token gets a new token, `az` being test/azure/stub/az
+# group: [azure]
+#
+# No server and no Azure. The catalog's first login takes a token from the stub and is then refused by a port nobody
+# listens on, which leaves the catalog holding the token; the renewal replaces it.
+# scripts/ci/azure_stub_cli_test.sh runs it: the stub must be the `az` in PATH, and MSSQL_TEST_STUB_AZ an empty file.
+
+require mssql
+
+require azure
+
+require-env MSSQL_TEST_STUB_AZ
+
+statement ok
+LOAD azure;
+
+statement ok
+CREATE SECRET stub_cli (TYPE azure, PROVIDER credential_chain, CHAIN 'cli');
+
+statement ok
+ATTACH 'Server=127.0.0.1,1;Database=x' AS renew_cli (TYPE mssql, AZURE_SECRET 'stub_cli', lazy_validation true, catalog false);
+
+# Nothing to renew before the first login
+statement error
+SELECT mssql_azure_renew_token('renew_cli');
+----
+the catalog has not logged in yet
+
+statement error
+FROM mssql_scan('renew_cli', 'SELECT 1');
+----
+127.0.0.1
+
+# The second token of the stub, by its expiry (4102444800 is 2100-01-01): not the one the login took
+query IIII
+SELECT r.step, r.oid, r.tenant, epoch(r.expires_at)::BIGINT
+FROM (SELECT mssql_azure_renew_token('renew_cli') AS r);
+----
+cli	stub-oid	stub-tenant	4102444802
+
+# A renewal asks again though the held token is good for decades
+query I
+SELECT epoch((mssql_azure_renew_token('renew_cli')).expires_at)::BIGINT;
+----
+4102444803
+
+# A login does not: it takes the held one
+statement error
+FROM mssql_scan('renew_cli', 'SELECT 1');
+----
+127.0.0.1
+
+query I
+SELECT count(*) FROM read_csv('{MSSQL_TEST_STUB_AZ}', header = false, columns = {'line': 'VARCHAR'});
+----
+3

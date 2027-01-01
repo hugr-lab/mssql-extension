@@ -9,7 +9,8 @@
 Close the scan's 16 findings without slowing the scan path. A value the server sends is checked where its shape is
 decided: the COLMETADATA parse, the binding of a result set to its target vectors, the packet header. It is not
 checked per row. Seven independent PRs. PR 1 to PR 3 (memory safety, process abort, SQL injection) depend on no
-owner question and go first. DQ-1 to DQ-5 are answered (2026-12-30); PR 7 still waits on one measurement (research R9).
+owner question and go first. DQ-1 to DQ-5 are answered (2026-12-30); PR 7's
+measurement (research R9) is done (2026-12-31).
 
 ## Technical Context
 
@@ -40,8 +41,8 @@ value on the per-value path only, measured. `mssql_identifier.hpp` stays header-
 **Scale/Scope**: about 25 source files across `src/tds`, `src/codec`, `src/query`, `src/dml`, `src/catalog`,
 `src/copy`, `src/azure`, `src/connection`; one new fuzz harness (`fuzz_returning_parser`); about 20 new test cases.
 
-No NEEDS CLARIFICATION remains for PR 1 to PR 3. Research R9 (which channel binding SQL Server checks) is open on
-purpose: it is a measurement that PR 7 starts with, and it blocks only PR 7.
+No NEEDS CLARIFICATION remains for PR 1 to PR 3. Research R9 (which channel binding SQL Server checks), left
+open for a measurement, is answered: `tls-unique` (2026-12-31).
 
 ## Constitution Check
 
@@ -88,7 +89,7 @@ src/
 │   ├── encoding/
 │   │   ├── type_converter.cpp      # PR 1: D_ASSERT beside the dispatch (D1)
 │   │   └── utf16.cpp               # PR 3: NextScalar, the three legacy functions (D7)
-│   ├── tls/tds_tls_impl.cpp        # PR 6: trust import filters (D13); PR 7: peer cert hash (D14)
+│   ├── tls/tds_tls_impl.cpp        # PR 6: trust import filters (D13); PR 7: first Finished message (D14)
 │   └── auth/
 │       ├── auth_strategy_factory.cpp   # PR 4: forward-confirmed PTR, per-catalog cache (D11)
 │       ├── krb5_authenticator.cpp      # PR 7
@@ -125,7 +126,7 @@ PR 3 (D7 D8)        ─┘
 PR 4 (D10 D11)      ── after the 096 stack; D10 release-blocking
 PR 5 (D12)          ── after #888 merges
 PR 6 (D13)          ── after 0.4.0
-PR 7 (D14)          ── after 0.4.0, starts with R9's measurement
+PR 7 (D14)          ── after 0.4.0; R9 is measured
 ```
 
 Each PR updates `DATAMODEL.md` where it changes an invariant: PR 2 (the connection's bounded reads), PR 1 (the

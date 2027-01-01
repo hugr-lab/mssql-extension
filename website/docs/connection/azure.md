@@ -566,8 +566,9 @@ extension handles both (issue #302):
 How long a token request may take is `mssql_connection_timeout` (at ATTACH
 `mssql_attach_validation_timeout`, when set), and at least 10 seconds, so a
 timeout lowered for SQL Server does not starve Azure AD. Two are not bounded by
-it: `cli`, which waits for `az`, and `interactive`, which waits for the person
-signing in (Ctrl-C ends that wait at its next check, within seconds as a rule).
+it: `cli`, which waits for `az` for up to 60 seconds and then stops it, and
+`interactive`, which waits for the person signing in. Ctrl-C ends either
+wait: `az` at once, a sign-in at its next check, within seconds as a rule.
 A new connection that finds no usable token and another request for one already
 running waits for it for about that long, then makes a request of its own.
 

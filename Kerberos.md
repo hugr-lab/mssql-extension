@@ -861,6 +861,8 @@ Names verbatim from `microsoft/go-mssqldb`'s `integratedauth/` package.
   the server, pass your login on, and use the session it opens. Use a
   certificate this machine trusts, name the server's own with
   `ServerCertificate`, or connect with `Encrypt=Strict`, which always checks it.
+  A server whose Extended Protection is set to Required refuses the login
+  over TLS (error 18452), whatever the certificate: it asks for a binding.
   How to [name the server's certificate](https://hugr-lab.com/docs/mssql-extension/next/connection/#pinning-the-servers-certificate).
 
 #### Operational security checklist

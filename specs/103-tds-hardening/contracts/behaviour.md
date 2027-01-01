@@ -23,7 +23,7 @@ function, option or setting. It changes some outcomes, listed here so that a rev
 | Windows, `az.cmd` in the working directory | it ran | `cmd.exe` runs from System32; the one on `PATH` runs | 5 |
 | a CA the platform distrusts for TLS | accepted as an anchor | not an anchor; the handshake fails with OpenSSL's reason | 6 |
 | Kerberos / SSPI against Extended Protection `Required` | refused by the server | accepted | 7 |
-| Kerberos / SSPI behind a TLS-terminating proxy | logs in | may be refused (the binding names the proxy's certificate); CHANGELOG and `Kerberos.md` | 7 |
+| Kerberos / SSPI behind a TLS-terminating proxy | logs in | refused where the server's Extended Protection is on, `Allowed` included (the binding is of the TLS session with the proxy); at `Off`, the default, as before; CHANGELOG and `Kerberos.md` | 7 |
 
 Each PR fixes the exact wording and pins it with its test. The shapes above are what review holds it to.
 

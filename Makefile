@@ -407,6 +407,8 @@ azure-test:
 	grep -q '(4 assertions' /tmp/mssql_azure_app.out || \
 		{ echo "azure-test: azure_identity_hosts_applied.test did not run" >&2; exit 1; }; \
 	env HOME="$(AZURE_TEST_HOME)" LOCAL_EXTENSION_REPO="$(AZURE_EXT_REPO)" \
+		scripts/ci/azure_stub_cli_test.sh build/release/test/unittest --autoloading available --force-reload || exit 1; \
+	env HOME="$(AZURE_TEST_HOME)" LOCAL_EXTENSION_REPO="$(AZURE_EXT_REPO)" \
 		build/release/test/unittest "[azure],[fabric]" --autoloading available --force-reload \
 		2>&1 | tee /tmp/mssql_azure.out
 	@asserts=$$(grep -oE '[0-9]+ assertions?' /tmp/mssql_azure.out | tail -1 | grep -oE '^[0-9]+'); \
@@ -1098,15 +1100,18 @@ BENCH_BACKUP_DIR ?= $(HOME)/.cache/mssql-backup-speed
 BENCH_DUCKDB ?= build/release/duckdb
 BENCH_DELAYS ?= 20
 BENCH_ARGS ?=
-# --suite scale reads backups of its own (15.5 GB), made when it is first asked for.
-BENCH_SET = $(if $(findstring --suite scale,$(subst =, ,$(BENCH_ARGS))),scale,full)
+# --suite scale reads backups of its own (15.5 GB), made when it is first asked for; --suite encrypted those and 31 GB more.
+BENCH_SUITE = $(subst =, ,$(BENCH_ARGS))
+BENCH_SETS = $(if $(findstring --suite encrypted,$(BENCH_SUITE)),scale encrypted,$(if $(findstring --suite scale,$(BENCH_SUITE)),scale,full))
+BENCH_MAKE_SETS = for s in $(BENCH_SETS); do [ -e "$(BENCH_BACKUP_DIR)/$$s" ] || \
+	    test/backup/bench/speed.sh "$(BENCH_BACKUP_DIR)" $$([ $$s = full ] || echo $$s) || exit 1; done
 bench-backup:
-	@[ -e "$(BENCH_BACKUP_DIR)/$(BENCH_SET)" ] || test/backup/bench/speed.sh "$(BENCH_BACKUP_DIR)" $(filter scale,$(BENCH_SET))
+	@$(BENCH_MAKE_SETS)
 	python3 -I test/backup/bench/speed_bench.py --root "$(BENCH_BACKUP_DIR)" $(BENCH_ARGS) --duckdb "$(BENCH_DUCKDB)" \
 	    --out "$(BENCH_BACKUP_DIR)/local_$$(date +%Y%m%d_%H%M%S).json"
 
 bench-backup-remote:
-	@[ -e "$(BENCH_BACKUP_DIR)/$(BENCH_SET)" ] || test/backup/bench/speed.sh "$(BENCH_BACKUP_DIR)" $(filter scale,$(BENCH_SET))
+	@$(BENCH_MAKE_SETS)
 	DUCKDB="$(BENCH_DUCKDB)" DELAYS="$(BENCH_DELAYS)" test/backup/bench/speed_remote.sh "$(BENCH_BACKUP_DIR)" $(BENCH_ARGS)
 
 # Spec 085 PR 2e: the MS_XPRESS decoder over every compressed block of the given containers --

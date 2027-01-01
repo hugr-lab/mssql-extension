@@ -29,7 +29,7 @@ SELECT * FROM mssql_backup_scan('/backups/sales_full.bak', 'dbo', 'orders');
 ```
 
 - **Checked when it is created**: the certificate and the key are read (through DuckDB's file system:
-  `s3://` too; or given as base64 with `certificate_data` / `private_key_data`), the key opened with the
+  `s3://` and `az://` too; or given as base64 with `certificate_data` / `private_key_data`), the key opened with the
   password and matched to the certificate. A wrong password or another certificate's key fails at
   `CREATE SECRET`, before any backup is touched. A PFX carries its certificate, so `certificate` may be
   left out.

@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <cwchar>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -478,7 +479,7 @@ static void TestJudging() {
 		CertCloseStore(disallowed, 0);
 	}
 
-	// In Disallowed and still in CA, read in ReadPlatform's order; the server sends the renewed one.
+	// In Disallowed and still in CA, read in ReadStores' order; the server sends the renewed one.
 	{
 		Identity renewed("an intermediate", true, &ca, &middle);
 		Identity server(HOST, false, &renewed);
@@ -509,6 +510,53 @@ static void TestJudging() {
 	CheckVerdict("a root in the CA store alone", Verify(trust, {leaf, {}, {}}), "unable to get issuer certificate");
 	CheckVerdict("the same, the setting off", Verify(trust, {leaf, {}, {}}, false), "ok");
 	CheckVerdict("an intermediate the server leaves out", Verify(trust, {leaf, {}, {&ca}}), "ok");
+	CertCloseStore(intermediates, 0);
+}
+
+//! Stores that do not open. ROOT holds a root, CA the intermediate it issued, Disallowed nothing.
+static void TestStoresThatDoNotOpen() {
+	static HCERTSTORE disallowed, root, intermediates;
+	disallowed = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
+	root = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
+	intermediates = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
+	Identity ca("a test CA", true);
+	Identity middle("an intermediate", true, &ca);
+	Identity by_ca(HOST, false, &ca);
+	Identity by_middle(HOST, false, &middle);
+	CertFreeCertificateContext(AddTo(root, ca));
+	CertFreeCertificateContext(AddTo(intermediates, middle));
+
+	static const wchar_t *closed;
+	const StoreOpener open = [](const wchar_t *name) -> HCERTSTORE {
+		if (closed && std::wcscmp(name, closed) == 0) {
+			return nullptr;
+		}
+		// Another handle of the store, for the reader to close.
+		return CertDuplicateStore(std::wcscmp(name, L"Disallowed") == 0 ? disallowed
+								  : std::wcscmp(name, L"ROOT") == 0		? root
+																		: intermediates);
+	};
+	const struct {
+		const wchar_t *closed;
+		const char *what;
+		size_t anchors;
+		const char *directly;
+		const char *through_middle;
+	} cases[] = {{nullptr, "every store opens", 2, "ok", "ok"},
+				 {L"Disallowed", "Disallowed does not open", 0, NOT_AN_ANCHOR, NOT_AN_ANCHOR},
+				 {L"ROOT", "ROOT does not open", 1, NOT_AN_ANCHOR, "unable to get issuer certificate"},
+				 {L"CA", "CA does not open", 1, "ok", NOT_AN_ANCHOR}};
+	for (const auto &c : cases) {
+		closed = c.closed;
+		PlatformTrust trust;
+		ReadStores(open, trust);
+		Check(trust.anchors.size() == c.anchors, std::string(c.what) + ": " + std::to_string(trust.anchors.size()));
+		CheckVerdict(c.what, Verify(trust, {by_ca, {}, {}}), c.directly);
+		CheckVerdict(std::string(c.what) + ", an intermediate left out", Verify(trust, {by_middle, {}, {}}),
+					 c.through_middle);
+	}
+	CertCloseStore(disallowed, 0);
+	CertCloseStore(root, 0);
 	CertCloseStore(intermediates, 0);
 }
 
@@ -728,6 +776,9 @@ int main() {
 	TestRealStores();
 	TestRules();
 	TestJudging();
+#ifdef _WIN32
+	TestStoresThatDoNotOpen();
+#endif
 	TestOneListPerProcess();
 	std::cout << (g_failures ? "FAILED" : "All tests passed") << std::endl;
 	return g_failures ? 1 : 0;

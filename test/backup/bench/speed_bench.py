@@ -19,7 +19,10 @@ log tail's, does not run there: what it fetches too much shows in the times alon
 
 --suite scale (not in `all`) reads 7 GB of tables, `speed.sh OUT scale`'s, and says GB/s: the bytes a table has on its
 pages in SQL Server, by --sizes (default ROOT/scale/sizes.csv), over the cold time. Small tables' times are mostly the
-open; these say what a large one takes.
+open; these say what a large one takes. --suite encrypted (not in `all` either) reads the same
+tables from the plain backups, from encrypted ones of the same database, and from its backups under TDE (`speed.sh OUT
+encrypted`'s); an answer that is not the plain backup's fails the run (in both suites a table's
+answer is compared with that of the first backup measured: with --only, maybe not the plain one).
 
 --against FILE compares with an earlier --out: a case that reads 5% (and 1 MB) more, or takes 1.3 times (and 30 ms) longer
 is marked. Exit code 1 for a statement that failed, a timeout or a different answer; a slower case is not an error.
@@ -38,7 +41,7 @@ import sys
 parser = argparse.ArgumentParser()
 parser.add_argument("--duckdb", action="append", required=True, help="a DuckDB CLI; twice: the first against the second")
 parser.add_argument("--root", required=True)
-parser.add_argument("--suite", choices=("all", "tables", "chain", "depth", "scale"), default="all")
+parser.add_argument("--suite", choices=("all", "tables", "chain", "depth", "scale", "encrypted"), default="all")
 parser.add_argument("--sizes", help="scale: a table's name, rows and bytes a line (speed.sh's sizes.csv)")
 parser.add_argument("--only", default="", help="a regular expression: the cases whose name it finds")
 parser.add_argument("--repeats", type=int, default=3)
@@ -67,6 +70,14 @@ if root.startswith("s3://"):
                  f"CREATE SECRET lab (TYPE s3, KEY_ID {q(env['KEY_ID'])}, SECRET {q(env['SECRET'])}, "
                  f"ENDPOINT {q('localhost:' + os.environ['LAB_PORT'])}, USE_SSL true, REGION 'us-east-1', "
                  f"URL_STYLE 'path');\n")
+
+
+if args.suite == "encrypted":  # the committed test-only certificates, their password public
+    keys = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../data/backup/encryption")
+    password = open(os.path.join(keys, "pvk_password")).read().strip()
+    for c in ("sample_enc_cert", "sample_tde_cert"):
+        preamble += (f"CREATE SECRET {c} (TYPE mssql_backup_key, CERTIFICATE {q(f'{keys}/{c}.cer')}, "
+                     f"PRIVATE_KEY {q(f'{keys}/{c}.pvk')}, PASSWORD {q(password)});\n")
 
 
 def full(name):
@@ -154,19 +165,26 @@ for directory, last in (("logs01", 2), ("logs04", 5), ("logs16", 17), ("logs64",
 
 # (name of a case: its rows, its bytes on SQL Server's pages)
 sizes = {}
-if args.suite == "scale":
+same = {}  # a case: what its answer is compared with, the same for every form of the backup
+if args.suite in ("scale", "encrypted"):
     lines = [line.strip().split(",") for line in open(args.sizes or f"{root}/scale/sizes.csv") if line.strip()]
     tables = {name: (int(rows), int(size)) for name, rows, size in lines}
-    for form in ("xpress", "zstd", "none"):
-        path = q(f"{root}/scale/{form}.bak")
-        case("scale", f"attach, {form}", f"ATTACH {path} AS bk (TYPE mssql_backup)")
+    forms = [("scale", form) for form in ("xpress", "zstd", "none")]
+    if args.suite == "encrypted":
+        forms = [(d, p + form) for form in ("none", "xpress", "zstd")
+                 for d, p in (("scale", ""), ("encrypted", "enc_"), ("encrypted", "tde_"))]
+    for directory, form in forms:
+        path = q(f"{root}/{directory}/{form}.bak")
+        case(args.suite, f"attach, {form}", f"ATTACH {path} AS bk (TYPE mssql_backup)")
         for table in tables:
-            case("scale", f"{table}, {form}", every_column(scan(path, table)))
+            case(args.suite, f"{table}, {form}", every_column(scan(path, table)))
+            same[f"{table}, {form}"] = table
             sizes[f"{table}, {form}"] = tables[table]
-        case("scale", f"every table, {form}", ";\n".join(every_column(scan(path, t)) for t in tables))
+        same[f"every table, {form}"] = "every table"
+        case(args.suite, f"every table, {form}", ";\n".join(every_column(scan(path, t)) for t in tables))
         sizes[f"every table, {form}"] = tuple(sum(t[i] for t in tables.values()) for i in (0, 1))
 
-cases = [c for c in cases if args.suite == c[0] or (args.suite == "all" and c[0] != "scale")]
+cases = [c for c in cases if args.suite == c[0] or (args.suite == "all" and c[0] not in ("scale", "encrypted"))]
 cases = [c for c in cases if re.search(args.only, c[1])]
 if not cases:
     sys.exit("no such case")
@@ -239,6 +257,7 @@ if args.against:
             sys.exit(f"--against: {k} was {earlier.get(k)}, and is {results[k]} here")
     before = earlier["cases"]
 failed = 0
+given = {}  # same's key: the first form's answer
 
 
 def cell(x, form="{:.3f}"):
@@ -270,6 +289,8 @@ for number, (suite, name, setup, statement, once) in enumerate(cases):
     answers = {a for build in runs for r in build if not r[3] for a in r[2]}
     if len(answers) > 1:
         notes.append("the answers differ")
+    if name in same and answers and given.setdefault(same[name], answers) != answers:
+        notes.append("the answer is not the other backups'")
     entry = []
     for i, b in enumerate(builds):
         cold, warm = ([r[k] for r in runs[i] if r[k] is not None and not r[3]] for k in (0, 1))

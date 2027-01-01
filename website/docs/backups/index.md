@@ -8,8 +8,9 @@ sidebar_position: 1
 
 The extension reads SQL Server backup files itself, with no SQL Server instance: no `RESTORE`, no
 server to connect to. The file is read only through DuckDB's file system, so with the httpfs
-extension (and its secrets) an `s3://` or `https://` path is read the way a local one is. A glob
-needs a file system that can list files: a local path or `s3://`, not `https://`.
+extension (and its secrets) an `s3://` or `https://` path is read the way a local one is, and with the
+azure extension an `az://` path in [Azure Blob Storage](continuous-access.md#azure-blob-storage). A glob
+needs a file system that can list files: a local path, `s3://` or `az://`, not `https://`.
 
 `mssql_backup_info` describes a backup: what `RESTORE HEADERONLY`, `RESTORE LABELONLY` and
 `RESTORE FILELISTONLY` report. `mssql_backup_tables` and `mssql_backup_views` list what a full
