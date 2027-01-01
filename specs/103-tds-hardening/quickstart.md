@@ -72,7 +72,6 @@ factor of main.
 - **PR 5:** the Windows CI job, with an `az.cmd` marker in the working directory. The marker is never written.
 - **PR 6:** the platform CI jobs' trust-store tests.
 - **PR 7:** `cd test/kerberos && docker compose up -d --build && docker compose exec test-client /run-tests.sh` still
-  passes. The Extended Protection tests need a SQL Server on Windows.
-  First comes the rest of R9's measurement: which binding a SQL Server on Windows checks (Linux has no Extended
-  Protection to turn on: `measured/channel_binding.md`).
-  Then a login under it, and a relay through a TLS-terminating proxy, which must be refused.
+  passes. The Extended Protection tests need a SQL Server on Windows
+  (Linux has none to turn on: `measured/channel_binding.md`), with Force Encryption: a login at `Allowed` and
+  `Required`, over TLS 1.2 and strict, and a relay through a TLS-terminating proxy, which must be refused.

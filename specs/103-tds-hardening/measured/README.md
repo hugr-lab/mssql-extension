@@ -10,7 +10,7 @@ branched from, which is the "main" column of its file.
 - [PR 2](pr2.md): the bounded token walk
 - [PR 3](pr3.md): the UTF-16 encoder, valid and ill-formed text
 - [The fuzzer's follow-up](fuzz.md): the per-value reader after `fuzz_returning_parser`
-- [T061](channel_binding.md): channel bindings and Extended Protection on SQL Server on Linux
+- [T061, T062](channel_binding.md): which channel binding SQL Server checks, on Windows; Extended Protection on Linux
 
 ## After PR 1 to PR 5 (T068, 2026-12-30, main 2beefcaa)
 

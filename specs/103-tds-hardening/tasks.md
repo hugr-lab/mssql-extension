@@ -20,7 +20,7 @@ except where a task says the case already holds on main.
 | US4 | PR 4 | D10, D11 | F2, F8, F23 | VGSML | before 0.4.0 (D10 release-blocking), after the 096 stack |
 | US5 | PR 5 | D12 | F10 | VGSML | after #888; before 0.4.0 if it fits |
 | US6 | PR 6 | D13 | F6, F7 | VGSML (session 089) | after 0.4.0 |
-| US7 | PR 7 | D14 | F12, F13 | VGSML (session 097) | after 0.4.0, after R9 |
+| US7 | PR 7 | D14 | F12, F13 | VGSML (session 097) | after 0.4.0 |
 | docs | -- | D14's note | the `Kerberos.md` claim | VGSML | now |
 
 ## Conventions for every task
@@ -255,7 +255,7 @@ D13. The user's real Windows stores are used by the hand-started MSVC build alon
 
 ---
 
-## Phase 10: User Story 7, channel bindings (P3, after 0.4.0 and R9)
+## Phase 10: User Story 7, channel bindings (P3, after 0.4.0)
 
 **Goal**: an integrated login is bound to its TLS channel, so it cannot be relayed (spec D14).
 
@@ -264,12 +264,12 @@ D13. The user's real Windows stores are used by the hand-started MSVC build alon
 - [x] T061 [US7] Measure research R9 on `test/kerberos/` and record it in `specs/103-tds-hardening/measured/channel_binding.md`. If the Linux server has no EPA, move PR 7's server test to a Windows SQL Server; amend spec D14 if the binding is not `tls-server-end-point`:
   - does SQL Server on Linux support Extended Protection `Required`?
   - if so, which binding does it check?
-- [ ] T062 [US7] Measure on a SQL Server on Windows which binding it checks (T061), and amend D14 and T063 if it is not `tls-server-end-point`. Add there a login under Extended Protection `Required` and a TLS-terminating relay proxy. The login must succeed and the relayed one be refused; on main the first fails
-- [ ] T063 [US7] In `src/tds/tls/tds_tls_impl.cpp`, expose the peer certificate's binding hash after the handshake (`SSL_get0_peer_certificate`, `X509_get_signature_info`; SHA-256 for MD5 / SHA-1)
+- [x] T062 [US7] Measure on a SQL Server on Windows which binding it checks (T061): `tls-unique`, in TLS 1.3 over the server's Finished; D14 and T063 amended
+- [ ] T063 [US7] In `src/tds/tls/tds_tls_impl.cpp`, expose the handshake's first Finished message, whole (`SSL_get_finished` under TLS 1.2, `SSL_get_peer_finished` under TLS 1.3), with a unit test for each version
 - [ ] T064 [US7] In `src/include/tds/auth/iauthenticator.hpp`, give `ChannelBindings` its data, and in `src/tds/tds_connection.cpp` call `SetChannelBinding` on every hop, after TLS and before `InitialBytes`
 - [ ] T065 [P] [US7] In `src/tds/auth/krb5_authenticator.cpp` (~534), pass a `gss_channel_bindings_struct` through the `gssapi_runtime` shim instead of `GSS_C_NO_CHANNEL_BINDINGS`
 - [ ] T066 [P] [US7] In `src/tds/auth/winsspi_authenticator.cpp` (~221), pass a `SEC_CHANNEL_BINDINGS` in a `SECBUFFER_CHANNEL_BINDINGS` buffer on every `InitializeSecurityContextW` call, the first included
-- [ ] T067 [US7] Run T062 on the Windows server and the SSPI case on Windows CI. In `Kerberos.md` and `CHANGELOG.md`, record that EPA is supported and that a login behind a TLS-terminating proxy may now be refused
+- [ ] T067 [US7] On a SQL Server on Windows with Extended Protection `Allowed` and `Required` (Force Encryption on), over TLS 1.2 and strict: a Kerberos and an SSPI login succeed, and one through a TLS-terminating relay proxy is refused; on main the first fails at `Required`. In `Kerberos.md` and `CHANGELOG.md`, record that EPA is supported and that a login behind a TLS-terminating proxy may now be refused where Extended Protection is on
 
 ---
 
@@ -288,7 +288,7 @@ D13. The user's real Windows stores are used by the hand-started MSVC build alon
 - **Docs:** T003 is independent; do it now.
 - **US1 and US3:** independent, now (VGSML).
 - **US2:** after #925. **US4:** after the spec 096 stack. **US5:** after #888.
-- **US6 and US7:** after 0.4.0; in US7, T061 comes before T062 to T067.
+- **US6 and US7:** after 0.4.0; in US7, T061 and T062 are done.
 - **Within a story:** tests, then implementation, then integration and numbers, then docs. In US1, T012 comes before
   T013 and T014. In US3, T040 is one commit.
 
