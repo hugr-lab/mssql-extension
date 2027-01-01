@@ -1,0 +1,44 @@
+# name: test/ephyra/repro/distinct_window_order_by.test
+# description: SELECT DISTINCT of a window function with ORDER BY on it fails with SQL Server error 145 when pushed whole (found with ephyra, property qdiff)
+# group: [catalog]
+
+# Expected: 1, 2 -- what DuckDB answers over the same rows, and what the query answers with
+# remote_pushdown false.
+# Actual (aac76d55, default settings): "SQL Server error [145, severity 15]: ORDER BY items must
+# appear in the select list if SELECT DISTINCT is specified." The pushed statement repeats the
+# window function in its ORDER BY,
+#   SELECT DISTINCT DENSE_RANK() OVER (ORDER BY CASE WHEN [v] IS NULL THEN 1 ELSE 0 END, [v] ASC) AS [c0]
+#   FROM [dbo].[eph_dw] ORDER BY DENSE_RANK() OVER (ORDER BY CASE WHEN [v] IS NULL …, [v] ASC) ASC
+# which the server does not take for the select-list item. The same query without ORDER BY, or
+# without DISTINCT, works.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS ephdw (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('ephdw', 'DROP TABLE IF EXISTS dbo.eph_dw');
+
+statement ok
+SELECT mssql_exec('ephdw', 'CREATE TABLE dbo.eph_dw (k int NOT NULL PRIMARY KEY, v int)');
+
+statement ok
+SELECT mssql_exec('ephdw', 'INSERT INTO dbo.eph_dw VALUES (1, 10), (2, 10), (3, 20)');
+
+query I
+SELECT DISTINCT dense_rank() OVER (ORDER BY v) AS c0 FROM ephdw.dbo.eph_dw ORDER BY 1;
+----
+1
+2
+
+query I
+SELECT DISTINCT row_number() OVER (PARTITION BY v ORDER BY k) AS c0 FROM ephdw.dbo.eph_dw ORDER BY c0 DESC;
+----
+2
+1
+
+statement ok
+SELECT mssql_exec('ephdw', 'DROP TABLE IF EXISTS dbo.eph_dw');
