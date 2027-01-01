@@ -232,7 +232,7 @@ test-login-routing-hops` pass; `test/named-instance/` still connects by `host\in
 
 ---
 
-## Phase 9: User Story 6, the platform's distrust is kept (P3, after 0.4.0)
+## Phase 9: User Story 6, the platform's distrust is kept (P3, before 0.4.0)
 
 **Goal**: a certificate that Windows or macOS distrusts for TLS is refused, and the platform's trust is read once per
 process (spec D13).
@@ -288,7 +288,7 @@ D13. The user's real Windows stores are used by the hand-started MSVC build alon
 - **Docs:** T003 is independent; do it now.
 - **US1 and US3:** independent, now (VGSML).
 - **US2:** after #925. **US4:** after the spec 096 stack. **US5:** after #888.
-- **US6 and US7:** after 0.4.0; in US7, T061 comes before T062 to T067.
+- **US6:** before 0.4.0 (#1001). **US7:** after 0.4.0; in US7, T061 comes before T062 to T067.
 - **Within a story:** tests, then implementation, then integration and numbers, then docs. In US1, T012 comes before
   T013 and T014. In US3, T040 is one commit.
 
@@ -307,4 +307,4 @@ Across stories:       US1 to US5 (VGSML), each on its own branch from main
 
 1. **MVP = US1:** the heap overflow and its relatives, with numbers showing that the staged path did not move.
 2. **US2, US3 and D10 of US4:** the rest of the release-blocking set for 0.4.0.
-3. **US5** if it fits before 0.4.0; **US6 and US7** after it.
+3. **US5** and **US6** before 0.4.0; **US7** after it.

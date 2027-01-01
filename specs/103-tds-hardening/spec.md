@@ -8,7 +8,7 @@ Status: **draft, second revision**, 2026-12-29; nothing is built.
 - **The split** (settled on #981, 2026-12-30):
   - VGSML built every PR before 0.4.0, all merged: PR 1 (#984), PR 2 (#989), PR 3 (#988), PR 4 (#993), PR 5 (#992,
     #995), the `Kerberos.md` correction (T003, #991) and the RETURNING fuzzer (T020-T023, #994);
-  - PR 6 and PR 7 come after 0.4.0;
+  - PR 6 went in before 0.4.0 too (#1001, #1005, #1007); PR 7 comes after it;
   - the owner reviews each of them.
 
 ## Problem
@@ -255,7 +255,7 @@ reported, not hidden.
     over rows as `mssql_exec` does: only a trigger returns any. `mssql_exec` and the staged statements wait in slices
     of a second and stop when the query is interrupted. A scan holds at most 64 MiB of messages between two chunks; more are counted, not kept.
 
-### PR 6: the platform's distrust is kept (after 0.4.0)
+### PR 6: the platform's distrust is kept (before 0.4.0)
 
 - **D13.** `LoadPlatformTrustStore` (`tds_tls_impl.cpp:500`) builds the filtered anchor list **once per process** and
   shares it, as the Linux bundle is shared (`BundleCertificates`). Today it is called for every `SSL_CTX`, so for
