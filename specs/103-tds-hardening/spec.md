@@ -363,8 +363,8 @@ repository's standalone programs (`STANDALONE_TEST_SOURCES`, run by `make test-c
 - **PR 4**
   - (C++, with DuckDB) `ResolveNamedInstance` with a Browser reply naming another host dials the named host at the
     reply's port. It needs a `ClientContext`, so it is not in the DuckDB-free `test-instance-resolver`.
-  - (C++) `ResolveHostForSpn` with a stub resolver: an unconfirmed PTR gives the IP SPN and a WARNING; two catalogs
-    share no cache entry; a routed IP target under krb5 with no SPN is refused.
+  - (C++) `ResolveHostForSpn` with a stub resolver: an unconfirmed PTR name, and a failed lookup, refuse the login
+    (no refusal held, D11); two catalogs share no cache entry; a routed IP target under krb5 with no SPN is refused.
 - **PR 5:** (Windows CI) with an `az.cmd` that writes a marker file in the working directory, the `cli` source runs and
   the marker is never written.
 - **PR 6:** (`test_tls_platform_trust`) a server under a test CA in `Disallowed`, one with a restricting property (Windows,
